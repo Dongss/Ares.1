@@ -1066,6 +1066,30 @@ describe('a review stopped halfway whose work could not be put back', () => {
   });
 });
 
+describe('an acceptance stopped halfway whose work could not be put back', () => {
+  afterEach(() => setLang('zh'));
+  const deferred = {
+    type: 'acceptance.discard_deferred',
+    data: { taskId: 'task_a', baseCommit: 'abc123', error: 'git checkout failed' },
+  };
+
+  it('says the Run puts it back before its worktree is checked', () => {
+    expect(eventText(deferred)).toBe(
+      '验收中途停下时，没能丢掉验收 Agent 留下的改动、把工作目录放回验收开始时的提交；Run 再开始执行时先补做，再检查工作目录、重新验收',
+    );
+    expect(eventText({ type: 'acceptance.changes_discarded', data: {} })).toBeNull();
+  });
+
+  it('in English', () => {
+    setLang('en');
+    const text = eventText(deferred);
+    expect(text).toBe(
+      'When the acceptance stopped halfway, what its agent left could not be dropped to put the working directory back where the acceptance started; the Run does it first when it next starts executing, before its working directory is checked and the acceptance runs again',
+    );
+    expect(text).not.toMatch(/[一-鿿]/);
+  });
+});
+
 describe('a command stage with serve: true in a repo without a start command', () => {
   afterEach(() => setLang('zh'));
   const noService = { type: 'stage.no_service', data: { stageId: 'e2e' } };

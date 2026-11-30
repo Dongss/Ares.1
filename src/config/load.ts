@@ -834,19 +834,29 @@ export function validateTemplate(
       s.agent && 'agent',
       s.agent_candidates !== undefined && 'agent_candidates',
     ].filter((field): field is string => typeof field === 'string');
+    // "an acceptance stage", "a review stage"
+    const article = /^[aeiou]/.test(s.kind) ? 'an' : 'a';
     if (s.planning !== 'single' && s.kind !== 'agent') {
       // Only work that is checked and committed is worth splitting into steps.
       errors.push(
         where({
           zh: `planning: ${s.planning}（拆分任务）只能用在 agent（编码）阶段，${s.kind} 阶段不能用`,
-          en: `planning: ${s.planning} (splitting the stage into tasks) only applies to agent stages, not to a ${s.kind} stage`,
+          en: `planning: ${s.planning} (splitting the stage into tasks) only applies to agent stages, not to ${article} ${s.kind} stage`,
+        }),
+      );
+    }
+    if (s.kind === 'acceptance' && s.verify?.commands?.length) {
+      // Its agent's verdict is its check; it changes no code for commands to check.
+      errors.push(
+        where({
+          zh: 'acceptance（验收）阶段由 Agent 实际操作产品来核对验收标准，不改代码，不运行检查命令，不能配置 verify.commands；要运行命令核对，请另加一个 command（命令）阶段',
+          en: 'an acceptance stage has an agent check the acceptance criteria by using the product; it changes no code and runs no verify commands, so it cannot have verify.commands. To check with commands, add a command stage',
         }),
       );
     }
     if (s.serve !== undefined) {
       // Only a stage that runs commands has anything to use the service with; even `serve: false`
       // is refused, as it suggests the stage could have one.
-      const article = /^[aeiou]/.test(s.kind) ? 'an' : 'a';
       errors.push(
         where({
           zh: `serve（为 Run 起服务）只能用在 command（命令）阶段，${s.kind} 阶段不能用`,
@@ -1025,7 +1035,7 @@ export function validateTemplate(
   const assessIdx = tpl.stages.findIndex((s) => s.kind === 'assess');
   if (assessIdx >= 0) {
     for (const s of tpl.stages.slice(assessIdx + 1)) {
-      if (s.kind !== 'agent' && s.kind !== 'review') continue;
+      if (s.kind !== 'agent' && s.kind !== 'review' && s.kind !== 'acceptance') continue;
       if (s.inputs.includes('assessment')) continue;
       warnings.push(
         t({
@@ -1070,11 +1080,12 @@ export function validateTemplate(
     );
   }
 
-  // A failed command is only fixed by an agent that reads its output and changes the code.
-  // Going back anywhere else runs the same code again, which passes only if the failure was
-  // flaky, until max_loops ends the Run: valid, but most likely not what the author meant.
+  // A failed command or acceptance is only fixed by an agent that reads what failed and changes
+  // the code. Going back anywhere else checks the same code again, which passes only if the
+  // failure was flaky, until max_loops ends the Run: valid, but most likely not what the author
+  // meant.
   for (const s of tpl.stages) {
-    if (s.kind !== 'command') continue;
+    if (s.kind !== 'command' && s.kind !== 'acceptance') continue;
     const back = failTarget(tpl, s.id);
     // An on_fail naming no stage is already an error.
     if (back === null || !ids.has(back)) continue;
@@ -1087,10 +1098,15 @@ export function validateTemplate(
             en: `goes back to ${back} when it fails, which is not an agent stage`,
           });
     warnings.push(
-      t({
-        zh: `阶段 ${s.id}：命令阶段${where}。命令失败后没有 Agent 按失败输出修改代码，只会重新运行同样的代码，直到超过 max_loops。想让 Agent 修复，就把 on_fail 指向一个 Agent 阶段（kind: agent）`,
-        en: `Stage ${s.id}: the command stage ${where}. After a command fails, no agent changes the code by its output, so the same code runs again until max_loops is reached. To have an agent fix it, point on_fail at an agent stage (kind: agent)`,
-      }),
+      s.kind === 'command'
+        ? t({
+            zh: `阶段 ${s.id}：命令阶段${where}。命令失败后没有 Agent 按失败输出修改代码，只会重新运行同样的代码，直到超过 max_loops。想让 Agent 修复，就把 on_fail 指向一个 Agent 阶段（kind: agent）`,
+            en: `Stage ${s.id}: the command stage ${where}. After a command fails, no agent changes the code by its output, so the same code runs again until max_loops is reached. To have an agent fix it, point on_fail at an agent stage (kind: agent)`,
+          })
+        : t({
+            zh: `阶段 ${s.id}：验收阶段${where}。验收没通过后没有 Agent 按没通过的条目和证据修改代码，只会对着同样的代码重新验收，直到超过 max_loops。想让 Agent 修复，就把 on_fail 指向一个 Agent 阶段（kind: agent）`,
+            en: `Stage ${s.id}: the acceptance stage ${where}. After the acceptance fails, no agent changes the code by the failed criteria and their evidence, so the same code is checked again until max_loops is reached. To have an agent fix it, point on_fail at an agent stage (kind: agent)`,
+          }),
     );
   }
 
@@ -1120,8 +1136,9 @@ export function validateTemplate(
 /**
  * Artifact names the stages of a template produce, in stage order: what `inputs` may name
  * besides `diff`. Mirrors the engine: an agent stage saves its last reply under each of its
- * `outputs`, a review stage saves `review`, an assess stage saves `assessment`; merge,
- * placeholder and command stages save nothing (nor do other stages save their `outputs`).
+ * `outputs`, a review stage saves `review`, an assess stage saves `assessment`, an acceptance
+ * stage saves `acceptance`; merge, placeholder and command stages save nothing (nor do other
+ * stages save their `outputs`).
  */
 function producedArtifacts(t: WorkflowTemplate): string[] {
   const names = new Set<string>();
@@ -1129,6 +1146,7 @@ function producedArtifacts(t: WorkflowTemplate): string[] {
     if (s.kind === 'agent') for (const name of s.outputs) names.add(name);
     else if (s.kind === 'review') names.add('review');
     else if (s.kind === 'assess') names.add('assessment');
+    else if (s.kind === 'acceptance') names.add('acceptance');
   }
   return [...names];
 }

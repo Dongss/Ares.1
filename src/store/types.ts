@@ -690,9 +690,10 @@ export interface Scout {
 
 /**
  * check: verify commands failed; review: the reviewer asked for changes; rejected: the approval
- * was rejected; conflict: merging the target branch's latest code conflicted (merge stages).
+ * was rejected; conflict: merging the target branch's latest code conflicted (merge stages);
+ * acceptance: the acceptance agent found criteria of the goal not met.
  */
-export type StageFailReason = 'check' | 'review' | 'rejected' | 'conflict';
+export type StageFailReason = 'check' | 'review' | 'rejected' | 'conflict' | 'acceptance';
 
 export interface StageRun {
   id: string;
@@ -823,7 +824,14 @@ export interface AgentScoutTotals {
   lastAt: string | null;
 }
 
-export type CheckKind = 'result' | 'command' | 'review' | 'merge' | 'assess' | 'plan';
+export type CheckKind =
+  | 'result'
+  | 'command'
+  | 'review'
+  | 'merge'
+  | 'assess'
+  | 'plan'
+  | 'acceptance';
 
 export interface CheckResult {
   id: string;

@@ -86,6 +86,9 @@ export const FAIL_REASON: Record<StageFailReason, string> = {
   get conflict() {
     return t({ zh: '和目标分支冲突', en: 'Conflicts with the target branch' });
   },
+  get acceptance() {
+    return t({ zh: '验收没有通过', en: 'Acceptance failed' });
+  },
 };
 
 const defaultEffort = () => t({ zh: '默认 effort', en: 'default effort' });

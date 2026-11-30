@@ -23,6 +23,7 @@ import type { BlockInfo, Run, StageRun, Task } from '../src/store/types.js';
 import {
   ASSESS_AGENTS_YAML,
   ASSESS_WORKFLOW_YAML,
+  acceptance,
   assessment,
   blockOnAgentError,
   done,
@@ -35,6 +36,7 @@ import {
   readEnvFile,
   review,
   type Script,
+  TEST_AGENTS_YAML,
   TEST_WORKFLOW_YAML,
   tmpDir,
   waitFor,
@@ -2151,6 +2153,403 @@ describe('engine: a reviewer does not change the work', () => {
     expectCoderWork(waiting);
     const merged = await approveAndMerge(run.id);
     for (const commit of commits) expect(merged).not.toContain(commit);
+  });
+});
+
+/** TEST_AGENTS_YAML plus `acceptor`, the agent of acceptance stages. */
+const ACCEPT_AGENTS_YAML = `${TEST_AGENTS_YAML}
+  acceptor:
+    cli: fake
+    model: acceptor
+`;
+
+/**
+ * Coding → review → acceptance (going back to coding by default) → merge without approval, with
+ * one rollback allowed. `accept` is more YAML for the acceptance stage.
+ */
+const acceptWorkflow = (accept = '') => `
+id: dev
+name: 测试流程
+defaults:
+  escalate:
+    max_retries: 2
+    on_agent_error: switch_agent
+  max_loops: 1
+stages:
+  - id: implement
+    name: 编码
+    kind: agent
+    agent: coder
+  - id: review
+    name: 评审
+    kind: review
+    agent: reviewer
+    inputs: [diff]
+    on_fail: implement
+  - id: accept
+    name: 验收
+    kind: acceptance
+    agent: acceptor
+    instructions: 打开 feature.txt 核对内容
+${accept}  - id: merge
+    name: 合并
+    kind: merge
+`;
+
+describe('engine: acceptance stages', () => {
+  const store = () => (h as Harness).master.store;
+  const stagesOf = (runId: string) =>
+    store()
+      .listStageRuns(runId)
+      .map((sr) => [sr.stageId, sr.status]);
+  const stageRun = (runId: string, stageId: string, round = 1) =>
+    store()
+      .listStageRuns(runId)
+      .find((sr) => sr.stageId === stageId && sr.round === round);
+  const acceptorCalls = () => (h as Harness).fake.calls.filter((c) => c.model === 'acceptor');
+  const coderCalls = () => (h as Harness).fake.calls.filter((c) => c.model === 'coder');
+  const acceptAttempts = (runId: string) =>
+    store()
+      .listRunAttempts(runId)
+      .filter((a) => a.agentId === 'acceptor');
+  const discardedOf = (runId: string) =>
+    store()
+      .listEvents(runId)
+      .filter((e) => e.type === 'acceptance.changes_discarded')
+      .map((e) => e.data);
+  const acceptHarness = (opts: HarnessOptions = {}) =>
+    harness({
+      agents: ACCEPT_AGENTS_YAML,
+      workflow: acceptWorkflow(),
+      ...opts,
+      scripts: {
+        coder: (ctx) => {
+          writeFile(join(ctx.input.workdir, 'feature.txt'), 'ok\n');
+          return done('写了 feature.txt');
+        },
+        reviewer: () => review(),
+        acceptor: () => acceptance(),
+        ...opts.scripts,
+      },
+    });
+  const broken = {
+    criterion: '页面显示 ok',
+    result: 'fail' as const,
+    evidence: 'curl http://localhost/ 返回 500\n响应体：Internal Server Error',
+  };
+
+  it('checks the work with its own permission, saves its result, then goes on to merge', async () => {
+    h = await acceptHarness();
+    const run = h.run();
+    const completed = await h.waitStatus(run.id, 'completed');
+    expect(stagesOf(run.id)).toEqual([
+      ['implement', 'passed'],
+      ['review', 'passed'],
+      ['accept', 'passed'],
+      ['merge', 'passed'],
+    ]);
+    expect(git(h.repoDir, 'show', 'main:feature.txt')).toBe('ok');
+
+    // Not read-only: checking means running commands.
+    const [call] = acceptorCalls();
+    expect(acceptorCalls()).toHaveLength(1);
+    expect(call?.readOnly).toBeFalsy();
+    expect(call?.permission).toBe('full');
+    const prompt = call?.prompt ?? '';
+    expect(prompt).toContain('你是战神一号调度的验收 Agent');
+    expect(prompt).toContain('添加 feature.txt');
+    expect(prompt).toContain('打开 feature.txt 核对内容');
+    expect(prompt).toContain(`git diff ${completed.baseCommit}...HEAD`);
+    expect(prompt).toMatch(/feature\.txt \| 1 \+/);
+    expect(prompt).toContain('这个阶段没有启动服务');
+    expect(prompt).not.toContain('上一轮验收的结果');
+
+    // The result as data, and as a check.
+    const accept = stageRun(run.id, 'accept');
+    const artifacts = store()
+      .listArtifacts(run.id)
+      .filter((a) => a.name === 'acceptance');
+    expect(artifacts.map((a) => [a.kind, a.stageRunId])).toEqual([['acceptance', accept?.id]]);
+    expect(artifacts[0]?.path.endsWith('.json')).toBe(true);
+    expect(JSON.parse(readFileSync(artifacts[0]?.path as string, 'utf8'))).toEqual({
+      verdict: 'pass',
+      checks: [
+        {
+          criterion: 'feature.txt 的内容是 ok',
+          result: 'pass',
+          evidence: '运行 cat feature.txt，输出 ok',
+        },
+      ],
+      summary: '验收通过',
+    });
+    const checks = store().listChecks(run.id);
+    expect(checks.map((c) => [c.kind, c.passed])).toEqual([
+      ['result', true],
+      ['command', true],
+      ['review', true],
+      ['acceptance', true],
+      ['merge', true],
+    ]);
+    const check = checks.find((c) => c.kind === 'acceptance');
+    expect(check?.name).toBe('验收');
+    expect(check?.stageRunId).toBe(accept?.id);
+    expect(check?.attemptId).toBe(acceptAttempts(run.id)[0]?.id);
+    expect(check?.detail).toBe(
+      '验收结论：通过\n验收通过\n\n1. [通过] feature.txt 的内容是 ok\n   证据：运行 cat feature.txt，输出 ok',
+    );
+    expect(acceptAttempts(run.id).map((a) => a.outcome)).toEqual(['passed']);
+    expect(discardedOf(run.id)).toEqual([]);
+  });
+
+  it('with a gate, waits for an approval once it passes', async () => {
+    h = await acceptHarness({ workflow: acceptWorkflow('    gate: true\n') });
+    const run = h.run();
+    await h.waitStatus(run.id, 'waiting_approval');
+    const current = store().getStageRun(store().getRun(run.id).currentStageRunId as string);
+    expect([current.stageId, current.status]).toEqual(['accept', 'waiting_approval']);
+    h.master.engine.approve(run.id);
+    await h.waitStatus(run.id, 'completed');
+  });
+
+  it('goes back to coding with the failed criteria and their evidence', async () => {
+    let round = 0;
+    h = await acceptHarness({
+      scripts: {
+        coder: (ctx) => {
+          round++;
+          writeFile(join(ctx.input.workdir, 'feature.txt'), round === 1 ? 'ok\n' : 'ok fixed\n');
+          return done();
+        },
+        acceptor: (ctx) => {
+          const fixed = readFileSync(join(ctx.input.workdir, 'feature.txt'), 'utf8').includes(
+            'fixed',
+          );
+          return acceptance([
+            { criterion: '有 feature.txt', result: 'pass', evidence: 'ls 看到 feature.txt' },
+            fixed ? { ...broken, result: 'pass', evidence: 'curl 返回 200，显示 ok' } : broken,
+            { criterion: '支付成功', result: 'skipped', evidence: '要用真实付款，没法在这里核对' },
+          ]);
+        },
+      },
+    });
+    const run = h.run();
+    await h.waitStatus(run.id, 'completed');
+    expect(stagesOf(run.id)).toEqual([
+      ['implement', 'passed'],
+      ['review', 'passed'],
+      ['accept', 'failed'],
+      ['implement', 'passed'],
+      ['review', 'passed'],
+      ['accept', 'passed'],
+      ['merge', 'passed'],
+    ]);
+    expect(git(h.repoDir, 'show', 'main:feature.txt')).toBe('ok fixed');
+
+    const failed = stageRun(run.id, 'accept', 1);
+    expect(failed?.failReason).toBe('acceptance');
+    const failures =
+      '验收结论：验收没有通过\n\n以下验收条目没有通过：\n\n1. 页面显示 ok\n   证据：curl http://localhost/ 返回 500\n   响应体：Internal Server Error';
+    expect(failed?.failFeedback).toBe(failures);
+    const events = store().listEvents(run.id);
+    expect(events.filter((e) => e.type === 'stage.failed').map((e) => e.data)).toEqual([
+      { stageId: 'accept', reason: 'acceptance' },
+    ]);
+    // Back to the nearest earlier agent stage: the review in between is no agent stage.
+    expect(events.filter((e) => e.type === 'stage.rollback').map((e) => e.data)).toEqual([
+      { from: 'accept', to: 'implement' },
+    ]);
+    // The check of the failed round records the whole result, the stage only what failed.
+    const firstCheck = store()
+      .listChecks(run.id)
+      .find((c) => c.stageRunId === failed?.id);
+    expect(firstCheck?.kind).toBe('acceptance');
+    expect(firstCheck?.passed).toBe(false);
+    expect(firstCheck?.detail).toContain('2. [没通过] 页面显示 ok');
+    expect(firstCheck?.detail).toContain('3. [没有核对] 支付成功');
+
+    // The coder got only what failed, with the evidence.
+    const coderPrompt = coderCalls()[1]?.prompt ?? '';
+    expect(coderPrompt).toContain(`「验收」没有通过：\n${failures}`);
+    expect(coderPrompt).not.toContain('支付成功');
+    // The next acceptance saw the previous result, to check again what failed.
+    const prompts = acceptorCalls().map((c) => c.prompt);
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain('## 上一轮验收的结果（第 1 轮）');
+    expect(prompts[1]).toContain('2. [没通过] 页面显示 ok');
+    expect(prompts[1]).toContain('   证据：curl http://localhost/ 返回 500');
+  });
+
+  it('counts toward max_loops, and ends the Run once past them (on_exhausted: fail)', async () => {
+    h = await acceptHarness({ scripts: { acceptor: () => acceptance([broken]) } });
+    const run = h.run();
+    const failed = await h.waitStatus(run.id, 'failed');
+    expect(stagesOf(run.id)).toEqual([
+      ['implement', 'passed'],
+      ['review', 'passed'],
+      ['accept', 'failed'],
+      ['implement', 'passed'],
+      ['review', 'passed'],
+      ['accept', 'failed'],
+    ]);
+    expect(coderCalls()).toHaveLength(2);
+    expect(failed.blocked).toBeNull();
+    expect(failed.error).toContain(
+      '阶段「编码」已执行 2 轮，超过回退上限 1，Run 结束（on_exhausted: fail），工作目录和分支已保留。最后一次「验收」没有通过：\n验收结论：验收没有通过',
+    );
+    expect(failed.error).toContain('证据：curl http://localhost/ 返回 500');
+    expect(git(h.repoDir, 'ls-tree', '--name-only', 'main')).not.toContain('feature.txt');
+  });
+
+  it('with on_exhausted: human, waits at max_loops', async () => {
+    h = await acceptHarness({
+      workflow: acceptWorkflow().replace(
+        '    on_agent_error: switch_agent\n',
+        '    on_agent_error: switch_agent\n    on_exhausted: human\n',
+      ),
+      scripts: { acceptor: () => acceptance([broken]) },
+    });
+    const run = h.run();
+    const blocked = await h.waitStatus(run.id, 'blocked');
+    expect(blocked.blocked?.kind).toBe('max_loops');
+    expect(blocked.blocked?.message).toContain('阶段 implement 已执行 2 轮，超过回退上限 1');
+    expect(blocked.blocked?.message).toContain('页面显示 ok');
+  });
+
+  it('drops what its agent changed and committed, whether it finished or not', async () => {
+    const commits: string[] = [];
+    h = await acceptHarness({
+      scripts: {
+        acceptor: (ctx) => {
+          const wd = ctx.input.workdir;
+          writeFile(join(wd, 'feature.txt'), 'changed by the acceptance\n');
+          writeFile(join(wd, 'accept.txt'), `report ${commits.length}\n`);
+          git(wd, 'add', '-A');
+          git(wd, 'commit', '-q', '-m', 'acceptor');
+          commits.push(git(wd, 'rev-parse', 'HEAD'));
+          writeFile(join(wd, 'left.txt'), 'uncommitted\n');
+          // The first one crashes; the retry passes.
+          return commits.length === 1 ? { status: 'failed', error: 'crashed' } : acceptance();
+        },
+      },
+    });
+    const run = h.run();
+    const completed = await h.waitStatus(run.id, 'completed');
+    expect(acceptorCalls()).toHaveLength(2);
+    expect(acceptAttempts(run.id).map((a) => [a.status, a.outcome])).toEqual([
+      ['failed', 'agent_error'],
+      ['completed', 'passed'],
+    ]);
+    const coded = completed.headCommit as string;
+    const attempts = acceptAttempts(run.id);
+    expect(discardedOf(run.id)).toEqual(
+      commits.map((commit, i) => ({
+        attemptId: attempts[i]?.id,
+        fromHead: coded,
+        toHead: commit,
+        discardedCommits: [commit],
+        uncommitted: true,
+      })),
+    );
+    // Both started on the coder's work, and none of theirs was merged.
+    for (const commit of commits) expect(git(h.repoDir, 'rev-parse', `${commit}^`)).toBe(coded);
+    expect(git(h.repoDir, 'show', 'main:feature.txt')).toBe('ok');
+    expect(git(h.repoDir, 'ls-tree', '--name-only', 'main').split('\n')).toEqual([
+      'README.md',
+      'feature.txt',
+    ]);
+    const merged = git(h.repoDir, 'log', '--format=%H', 'main').split('\n');
+    for (const commit of commits) expect(merged).not.toContain(commit);
+  });
+
+  it('drops what its agent committed when the Master restarts halfway, then accepts again', async () => {
+    let committed = '';
+    const first = await acceptHarness({
+      scripts: {
+        acceptor: async (ctx) => {
+          const wd = ctx.input.workdir;
+          writeFile(join(wd, 'accept.txt'), 'report\n');
+          git(wd, 'add', '-A');
+          git(wd, 'commit', '-q', '-m', 'acceptor');
+          committed = git(wd, 'rev-parse', 'HEAD');
+          await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve));
+          return acceptance();
+        },
+      },
+    });
+    const run = first.run();
+    await waitFor(() => committed !== '', 'the acceptance agent to commit');
+    const coded = first.master.store.getRun(run.id).headCommit as string;
+    const stopped = first.master.store
+      .listRunAttempts(run.id)
+      .find((a) => a.agentId === 'acceptor')?.id;
+    // An upgrade restarts the Master like this.
+    await first.close();
+
+    const seen: string[] = [];
+    h = await acceptHarness({
+      home: first.home,
+      repoDir: first.repoDir,
+      scripts: {
+        acceptor: (ctx) => {
+          seen.push(git(ctx.input.workdir, 'rev-parse', 'HEAD'));
+          return acceptance();
+        },
+      },
+    });
+    expect(discardedOf(run.id)).toEqual([
+      {
+        attemptId: stopped,
+        fromHead: coded,
+        toHead: committed,
+        discardedCommits: [committed],
+        uncommitted: false,
+      },
+    ]);
+    await h.waitStatus(run.id, 'completed');
+    // The acceptance done again saw the coder's work only.
+    expect(seen).toEqual([coded]);
+    const merged = git(h.repoDir, 'log', '--format=%H', 'main').split('\n');
+    expect(merged).toContain(coded);
+    expect(merged).not.toContain(committed);
+  });
+
+  it('reworks an output that breaks the contract, telling the agent what was wrong', async () => {
+    let calls = 0;
+    h = await acceptHarness({
+      scripts: {
+        acceptor: () => {
+          calls++;
+          // A pass with a failed criterion: the verdict has to agree with the checks.
+          return calls === 1 ? acceptance([broken], { verdict: 'pass' }) : acceptance();
+        },
+      },
+    });
+    const run = h.run();
+    await h.waitStatus(run.id, 'completed');
+    expect(acceptAttempts(run.id).map((a) => a.outcome)).toEqual(['rework', 'passed']);
+    expect(stagesOf(run.id)).toEqual([
+      ['implement', 'passed'],
+      ['review', 'passed'],
+      ['accept', 'passed'],
+      ['merge', 'passed'],
+    ]);
+    const [firstPrompt, secondPrompt] = acceptorCalls().map((c) => c.prompt);
+    expect(firstPrompt).not.toContain('## 上一次验收没有完成');
+    expect(secondPrompt).toContain('## 上一次验收没有完成');
+    expect(secondPrompt).toContain('有 result 为 fail 的条目时 verdict 要为 fail');
+    expect(secondPrompt).toContain('请按「输出格式」的要求，在最后一条回复中给出 JSON 结果');
+    // Nothing was saved for the output that was reworked.
+    expect(
+      store()
+        .listChecks(run.id)
+        .filter((c) => c.kind === 'acceptance')
+        .map((c) => c.passed),
+    ).toEqual([true]);
+    expect(
+      store()
+        .listArtifacts(run.id)
+        .filter((a) => a.name === 'acceptance'),
+    ).toHaveLength(1);
   });
 });
 

@@ -1136,6 +1136,12 @@ export function eventText(
       en: 'When the review stopped halfway, what the reviewer left could not be dropped to put the working directory back where the review started; the Run does it first when it next starts executing, before its working directory is checked and the review runs again',
     });
   }
+  if (event.type === 'acceptance.discard_deferred') {
+    return t({
+      zh: '验收中途停下时，没能丢掉验收 Agent 留下的改动、把工作目录放回验收开始时的提交；Run 再开始执行时先补做，再检查工作目录、重新验收',
+      en: 'When the acceptance stopped halfway, what its agent left could not be dropped to put the working directory back where the acceptance started; the Run does it first when it next starts executing, before its working directory is checked and the acceptance runs again',
+    });
+  }
   const { reason, supersededBy, proposalId } = event.data;
   // Attempts at a local proposal rather than at an issue.
   const ofProposal = typeof proposalId === 'string';

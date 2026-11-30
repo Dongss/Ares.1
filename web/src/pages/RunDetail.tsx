@@ -1196,9 +1196,16 @@ function TaskBlock(props: {
   );
 }
 
-/** Checks a human most likely wants to read: a review, an assessment, a plan, a failure. */
+/**
+ * Checks a human most likely wants to read: a review, an assessment, a plan, an acceptance, a
+ * failure.
+ */
 const readFirst = (c: CheckResult) =>
-  c.kind === 'review' || c.kind === 'assess' || c.kind === 'plan' || !c.passed;
+  c.kind === 'review' ||
+  c.kind === 'assess' ||
+  c.kind === 'plan' ||
+  c.kind === 'acceptance' ||
+  !c.passed;
 
 function AttemptBlock(props: {
   attempt: Attempt;

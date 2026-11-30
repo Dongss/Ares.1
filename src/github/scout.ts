@@ -807,12 +807,19 @@ export const statusText = (status: Run['status']) =>
 
 const failText = (reason: NonNullable<StageRun['failReason']>) =>
   t({
-    zh: { check: '检查未通过', review: '评审未通过', rejected: '审批被驳回', conflict: '合并冲突' },
+    zh: {
+      check: '检查未通过',
+      review: '评审未通过',
+      rejected: '审批被驳回',
+      conflict: '合并冲突',
+      acceptance: '验收未通过',
+    },
     en: {
       check: 'checks failed',
       review: 'review failed',
       rejected: 'approval rejected',
       conflict: 'merge conflict',
+      acceptance: 'acceptance failed',
     },
   })[reason];
 

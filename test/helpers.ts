@@ -260,6 +260,37 @@ export const review = (issues: { severity: 'must' | 'suggestion'; description: s
     finalMessage: `\`\`\`json\n${JSON.stringify({ summary: issues.length ? '有问题' : '没问题', issues })}\n\`\`\``,
   }) satisfies FakeOutcome;
 
+/** One criterion an acceptance stage's agent checked. */
+export interface AcceptanceCheckOutcome {
+  criterion: string;
+  result: 'pass' | 'fail' | 'skipped';
+  evidence: string;
+}
+
+/**
+ * What an acceptance stage's agent reports. The verdict follows the checks unless given, as the
+ * contract requires; give one that disagrees to test an output that is reworked.
+ */
+export const acceptance = (
+  checks: AcceptanceCheckOutcome[] = [
+    {
+      criterion: 'feature.txt 的内容是 ok',
+      result: 'pass',
+      evidence: '运行 cat feature.txt，输出 ok',
+    },
+  ],
+  extra: { verdict?: 'pass' | 'fail'; summary?: string } = {},
+): FakeOutcome => {
+  const verdict = extra.verdict ?? (checks.some((c) => c.result === 'fail') ? 'fail' : 'pass');
+  return {
+    finalMessage: `\`\`\`json\n${JSON.stringify({
+      verdict,
+      checks,
+      summary: extra.summary ?? (verdict === 'pass' ? '验收通过' : '验收没有通过'),
+    })}\n\`\`\``,
+  };
+};
+
 /** What an assess stage's agent reports. */
 export const assessment = (
   verdict: 'go' | 'ask' | 'drop',

@@ -368,12 +368,18 @@ export const StageSchema = z.strictObject({
    * Run's worktree, without an agent (with `serve`, against a service it starts for the Run);
    * when one fails, the stage goes back to `on_fail` (the nearest earlier agent stage by default)
    * with the command and the end of its output.
+   * acceptance: an agent uses what the work built and checks the goal's acceptance criteria one by
+   * one, with evidence; it changes no code (whatever it leaves in the worktree is discarded) and
+   * runs no verify commands. When a criterion fails, the stage goes back to `on_fail` (the nearest
+   * earlier agent stage by default) with the failed criteria and their evidence.
    */
-  kind: z.enum(['agent', 'review', 'merge', 'placeholder', 'assess', 'command']).default('agent'),
-  /** Agent, review and assess stages: the one agent that always does the stage's work. */
+  kind: z
+    .enum(['agent', 'review', 'merge', 'placeholder', 'assess', 'command', 'acceptance'])
+    .default('agent'),
+  /** Agent, review, assess and acceptance stages: the one agent that always does the stage's work. */
   agent: z.string().optional(),
   /**
-   * Agent, review and assess stages, instead of `agent`: the agents to pick from by the
+   * Agent, review, assess and acceptance stages, instead of `agent`: the agents to pick from by the
    * requirement's assessed difficulty when a round of the stage starts (`chooseStageAgent` in
    * src/config/flow.ts); switch_agent then switches only among them. Load rules are in
    * `validateTemplate` (src/config/load.ts).

@@ -74,6 +74,7 @@ import { redactForGitHub } from '../github/redact.js';
 import { join as joinList, t } from '../i18n.js';
 import { ConflictError, NotFoundError, type Store } from '../store/store.js';
 import {
+  type Artifact,
   type Attempt,
   type BlockInfo,
   type DiscussionEntry,
@@ -131,8 +132,12 @@ import {
   targetCheckoutDirty,
 } from '../workspace/git.js';
 import {
+  ACCEPTANCE_REPORT_JSON_SCHEMA,
+  AcceptanceReportSchema,
   ASSESS_REPORT_JSON_SCHEMA,
   AssessReportSchema,
+  formatAcceptanceFailures,
+  formatAcceptanceReport,
   formatFeedback,
   formatPlan,
   formatReviewIssues,
@@ -156,11 +161,13 @@ import {
 } from './discussion.js';
 import { planSteps } from './plan.js';
 import {
+  acceptancePrompt,
   assessmentArtifact,
   assessPrompt,
   type MergeInProgress,
   mergeSubject,
   type PlannedStep,
+  type PreviousAcceptance,
   type PreviousPlan,
   type PreviousReview,
   type PromptContext,
@@ -350,8 +357,8 @@ interface WorkspaceProblem {
 }
 
 /**
- * What a stage that must not change the work (a review, commands) left in the worktree and the
- * Master dropped (`discardStageWork`), as the stage's event records it.
+ * What a stage that must not change the work (a review, an acceptance, commands) left in the
+ * worktree and the Master dropped (`discardStageWork`), as the stage's event records it.
  */
 type DiscardedWork = {
   /** The commit the stage started on, which the worktree is back on. */
@@ -371,6 +378,34 @@ type DiscardedWork = {
    */
   checkedOut?: string | null;
 };
+
+/**
+ * Stages whose agent only checks the work, with its own permission: whatever it leaves in the
+ * worktree, commits included, is dropped after it (`discardCheckerWork`), also when it is stopped
+ * halfway (`discardInFlight`). Their events are named after the kind (`review.changes_discarded`,
+ * `acceptance.changes_discarded`, and likewise `*.discard_deferred`).
+ */
+type CheckerKind = 'review' | 'acceptance';
+
+function isCheckerKind(kind: StageDef['kind'] | undefined): kind is CheckerKind {
+  return kind === 'review' || kind === 'acceptance';
+}
+
+/**
+ * An artifact's content as a prompt shows it. An acceptance is saved as its report in JSON, to be
+ * read back as data; agents get it as `formatAcceptanceReport` writes it, or as saved when it no
+ * longer parses.
+ */
+function artifactText(artifact: Artifact): string {
+  const content = readFileSync(artifact.path, 'utf8');
+  if (artifact.kind !== 'acceptance') return content;
+  try {
+    const report = AcceptanceReportSchema.safeParse(JSON.parse(content));
+    return report.success ? formatAcceptanceReport(report.data) : content;
+  } catch {
+    return content;
+  }
+}
 
 /** Thrown inside a drive loop when the Run is being paused / cancelled / shut down. */
 class Aborted extends Error {}
@@ -1519,15 +1554,15 @@ export class Engine {
    * deleted (cleaning up the disk, say) comes back from the Run's branch, as a human's retry
    * would bring it back. Otherwise the worktree can no longer be trusted (history rewritten,
    * another branch checked out, the branch gone too): the Run ends as failed instead of waiting
-   * for a human, and a Run from an issue is redone in a fresh worktree. A Run in a review first
-   * has its worktree put back where the review started (`redoStoppedReviewDiscard`), as the
-   * review would before it runs again; when that fails, the reason goes with the error. Putting
-   * the work back and restoring the worktree hold the repo's merge lock (`withMergeLock`); only
-   * looking needs none.
+   * for a human, and a Run from an issue is redone in a fresh worktree. A Run in a review or an
+   * acceptance first has its worktree put back where the stage started
+   * (`redoStoppedCheckDiscard`), as the stage would before its agent runs again; when that fails,
+   * the reason goes with the error. Putting the work back and restoring the worktree hold the
+   * repo's merge lock (`withMergeLock`); only looking needs none.
    */
   private async checkWorkspace(runId: string, signal: AbortSignal): Promise<boolean> {
     const run = this.store.getRun(runId);
-    const undiscarded = await this.redoStoppedReviewDiscard(run, signal);
+    const undiscarded = await this.redoStoppedCheckDiscard(run, signal);
     const problem = await this.workspaceProblem(run);
     this.checkAbort(signal);
     if (!problem) return true;
@@ -1538,10 +1573,15 @@ export class Engine {
           )
         : undiscarded === null
           ? problem.message
-          : t({
-              zh: `没能把工作目录放回 Run 的分支 ${run.branch} 上评审开始时的提交：${undiscarded}\n${problem.message}`,
-              en: `The working directory could not be put back on the Run's branch ${run.branch} at the commit the review started on: ${undiscarded}\n${problem.message}`,
-            });
+          : undiscarded.kind === 'review'
+            ? t({
+                zh: `没能把工作目录放回 Run 的分支 ${run.branch} 上评审开始时的提交：${undiscarded.error}\n${problem.message}`,
+                en: `The working directory could not be put back on the Run's branch ${run.branch} at the commit the review started on: ${undiscarded.error}\n${problem.message}`,
+              })
+            : t({
+                zh: `没能把工作目录放回 Run 的分支 ${run.branch} 上验收开始时的提交：${undiscarded.error}\n${problem.message}`,
+                en: `The working directory could not be put back on the Run's branch ${run.branch} at the commit the acceptance started on: ${undiscarded.error}\n${problem.message}`,
+              });
     if (why === null) return true;
     const state = await this.inspectWorkspace(run);
     this.checkAbort(signal);
@@ -2250,6 +2290,8 @@ export class Engine {
     }
     if (eff.def.kind === 'review')
       return this.runReviewTask(run, sr, eff, task, agent, adapter, signal);
+    if (eff.def.kind === 'acceptance')
+      return this.runAcceptanceTask(run, sr, eff, task, agent, adapter, signal);
     if (eff.def.kind === 'assess') {
       if (!adapter.supportsReadOnly) {
         return this.agentUnavailable(run, eff, task, 'read_only_unsupported');
@@ -2410,7 +2452,7 @@ export class Engine {
     for (const name of eff.def.inputs) {
       if (name === 'diff') continue; // the agent reads the diff from git itself
       const artifact = this.store.latestArtifact(run.id, name);
-      if (artifact) inputs.push({ name, content: readFileSync(artifact.path, 'utf8') });
+      if (artifact) inputs.push({ name, content: artifactText(artifact) });
     }
     return {
       goal: run.goal,
@@ -2921,7 +2963,7 @@ export class Engine {
       // (`discardInFlight`), or starting to execute again did (`checkWorkspace`); when
       // neither could (the worktree was gone, say), what that reviewer left goes now, before this
       // one looks.
-      await this.discardReviewWork(run, task, head);
+      await this.discardCheckerWork(run, task, head, 'review');
     } else {
       // Recorded before the reviewer runs, so that what it leaves behind can be dropped also when
       // the Master stops in the middle (a pause, an upgrade, a crash).
@@ -2958,7 +3000,7 @@ export class Engine {
 
     // A reviewer must not change code; drop anything it left behind, its commits too, which
     // would otherwise be merged unreviewed.
-    await this.discardReviewWork(run, task, head);
+    await this.discardCheckerWork(run, task, head, 'review');
     this.checkAbort(signal);
 
     if (result.status !== 'completed')
@@ -2990,6 +3032,106 @@ export class Engine {
           endedAt: nowIso(),
         });
         this.store.event(run.id, 'stage.failed', { stageId: sr.stageId, reason: 'review' });
+      }
+    });
+  }
+
+  /**
+   * Acceptance: an agent uses what the work built and checks the goal's acceptance criteria one by
+   * one, with evidence (`acceptancePrompt`). It runs with its own permission, as checking means
+   * running commands, yet changes nothing: as after a review, the worktree goes back to the commit
+   * the acceptance started on, whether its agent finished or not (`discardCheckerWork`), and a
+   * stop halfway does the same (`discardInFlight`). Its report is saved as the round's
+   * `acceptance` artifact (the report as JSON) and as a check. A fail verdict fails the stage with
+   * the failed criteria and their evidence, which `rollback` hands to `failTarget` (`on_fail` or
+   * the nearest earlier agent stage), counted toward max_loops; a pass passes the stage, or with a
+   * gate waits for its approval (`executeTasks`).
+   */
+  private async runAcceptanceTask(
+    run: Run,
+    sr: StageRun,
+    eff: EffectiveStage,
+    initial: Task,
+    agent: AgentConfig,
+    adapter: AgentAdapter,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const workdir = this.workdir(run);
+    let task = initial;
+    // The commit the acceptance started on, which the work goes back to after it.
+    let head = task.baseCommit;
+    if (head) {
+      // Started before (a rework, a retry, a stop halfway): what the previous agent left goes
+      // before this one looks, when nothing put it back yet.
+      await this.discardCheckerWork(run, task, head, 'acceptance');
+    } else {
+      // Recorded before the agent runs, so that what it leaves behind can be dropped also when the
+      // Master stops in the middle (a pause, an upgrade, a crash).
+      head = await revParse(workdir, 'HEAD');
+      task = this.store.updateTask(task.id, { baseCommit: head });
+    }
+    this.checkAbort(signal);
+    const base = await this.reviewBase(run, head);
+    const stat = await diffStat(workdir, base);
+    this.checkAbort(signal);
+    const ctx = this.promptContext(run, sr, eff, []);
+    let prompt = acceptancePrompt(ctx, base, stat, null, this.previousAcceptance(run, sr));
+    // Not the previous round's result: what went wrong with this round's last attempt (e.g. the
+    // output format), or a human's note when retrying.
+    if (task.pendingFeedback) {
+      prompt += t({
+        zh: `\n## 上一次验收没有完成\n\n下面是上一次验收输出的问题，或人工重试时的补充说明：\n\n${task.pendingFeedback}\n`,
+        en: `\n## The previous acceptance did not complete\n\nBelow are the problems with the previous acceptance's output, or a human's note from the retry:\n\n${task.pendingFeedback}\n`,
+      });
+    }
+
+    const { attempt, result } = await this.execute(run, task, agent, adapter, {
+      prompt,
+      outputSchema: ACCEPTANCE_REPORT_JSON_SCHEMA,
+      timeoutMs: this.agentTimeoutMs(eff, agent),
+      signal,
+    });
+
+    // Checking must not change the work: drop whatever the agent left, its commits too, which
+    // would otherwise be merged unreviewed.
+    await this.discardCheckerWork(run, task, head, 'acceptance');
+    this.checkAbort(signal);
+
+    if (result.status !== 'completed')
+      return this.agentError(run, eff, task, attempt, result, signal);
+    const report = parseReport(AcceptanceReportSchema, result.structured, result.finalMessage);
+    if (!report.ok) {
+      return this.rework(run, eff, task, attempt, formatFeedback(report.error));
+    }
+    const passed = report.value.verdict === 'pass';
+    this.store.tx(() => {
+      this.saveArtifact(
+        run,
+        sr,
+        'acceptance',
+        'acceptance',
+        `${JSON.stringify(report.value, null, 2)}\n`,
+        'json',
+      );
+      this.store.addCheck({
+        runId: run.id,
+        stageRunId: sr.id,
+        attemptId: attempt.id,
+        kind: 'acceptance',
+        name: t({ zh: '验收', en: 'Acceptance' }),
+        passed,
+        detail: formatAcceptanceReport(report.value),
+      });
+      this.store.updateAttempt(attempt.id, { outcome: 'passed' });
+      this.store.updateTask(task.id, { status: 'passed', pendingFeedback: null });
+      if (!passed) {
+        this.store.updateStageRun(sr.id, {
+          status: 'failed',
+          failReason: 'acceptance',
+          failFeedback: formatAcceptanceFailures(report.value),
+          endedAt: nowIso(),
+        });
+        this.store.event(run.id, 'stage.failed', { stageId: sr.stageId, reason: 'acceptance' });
       }
     });
   }
@@ -3238,6 +3380,23 @@ export class Engine {
 
   /** From round 2 on: the latest review saved by an earlier round of this review stage. */
   private previousReview(run: Run, sr: StageRun): PreviousReview | undefined {
+    return this.previousRound(run, sr, 'review');
+  }
+
+  /** From round 2 on: the latest result saved by an earlier round of this acceptance stage. */
+  private previousAcceptance(run: Run, sr: StageRun): PreviousAcceptance | undefined {
+    return this.previousRound(run, sr, 'acceptance');
+  }
+
+  /**
+   * From round 2 on: the latest artifact `name` saved by an earlier round of the stage, as text
+   * (`artifactText`), with that round.
+   */
+  private previousRound(
+    run: Run,
+    sr: StageRun,
+    name: string,
+  ): { round: number; text: string } | undefined {
     if (sr.round <= 1) return undefined;
     const rounds = new Map(
       this.store
@@ -3247,11 +3406,11 @@ export class Engine {
     );
     const artifact = this.store
       .listArtifacts(run.id)
-      .findLast((a) => a.name === 'review' && a.stageRunId !== null && rounds.has(a.stageRunId));
+      .findLast((a) => a.name === name && a.stageRunId !== null && rounds.has(a.stageRunId));
     if (!artifact?.stageRunId) return undefined;
     return {
       round: rounds.get(artifact.stageRunId) ?? sr.round - 1,
-      text: readFileSync(artifact.path, 'utf8'),
+      text: artifactText(artifact),
     };
   }
 
@@ -4729,25 +4888,29 @@ export class Engine {
   // =========================================================================
 
   /**
-   * Undo whatever was in progress (pause / shutdown / crash recovery). A review stopped halfway
-   * goes back on the Run's branch to the commit it started on, as when a review ends
-   * (`discardReviewWork`): a commit its reviewer made would otherwise stay on the branch, be
-   * taken for the work under review by the next review and be merged with it. When that fails
-   * (the worktree is gone, the Run's branch is checked out elsewhere, a git lock...), the failure
-   * is recorded with the task (`review.discard_deferred`) instead of stopping the Master's start
-   * or shutdown, and the Run does it when it next starts executing: before its worktree is
-   * checked (`checkWorkspace`), so that a reviewer's checkout of another branch does not fail the
-   * Run, or, for a deleted worktree, once it is back and before the review runs again
-   * (`runReviewTask`).
+   * Undo whatever was in progress (pause / shutdown / crash recovery). A review or an acceptance
+   * stopped halfway goes back on the Run's branch to the commit it started on, as when it ends
+   * (`discardCheckerWork`): a commit its agent made would otherwise stay on the branch, be taken
+   * for the work under review by the next review and be merged with it. When that fails (the
+   * worktree is gone, the Run's branch is checked out elsewhere, a git lock...), the failure is
+   * recorded with the task (`review.discard_deferred` / `acceptance.discard_deferred`) instead of
+   * stopping the Master's start or shutdown, and the Run does it when it next starts executing:
+   * before its worktree is checked (`checkWorkspace`), so that the agent's checkout of another
+   * branch does not fail the Run, or, for a deleted worktree, once it is back and before the
+   * stage's agent runs again (`runReviewTask` / `runAcceptanceTask`).
    */
   private async discardInFlight(run: Run): Promise<void> {
     for (const task of this.store.listRunTasks(run.id)) {
       if (!IN_FLIGHT_TASK.has(task.status)) continue;
       const path = run.worktreePath;
-      let deferred: string | null = null;
+      let deferred: { kind: CheckerKind; error: string } | null = null;
       if (path && task.baseCommit) {
-        if (this.stageKindOf(run, task) !== 'review') await resetHard(path, task.baseCommit);
-        else deferred = await this.discardStoppedReview(run, task, path, task.baseCommit);
+        const kind = this.stageKindOf(run, task);
+        if (!isCheckerKind(kind)) await resetHard(path, task.baseCommit);
+        else {
+          const error = await this.discardStoppedCheck(run, task, path, task.baseCommit, kind);
+          if (error !== null) deferred = { kind, error };
+        }
       }
       this.store.tx(() => {
         this.store.updateTask(task.id, {
@@ -4759,10 +4922,10 @@ export class Engine {
         });
         this.store.event(run.id, 'task.discarded', { taskId: task.id });
         if (deferred !== null) {
-          this.store.event(run.id, 'review.discard_deferred', {
+          this.store.event(run.id, `${deferred.kind}.discard_deferred`, {
             taskId: task.id,
             baseCommit: task.baseCommit,
-            error: deferred,
+            error: deferred.error,
           });
         }
       });
@@ -4824,16 +4987,21 @@ export class Engine {
   }
 
   /**
-   * After a review, or a review stopped halfway: back to `from`, the commit it started on
-   * (`discardStageWork`), recording what its reviewer left behind as `review.changes_discarded`
-   * with the task's last attempt.
+   * After a review or an acceptance, or one stopped halfway: back to `from`, the commit it started
+   * on (`discardStageWork`), recording what its agent left behind as `review.changes_discarded` /
+   * `acceptance.changes_discarded` with the task's last attempt.
    */
-  private async discardReviewWork(run: Run, task: Task, from: string): Promise<void> {
+  private async discardCheckerWork(
+    run: Run,
+    task: Task,
+    from: string,
+    kind: CheckerKind,
+  ): Promise<void> {
     const discarded = await this.discardStageWork(run, from);
     if (!discarded) return;
     const attemptId = this.store.listAttempts(task.id).at(-1)?.id;
     this.store.tx(() => {
-      this.store.event(run.id, 'review.changes_discarded', {
+      this.store.event(run.id, `${kind}.changes_discarded`, {
         ...(attemptId ? { attemptId } : {}),
         ...discarded,
       });
@@ -4841,21 +5009,22 @@ export class Engine {
   }
 
   /**
-   * Put back the work of a review stopped halfway (`discardReviewWork`); returns why that could
-   * not be done, or null when it was.
+   * Put back the work of a review or an acceptance stopped halfway (`discardCheckerWork`);
+   * returns why that could not be done, or null when it was.
    */
-  private async discardStoppedReview(
+  private async discardStoppedCheck(
     run: Run,
     task: Task,
     path: string,
     from: string,
+    kind: CheckerKind,
   ): Promise<string | null> {
     // git would only say it cannot start (spawn ENOENT) in a directory that is gone.
     if (!existsSync(path)) {
       return t({ zh: `工作目录 ${path} 不存在了`, en: `The working directory ${path} is gone` });
     }
     try {
-      await this.discardReviewWork(run, task, from);
+      await this.discardCheckerWork(run, task, from, kind);
       return null;
     } catch (err) {
       return errorMessage(err).trim();
@@ -4863,28 +5032,33 @@ export class Engine {
   }
 
   /**
-   * When a Run in a review starts executing: put its worktree back on the Run's branch at the
-   * commit the review started on, before the worktree is checked against the records
-   * (`checkWorkspace`). Putting back the work of a review stopped halfway may have failed then
-   * (`review.discard_deferred`); a reviewer that checked out another branch would otherwise fail
-   * the Run as not on its branch, before the review could put it back itself (`runReviewTask`).
-   * Nothing left over changes nothing, so it needs no record of that failure. A deleted worktree
-   * is left for `restoreMissingWorkspace`. Holds the repo's merge lock (`withMergeLock`) while
-   * it puts the work back. Returns why it failed, or null.
+   * When a Run in a review or an acceptance starts executing: put its worktree back on the Run's
+   * branch at the commit the stage started on, before the worktree is checked against the records
+   * (`checkWorkspace`). Putting back the work of one stopped halfway may have failed then
+   * (`review.discard_deferred` / `acceptance.discard_deferred`); an agent that checked out
+   * another branch would otherwise fail the Run as not on its branch, before the stage could put
+   * it back itself (`runReviewTask` / `runAcceptanceTask`). Nothing left over changes nothing, so
+   * it needs no record of that failure. A deleted worktree is left for `restoreMissingWorkspace`.
+   * Holds the repo's merge lock (`withMergeLock`) while it puts the work back. Returns the stage's
+   * kind and why it failed, or null.
    */
-  private async redoStoppedReviewDiscard(run: Run, signal: AbortSignal): Promise<string | null> {
+  private async redoStoppedCheckDiscard(
+    run: Run,
+    signal: AbortSignal,
+  ): Promise<{ kind: CheckerKind; error: string } | null> {
     const path = run.worktreePath;
     if (!path || !run.headCommit || !run.currentStageRunId || !existsSync(path)) return null;
     const task = this.store
       .listTasks(run.currentStageRunId)
       .find((candidate) => candidate.status === 'pending' && candidate.baseCommit);
     const from = task?.baseCommit;
-    if (!task || !from || this.stageKindOf(run, task) !== 'review') return null;
+    const kind = task && this.stageKindOf(run, task);
+    if (!task || !from || !isCheckerKind(kind)) return null;
     const failed = await this.withMergeLock(run, signal, () =>
-      this.discardStoppedReview(run, task, path, from),
+      this.discardStoppedCheck(run, task, path, from, kind),
     );
     this.checkAbort(signal);
-    return failed;
+    return failed === null ? null : { kind, error: failed };
   }
 
   /** The kind of the stage the task belongs to in the Run's workflow. */
@@ -5102,10 +5276,21 @@ export class Engine {
     });
   }
 
-  private saveArtifact(run: Run, sr: StageRun, name: string, kind: string, content: string): void {
+  /**
+   * @param extension the file's, by its content: `md` for text people and agents read, `json` for
+   *   a report kept as data (an acceptance's), which is read back by parsing it.
+   */
+  private saveArtifact(
+    run: Run,
+    sr: StageRun,
+    name: string,
+    kind: string,
+    content: string,
+    extension: 'md' | 'json' = 'md',
+  ): void {
     const dir = join(this.deps.paths.artifactsDir, run.id);
     mkdirSync(dir, { recursive: true });
-    const path = join(dir, `${name}-${sr.stageId}-r${sr.round}-${newId('a')}.md`);
+    const path = join(dir, `${name}-${sr.stageId}-r${sr.round}-${newId('a')}.${extension}`);
     writeFileSync(path, content);
     this.store.addArtifact({ runId: run.id, stageRunId: sr.id, name, kind, path });
   }

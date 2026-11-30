@@ -658,7 +658,7 @@ export function resolveTemplate<T>(
  * itself, so nothing there errors, is reworked or checks the budget.
  */
 export function runsAgent(kind: StageDef['kind']): boolean {
-  return kind === 'agent' || kind === 'review' || kind === 'assess';
+  return kind === 'agent' || kind === 'review' || kind === 'assess' || kind === 'acceptance';
 }
 
 /**
@@ -1512,14 +1512,14 @@ function stripUndefined<T extends object>(obj: T | undefined): Partial<T> {
 
 /** Stage kinds that change no code, so they run no verify commands. */
 export function runsNoCommands(kind: StageDef['kind']): boolean {
-  return kind === 'review' || kind === 'placeholder' || kind === 'assess';
+  return kind === 'review' || kind === 'placeholder' || kind === 'assess' || kind === 'acceptance';
 }
 
 /**
  * Verify commands a stage runs: its own `verify.commands`, otherwise the repo default.
- * Review, assess and placeholder stages run none (they change no code; the reviewer's verdict is
- * the review's check); merge stages run them only after bringing in new commits from the target
- * branch; command stages run them and nothing else.
+ * Review, assess, acceptance and placeholder stages run none (they change no code; the reviewer's
+ * and the acceptance agent's verdicts are their checks); merge stages run them only after bringing
+ * in new commits from the target branch; command stages run them and nothing else.
  */
 export function stageVerifyCommands(def: StageDef, repoDefault: string[]): string[] {
   if (runsNoCommands(def.kind)) return [];
@@ -1528,8 +1528,8 @@ export function stageVerifyCommands(def: StageDef, repoDefault: string[]): strin
 
 /**
  * Where a failed / rejected stage rolls back to when the template does not say.
- * agent stage → itself; any other stage (review, merge, command, placeholder, assess) → the
- * nearest earlier agent stage, or itself when there is none.
+ * agent stage → itself; any other stage (review, acceptance, merge, command, placeholder, assess)
+ * → the nearest earlier agent stage, or itself when there is none.
  */
 export function defaultRollbackTarget(template: WorkflowTemplate, stageId: string): string {
   const idx = template.stages.findIndex((s) => s.id === stageId);
@@ -1566,11 +1566,12 @@ export function rollbackTarget(
  * - agent stage → null: a task that fails its checks is reworked within the stage
  *   (`rework`, up to `max_retries`, then the Run fails or waits for a human by `on_exhausted`);
  *   the stage itself never fails.
- * - review / merge / command stage → the stage is marked failed and `rollback` goes to
- *   `rollbackTarget(…, 'fail')`, i.e. `on_fail` or the nearest earlier agent stage.
+ * - review / acceptance / merge / command stage → the stage is marked failed and `rollback` goes
+ *   to `rollbackTarget(…, 'fail')`, i.e. `on_fail` or the nearest earlier agent stage.
  *   (A merge stage fails when its verify commands fail after syncing the target branch, or when
  *   syncing it conflicts and `conflictTarget` has an agent stage to resolve that; a command stage
- *   fails when one of its commands fails.)
+ *   fails when one of its commands fails; an acceptance stage when its agent finds a criterion
+ *   not met.)
  */
 export function failTarget(template: WorkflowTemplate, stageId: string): string | null {
   const def = template.stages.find((s) => s.id === stageId);

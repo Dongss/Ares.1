@@ -44,6 +44,8 @@ import {
   requirementSource,
   resolveTemplate,
   roomUnderMaxRuns,
+  runsAgent,
+  runsNoCommands,
   scoutBackoff,
   scoutFailureStreak,
   scoutLimitWait,
@@ -1989,6 +1991,158 @@ stages:
       ]);
       expect(cfg.warnings['workflows/escalate.yaml']).toBeUndefined();
       expect(budgetPauses(cfg.templates.get('escalate') as WorkflowTemplate, {})).toBe(false);
+    });
+  });
+
+  describe('acceptance stages', () => {
+    const tpl = (id: string, extra: string) => `id: ${id}
+stages:
+  - { id: implement, kind: agent, agent: claude-coder }
+  - { id: docs, kind: agent, agent: claude-coder }
+  - { id: accept, kind: acceptance${extra} }
+  - { id: merge, kind: merge }
+`;
+    const load = (files: Record<string, string>) => {
+      const paths = home();
+      for (const [file, yaml] of Object.entries(files)) {
+        writeFile(join(paths.workflowsDir, file), yaml);
+      }
+      return { paths, cfg: loadConfig(paths, ['claude-code'], ['claude-code']) };
+    };
+    const acceptOf = (t: WorkflowTemplate) => t.stages[2] as WorkflowTemplate['stages'][number];
+
+    it('load with an agent or candidates, and fail back like a review', () => {
+      const { cfg } = load({
+        'one.yaml': tpl(
+          'one',
+          ', name: 验收, agent: claude-reviewer, gate: true, instructions: 打开首页核对, escalate: { max_retries: 1 }',
+        ),
+        'candidates.yaml': tpl('candidates', ', agent_candidates: [claude-reviewer, claude-coder]'),
+        'back.yaml': tpl('back', ', agent: claude-reviewer, on_fail: implement'),
+      });
+      for (const file of ['one.yaml', 'candidates.yaml', 'back.yaml']) {
+        expect(cfg.errors[`workflows/${file}`]).toBeUndefined();
+        expect(cfg.warnings[`workflows/${file}`]).toBeUndefined();
+      }
+      const one = cfg.templates.get('one') as WorkflowTemplate;
+      const accept = acceptOf(one);
+      expect(accept.kind).toBe('acceptance');
+      expect(accept.gate).toBe(true);
+      expect(accept.instructions).toBe('打开首页核对');
+      expect(stageAgentIds(accept)).toEqual(['claude-reviewer']);
+      expect(stageAgentIds(acceptOf(cfg.templates.get('candidates') as WorkflowTemplate))).toEqual([
+        'claude-reviewer',
+        'claude-coder',
+      ]);
+      // An agent runs it, it changes no code and runs no verify commands.
+      expect(runsAgent('acceptance')).toBe(true);
+      expect(runsNoCommands('acceptance')).toBe(true);
+      expect(stageVerifyCommands(accept, ['npm test'])).toEqual([]);
+      // The nearest earlier agent stage, unless on_fail says otherwise.
+      expect(defaultRollbackTarget(one, 'accept')).toBe('docs');
+      expect(failTarget(one, 'accept')).toBe('docs');
+      expect(failTarget(cfg.templates.get('back') as WorkflowTemplate, 'accept')).toBe('implement');
+      expect(rollbackTarget(one, 'accept', 'reject')).toBe('docs');
+    });
+
+    it('need an agent, and cannot split into tasks, run verify commands or start a service', () => {
+      const { paths, cfg } = load({
+        'none.yaml': tpl('a1', ''),
+        'planning.yaml': tpl('a2', ', agent: claude-reviewer, planning: llm'),
+        'auto.yaml': tpl('a3', ', agent: claude-reviewer, planning: auto'),
+        'verify.yaml': tpl('a4', ', agent: claude-reviewer, verify: { commands: [npm test] }'),
+        'serve.yaml': tpl('a5', ', agent: claude-reviewer, serve: true'),
+        'both.yaml': tpl('a6', ', agent: claude-reviewer, agent_candidates: [claude-coder]'),
+        'missing.yaml': tpl('a7', ', agent: nobody'),
+        // An empty list runs nothing either: the same as not writing it.
+        'empty.yaml': tpl('ok', ', agent: claude-reviewer, verify: { commands: [] }'),
+      });
+      const errors = (file: string) => cfg.errors[`workflows/${file}`];
+      expect(errors('none.yaml')).toEqual([
+        '阶段 accept：需要指定 agent，或者用 agent_candidates 列出按难度挑选的候选 Agent',
+      ]);
+      expect(errors('planning.yaml')).toEqual([
+        '阶段 accept：planning: llm（拆分任务）只能用在 agent（编码）阶段，acceptance 阶段不能用',
+      ]);
+      expect(errors('auto.yaml')).toEqual([
+        '阶段 accept：planning: auto（拆分任务）只能用在 agent（编码）阶段，acceptance 阶段不能用',
+      ]);
+      expect(errors('verify.yaml')).toEqual([
+        '阶段 accept：acceptance（验收）阶段由 Agent 实际操作产品来核对验收标准，不改代码，不运行检查命令，不能配置 verify.commands；要运行命令核对，请另加一个 command（命令）阶段',
+      ]);
+      expect(errors('serve.yaml')).toEqual([
+        '阶段 accept：serve（为 Run 起服务）只能用在 command（命令）阶段，acceptance 阶段不能用',
+      ]);
+      expect(errors('both.yaml')?.join('\n')).toMatch(/agent 和 agent_candidates 只能写一个/);
+      expect(errors('missing.yaml')).toEqual(['阶段 accept：Agent nobody 不存在或未启用']);
+      for (const id of ['a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7']) {
+        expect(cfg.templates.has(id)).toBe(false);
+      }
+      expect(errors('empty.yaml')).toBeUndefined();
+      expect(cfg.templates.has('ok')).toBe(true);
+
+      writeFile(paths.configFile, 'language: en\n');
+      const en = loadConfig(paths, ['claude-code'], ['claude-code']);
+      expect(en.errors['workflows/planning.yaml']).toEqual([
+        'Stage accept: planning: llm (splitting the stage into tasks) only applies to agent stages, not to an acceptance stage',
+      ]);
+      expect(en.errors['workflows/verify.yaml']).toEqual([
+        'Stage accept: an acceptance stage has an agent check the acceptance criteria by using the product; it changes no code and runs no verify commands, so it cannot have verify.commands. To check with commands, add a command stage',
+      ]);
+      expect(en.errors['workflows/serve.yaml']).toEqual([
+        'Stage accept: serve (starting a service for the Run) only applies to command stages, not to an acceptance stage',
+      ]);
+      expect(Object.values(en.errors).flat().join('\n')).not.toMatch(/[一-鿿]/);
+    });
+
+    it('warn when a failure goes back to no agent stage', () => {
+      const { paths, cfg } = load({
+        'alone.yaml': `id: alone
+stages:
+  - { id: accept, kind: acceptance, agent: claude-reviewer }
+  - { id: merge, kind: merge }
+`,
+        'review.yaml': `id: to-review
+stages:
+  - { id: implement, agent: claude-coder }
+  - { id: review, kind: review, agent: claude-reviewer }
+  - { id: accept, kind: acceptance, agent: claude-reviewer, on_fail: review }
+  - { id: merge, kind: merge }
+`,
+      });
+      expect(cfg.templates.has('alone')).toBe(true);
+      expect(cfg.templates.has('to-review')).toBe(true);
+      expect(cfg.warnings['workflows/alone.yaml']).toEqual([
+        expect.stringMatching(/^阶段 merge：合并阶段失败时没有可回退的 Agent 阶段。/),
+        '阶段 accept：验收阶段失败时没有可回退的 Agent 阶段。验收没通过后没有 Agent 按没通过的条目和证据修改代码，只会对着同样的代码重新验收，直到超过 max_loops。想让 Agent 修复，就把 on_fail 指向一个 Agent 阶段（kind: agent）',
+      ]);
+      expect(cfg.warnings['workflows/review.yaml']).toEqual([
+        '阶段 accept：验收阶段失败时回退到的 review 不是 Agent 阶段。验收没通过后没有 Agent 按没通过的条目和证据修改代码，只会对着同样的代码重新验收，直到超过 max_loops。想让 Agent 修复，就把 on_fail 指向一个 Agent 阶段（kind: agent）',
+      ]);
+
+      writeFile(paths.configFile, 'language: en\n');
+      const en = loadConfig(paths, ['claude-code'], ['claude-code']);
+      expect(en.warnings['workflows/review.yaml']).toEqual([
+        'Stage accept: the acceptance stage goes back to review when it fails, which is not an agent stage. After the acceptance fails, no agent changes the code by the failed criteria and their evidence, so the same code is checked again until max_loops is reached. To have an agent fix it, point on_fail at an agent stage (kind: agent)',
+      ]);
+    });
+
+    it('produce the acceptance artifact, and should take the assessment after an assess stage', () => {
+      const { cfg } = load({
+        'inputs.yaml': `id: inputs
+stages:
+  - { id: assess, kind: assess, agent: claude-reviewer }
+  - { id: implement, agent: claude-coder, inputs: [assessment] }
+  - { id: accept, kind: acceptance, agent: claude-reviewer }
+  - { id: docs, agent: claude-coder, inputs: [assessment, acceptance] }
+  - { id: merge, kind: merge }
+`,
+      });
+      expect(cfg.errors['workflows/inputs.yaml']).toBeUndefined();
+      // acceptance is produced, so docs may name it; accept lacks the assessment.
+      expect(cfg.warnings['workflows/inputs.yaml']).toEqual([
+        '阶段 accept：模板有需求评估阶段，但这个阶段的 inputs 没有 assessment，讨论后修改的需求不会交给它',
+      ]);
     });
   });
 
