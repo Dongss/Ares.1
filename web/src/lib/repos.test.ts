@@ -403,6 +403,7 @@ describe('a trial of the commands', () => {
         port: 4000,
         durationMs: 120_000,
         outputTail: '',
+        missingProgram: null,
       },
     });
     expect(states(answered)).toEqual([
@@ -433,6 +434,7 @@ describe('the service of a trial', () => {
     port: 53817,
     durationMs: 2400,
     outputTail: 'Error: listen EADDRINUSE',
+    missingProgram: null,
     ...extra,
   });
   const trial = (
@@ -464,6 +466,7 @@ describe('the service of a trial', () => {
       command: null,
       note: '没有启动命令，不试服务',
       outputTail: null,
+      missingProgram: null,
     });
     expect(trialServiceView(trial({ serve: null, status: 'passed' })).state).toBe('none');
   });
@@ -496,6 +499,7 @@ describe('the service of a trial', () => {
       command: 'npm run dev',
       note: '已就绪：http://127.0.0.1:53817，用时 2 秒，随后已停掉',
       outputTail: 'listening',
+      missingProgram: null,
     });
     // The verify commands may still run after it.
     expect(trialServiceView(trial({ results: setupDone, serviceResult: ready })).state).toBe(
@@ -544,6 +548,31 @@ describe('the service of a trial', () => {
     });
   });
 
+  it('names the program its start command could not find', () => {
+    // Found before anything ran: nothing did, the service was not started.
+    const notStarted = service({ exitCode: null, port: null, durationMs: 0, outputTail: '' });
+    const missing = { ...notStarted, missingProgram: 'uv' };
+    expect(trialServiceView(trial({ status: 'failed', serviceResult: missing }))).toEqual({
+      state: 'missing',
+      row: 'failed',
+      command: 'npm run dev',
+      note: '找不到 uv',
+      outputTail: '',
+      missingProgram: 'uv',
+    });
+    // Found once it exited, as the shell does.
+    const exited = service({ exitCode: 127, missingProgram: 'uv' });
+    expect(
+      trialServiceView(trial({ status: 'failed', results: setupDone, serviceResult: exited })),
+    ).toMatchObject({ state: 'missing', note: '找不到 uv', missingProgram: 'uv' });
+    expect(
+      trialRows({
+        ...trial({ status: 'failed', serviceResult: missing }),
+        verifyCommands: ['npm test'],
+      }).map((r) => r.state),
+    ).toEqual(['skipped', 'skipped', 'skipped']);
+  });
+
   it('is not run after a setup command failed, or when the trial ended before it', () => {
     const failedSetup = [passed('npm ci'), { ...passed('npm run build'), ok: false, exitCode: 2 }];
     for (const status of ['running', 'failed'] as const) {
@@ -587,6 +616,7 @@ describe('the service of a trial', () => {
       trial({ results: setupDone, serviceResult: service({ reason: 'aborted', exitCode: null }) }),
       trial({ status: 'failed', results: [{ ...passed('npm ci'), ok: false, exitCode: 1 }] }),
       trial({ status: 'failed' }),
+      trial({ status: 'failed', serviceResult: service({ missingProgram: 'uv' }) }),
     ].map((t) => trialServiceView(t).note);
     expect(views).toEqual([
       'no start command, so no service to try',
@@ -599,6 +629,7 @@ describe('the service of a trial', () => {
       'stopped (the Master stopped)',
       'not run (a setup command failed)',
       'not run',
+      'uv not found',
     ]);
     expect(
       trialServiceView(

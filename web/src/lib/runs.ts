@@ -1096,12 +1096,17 @@ function serviceEventText(
     const why =
       reason === 'timeout'
         ? t({ zh: '过了就绪超时', en: 'it timed out' })
-        : typeof exitCode === 'number'
+        : reason === 'error'
           ? t({
-              zh: `启动命令提前退出，退出码 ${exitCode}`,
-              en: `the start command exited early with code ${exitCode}`,
+              zh: 'Master 没能启动它：拿不到空闲端口，或写不了服务日志',
+              en: 'the Master could not start it: no free port, or its log could not be written',
             })
-          : t({ zh: '启动命令提前退出', en: 'the start command exited early' });
+          : typeof exitCode === 'number'
+            ? t({
+                zh: `启动命令提前退出，退出码 ${exitCode}`,
+                en: `the start command exited early with code ${exitCode}`,
+              })
+            : t({ zh: '启动命令提前退出', en: 'the start command exited early' });
     return acceptance
       ? t({
           zh: `服务没有就绪（${why}）：不启动验收 Agent；原因和服务输出的末尾见这一阶段没通过的检查「启动服务」`,
@@ -1176,24 +1181,38 @@ function checkerDiscardText(event: Pick<EventRow, 'type' | 'data'>): string | nu
  * The service of a stage round with `serve: true` (`StageServiceView`) in a sentence, for its
  * stage on the Run's page: where it answered and who used it, why there is none, or that it did
  * not become ready. `kind`: its stage's; an acceptance stage's service is for its agent, a
- * command stage's for its commands.
+ * command stage's for its commands. `executing`: whether its round still executes in a running
+ * Run, so that a service that answered may still be up and is spoken of in the present; else it
+ * has been stopped (the stage ended, or the Run was paused or stopped).
  */
 export function serviceNote(
   view: Pick<StageServiceView, 'state' | 'url'>,
   kind: StageDef['kind'] | undefined,
+  executing: boolean,
 ): string {
   const acceptance = kind === 'acceptance';
   switch (view.state) {
     case 'ready': {
       const url = view.url ?? '';
+      if (executing) {
+        return acceptance
+          ? t({
+              zh: `服务在 ${url} 就绪，验收 Agent 正对着它核对；阶段结束后停掉，这个地址随之失效`,
+              en: `The service is ready at ${url}, and the acceptance agent is checking against it; it stops when the stage ends, and the address with it`,
+            })
+          : t({
+              zh: `服务在 ${url} 就绪，命令正通过 $PORT 和 $ARES1_SERVICE_URL 访问它；阶段结束后停掉，这个地址随之失效`,
+              en: `The service is ready at ${url}, and the commands reach it through $PORT and $ARES1_SERVICE_URL; it stops when the stage ends, and the address with it`,
+            });
+      }
       return acceptance
         ? t({
-            zh: `服务在 ${url} 就绪，验收 Agent 对着它核对；阶段结束后停掉，这个地址随之失效`,
-            en: `The service was ready at ${url}, and the acceptance agent checked against it; it stops when the stage ends, and the address with it`,
+            zh: `服务曾在 ${url} 就绪，验收 Agent 对着它核对过；服务已经停掉，这个地址随之失效`,
+            en: `The service was ready at ${url}, and the acceptance agent checked against it; it has been stopped since, and the address with it`,
           })
         : t({
-            zh: `服务在 ${url} 就绪，命令通过 $PORT 和 $ARES1_SERVICE_URL 访问它；阶段结束后停掉，这个地址随之失效`,
-            en: `The service was ready at ${url}, and the commands reached it through $PORT and $ARES1_SERVICE_URL; it stops when the stage ends, and the address with it`,
+            zh: `服务曾在 ${url} 就绪，命令通过 $PORT 和 $ARES1_SERVICE_URL 访问过它；服务已经停掉，这个地址随之失效`,
+            en: `The service was ready at ${url}, and the commands reached it through $PORT and $ARES1_SERVICE_URL; it has been stopped since, and the address with it`,
           });
     }
     case 'not_ready':

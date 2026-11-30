@@ -455,6 +455,7 @@ export function trialRows(
  * Where a trial's service is: `none`, no start command to try; `waiting` for the setup commands;
  * `starting`, waiting for it to answer; `ready`, it answered (and was stopped); not ready by its
  * timeout (`timeout`), ended before it was (`exited`), or stopped with the Master (`aborted`);
+ * `missing`, its start command's program is not found in the environment (`missingProgram`);
  * `skipped`, never started (a setup command failed, or the trial ended before it got there).
  */
 export type TrialServiceState =
@@ -465,6 +466,7 @@ export type TrialServiceState =
   | 'timeout'
   | 'exited'
   | 'aborted'
+  | 'missing'
   | 'skipped';
 
 /** A trial's service as its row between the setup and the verify commands shows it. */
@@ -478,6 +480,8 @@ export interface TrialServiceView {
   note: string;
   /** The end of its output, once it answered or was given up on; null before. */
   outputTail: string | null;
+  /** The program its start command could not find (`missing`); null otherwise. */
+  missingProgram: string | null;
 }
 
 /** The name of a trial's service row, before its start command. */
@@ -497,6 +501,7 @@ export function trialServiceView(
       command: null,
       note: t({ zh: '没有启动命令，不试服务', en: 'no start command, so no service to try' }),
       outputTail: null,
+      missingProgram: null,
     };
   }
   const seconds = serve.readyTimeoutSeconds;
@@ -506,8 +511,19 @@ export function trialServiceView(
     command: serve.command,
     note,
     outputTail: trial.serviceResult?.outputTail ?? null,
+    missingProgram: null,
   });
   const r = trial.serviceResult;
+  if (r?.missingProgram) {
+    return {
+      ...view(
+        'missing',
+        'failed',
+        t({ zh: `找不到 ${r.missingProgram}`, en: `${r.missingProgram} not found` }),
+      ),
+      missingProgram: r.missingProgram,
+    };
+  }
   if (r?.ok) {
     const took = formatDuration(r.durationMs);
     return view(

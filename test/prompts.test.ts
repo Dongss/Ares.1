@@ -390,6 +390,7 @@ describe('acceptance prompts', () => {
   it('gives the service address and asks to check against it for real, with evidence', () => {
     const prompt = acceptancePrompt(acceptanceCtx(), 'abc123', stat, {
       url: 'http://127.0.0.1:41234',
+      port: 41234,
     });
     expect(prompt.startsWith('你是战神一号调度的验收 Agent。')).toBe(true);
     expect(prompt).not.toContain('ares1');
@@ -401,7 +402,7 @@ describe('acceptance prompts', () => {
     expect(prompt).toContain(`## 改动概览\n\n\`\`\`\n${stat}\n\`\`\``);
     expect(prompt).toContain('## 验收要求\n\n重点看 添加首页');
     expect(prompt).toContain(
-      '## 服务\n\nMaster 已经在当前代码上启动了这个项目的服务，地址是 http://127.0.0.1:41234（环境变量 ARES1_SERVICE_URL 也是这个地址）',
+      '## 服务\n\nMaster 已经在当前代码上启动了这个项目的服务，地址是 http://127.0.0.1:41234（环境变量 ARES1_SERVICE_URL 也是这个地址；环境变量 PORT 是它监听的端口 41234，要拼别的地址或协议时可以用，比如 ws://127.0.0.1:$PORT）',
     );
     expect(prompt).toContain('实际调用接口、运行命令，或者用本机已有的工具');
     expect(prompt).toContain('不要只读代码就下结论');
@@ -432,6 +433,16 @@ describe('acceptance prompts', () => {
     expect(prompt).not.toContain('ARES1_SERVICE_URL');
     expect(prompt).toContain('（没有改动）');
     expect(prompt).not.toContain('## 参考资料');
+    expect(prompt).not.toContain('没有登记服务启动命令');
+  });
+
+  it('says why there is no service when the stage asks for one and the repo registers no start command', () => {
+    const stage = { id: 'accept', kind: 'acceptance', serve: true } as StageDef;
+    const prompt = acceptancePrompt(acceptanceCtx({ stage }), 'abc123', stat, null);
+    expect(prompt).toContain(
+      '## 服务\n\n这个阶段要对着项目的服务验收（serve: true），但仓库没有登记服务启动命令，所以 Master 没有启动服务，环境变量里也没有 PORT 和 ARES1_SERVICE_URL；这不是服务漏启动了。请运行项目自己的命令去核对',
+    );
+    expect(prompt).not.toContain('这个阶段没有启动服务。');
   });
 
   it("hands over the notes and the previous round's result", () => {
@@ -459,8 +470,17 @@ describe('acceptance prompts', () => {
       stageFeedback: 'Retried by a human',
     });
     const prompts = {
-      service: acceptancePrompt(enCtx, 'abc123', stat, { url: 'http://127.0.0.1:41234' }),
+      service: acceptancePrompt(enCtx, 'abc123', stat, {
+        url: 'http://127.0.0.1:41234',
+        port: 41234,
+      }),
       none: acceptancePrompt(enCtx, 'abc123', '', null, { round: 2, text: 'Acceptance: failed' }),
+      unregistered: acceptancePrompt(
+        { ...enCtx, stage: { ...enCtx.stage, serve: true } },
+        'abc123',
+        stat,
+        null,
+      ),
     };
     const CJK = /[一-鿿]/;
     for (const [name, prompt] of Object.entries(prompts)) {
@@ -475,9 +495,12 @@ describe('acceptance prompts', () => {
       expect(AcceptanceReportSchema.safeParse(JSON.parse(example)).success, name).toBe(true);
     }
     expect(prompts.service).toContain(
-      "The Master has started this project's service on the current code, at http://127.0.0.1:41234",
+      "The Master has started this project's service on the current code, at http://127.0.0.1:41234 (the environment variable ARES1_SERVICE_URL holds the same address, and PORT the port it listens on, 41234, for any other address or protocol you need, such as ws://127.0.0.1:$PORT).",
     );
-    expect(prompts.none).toContain('No service was started for this stage.');
+    expect(prompts.none).toContain('No service was started for this stage. Check by running');
+    expect(prompts.unregistered).toContain(
+      "This stage checks against the project's service (serve: true), but the repo registers no start command, so the Master started no service, and the environment has no PORT or ARES1_SERVICE_URL; the service was not left out by mistake. Check by running",
+    );
     expect(prompts.none).toContain('(no changes)');
     expect(prompts.none).toContain('## The previous acceptance (round 2)');
   });

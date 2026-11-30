@@ -1126,6 +1126,44 @@ describe('HTTP API', () => {
       expect(services(failed, [], logs).map((v) => v.state)).toEqual(['not_ready']);
     });
 
+    it("goes by the log's ready line without an event, as for Runs from before the events named their round", () => {
+      const url = 'http://127.0.0.1:4100';
+      const ready = `$ npm start\nlistening\n\n[ready after 812ms at ${url}]\nrequest /hello\n\n[stopped, signal SIGTERM]\n`;
+      const views = services(
+        [
+          round('sr-ready', 'e2e'),
+          round('sr-retried', 'e2e', { round: 2, status: 'failed' }),
+          round('sr-never', 'accept', { status: 'failed' }),
+        ],
+        // Such a Run's only event of its services: one that names no round.
+        [{ type: 'stage.no_service', data: { stageId: 'accept' } }],
+        {
+          'sr-ready': ready,
+          // Answered on its first start, not on the one after.
+          'sr-retried': `${ready}$ npm start\nboom\n\n[exited before ready, exit 1]\n`,
+          'sr-never': '$ npm start\nstill starting\n\n[not ready within 1000ms, signal SIGTERM]\n',
+        },
+        'failed',
+      );
+      expect(views.map((v) => [v.stageRunId, v.state, v.url])).toEqual([
+        ['sr-ready', 'ready', url],
+        ['sr-retried', 'not_ready', null],
+        ['sr-never', 'not_ready', null],
+      ]);
+      // An event of the round goes first.
+      const [byEvent] = services(
+        [round('sr-ready', 'e2e')],
+        [
+          {
+            type: 'stage.service_not_ready',
+            data: { stageId: 'e2e', stageRunId: 'sr-ready', reason: 'timeout', exitCode: null },
+          },
+        ],
+        { 'sr-ready': ready },
+      );
+      expect(byEvent).toMatchObject({ state: 'not_ready', url: null });
+    });
+
     it('gives the last lines of a long log, saying it was cut', () => {
       const lines = Array.from({ length: 200 }, (_, i) => `line ${i + 1}`);
       const [view] = services([round('sr-1', 'e2e')], [], { 'sr-1': `${lines.join('\n')}\n` });
@@ -5064,7 +5102,7 @@ describe('trying a repo’s commands', () => {
       expect(service.durationMs).toBeGreaterThanOrEqual(0);
       expect(service.outputTail).toContain(`listening on ${service.port}`);
       // Nothing is left of it.
-      expect(await refused(service.port)).toBe(true);
+      expect(await refused(service.port as number)).toBe(true);
       expect(alive(pidIn(pidFile))).toBe(false);
       expect(trialDirs()).toEqual([]);
       expect(worktrees(h.repoDir)).toHaveLength(1);
@@ -5128,7 +5166,56 @@ describe('trying a repo’s commands', () => {
       });
       expect(exited.serviceResult?.port).toBeGreaterThan(0);
       expect(exited.serviceResult?.outputTail).toContain('boom');
+      expect(exited.serviceResult?.missingProgram).toBeNull();
       expect(readFileSync(exited.log as string, 'utf8')).toContain('boom');
+      expect(trialDirs()).toEqual([]);
+    });
+
+    it("names the start command's missing program and runs nothing, as for a command", async () => {
+      h = await harness({ setupCommands: ['true'], verifyCommands: ['true'] });
+      const started = await call('POST', '/api/repos/demo/trial', {
+        serve: { command: 'ares1-no-such-server --port "$PORT"' },
+      });
+      expect(started.status).toBe(202);
+      const over = await trialOver();
+      expect(over).toMatchObject({ status: 'failed', error: null, log: null, results: [] });
+      expect(over.serviceResult).toEqual({
+        ok: false,
+        reason: 'exited',
+        exitCode: null,
+        url: null,
+        port: null,
+        durationMs: 0,
+        outputTail: '',
+        missingProgram: 'ares1-no-such-server',
+      } satisfies RepoTrialService);
+      expect(trialDirs()).toEqual([]);
+
+      // A setup command's missing program comes first, as the trial would run it first.
+      await call('POST', '/api/repos/demo/trial', {
+        setupCommands: ['ares1-no-such-tool install'],
+        serve: { command: 'ares1-no-such-server' },
+      });
+      expect(await trialOver()).toMatchObject({
+        results: [{ kind: 'setup', missingProgram: 'ares1-no-such-tool' }],
+        serviceResult: null,
+      });
+    });
+
+    it('ends the trial with an error, running no verify command, when the Master cannot start the service', async () => {
+      h = await harness({ setupCommands: [], verifyCommands: ['true'] });
+      const log = JSON.stringify(join(h.master.paths.logsDir, 'trial-demo.log'));
+      const pidFile = join(tmpDir('ares1-trial-serve-'), 'pid');
+      // Its first line in, the trial's log turns into a directory: its output cannot go there.
+      await call('POST', '/api/repos/demo/trial', {
+        serve: {
+          command: `echo $$ > ${pidFile}; rm ${log} && mkdir ${log} && echo after; exec sleep 30`,
+        },
+      });
+      const over = await trialOver();
+      expect(over).toMatchObject({ status: 'failed', results: [], serviceResult: null });
+      expect(over.error).toMatch(/^Master 没能启动服务：EISDIR/);
+      expect(alive(pidIn(pidFile))).toBe(false);
       expect(trialDirs()).toEqual([]);
     });
 

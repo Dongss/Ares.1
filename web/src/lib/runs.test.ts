@@ -1129,6 +1129,7 @@ describe("a stage's service, by the kind of the stage", () => {
       ['stage.service_ready', { stageId, stageRunId: 'sr', url }],
       ['stage.service_not_ready', { stageId, stageRunId: 'sr', reason: 'exited', exitCode: 1 }],
       ['stage.service_not_ready', { stageId, stageRunId: 'sr', reason: 'timeout', exitCode: null }],
+      ['stage.service_not_ready', { stageId, stageRunId: 'sr', reason: 'error', exitCode: null }],
     ] as const;
 
   it('says an acceptance agent checks without a service by running the project commands', () => {
@@ -1137,6 +1138,7 @@ describe("a stage's service, by the kind of the stage", () => {
       `服务在 ${url} 就绪，交给验收 Agent 对着它核对；Agent 结束后停掉`,
       '服务没有就绪（启动命令提前退出，退出码 1）：不启动验收 Agent；原因和服务输出的末尾见这一阶段没通过的检查「启动服务」',
       '服务没有就绪（过了就绪超时）：不启动验收 Agent；原因和服务输出的末尾见这一阶段没通过的检查「启动服务」',
+      '服务没有就绪（Master 没能启动它：拿不到空闲端口，或写不了服务日志）：不启动验收 Agent；原因和服务输出的末尾见这一阶段没通过的检查「启动服务」',
     ]);
   });
 
@@ -1147,6 +1149,7 @@ describe("a stage's service, by the kind of the stage", () => {
       `服务在 ${url} 就绪，开始运行这一阶段的命令（用 $PORT 和 $ARES1_SERVICE_URL 访问它）；命令跑完后停掉`,
       '服务没有就绪（启动命令提前退出，退出码 1）：这一阶段的命令不运行；原因和服务输出的末尾见这一阶段没通过的检查「启动服务」',
       '服务没有就绪（过了就绪超时）：这一阶段的命令不运行；原因和服务输出的末尾见这一阶段没通过的检查「启动服务」',
+      '服务没有就绪（Master 没能启动它：拿不到空闲端口，或写不了服务日志）：这一阶段的命令不运行；原因和服务输出的末尾见这一阶段没通过的检查「启动服务」',
     ]);
     // Not in the template (any more): as a command stage's, which could have one first.
     expect(events('gone').map(([type, data]) => of(type, data))).toEqual(texts);
@@ -1162,9 +1165,10 @@ describe("a stage's service, by the kind of the stage", () => {
       `The service is ready at ${url}, for the acceptance agent to check against; it stops once the agent is done`,
       'The service did not become ready (the start command exited early with code 1), so the acceptance agent does not start; the stage\'s failed check "Start the service" has why and the end of its output',
     ]);
-    expect(texts[7]).toBe(
+    expect(texts.slice(8)).toEqual([
       'The service did not become ready (it timed out), so the stage\'s commands do not run; the stage\'s failed check "Start the service" has why and the end of its output',
-    );
+      'The service did not become ready (the Master could not start it: no free port, or its log could not be written), so the stage\'s commands do not run; the stage\'s failed check "Start the service" has why and the end of its output',
+    ]);
     for (const text of texts) expect(text).not.toMatch(/[一-鿿]/);
   });
 });
@@ -1233,23 +1237,37 @@ describe('the service of a stage round on the Run page', () => {
   afterEach(() => setLang('zh'));
   const url = 'http://127.0.0.1:4100';
   const states = ['ready', 'not_ready', 'starting', 'none'] as const;
-  const notes = (kind: 'command' | 'acceptance' | undefined) =>
-    states.map((state) => serviceNote({ state, url: state === 'ready' ? url : null }, kind));
+  const notes = (kind: 'command' | 'acceptance' | undefined, executing = true) =>
+    states.map((state) =>
+      serviceNote({ state, url: state === 'ready' ? url : null }, kind, executing),
+    );
 
   it('says where it answered and who used it, or why there was none', () => {
     expect(notes('acceptance')).toEqual([
-      `服务在 ${url} 就绪，验收 Agent 对着它核对；阶段结束后停掉，这个地址随之失效`,
+      `服务在 ${url} 就绪，验收 Agent 正对着它核对；阶段结束后停掉，这个地址随之失效`,
       '服务没有就绪，验收 Agent 没有启动；服务日志的末尾写着它的输出',
       '正在启动服务，就绪后再启动验收 Agent',
       '仓库没有登记服务启动命令，没有起服务：Agent 运行项目自己的命令去核对',
     ]);
     expect(notes('command')).toEqual([
-      `服务在 ${url} 就绪，命令通过 $PORT 和 $ARES1_SERVICE_URL 访问它；阶段结束后停掉，这个地址随之失效`,
+      `服务在 ${url} 就绪，命令正通过 $PORT 和 $ARES1_SERVICE_URL 访问它；阶段结束后停掉，这个地址随之失效`,
       '服务没有就绪，这一阶段的命令没有运行；服务日志的末尾写着它的输出',
       '正在启动服务，就绪后再运行这一阶段的命令',
       '仓库没有登记服务启动命令，没有起服务：命令照常运行，没有 PORT 和 ARES1_SERVICE_URL',
     ]);
     expect(notes(undefined)).toEqual(notes('command'));
+  });
+
+  it('speaks of a service that answered in the past once its round no longer executes', () => {
+    expect(notes('acceptance', false)[0]).toBe(
+      `服务曾在 ${url} 就绪，验收 Agent 对着它核对过；服务已经停掉，这个地址随之失效`,
+    );
+    expect(notes('command', false)[0]).toBe(
+      `服务曾在 ${url} 就绪，命令通过 $PORT 和 $ARES1_SERVICE_URL 访问过它；服务已经停掉，这个地址随之失效`,
+    );
+    // The others read the same either way.
+    expect(notes('acceptance', false).slice(1)).toEqual(notes('acceptance').slice(1));
+    expect(notes('command', false).slice(1)).toEqual(notes('command').slice(1));
   });
 
   it('shows the end of its log without terminal colors, saying when it was cut', () => {
@@ -1260,12 +1278,26 @@ describe('the service of a stage round on the Run page', () => {
 
   it('in English', () => {
     setLang('en');
-    const texts = [...notes('acceptance'), ...notes('command')];
+    const texts = [
+      ...notes('acceptance'),
+      ...notes('command'),
+      ...notes('acceptance', false),
+      ...notes('command', false),
+    ];
     expect(texts[0]).toBe(
-      `The service was ready at ${url}, and the acceptance agent checked against it; it stops when the stage ends, and the address with it`,
+      `The service is ready at ${url}, and the acceptance agent is checking against it; it stops when the stage ends, and the address with it`,
+    );
+    expect(texts[4]).toBe(
+      `The service is ready at ${url}, and the commands reach it through $PORT and $ARES1_SERVICE_URL; it stops when the stage ends, and the address with it`,
     );
     expect(texts[7]).toBe(
       'The repo registers no start command, so no service was started: the commands run as usual, without PORT or ARES1_SERVICE_URL',
+    );
+    expect(texts[8]).toBe(
+      `The service was ready at ${url}, and the acceptance agent checked against it; it has been stopped since, and the address with it`,
+    );
+    expect(texts[12]).toBe(
+      `The service was ready at ${url}, and the commands reached it through $PORT and $ARES1_SERVICE_URL; it has been stopped since, and the address with it`,
     );
     expect(serviceLogText({ log: 'last', logTruncated: true })).toBe(
       '…(earlier lines left out)\nlast',

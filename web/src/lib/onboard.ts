@@ -345,6 +345,7 @@ function serviceFailure(trial: Pick<RepoTrial, 'serve' | 'serviceResult'>): Tria
   const { serve, serviceResult: r } = trial;
   if (!serve || !r || r.ok) return null;
   const at = { kind: 'serve' as const, command: serve.command };
+  if (r.missingProgram) return missingProgramFailure(at, r.missingProgram);
   switch (r.reason) {
     case 'timeout': {
       const n = serve.readyTimeoutSeconds;
@@ -390,22 +391,31 @@ function serviceFailure(trial: Pick<RepoTrial, 'serve' | 'serviceResult'>): Tria
   }
 }
 
+/**
+ * A command, or the service's start command, that could not run for want of `program`: the
+ * Master's environment is to blame, so the advice is to install it, not to change the command.
+ */
+function missingProgramFailure(
+  at: Pick<TrialFailure, 'kind' | 'command'>,
+  program: string,
+): TrialFailure {
+  return {
+    ...at,
+    reason: t({
+      zh: `没能运行：运行环境里找不到 ${program}。`,
+      en: `could not run: ${program} is not found in the environment.`,
+    }),
+    advice: t({
+      zh: `这是 Master 运行环境的问题，不是命令写错了：装好 ${program}，或者让 Master 的 PATH 里能找到它（比如换 Node 版本后重启 Master），再试一次，不用改命令。`,
+      en: `That is a problem of the Master's environment, not a wrong command: install ${program} or make the Master's PATH find it (restart the Master after switching Node versions, say), then try again without changing the commands.`,
+    }),
+  };
+}
+
 /** Why a command of the trial did not pass: its row, and its result. */
 function commandFailure(row: TrialRow, r: RepoTrialResult): TrialFailure {
   const at = { kind: row.kind, command: row.command };
-  if (r.missingProgram) {
-    return {
-      ...at,
-      reason: t({
-        zh: `没能运行：运行环境里找不到 ${r.missingProgram}。`,
-        en: `could not run: ${r.missingProgram} is not found in the environment.`,
-      }),
-      advice: t({
-        zh: `这是 Master 运行环境的问题，不是命令写错了：装好 ${r.missingProgram}，或者让 Master 的 PATH 里能找到它（比如换 Node 版本后重启 Master），再试一次，不用改命令。`,
-        en: `That is a problem of the Master's environment, not a wrong command: install ${r.missingProgram} or make the Master's PATH find it (restart the Master after switching Node versions, say), then try again without changing the commands.`,
-      }),
-    };
-  }
+  if (r.missingProgram) return missingProgramFailure(at, r.missingProgram);
   if (r.timedOut) {
     return {
       ...at,

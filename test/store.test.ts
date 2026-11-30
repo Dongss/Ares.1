@@ -209,8 +209,18 @@ describe('store', () => {
         )
         .get(repo.id),
     ).toEqual({ serve_command: null, serve_ready_path: '/', serve_ready_timeout_seconds: 120 });
-    // The defaults the API and the dashboard's form go by are the columns' own.
-    expect(REPO_SERVE_DEFAULTS).toEqual({ readyPath: '/', readyTimeoutSeconds: 120 });
+    // The defaults the API and the dashboard's form go by, and the store writes back, are the
+    // columns' own.
+    const columnDefault = (column: string) =>
+      (
+        store.db
+          .prepare("SELECT dflt_value FROM pragma_table_info('repos') WHERE name = ?")
+          .get(column) as { dflt_value: string }
+      ).dflt_value;
+    expect(columnDefault('serve_ready_path')).toBe(`'${REPO_SERVE_DEFAULTS.readyPath}'`);
+    expect(columnDefault('serve_ready_timeout_seconds')).toBe(
+      String(REPO_SERVE_DEFAULTS.readyTimeoutSeconds),
+    );
     expect(store.getRepo(repo.id).verifyCommands).toEqual(['npm run lint']);
 
     // Given when the repo is made.

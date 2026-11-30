@@ -1137,7 +1137,13 @@ function StageBlock(props: {
       {accepted.map((result) => (
         <AcceptanceReport key={result.artifactId} result={result} />
       ))}
-      {service && <ServicePanel service={service} kind={kind} />}
+      {service && (
+        <ServicePanel
+          service={service}
+          kind={kind}
+          executing={sr.status === 'executing' && detail.run.status === 'running'}
+        />
+      )}
       {tasks.map(({ task, step }) => (
         <TaskBlock
           key={task.id}
@@ -1393,9 +1399,12 @@ function AcceptanceReport({ result }: { result: AcceptanceResultView }) {
 function ServicePanel({
   service,
   kind,
+  executing,
 }: {
   service: StageServiceView;
   kind: StageDef['kind'] | undefined;
+  /** Whether its round still executes in a running Run (`serviceNote`). */
+  executing: boolean;
 }) {
   const state = SERVICE_STATE[service.state];
   return (
@@ -1405,7 +1414,7 @@ function ServicePanel({
         <Badge tone={state.tone}>{state.label}</Badge>
         {service.url && <code>{service.url}</code>}
       </div>
-      <p className="hint">{serviceNote(service, kind)}</p>
+      <p className="hint">{serviceNote(service, kind, executing)}</p>
       {service.log && (
         <Collapsible
           defaultOpen={service.state === 'not_ready'}

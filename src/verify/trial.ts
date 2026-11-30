@@ -36,7 +36,7 @@ import {
   firstMissingCommand,
   runCommands,
 } from './commands.js';
-import { type RunningService, startService } from './serve.js';
+import { type RunningService, serviceEnvironmentProblem, startService } from './serve.js';
 
 export interface RepoTrialsDeps {
   store: Store;
@@ -76,14 +76,17 @@ export class RepoTrials {
    * nothing is saved. Returns the trial as it starts. Throws ConflictError while the repo is
    * trying already, or the Master is stopping.
    *
-   * In order: the commit the target branch is at is read; when the program some command starts
-   * first is not found in the commands' environment (`firstMissingCommand`), no command runs and
-   * that command's result names it. Otherwise, with commands to run or a service to try, a
+   * In order: the commit the target branch is at is read; when the program some command or the
+   * service's start command starts first is not found in the commands' environment
+   * (`firstMissingCommand`), nothing runs and that command's result, or the service's, names it.
+   * Otherwise, with commands to run or a service to try, a
    * worktree of that commit with a detached HEAD is made under worktrees/ (`trialWorktreeName`)
    * and the setup commands run in it. When they all passed, the service is started there as a
    * command stage starts it (`startService`) and, once it answered, stopped at once, its whole
    * process group gone, before the verify commands run: they run whether it answered or not, but
-   * a service that did not makes the trial fail. Commands and service run as a Run's do: with the
+   * a service that did not makes the trial fail (its result names the program its start command
+   * could not find, as a Run's would block on it), and the Master not able to start it at all ends
+   * the trial with that error. Commands and service run as a Run's do: with the
    * environment agents get (`prepareAgentEnv`: no GitHub or GitLab credentials), the commands
    * `defaults.command_timeout_minutes` each and each stopping at the first failure, all output in
    * `trial-<repo>.log` under the logs directory (overwritten each time), killed when the Master
@@ -193,6 +196,19 @@ export class RepoTrials {
       }
       const env = prepareAgentEnv(paths.agentGhConfigDir);
       const missing = firstMissing(trial, env);
+      if (missing?.kind === 'serve') {
+        trial.serviceResult = {
+          ok: false,
+          reason: 'exited',
+          exitCode: null,
+          url: null,
+          port: null,
+          durationMs: 0,
+          outputTail: '',
+          missingProgram: missing.missing,
+        };
+        return;
+      }
       if (missing) {
         trial.results.push({
           kind: missing.kind,
@@ -259,7 +275,14 @@ export class RepoTrials {
               port: started.port,
               durationMs,
               outputTail: started.outputTail(),
+              missingProgram: null,
             };
+          } else if (started.reason === 'error') {
+            // Not the repo's doing: the trial cannot go on.
+            trial.error = t({
+              zh: `Master 没能启动服务：${started.error ?? ''}`,
+              en: `The Master could not start the service: ${started.error ?? ''}`,
+            });
           } else {
             trial.serviceResult = {
               ok: false,
@@ -269,13 +292,16 @@ export class RepoTrials {
               port: started.port,
               durationMs,
               outputTail: started.outputTail,
+              missingProgram: serviceEnvironmentProblem(started, serve.command, env),
             };
           }
           this.notify(trial);
         }
         // A service that did not answer fails the trial, but the verify commands are worth
         // knowing about all the same.
-        if (!signal.aborted) await runCommands(trial.verifyCommands, dir, opts, record('verify'));
+        if (!signal.aborted && trial.error === null) {
+          await runCommands(trial.verifyCommands, dir, opts, record('verify'));
+        }
       }
       if (signal.aborted) {
         trial.error = t({
@@ -344,13 +370,18 @@ export class RepoTrials {
   }
 }
 
-/** The first command of the trial that could not find its program, setup commands first. */
+/**
+ * The first command of the trial that could not find its program, in the order the trial runs
+ * them: setup commands, the service's start command (`serve`), verify commands.
+ */
 function firstMissing(
   trial: RepoTrial,
   env: NodeJS.ProcessEnv,
-): { kind: Kind; command: string; missing: string } | null {
+): { kind: Kind | 'serve'; command: string; missing: string } | null {
   const setup = firstMissingCommand(trial.setupCommands, env);
   if (setup) return { kind: 'setup', ...setup };
+  const serve = firstMissingCommand(trial.serve ? [trial.serve.command] : [], env);
+  if (serve) return { kind: 'serve', ...serve };
   const verify = firstMissingCommand(trial.verifyCommands, env);
   return verify ? { kind: 'verify', ...verify } : null;
 }

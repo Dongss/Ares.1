@@ -1,7 +1,7 @@
-import { readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
-import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { setLang } from '../src/i18n.js';
 import {
   formatServiceFailure,
@@ -16,6 +16,19 @@ import { tmpDir, writeFile } from './helpers.js';
 // These tests start real processes through /bin/sh and rely on POSIX process groups
 // (macOS and Linux).
 
+/** Set: `createServer` of node:net throws it, so that no free port can be picked. */
+const net = vi.hoisted(() => ({ refuse: null as Error | null }));
+vi.mock('node:net', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:net')>();
+  return {
+    ...actual,
+    createServer: (...args: Parameters<typeof actual.createServer>) => {
+      if (net.refuse) throw net.refuse;
+      return actual.createServer(...args);
+    },
+  };
+});
+
 const dirs: string[] = [];
 /** Services started by a test; whatever is left of them is stopped after each test. */
 const services: ServiceResult[] = [];
@@ -24,6 +37,7 @@ const groups: number[] = [];
 
 afterEach(async () => {
   setLang('zh');
+  net.refuse = null;
   for (const service of services.splice(0)) if (service.ok) await service.stop();
   for (const pgid of groups.splice(0)) signal(-pgid, 'SIGKILL');
 });
@@ -249,6 +263,54 @@ describe('startService', () => {
     expect(readFileSync(join(dir, 'logs', 'serve.log'), 'utf8')).toContain('[not started]');
   });
 
+  it('gives up with an error, starting nothing, when it gets no free port', async () => {
+    const dir = worktree();
+    net.refuse = new Error('EMFILE: too many open files');
+    const result = failed(await start(dir, { command: 'echo started > started' }));
+    net.refuse = null;
+    expect(result).toMatchObject({
+      reason: 'error',
+      exitCode: null,
+      port: 0,
+      outputTail: '',
+      error: 'EMFILE: too many open files',
+    });
+    await new Promise((r) => setTimeout(r, 100));
+    expect(existsSync(join(dir, 'started'))).toBe(false);
+    // The ports work again afterwards.
+    ready(await start(dir));
+  });
+
+  it('gives up with an error, starting nothing, when its log cannot be written', async () => {
+    const dir = worktree();
+    // A directory where the log goes: no line can be appended to it.
+    mkdirSync(join(dir, 'logs', 'serve.log'), { recursive: true });
+    const result = failed(await start(dir, { command: 'echo started > started' }));
+    expect(result).toMatchObject({ reason: 'error', exitCode: null, port: 0, outputTail: '' });
+    expect(result.error).toContain('EISDIR');
+    await new Promise((r) => setTimeout(r, 100));
+    expect(existsSync(join(dir, 'started'))).toBe(false);
+  });
+
+  it('stops the service and gives up with an error when its log cannot be written while it starts', async () => {
+    const dir = worktree();
+    const log = JSON.stringify(join(dir, 'logs', 'serve.log'));
+    // Once its first line is in, the log turns into a directory: the output after it cannot be
+    // written there.
+    const result = failed(
+      await start(dir, {
+        command: `echo $$ > pid; rm ${log} && mkdir ${log} && echo after; exec sleep 30`,
+      }),
+    );
+    const pid = await readPid(join(dir, 'pid'));
+    groups.push(pid);
+    expect(result.reason).toBe('error');
+    expect(result.error).toContain('EISDIR');
+    expect(result.port).toBeGreaterThan(0);
+    expect(result.outputTail).toBe('after\n');
+    expect(groupGone(pid)).toBe(true);
+  });
+
   it('stops the whole process group, processes the shell started included', async () => {
     const dir = worktree();
     const service = ready(
@@ -336,6 +398,7 @@ describe('formatServiceFailure', () => {
     port: 4000,
     outputTail: 'Error: listen EADDRINUSE',
     readyTimeoutMs: 120_000,
+    error: null,
     ...over,
   });
 
@@ -349,6 +412,14 @@ describe('formatServiceFailure', () => {
     expect(formatServiceFailure(failure({ reason: 'aborted' }), 'npm start')).toMatch(
       /^服务没有就绪：启动命令 `npm start`（等待被中止）/,
     );
+    expect(
+      formatServiceFailure(
+        failure({ reason: 'error', exitCode: null, port: 0, error: 'EMFILE', outputTail: '' }),
+        'npm start',
+      ),
+    ).toBe(
+      '服务没有就绪：启动命令 `npm start`（Master 没能启动它：EMFILE）。输出末尾：\n```\n\n```',
+    );
   });
 
   it('has no Chinese left in English', () => {
@@ -359,6 +430,7 @@ describe('formatServiceFailure', () => {
       formatServiceFailure(failure({ reason: 'timeout', readyTimeoutMs: 1000 }), 'npm start'),
       formatServiceFailure(failure({ reason: 'timeout' }), 'npm start'),
       formatServiceFailure(failure({ reason: 'aborted' }), 'npm start'),
+      formatServiceFailure(failure({ reason: 'error', error: 'EMFILE' }), 'npm start'),
     ];
     for (const text of texts) {
       expect(text).toMatch(/^The service did not become ready: start command `npm start` \(/);
@@ -368,5 +440,6 @@ describe('formatServiceFailure', () => {
     expect(texts[0]).toContain('(it exited early with exit code 3)');
     expect(texts[2]).toContain('(it was not ready within 1 second)');
     expect(texts[3]).toContain('(it was not ready within 120 seconds)');
+    expect(texts[5]).toContain('(the Master could not start it: EMFILE)');
   });
 });

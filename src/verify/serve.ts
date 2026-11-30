@@ -14,6 +14,7 @@ import type { Readable } from 'node:stream';
 import { stopProcessGroup } from '../adapters/process.js';
 import { t } from '../i18n.js';
 import { errorMessage, tail } from '../util.js';
+import { COMMAND_NOT_FOUND, commandMissing } from './commands.js';
 
 export interface ServiceOptions {
   /** The repo's start command, run with `/bin/sh -c`. */
@@ -74,16 +75,21 @@ export interface ServiceFailure {
   ok: false;
   /**
    * `exited`: the start command ended (or could not be started) before the service answered;
-   * `timeout`: it did not answer within `readyTimeoutMs`; `aborted`: the signal aborted the wait.
+   * `timeout`: it did not answer within `readyTimeoutMs`; `aborted`: the signal aborted the wait;
+   * `error`: the Master could not start it or watch it start, as it got no free port or could
+   * not write its log (`error` says why).
    */
-  reason: 'exited' | 'timeout' | 'aborted';
+  reason: 'exited' | 'timeout' | 'aborted' | 'error';
   /** The start command's exit code when it exited; null otherwise or when a signal ended it. */
   exitCode: number | null;
+  /** The port it was given; 0 when it got none (`error`). */
   port: number;
   /** End of the service's output. */
   outputTail: string;
   /** How long the service had to become ready. */
   readyTimeoutMs: number;
+  /** Why the Master could not start it or watch it start (`error`); null otherwise. */
+  error: string | null;
 }
 
 export type ServiceResult = RunningService | ServiceFailure;
@@ -188,34 +194,64 @@ function pause(ms: number, early: Promise<unknown>, signal?: AbortSignal): Promi
  * 500. The command's output is appended to `logPath`.
  *
  * Resolves with the running service once it answered, or with why it did not: the command
- * exited first, it took longer than `readyTimeoutMs`, or `signal` aborted the wait. A service
- * that did not become ready is stopped, its whole group, before the promise resolves.
+ * exited first, it took longer than `readyTimeoutMs`, `signal` aborted the wait, or the Master
+ * could not start it or watch it start (`error`: no free port, or its log could not be written
+ * while it started). It never rejects. A service that did not become ready is stopped, its whole
+ * group, before the promise resolves. Once it answered, a write to its log that fails is left
+ * out of the log: the service goes on, and its output is still kept for `outputTail`.
  */
 export async function startService(opts: ServiceOptions): Promise<ServiceResult> {
-  mkdirSync(dirname(opts.logPath), { recursive: true });
-  appendFileSync(opts.logPath, `$ ${opts.command}\n`);
-  const port = await servicePort();
+  const given = (
+    port: number,
+    reason: ServiceFailure['reason'],
+    exitCode: number | null,
+    output: string,
+    error: string | null = null,
+  ): ServiceFailure => ({
+    ok: false,
+    reason,
+    exitCode,
+    port,
+    outputTail: tail(output, OUTPUT_TAIL),
+    readyTimeoutMs: opts.readyTimeoutMs,
+    error,
+  });
+  // Without its log's first line or a port of its own, nothing is started.
+  let port: number;
+  try {
+    mkdirSync(dirname(opts.logPath), { recursive: true });
+    appendFileSync(opts.logPath, `$ ${opts.command}\n`);
+    port = await servicePort();
+  } catch (err) {
+    return given(0, 'error', null, '', errorMessage(err));
+  }
   const url = `http://127.0.0.1:${port}`;
   const env: ServiceEnv = { PORT: String(port), ARES1_SERVICE_URL: url };
   const pollMs = opts.pollIntervalMs ?? DEFAULT_POLL_MS;
 
+  // The first write to the log that failed. A write may come from the service's output, where
+  // throwing would take the Master down: the wait below gives the service up instead.
+  let logError: string | null = null;
+  const log = (text: string) => {
+    try {
+      appendFileSync(opts.logPath, text);
+    } catch (err) {
+      logError ??= errorMessage(err);
+    }
+  };
+  // Read through a function, as `endedNow` below: `log` sets it, which narrowing cannot see.
+  const logErrorNow = () => logError;
   const fail = (
     reason: ServiceFailure['reason'],
     exitCode: number | null,
     output: string,
+    error: string | null = null,
   ): ServiceFailure => {
     held.delete(port);
-    return {
-      ok: false,
-      reason,
-      exitCode,
-      port,
-      outputTail: tail(output, OUTPUT_TAIL),
-      readyTimeoutMs: opts.readyTimeoutMs,
-    };
+    return given(port, reason, exitCode, output, error);
   };
   if (opts.signal?.aborted) {
-    appendFileSync(opts.logPath, '[aborted, not started]\n');
+    log('[aborted, not started]\n');
     return fail('aborted', null, '');
   }
 
@@ -233,14 +269,14 @@ export async function startService(opts: ServiceOptions): Promise<ServiceResult>
   } catch (err) {
     // An argument spawn refuses before starting anything, e.g. a NUL byte in the command.
     const message = errorMessage(err);
-    appendFileSync(opts.logPath, `${message}\n[not started]\n`);
+    log(`${message}\n[not started]\n`);
     return fail('exited', null, message);
   }
   let output = '';
   const onData = (chunk: Buffer) => {
     const text = chunk.toString('utf8');
     output = (output + text).slice(-OUTPUT_KEEP);
-    appendFileSync(opts.logPath, text);
+    log(text);
   };
   child.stdout.on('data', onData);
   child.stderr.on('data', onData);
@@ -278,7 +314,7 @@ export async function startService(opts: ServiceOptions): Promise<ServiceResult>
         : leaderExit.signal
           ? `signal ${leaderExit.signal}`
           : `exit ${leaderExit.code}`;
-      appendFileSync(opts.logPath, `\n[${why}, ${how}]\n`);
+      log(`\n[${why}, ${how}]\n`);
     })();
     return stopping;
   };
@@ -290,6 +326,11 @@ export async function startService(opts: ServiceOptions): Promise<ServiceResult>
       await stop('aborted');
       return fail('aborted', null, output);
     }
+    const unlogged = logErrorNow();
+    if (unlogged) {
+      await stop('log not writable');
+      return fail('error', null, output, unlogged);
+    }
     const settled = endedNow();
     if (settled) {
       await stop('exited before ready');
@@ -300,7 +341,7 @@ export async function startService(opts: ServiceOptions): Promise<ServiceResult>
     // last moment of a service that is ending: the top of the loop says which.
     if (endedNow() || opts.signal?.aborted) continue;
     if (answered && child.pid !== undefined) {
-      appendFileSync(opts.logPath, `\n[ready after ${Date.now() - started}ms at ${url}]\n`);
+      log(`\n[ready after ${Date.now() - started}ms at ${url}]\n`);
       return {
         ok: true,
         port,
@@ -318,6 +359,20 @@ export async function startService(opts: ServiceOptions): Promise<ServiceResult>
     }
     await pause(Math.min(pollMs, left), endedPromise, opts.signal);
   }
+}
+
+/**
+ * The program the start command of a service that did not become ready could not find
+ * (`commandMissing`), when it exited as a shell that could not find it does: a problem of the
+ * Master's environment, not of the repo. null otherwise.
+ */
+export function serviceEnvironmentProblem(
+  result: ServiceFailure,
+  command: string,
+  env: NodeJS.ProcessEnv,
+): string | null {
+  if (result.reason !== 'exited' || result.exitCode !== COMMAND_NOT_FOUND) return null;
+  return commandMissing(command, env);
 }
 
 /**
@@ -340,7 +395,12 @@ export function formatServiceFailure(result: ServiceFailure, command: string): s
             zh: `${seconds} 秒内没有就绪`,
             en: `it was not ready within ${seconds} ${seconds === 1 ? 'second' : 'seconds'}`,
           })
-        : t({ zh: '等待被中止', en: 'the wait for it was cut short' });
+        : result.reason === 'error'
+          ? t({
+              zh: `Master 没能启动它：${result.error ?? ''}`,
+              en: `the Master could not start it: ${result.error ?? ''}`,
+            })
+          : t({ zh: '等待被中止', en: 'the wait for it was cut short' });
   const output = `\n\`\`\`\n${result.outputTail}\n\`\`\``;
   return t({
     zh: `服务没有就绪：启动命令 \`${command}\`（${why}）。输出末尾：${output}`,

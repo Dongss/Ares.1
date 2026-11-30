@@ -1,4 +1,12 @@
-import { chmodSync, existsSync, readdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+} from 'node:fs';
 import { get } from 'node:http';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -1389,6 +1397,51 @@ describe('engine: command stages with a service (serve: true)', () => {
     for (const service of services) expect(groupGone(service.pgid)).toBe(true);
   });
 
+  it('goes back to on_fail when the Master cannot start the service, rather than ending the Run', async () => {
+    const s = scripts();
+    const t = await harness({ workflow: serveOnFail(s.client()) });
+    h = t;
+    setServe(s.startCommand);
+    // The first round's log is a directory, which no line can be written to; the second's is not.
+    let blocked = false;
+    t.master.store.bus.on('event', (e) => {
+      if (e.type !== 'stage.started' || e.data.stageId !== 'e2e' || blocked) return;
+      blocked = true;
+      mkdirSync(serveLog(e.runId as string, e.data.stageRunId as string), { recursive: true });
+    });
+    const run = t.run();
+    await t.waitStatus(run.id, 'completed');
+    expect(stagesOf(run.id)).toEqual([
+      ['implement', 'passed'],
+      ['docs', 'passed'],
+      ['e2e', 'failed'],
+      ['implement', 'passed'],
+      ['docs', 'passed'],
+      ['e2e', 'passed'],
+      ['merge', 'passed'],
+    ]);
+    const first = stageRun(run.id, 'e2e', 1) as StageRun;
+    expect(first.failReason).toBe('check');
+    expect(first.failFeedback).toContain(
+      `服务没有就绪：启动命令 \`${s.startCommand}\`（Master 没能启动它：EISDIR`,
+    );
+    expect(checksOf(run.id, 'e2e', 1).map((c) => [c.name, c.passed])).toEqual([
+      [`启动服务：${s.startCommand}`, false],
+    ]);
+    expect(
+      store()
+        .listEvents(run.id)
+        .filter((e) => e.type === 'stage.service_not_ready')
+        .map((e) => e.data),
+    ).toEqual([{ stageId: 'e2e', stageRunId: first.id, reason: 'error', exitCode: null }]);
+    expect(t.fake.calls.filter((c) => c.model === 'coder')[1]?.prompt).toContain(
+      'Master 没能启动它',
+    );
+    // Only the second round's service started, and its command reached it.
+    expect(s.services()).toHaveLength(1);
+    expect(s.answers()).toHaveLength(1);
+  });
+
   it.each(['pause', 'cancel', 'stop'] as const)(
     'leaves no process of the service after a %s while its commands run',
     async (how) => {
@@ -2647,7 +2700,9 @@ describe('engine: acceptance stages', () => {
       expect(answer).toEqual({ status: 200, body: `hello from ${service.port}/hello` });
       expect(upWhileChecking).toBe(true);
       // The address in its prompt too.
-      expect(call?.prompt).toContain(`地址是 ${url}（环境变量 ARES1_SERVICE_URL 也是这个地址）`);
+      expect(call?.prompt).toContain(
+        `地址是 ${url}（环境变量 ARES1_SERVICE_URL 也是这个地址；环境变量 PORT 是它监听的端口 ${service.port}，`,
+      );
       expect(call?.prompt).not.toContain('这个阶段没有启动服务');
       // Started for the acceptance round, logged as a command stage's service is.
       const accept = stageRun(run.id, 'accept') as StageRun;
@@ -2772,7 +2827,9 @@ describe('engine: acceptance stages', () => {
       expect(acceptorCalls()).toHaveLength(1);
       expect(call?.env?.ARES1_SERVICE_URL).toBeUndefined();
       expect(call?.env?.GH_TOKEN).toBe(AGENT_GH_TOKEN);
-      expect(call?.prompt).toContain('这个阶段没有启动服务');
+      // Why, so that the agent does not take it for a service the Master failed to start.
+      expect(call?.prompt).toContain('但仓库没有登记服务启动命令，所以 Master 没有启动服务');
+      expect(call?.prompt).toContain('请运行项目自己的命令去核对');
       const accept = stageRun(run.id, 'accept') as StageRun;
       expect(existsSync(serveLog(run.id, accept.id))).toBe(false);
     });
@@ -2857,7 +2914,7 @@ agents:
     expect(call?.model).toBe('reviewer');
     expect(call?.readOnly).toBeFalsy();
     expect(call?.env?.ARES1_SERVICE_URL).toBeUndefined();
-    expect(call?.prompt).toContain('这个阶段没有启动服务');
+    expect(call?.prompt).toContain('但仓库没有登记服务启动命令，所以 Master 没有启动服务');
     // It had the assessment to check by.
     expect(call?.prompt).toContain('评估结论：go');
     expect(

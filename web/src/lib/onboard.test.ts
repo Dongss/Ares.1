@@ -101,6 +101,7 @@ function service(extra: Partial<RepoTrialService>): RepoTrialService {
     port: 41234,
     durationMs: 30_000,
     outputTail: 'listening on 5173',
+    missingProgram: null,
     ...extra,
   };
 }
@@ -389,6 +390,31 @@ describe('the trial step', () => {
     expect(stopped?.advice).toContain('再试一次');
   });
 
+  it("blames the environment, not the start command, when the start command's program is missing", () => {
+    // Found before anything ran, or once the shell said so: the same advice.
+    const missing = (how: Partial<RepoTrialService>) =>
+      trialFailure(
+        trial({
+          status: 'failed',
+          serve,
+          serviceResult: service({ missingProgram: 'uv', ...how }),
+        }),
+      );
+    for (const failure of [
+      missing({ reason: 'exited', exitCode: null, port: null, durationMs: 0, outputTail: '' }),
+      missing({ reason: 'exited', exitCode: 127 }),
+    ]) {
+      expect(failure).toMatchObject({
+        kind: 'serve',
+        command: 'npm run dev',
+        reason: '没能运行：运行环境里找不到 uv。',
+      });
+      expect(failure?.advice).toContain('装好 uv');
+      expect(failure?.advice).toContain('不用改命令');
+      expect(failure?.advice).not.toContain('回到第 2 步');
+    }
+  });
+
   it('tells the first thing that went wrong: setup, then the service, then verify', () => {
     // The service before a verify command that failed after it.
     const both = trialFailure(serviceFailed({ reason: 'timeout' }, { exitCode: 2 }));
@@ -541,6 +567,7 @@ describe('in English', () => {
       serviceFailed({ reason: 'exited', exitCode: 1 }),
       serviceFailed({ reason: 'exited', exitCode: null }),
       serviceFailed({ reason: 'aborted' }),
+      serviceFailed({ reason: 'exited', exitCode: 127, missingProgram: 'uv' }),
     ];
     for (const f of failures) {
       const failure = trialFailure(f);

@@ -474,7 +474,8 @@ export function TrialPanel(props: {
 
 /**
  * A trial as it goes or went: the setup commands, the service (started once they all passed and
- * stopped once it answered), then the verify commands.
+ * stopped once it answered), then the verify commands. Without a start command there is no
+ * service row: most repos need no service, and a row saying so on every trial is noise.
  */
 export function TrialResult({ trial, now }: { trial: RepoTrial; now: number }) {
   const badge = trialStatusBadge(trial.status);
@@ -504,9 +505,11 @@ export function TrialResult({ trial, now }: { trial: RepoTrial; now: number }) {
       ) : (
         <ul className="checks">
           {commandRows('setup')}
-          <li className={trialRowClass(service.row)}>
-            <TrialServiceRow view={service} />
-          </li>
+          {service.state !== 'none' && (
+            <li className={trialRowClass(service.row)}>
+              <TrialServiceRow view={service} />
+            </li>
+          )}
           {commandRows('verify')}
         </ul>
       )}
@@ -546,6 +549,14 @@ function TrialServiceRow({ view }: { view: TrialServiceView }) {
       <span className="muted">{view.note}</span>
     </span>
   );
+  if (view.missingProgram) {
+    return (
+      <div className="trial-row">
+        {title}
+        <div className="hint text-attention">{missingProgramNote(view.missingProgram)}</div>
+      </div>
+    );
+  }
   const failed = view.row === 'failed';
   if (view.outputTail === null || (!failed && view.outputTail === '')) {
     return <div className="trial-row">{title}</div>;

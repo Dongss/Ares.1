@@ -772,6 +772,8 @@ export interface PreviousAcceptance {
 /** The service an acceptance stage checks against, once it answers. */
 export interface AcceptanceService {
   url: string;
+  /** The port it listens on, which the agent's environment has in `PORT`. */
+  port: number;
 }
 
 function previousAcceptanceSection(previous: PreviousAcceptance | undefined): string {
@@ -798,30 +800,42 @@ Check the criteria that failed last time again, for real, rather than carrying o
   });
 }
 
-function acceptanceServiceSection(service: AcceptanceService | null): string {
+/**
+ * What the acceptance agent checks against: the service the Master started, or the project's
+ * own commands. `serve`: the stage asks for a service (`serve: true`); without one it was given,
+ * the repo registers no start command, which the agent is told so that it does not take the
+ * service for one the Master failed to start.
+ */
+function acceptanceServiceSection(service: AcceptanceService | null, serve: boolean): string {
   if (service) {
     return t({
       zh: `## 服务
 
-Master 已经在当前代码上启动了这个项目的服务，地址是 ${service.url}（环境变量 ARES1_SERVICE_URL 也是这个地址）。请对着它核对：实际调用接口、运行命令，或者用本机已有的工具（比如 curl、已经装好的浏览器）打开页面，不要只读代码就下结论。服务由 Master 启动，验收结束后由 Master 停掉，不要自己停掉或重启它。
+Master 已经在当前代码上启动了这个项目的服务，地址是 ${service.url}（环境变量 ARES1_SERVICE_URL 也是这个地址；环境变量 PORT 是它监听的端口 ${service.port}，要拼别的地址或协议时可以用，比如 ws://127.0.0.1:$PORT）。请对着它核对：实际调用接口、运行命令，或者用本机已有的工具（比如 curl、已经装好的浏览器）打开页面，不要只读代码就下结论。服务由 Master 启动，验收结束后由 Master 停掉，不要自己停掉或重启它。
 
 `,
       en: `## Service
 
-The Master has started this project's service on the current code, at ${service.url} (the environment variable ARES1_SERVICE_URL holds the same address). Check against it: actually call its endpoints, run commands, or open its pages with the tools already on this machine (such as curl or a browser that is already installed); do not conclude from reading the code alone. The Master started the service and stops it after the acceptance; do not stop or restart it yourself.
+The Master has started this project's service on the current code, at ${service.url} (the environment variable ARES1_SERVICE_URL holds the same address, and PORT the port it listens on, ${service.port}, for any other address or protocol you need, such as ws://127.0.0.1:$PORT). Check against it: actually call its endpoints, run commands, or open its pages with the tools already on this machine (such as curl or a browser that is already installed); do not conclude from reading the code alone. The Master started the service and stops it after the acceptance; do not stop or restart it yourself.
 
 `,
     });
   }
+  const why = serve
+    ? t({
+        zh: '这个阶段要对着项目的服务验收（serve: true），但仓库没有登记服务启动命令，所以 Master 没有启动服务，环境变量里也没有 PORT 和 ARES1_SERVICE_URL；这不是服务漏启动了。',
+        en: "This stage checks against the project's service (serve: true), but the repo registers no start command, so the Master started no service, and the environment has no PORT or ARES1_SERVICE_URL; the service was not left out by mistake.",
+      })
+    : t({ zh: '这个阶段没有启动服务。', en: 'No service was started for this stage.' });
   return t({
     zh: `## 服务
 
-这个阶段没有启动服务。请运行项目自己的命令去核对（比如它的命令行、脚本或测试），不要只读代码就下结论。有的条目要把项目跑起来才能核对时，可以按项目文档自己启动，核对完把你启动的进程都停掉。
+${why}请运行项目自己的命令去核对（比如它的命令行、脚本或测试），不要只读代码就下结论。有的条目要把项目跑起来才能核对时，可以按项目文档自己启动，核对完把你启动的进程都停掉。
 
 `,
     en: `## Service
 
-No service was started for this stage. Check by running the project's own commands (its command line, scripts or tests, say); do not conclude from reading the code alone. When a criterion can only be checked with the project running, you may start it as its documents say, and stop every process you started once you are done.
+${why} Check by running the project's own commands (its command line, scripts or tests, say); do not conclude from reading the code alone. When a criterion can only be checked with the project running, you may start it as its documents say, and stop every process you started once you are done.
 
 `,
   });
@@ -831,7 +845,8 @@ No service was started for this stage. Check by running the project's own comman
  * The acceptance stage: an agent uses what the changes built, the running service when there is
  * one, and checks the goal's acceptance criteria one by one with evidence. It changes nothing:
  * whatever it leaves in the worktree is discarded after it.
- * @param service the service started for the stage, once it answers; null without one.
+ * @param service the service started for the stage, once it answers; null without one (the
+ *   stage has no `serve: true`, or the repo registers no start command).
  * @param previous from round 2 on, the previous round's result, so the agent checks again what
  *   failed there.
  */
@@ -855,7 +870,7 @@ export function acceptancePrompt(
         en: `## Additional notes\n\n${ctx.stageFeedback}\n\n`,
       })
     : '';
-  const serviceSection = acceptanceServiceSection(service);
+  const serviceSection = acceptanceServiceSection(service, ctx.stage.serve === true);
   const rest = `${previousAcceptanceSection(previous)}${inputsSection(ctx.inputs)}${notes}`;
   return t({
     zh: `你是${brandName()}调度的验收 Agent。当前分支相对基线 commit ${baseCommit} 做了改动（可以运行 \`git diff ${baseCommit}...HEAD\` 查看）。请像使用者一样实际操作这些改动做出来的产品，逐条核对目标里的验收标准是否达成，每条都给出证据。

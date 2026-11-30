@@ -142,7 +142,7 @@ export function formatCommandFailure(
 }
 
 /** The exit code of a shell that could not find the command it was to run. */
-const COMMAND_NOT_FOUND = 127;
+export const COMMAND_NOT_FOUND = 127;
 
 /**
  * Words the shell runs itself, without looking in PATH: a 127 after one of them came from a later

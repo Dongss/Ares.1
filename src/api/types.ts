@@ -157,22 +157,29 @@ export interface RepoTrialService {
   ok: boolean;
   /**
    * Why it did not (null when it did): `exited`, the start command ended (or could not be
-   * started) before the service answered; `timeout`, it did not answer within the ready timeout;
-   * `aborted`, the Master stopped meanwhile.
+   * started, `missingProgram` among others) before the service answered; `timeout`, it did not
+   * answer within the ready timeout; `aborted`, the Master stopped meanwhile.
    */
   reason: 'exited' | 'timeout' | 'aborted' | null;
   /** The start command's exit code when it exited; null otherwise or when a signal ended it. */
   exitCode: number | null;
   /** `http://127.0.0.1:<port>` where it answered, without the ready path; null when it did not. */
   url: string | null;
-  /** The port it was given in `PORT` to listen on. */
-  port: number;
+  /** The port it was given in `PORT` to listen on; null when it was not started. */
+  port: number | null;
   /** From starting it until it answered, or until it was given up on. */
   durationMs: number;
   /**
    * End of its output: once it answered, up to its stop; else up to when it was given up on.
    */
   outputTail: string;
+  /**
+   * The program (or that program's interpreter) the start command could not find in the
+   * environment, as for a command (`RepoTrialResult.missingProgram`): a problem of the Master's
+   * environment, not of the repo. Found before anything runs, nothing of the trial runs (and the
+   * service is not started); found once it exited, the verify commands still do. null otherwise.
+   */
+  missingProgram: string | null;
 }
 
 /** Where a trial of a repo's commands is: under way, or over with every command passed or not. */
@@ -351,10 +358,11 @@ export interface AcceptanceResultView {
 
 /**
  * Where the service of a stage round stands, by how its last start went: `ready` it answered
- * (`stage.service_ready`); `not_ready` it did not, and the round's failed check 「启动服务：…」
- * says why (`stage.service_not_ready`), or it was stopped before it answered; `starting` it is
- * being started now; `none` the repo registers no start command, so the round ran without one
- * (`stage.no_service`).
+ * (`stage.service_ready`, or the ready line of its log for a round without such an event, as in
+ * the Runs from before the events named their round); `not_ready` it did not, and the round's
+ * failed check 「启动服务：…」 says why (`stage.service_not_ready`), or it was stopped before it
+ * answered; `starting` it is being started now; `none` the repo registers no start command, so
+ * the round ran without one (`stage.no_service`).
  */
 export type StageServiceState = 'ready' | 'not_ready' | 'starting' | 'none';
 

@@ -92,7 +92,6 @@ import {
 import { errorMessage, executionSlot, newId, nowIso } from '../util.js';
 import {
   type CommandResult,
-  commandMissing,
   environmentProblem,
   firstMissingCommand,
   formatCommandFailure,
@@ -104,6 +103,7 @@ import {
   type RunningService,
   type ServiceEnv,
   type ServiceFailure,
+  serviceEnvironmentProblem,
   startService,
 } from '../verify/serve.js';
 import {
@@ -4050,7 +4050,9 @@ export class Engine {
    * Master stopping: they abort `signal` and wait for the stage to return), the service's whole
    * process group is stopped, and gone, before this returns, so that it no longer writes to the
    * worktree when the caller puts the work back. A service that does not become ready stops
-   * itself and `body` does not run (`not_ready`, for `serviceNotReady`). A service that answers
+   * itself and `body` does not run (`not_ready`, for `serviceNotReady`), also when the Master
+   * could not start it (no free port, a log it cannot write): `startService` never rejects, so
+   * that this fails the stage rather than the Run. A service that answers
    * gets `stage.service_ready` with its address, which the dashboard shows with the round. Without
    * `serve: true` `body` runs without a service; a repo that registers no start command also gets
    * `stage.no_service`. Stopped before `body` could start: `aborted`.
@@ -4104,8 +4106,9 @@ export class Engine {
   /**
    * A stage's service that did not become ready (`withStageService`), recorded as a failed check
    * named after its start command. When the shell could not find the program the start command
-   * runs (127, `commandMissing`), the Run blocks on the environment and the stage stays executing,
-   * to start the service again later. Otherwise the stage fails like a failed command: the
+   * runs (`serviceEnvironmentProblem`), the Run blocks on the environment and the stage stays
+   * executing, to start the service again later. Otherwise (the Master could not start it, too)
+   * the stage fails like a failed command: the
    * rollback goes to `failTarget` with why and the end of the service's output as feedback,
    * counted toward max_loops. `task`: an acceptance's, whose agent did not run; it is cancelled
    * with the stage round, as the round's agent never will. Either way `stage.service_not_ready`
@@ -4121,8 +4124,7 @@ export class Engine {
     task?: Task,
   ): void {
     const feedback = formatServiceFailure(result, command);
-    const missing =
-      result.reason === 'exited' && result.exitCode === 127 ? commandMissing(command, env) : null;
+    const missing = serviceEnvironmentProblem(result, command, env);
     this.store.tx(() => {
       this.store.event(run.id, 'stage.service_not_ready', {
         stageId: sr.stageId,

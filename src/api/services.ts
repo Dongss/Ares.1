@@ -15,14 +15,38 @@ const OUTCOMES = new Map<string, StageServiceState>([
 ]);
 
 /**
+ * The line `startService` writes to the log once the service answered, with its address; one
+ * starting with `$ ` begins each start of it.
+ */
+const READY_LINE = /^\[ready after \d+ms at (\S+)\]$/;
+const START_LINE = '$ ';
+
+/**
+ * The address the round's last start of its service answered at, by the end of its log: the
+ * ready line after the last start line there; null when the last start did not answer (or its
+ * ready line is not in the end).
+ */
+function readyInLog(log: string): string | null {
+  const lines = log.split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i] as string;
+    if (line.startsWith(START_LINE)) return null;
+    const ready = READY_LINE.exec(line);
+    if (ready) return ready[1] as string;
+  }
+  return null;
+}
+
+/**
  * The service each round of the Run's stages with `serve: true` ran against, in the order of
  * `stageRuns` (oldest first). Its state goes by the round's last `stage.service_ready`,
- * `stage.service_not_ready` or `stage.no_service` event; without one, a round whose log exists is
- * starting its service while it executes in a running Run, and did not get it ready otherwise
- * (stopped before it answered). A round with neither event nor log has not come to its service
- * and is left out, as
- * is a round of a stage without `serve: true`. `logPath`: where the engine writes a round's
- * service log (`Engine.serveLogPath`).
+ * `stage.service_not_ready` or `stage.no_service` event. Without one, a round whose log exists is
+ * starting its service while it executes in a running Run; otherwise it goes by its log
+ * (`readyInLog`): ready at the address there when its last start answered, as for the Runs from
+ * before these events named their round (they had no `stage.service_ready`), and not ready when
+ * it was stopped before it answered. A round with neither event nor log has not come to its
+ * service and is left out, as is a round of a stage without `serve: true`. `logPath`: where the
+ * engine writes a round's service log (`Engine.serveLogPath`).
  */
 export function stageServices(
   run: Pick<Run, 'template' | 'status'>,
@@ -42,11 +66,16 @@ export function stageServices(
     const last = events.findLast((e) => OUTCOMES.has(e.type) && e.data.stageRunId === sr.id);
     const tail = readTail(logPath(sr.id));
     let state: StageServiceState;
-    if (last) state = OUTCOMES.get(last.type) as StageServiceState;
-    else if (!tail) continue;
+    let url: string | null = null;
+    if (last) {
+      state = OUTCOMES.get(last.type) as StageServiceState;
+      if (state === 'ready' && typeof last.data.url === 'string') url = last.data.url;
+    } else if (!tail) continue;
     else if (sr.status === 'executing' && run.status === 'running') state = 'starting';
-    else state = 'not_ready';
-    const url = state === 'ready' && typeof last?.data.url === 'string' ? last.data.url : null;
+    else {
+      url = readyInLog(tail.text);
+      state = url === null ? 'not_ready' : 'ready';
+    }
     views.push({
       stageRunId: sr.id,
       stageId: sr.stageId,
