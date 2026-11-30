@@ -402,11 +402,12 @@ export const StageSchema = z.strictObject({
     })
     .optional(),
   /**
-   * command stages only: when true, the Master first starts the service with the start command
-   * the repo registered, on a free port of its own, waits until it answers, hands the commands
-   * `$PORT` and `$ARES1_SERVICE_URL`, and stops the service once the stage ends. Omitted = false.
-   * Optional rather than defaulting to false, so that `serve: false` on another kind of stage is
-   * still seen and refused by `validateTemplate` (src/config/load.ts).
+   * command and acceptance stages only: when true, the Master first starts the service with the
+   * start command the repo registered, on a free port of its own, waits until it answers, hands
+   * the commands (a command stage) or the agent (an acceptance stage, whose prompt also gives the
+   * address) `$PORT` and `$ARES1_SERVICE_URL`, and stops the service once the stage ends.
+   * Omitted = false. Optional rather than defaulting to false, so that `serve: false` on another
+   * kind of stage is still seen and refused by `validateTemplate` (src/config/load.ts).
    */
   serve: z.boolean().optional(),
   escalate: EscalateSchema.optional(),

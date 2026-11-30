@@ -466,6 +466,52 @@ describe('command stages', () => {
     }
   });
 
+  it('say when an acceptance stage starts a service for its agent', () => {
+    const withAccept = (accept: Record<string, unknown>) =>
+      TemplateSchema.parse({
+        id: 'a',
+        stages: [
+          { id: 'code', name: '编码', agent: 'coder' },
+          { id: 'accept', name: '验收', kind: 'acceptance', agent: 'reviewer', ...accept },
+          { id: 'merge', name: '合并', kind: 'merge' },
+        ],
+      });
+    // No commands of its own, whatever the repo's: the service is for its agent.
+    for (const repoVerifyCommands of [['npm test'], [], null]) {
+      const [, accept] = buildFlow({
+        template: withAccept({ serve: true }),
+        repoVerifyCommands,
+        agents,
+      });
+      expect(accept).toMatchObject({ kind: 'acceptance', serve: true, commands: [] });
+      expect(serveText(accept as FlowStage)).toBe(
+        '先用仓库登记的启动命令起服务，把地址（$ARES1_SERVICE_URL）交给验收 Agent 去核对，阶段结束后停掉',
+      );
+    }
+    for (const serve of [false, undefined]) {
+      const [, plain] = buildFlow({
+        template: withAccept(serve === undefined ? {} : { serve }),
+        repoVerifyCommands: ['npm test'],
+        agents,
+      });
+      expect(plain?.serve).toBe(false);
+      expect(serveText(plain as FlowStage)).toBeNull();
+    }
+    setLang('en');
+    try {
+      const [, accept] = buildFlow({
+        template: withAccept({ serve: true }),
+        repoVerifyCommands: ['npm test'],
+        agents,
+      });
+      const text = serveText(accept as FlowStage);
+      expect(text).toMatch(/^First starts the service .* acceptance agent/);
+      expect(text).not.toMatch(/[一-鿿]/);
+    } finally {
+      setLang('zh');
+    }
+  });
+
   it('cannot fail without commands; without a repo the default may have some', () => {
     const template = withCommand({});
     const [, , none] = buildFlow({ template, repoVerifyCommands: [], agents });

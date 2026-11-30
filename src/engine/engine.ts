@@ -102,6 +102,7 @@ import {
 import {
   formatServiceFailure,
   type RunningService,
+  type ServiceEnv,
   type ServiceFailure,
   startService,
 } from '../verify/serve.js';
@@ -424,6 +425,16 @@ export class InvalidInputError extends Error {}
  * a human, or automatically (`LeftoverWorkspaceReason`).
  */
 type KeptWorkspaceRemoval = { manual: true } | LeftoverWorkspaceReason;
+
+/**
+ * How a stage's work went around its service (`withStageService`): it ran (with the service, or
+ * without one), the service did not become ready and the work did not run, or the stage was
+ * stopped before the work could start.
+ */
+type Served<T> =
+  | { kind: 'ran'; value: T }
+  | { kind: 'not_ready'; command: string; failure: ServiceFailure }
+  | { kind: 'aborted' };
 
 const IN_FLIGHT_TASK = new Set<Task['status']>(['running', 'verifying']);
 
@@ -3046,6 +3057,13 @@ export class Engine {
    * the failed criteria and their evidence, which `rollback` hands to `failTarget` (`on_fail` or
    * the nearest earlier agent stage), counted toward max_loops; a pass passes the stage, or with a
    * gate waits for its approval (`executeTasks`).
+   *
+   * With `serve: true`, the agent checks against the repo's service (`withStageService`): its
+   * environment gets the service's `PORT` and `ARES1_SERVICE_URL` over the agents' own, and its
+   * prompt the address. However the agent ends, the service is stopped before the worktree goes
+   * back. A service that does not become ready fails the stage as in a command stage, without
+   * running the agent (`serviceNotReady`). A repo that registers no start command gets
+   * `stage.no_service`, and the agent checks without a service, as its prompt says.
    */
   private async runAcceptanceTask(
     run: Run,
@@ -3075,28 +3093,45 @@ export class Engine {
     const stat = await diffStat(workdir, base);
     this.checkAbort(signal);
     const ctx = this.promptContext(run, sr, eff, []);
-    let prompt = acceptancePrompt(ctx, base, stat, null, this.previousAcceptance(run, sr));
-    // Not the previous round's result: what went wrong with this round's last attempt (e.g. the
-    // output format), or a human's note when retrying.
-    if (task.pendingFeedback) {
-      prompt += t({
-        zh: `\n## 上一次验收没有完成\n\n下面是上一次验收输出的问题，或人工重试时的补充说明：\n\n${task.pendingFeedback}\n`,
-        en: `\n## The previous acceptance did not complete\n\nBelow are the problems with the previous acceptance's output, or a human's note from the retry:\n\n${task.pendingFeedback}\n`,
+    const previous = this.previousAcceptance(run, sr);
+    const env = this.agentEnv();
+    let served: Served<{ attempt: Attempt; result: AgentResult }>;
+    try {
+      served = await this.withStageService(run, sr, eff, env, signal, (service) => {
+        let prompt = acceptancePrompt(ctx, base, stat, service, previous);
+        // Not the previous round's result: what went wrong with this round's last attempt (e.g.
+        // the output format), or a human's note when retrying.
+        if (task.pendingFeedback) {
+          prompt += t({
+            zh: `\n## 上一次验收没有完成\n\n下面是上一次验收输出的问题，或人工重试时的补充说明：\n\n${task.pendingFeedback}\n`,
+            en: `\n## The previous acceptance did not complete\n\nBelow are the problems with the previous acceptance's output, or a human's note from the retry:\n\n${task.pendingFeedback}\n`,
+          });
+        }
+        return this.execute(run, task, agent, adapter, {
+          prompt,
+          outputSchema: ACCEPTANCE_REPORT_JSON_SCHEMA,
+          timeoutMs: this.agentTimeoutMs(eff, agent),
+          // Over the agents' own environment: the service's address, and still no credentials.
+          ...(service ? { env: service.env } : {}),
+          signal,
+        });
       });
+    } finally {
+      // Checking must not change the work: drop whatever the agent left, its commits too, which
+      // would otherwise be merged unreviewed. Also when it errs or is stopped halfway (a pause
+      // puts it back again, `discardInFlight`, finding nothing left), and only once the service
+      // is gone (`withStageService`), so that nothing writes to the worktree after.
+      await this.discardCheckerWork(run, task, head, 'acceptance');
     }
-
-    const { attempt, result } = await this.execute(run, task, agent, adapter, {
-      prompt,
-      outputSchema: ACCEPTANCE_REPORT_JSON_SCHEMA,
-      timeoutMs: this.agentTimeoutMs(eff, agent),
-      signal,
-    });
-
-    // Checking must not change the work: drop whatever the agent left, its commits too, which
-    // would otherwise be merged unreviewed.
-    await this.discardCheckerWork(run, task, head, 'acceptance');
     this.checkAbort(signal);
 
+    if (served.kind === 'not_ready') {
+      // Its agent never ran: like a command stage's, back to on_fail with the service's output.
+      return this.serviceNotReady(run, sr, served.command, served.failure, env, task);
+    }
+    // Never the case: stopped before the agent started, `checkAbort` has thrown.
+    if (served.kind === 'aborted') return;
+    const { attempt, result } = served.value;
     if (result.status !== 'completed')
       return this.agentError(run, eff, task, attempt, result, signal);
     const report = parseReport(AcceptanceReportSchema, result.structured, result.finalMessage);
@@ -3427,12 +3462,17 @@ export class Engine {
       timeoutMs: number;
       /** Only read and search the worktree (the adapter must support it). */
       readOnly?: boolean;
+      /**
+       * More environment for the agent (an acceptance's service: `PORT`, `ARES1_SERVICE_URL`),
+       * over the agents' own (`agentEnv`), which still carries no GitHub or GitLab credentials.
+       */
+      env?: ServiceEnv;
       signal: AbortSignal;
     },
   ): Promise<{ attempt: Attempt; result: AgentResult }> {
     this.checkAbort(opts.signal);
     // Before the attempt is recorded, so that a failure here leaves no attempt running.
-    const env = this.agentEnv();
+    const env = { ...this.agentEnv(), ...opts.env };
     const attemptId = newId('att');
     const logPath = join(this.runLogDir(run.id), `${attemptId}.jsonl`);
     const effort = agentEffort(agent) ?? null;
@@ -3926,14 +3966,11 @@ export class Engine {
    * an agent going on from here does not commit it with its work and the merge does not take it
    * in. Interrupted (a pause, a restart), the stage runs its commands again.
    *
-   * With `serve: true`, the commands run against the repo's service (`repo.serve`): it is started
-   * in the worktree first (`startService`), and once it answers, each command gets its `PORT` and
-   * `ARES1_SERVICE_URL`. However the commands end (passed, failed, a pause, a cancel, the Master
-   * stopping), the service's whole process group is stopped, and gone, before anything else
-   * happens to the worktree. A service that does not become ready fails the stage like a failed
-   * command, with why and the end of its output (`formatServiceFailure`), and its commands do not
-   * run; a start command whose program is missing from the environment blocks the Run on it, as
-   * a command would. A repo that registers no start command gets `stage.no_service`, and the
+   * With `serve: true`, the commands run against the repo's service (`withStageService`): once it
+   * answers, each command gets its `PORT` and `ARES1_SERVICE_URL`, and however the commands end
+   * the service is gone before anything else happens to the worktree. A service that does not
+   * become ready fails the stage like a failed command, and its commands do not run
+   * (`serviceNotReady`). A repo that registers no start command gets `stage.no_service`, and the
    * commands run without a service. A stage with nothing to run starts none.
    */
   private async executeCommandStage(
@@ -3954,47 +3991,18 @@ export class Engine {
       return;
     }
     if (this.blockOnMissingNode(run, sr.id)) return;
-    const serve = eff.def.serve === true ? repo.serve : null;
-    if (eff.def.serve === true && !serve) {
-      this.store.tx(() => {
-        this.store.event(run.id, 'stage.no_service', { stageId: sr.stageId });
-      });
-    }
     const before = await revParse(workdir, 'HEAD');
     this.checkAbort(signal);
     const env = this.agentEnv();
-    let results: CommandResult[] = [];
-    let notReady: ServiceFailure | null = null;
-    let service: RunningService | null = null;
-    try {
-      if (serve) {
-        // Aborted while it starts, it stops itself and says so (`aborted`).
-        const started = await startService({
-          command: serve.command,
-          cwd: workdir,
-          env,
-          logPath: join(this.runLogDir(run.id), `serve-${sr.id}.log`),
-          readyPath: serve.readyPath,
-          readyTimeoutMs: serve.readyTimeoutSeconds * 1000,
-          signal,
-        });
-        if (started.ok) service = started;
-        else notReady = started;
-      }
-      if (!notReady && !signal.aborted) {
-        results = await runCommands(commands, workdir, {
-          timeoutMs: this.commandTimeoutMs(),
-          logPath: join(this.runLogDir(run.id), `command-${sr.id}.log`),
-          env: service ? { ...env, ...service.env } : env,
-          signal,
-        });
-      }
-    } finally {
-      // Whatever ended the commands, a pause, a cancel or the Master stopping included (they
-      // abort `signal` and wait for this to return): nothing of the service outlives the stage,
-      // and it no longer writes to the worktree when its work is discarded below.
-      await service?.stop();
-    }
+    // Stopped once the commands end, before their work is discarded below.
+    const served = await this.withStageService(run, sr, eff, env, signal, (service) =>
+      runCommands(commands, workdir, {
+        timeoutMs: this.commandTimeoutMs(),
+        logPath: join(this.runLogDir(run.id), `command-${sr.id}.log`),
+        env: service ? { ...env, ...service.env } : env,
+        signal,
+      }),
+    );
     // Also when interrupted: the commands run again later from the same commit.
     const discarded = await this.discardStageWork(run, before);
     if (discarded) {
@@ -4006,7 +4014,10 @@ export class Engine {
       });
     }
     this.checkAbort(signal);
-    if (serve && notReady) return this.serviceNotReady(run, sr, serve.command, notReady, env);
+    if (served.kind === 'not_ready') {
+      return this.serviceNotReady(run, sr, served.command, served.failure, env);
+    }
+    const results: CommandResult[] = served.kind === 'ran' ? served.value : [];
     const failed = results.find((r) => !r.passed);
     // Not the code's failure: the stage stays executing and runs its commands again later.
     const missing = failed && environmentProblem(failed, env);
@@ -4032,12 +4043,63 @@ export class Engine {
   }
 
   /**
-   * A command stage's service that did not become ready (`executeCommandStage`), recorded as a
-   * failed check named after its start command. When the shell could not find the program the
-   * start command runs (127, `commandMissing`), the Run blocks on the environment and the stage
-   * stays executing, to start the service again later. Otherwise the stage fails like a failed
-   * command: the rollback goes to `failTarget` with why and the end of the service's output as
-   * feedback, counted toward max_loops.
+   * Runs `body` for a stage with `serve: true` against the repo's service (`repo.serve`), started
+   * in the Run's worktree on a free port of its own (`startService`, its output in
+   * `serve-<stage round>.log`), once it answers; `body` gets it to hand its `env` (`PORT`,
+   * `ARES1_SERVICE_URL`) on. However `body` ends (it returns, throws, a pause, a cancel, the
+   * Master stopping: they abort `signal` and wait for the stage to return), the service's whole
+   * process group is stopped, and gone, before this returns, so that it no longer writes to the
+   * worktree when the caller puts the work back. A service that does not become ready stops
+   * itself and `body` does not run (`not_ready`, for `serviceNotReady`). Without `serve: true`
+   * `body` runs without a service; a repo that registers no start command also gets
+   * `stage.no_service`. Stopped before `body` could start: `aborted`.
+   */
+  private async withStageService<T>(
+    run: Run,
+    sr: StageRun,
+    eff: EffectiveStage,
+    env: NodeJS.ProcessEnv,
+    signal: AbortSignal,
+    body: (service: RunningService | null) => Promise<T>,
+  ): Promise<Served<T>> {
+    const serve = eff.def.serve === true ? this.store.getRepo(run.repoId).serve : null;
+    if (eff.def.serve === true && !serve) {
+      this.store.tx(() => {
+        this.store.event(run.id, 'stage.no_service', { stageId: sr.stageId });
+      });
+    }
+    if (!serve) {
+      return signal.aborted ? { kind: 'aborted' } : { kind: 'ran', value: await body(null) };
+    }
+    let service: RunningService | null = null;
+    try {
+      // Aborted while it starts, it stops itself and says so (`aborted`).
+      const started = await startService({
+        command: serve.command,
+        cwd: this.workdir(run),
+        env,
+        logPath: join(this.runLogDir(run.id), `serve-${sr.id}.log`),
+        readyPath: serve.readyPath,
+        readyTimeoutMs: serve.readyTimeoutSeconds * 1000,
+        signal,
+      });
+      if (!started.ok) return { kind: 'not_ready', command: serve.command, failure: started };
+      service = started;
+      if (signal.aborted) return { kind: 'aborted' };
+      return { kind: 'ran', value: await body(service) };
+    } finally {
+      await service?.stop();
+    }
+  }
+
+  /**
+   * A stage's service that did not become ready (`withStageService`), recorded as a failed check
+   * named after its start command. When the shell could not find the program the start command
+   * runs (127, `commandMissing`), the Run blocks on the environment and the stage stays executing,
+   * to start the service again later. Otherwise the stage fails like a failed command: the
+   * rollback goes to `failTarget` with why and the end of the service's output as feedback,
+   * counted toward max_loops. `task`: an acceptance's, whose agent did not run; it is cancelled
+   * with the stage round, as the round's agent never will.
    */
   private serviceNotReady(
     run: Run,
@@ -4045,6 +4107,7 @@ export class Engine {
     command: string,
     result: ServiceFailure,
     env: NodeJS.ProcessEnv,
+    task?: Task,
   ): void {
     const feedback = formatServiceFailure(result, command);
     const missing =
@@ -4063,6 +4126,7 @@ export class Engine {
         this.blockOnEnvironment(run, command, missing, 'serve', sr.id);
         return;
       }
+      if (task) this.store.updateTask(task.id, { status: 'cancelled' });
       this.store.updateStageRun(sr.id, {
         status: 'failed',
         failReason: 'check',
@@ -5161,8 +5225,8 @@ export class Engine {
   /**
    * A command could not run for the environment: the program it starts first, or that program's
    * interpreter, is not in PATH. Either it failed with 127 (`environmentProblem`; `setup`,
-   * `verify`, or `serve`: a command stage's start command, `serviceNotReady`), or the agent
-   * reported its task incomplete and the verify command was not run
+   * `verify`, or `serve`: a command or acceptance stage's start command, `serviceNotReady`), or
+   * the agent reported its task incomplete and the verify command was not run
    * (`incomplete`, see `blockIncompleteOnEnvironment`). Blocks the Run on it rather than sending
    * the work back or failing the Run: the agents cannot change the Master's environment, and a
    * redo would fail the same way. Whatever stage or task it was in stays where it is, to run the

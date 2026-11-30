@@ -1,4 +1,5 @@
 import { chmodSync, existsSync, readdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { get } from 'node:http';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -1129,8 +1130,75 @@ get(process.env.ARES1_SERVICE_URL + '/hello', { agent: false }, (res) => {
 });
 `;
 
+/** Whether no process of the group `pgid` is left: kill(-pgid, 0) fails with ESRCH. */
+const groupGone = (pgid: number) => {
+  try {
+    process.kill(-pgid, 0);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+};
+
+/** What SERVICE_SCRIPT records of itself as it starts. */
+interface ServiceSeen {
+  pgid: number;
+  child: number | null;
+  port: number;
+  mode: string;
+  url: string | null;
+  githubToken: string | null;
+  ghToken: string | null;
+}
+/** What CLIENT_SCRIPT records of the service's answer. */
+interface AnswerSeen {
+  port: string;
+  status: number;
+  body: string;
+}
+const jsonLines = <T>(file: string): T[] =>
+  existsSync(file)
+    ? readFileSync(file, 'utf8')
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as T)
+    : [];
+
+/** The service and client scripts in a directory of their own, where they record what they see. */
+const serviceScripts = () => {
+  const node = JSON.stringify(process.execPath);
+  const dir = tmpDir('ares1-serve-e2e-');
+  writeFile(join(dir, 'server.mjs'), SERVICE_SCRIPT);
+  writeFile(join(dir, 'client.mjs'), CLIENT_SCRIPT);
+  return {
+    dir,
+    startCommand: `exec ${node} ${JSON.stringify(join(dir, 'server.mjs'))} ${JSON.stringify(dir)}`,
+    client: (wanted = 1) =>
+      `${node} ${JSON.stringify(join(dir, 'client.mjs'))} ${JSON.stringify(dir)} ${wanted}`,
+    services: () => jsonLines<ServiceSeen>(join(dir, 'services.txt')),
+    answers: () => jsonLines<AnswerSeen>(join(dir, 'answers.txt')),
+  };
+};
+
+/** Registers `command` as the start command of the harness's repo. */
+const setServe = (
+  command: string,
+  opts: { readyPath?: string; readyTimeoutSeconds?: number } = {},
+) =>
+  (h as Harness).master.store.updateRepo((h as Harness).repo.id, {
+    serve: {
+      command,
+      readyPath: opts.readyPath ?? '/',
+      readyTimeoutSeconds: opts.readyTimeoutSeconds ?? 30,
+    },
+  });
+
+/** The log of the service a stage round started. */
+const serveLog = (runId: string, stageRunId: string) =>
+  join((h as Harness).master.paths.logsDir, runId, `serve-${stageRunId}.log`);
+
 describe('engine: command stages with a service (serve: true)', () => {
-  const NODE = JSON.stringify(process.execPath);
   const store = () => (h as Harness).master.store;
   const stagesOf = (runId: string) =>
     store()
@@ -1150,68 +1218,7 @@ describe('engine: command stages with a service (serve: true)', () => {
     store()
       .listEvents(runId)
       .map((e) => e.type);
-  const serveLog = (runId: string, stageRunId: string) =>
-    join((h as Harness).master.paths.logsDir, runId, `serve-${stageRunId}.log`);
-
-  /** Whether no process of the group `pgid` is left: kill(-pgid, 0) fails with ESRCH. */
-  const groupGone = (pgid: number) => {
-    try {
-      process.kill(-pgid, 0);
-      return false;
-    } catch (err) {
-      return (err as NodeJS.ErrnoException).code === 'ESRCH';
-    }
-  };
-
-  interface ServiceSeen {
-    pgid: number;
-    child: number | null;
-    port: number;
-    mode: string;
-    url: string | null;
-    githubToken: string | null;
-    ghToken: string | null;
-  }
-  interface AnswerSeen {
-    port: string;
-    status: number;
-    body: string;
-  }
-  const jsonLines = <T>(file: string): T[] =>
-    existsSync(file)
-      ? readFileSync(file, 'utf8')
-          .trim()
-          .split('\n')
-          .filter(Boolean)
-          .map((line) => JSON.parse(line) as T)
-      : [];
-
-  /** The service and client scripts in a directory of their own, where they record what they see. */
-  const scripts = () => {
-    const dir = tmpDir('ares1-serve-e2e-');
-    writeFile(join(dir, 'server.mjs'), SERVICE_SCRIPT);
-    writeFile(join(dir, 'client.mjs'), CLIENT_SCRIPT);
-    return {
-      dir,
-      startCommand: `exec ${NODE} ${JSON.stringify(join(dir, 'server.mjs'))} ${JSON.stringify(dir)}`,
-      client: (wanted = 1) =>
-        `${NODE} ${JSON.stringify(join(dir, 'client.mjs'))} ${JSON.stringify(dir)} ${wanted}`,
-      services: () => jsonLines<ServiceSeen>(join(dir, 'services.txt')),
-      answers: () => jsonLines<AnswerSeen>(join(dir, 'answers.txt')),
-    };
-  };
-
-  const setServe = (
-    command: string,
-    opts: { readyPath?: string; readyTimeoutSeconds?: number } = {},
-  ) =>
-    store().updateRepo((h as Harness).repo.id, {
-      serve: {
-        command,
-        readyPath: opts.readyPath ?? '/',
-        readyTimeoutSeconds: opts.readyTimeoutSeconds ?? 30,
-      },
-    });
+  const scripts = serviceScripts;
 
   /** TEST_WORKFLOW_YAML with an E2E command stage running `command` against the service. */
   const serveStage = (command: string) =>
@@ -2550,6 +2557,185 @@ describe('engine: acceptance stages', () => {
         .listArtifacts(run.id)
         .filter((a) => a.name === 'acceptance'),
     ).toHaveLength(1);
+  });
+
+  describe('with serve: true', () => {
+    const servingWorkflow = () => acceptWorkflow('    serve: true\n');
+    const eventsOf = (runId: string, type: string) =>
+      store()
+        .listEvents(runId)
+        .filter((e) => e.type === type)
+        .map((e) => e.data);
+    /** GET `url` on a connection of its own: the status and the body. */
+    const httpGet = (url: string) =>
+      new Promise<{ status: number; body: string }>((resolve, reject) => {
+        get(url, { agent: false }, (res) => {
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => {
+            body += chunk;
+          });
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+        }).on('error', reject);
+      });
+
+    it('hands its agent the service it started, and stops the service once the agent is done', async () => {
+      vi.stubEnv('GITHUB_TOKEN', 'ghp_master');
+      const s = serviceScripts();
+      let answer: { status: number; body: string } | null = null;
+      // Whether the service was still up as the agent finished, and gone once the stage ended.
+      let upWhileChecking = false;
+      h = await acceptHarness({
+        workflow: servingWorkflow(),
+        scripts: {
+          acceptor: async (ctx) => {
+            answer = await httpGet(`${ctx.input.env?.ARES1_SERVICE_URL}/hello`);
+            const service = s.services()[0];
+            upWhileChecking = service !== undefined && !groupGone(service.pgid);
+            return acceptance();
+          },
+        },
+      });
+      setServe(s.startCommand, { readyPath: '/health' });
+      const run = h.run();
+      await h.waitStatus(run.id, 'completed');
+      expect(stagesOf(run.id)).toEqual([
+        ['implement', 'passed'],
+        ['review', 'passed'],
+        ['accept', 'passed'],
+        ['merge', 'passed'],
+      ]);
+
+      const services = s.services();
+      expect(services).toHaveLength(1);
+      const service = services[0] as ServiceSeen;
+      expect(service).toMatchObject({ mode: 'ok', url: `http://127.0.0.1:${service.port}` });
+      const url = `http://127.0.0.1:${service.port}`;
+      // The service's address and port, over the agents' own environment without credentials.
+      const [call] = acceptorCalls();
+      expect(acceptorCalls()).toHaveLength(1);
+      expect(call?.env?.ARES1_SERVICE_URL).toBe(url);
+      expect(call?.env?.PORT).toBe(String(service.port));
+      expect(call?.env?.GITHUB_TOKEN).toBeUndefined();
+      expect(call?.env?.GH_TOKEN).toBe(AGENT_GH_TOKEN);
+      expect(answer).toEqual({ status: 200, body: `hello from ${service.port}/hello` });
+      expect(upWhileChecking).toBe(true);
+      // The address in its prompt too.
+      expect(call?.prompt).toContain(`地址是 ${url}（环境变量 ARES1_SERVICE_URL 也是这个地址）`);
+      expect(call?.prompt).not.toContain('这个阶段没有启动服务');
+      // Started for the acceptance round, logged as a command stage's service is.
+      const accept = stageRun(run.id, 'accept') as StageRun;
+      const log = readFileSync(serveLog(run.id, accept.id), 'utf8');
+      expect(log).toContain(`$ ${s.startCommand}`);
+      expect(log.indexOf('request /health')).toBeGreaterThan(-1);
+      expect(log.indexOf('request /health')).toBeLessThan(log.indexOf('request /hello'));
+      // Stopped once the stage ended, the process it started as well.
+      expect(groupGone(service.pgid)).toBe(true);
+      expect(eventsOf(run.id, 'stage.no_service')).toEqual([]);
+      // Not a coding agent's environment: the other agents ran without the service.
+      for (const other of h.fake.calls.filter((c) => c.model !== 'acceptor')) {
+        expect(other.env?.ARES1_SERVICE_URL).toBeUndefined();
+      }
+    });
+
+    it('goes back to coding with the end of its output when the service does not start, without running its agent', async () => {
+      const s = serviceScripts();
+      let round = 0;
+      h = await acceptHarness({
+        workflow: servingWorkflow(),
+        scripts: {
+          coder: (ctx) => {
+            round++;
+            writeFile(join(ctx.input.workdir, 'feature.txt'), 'ok\n');
+            writeFile(join(ctx.input.workdir, 'mode.txt'), round === 1 ? 'exit\n' : 'ok\n');
+            return done('写了 feature.txt');
+          },
+        },
+      });
+      setServe(s.startCommand);
+      const run = h.run();
+      await h.waitStatus(run.id, 'completed');
+      expect(stagesOf(run.id)).toEqual([
+        ['implement', 'passed'],
+        ['review', 'passed'],
+        ['accept', 'failed'],
+        ['implement', 'passed'],
+        ['review', 'passed'],
+        ['accept', 'passed'],
+        ['merge', 'passed'],
+      ]);
+      const first = stageRun(run.id, 'accept') as StageRun;
+      expect(first.failReason).toBe('check');
+      const feedback = first.failFeedback as string;
+      expect(feedback).toContain(
+        `服务没有就绪：启动命令 \`${s.startCommand}\`（进程提前退出，退出码 1）。输出末尾：`,
+      );
+      expect(feedback).toContain('boom: the service cannot start');
+      expect(
+        store()
+          .listChecks(run.id)
+          .filter((c) => c.stageRunId === first.id)
+          .map((c) => [c.kind, c.name, c.passed, c.detail]),
+      ).toEqual([['command', `启动服务：${s.startCommand}`, false, feedback]]);
+      // The agent of the first round never ran, and its task will not.
+      const [firstTask] = store().listTasks(first.id);
+      expect(firstTask?.status).toBe('cancelled');
+      expect(store().listAttempts(firstTask?.id as string)).toEqual([]);
+      expect(acceptorCalls()).toHaveLength(1);
+      expect(eventsOf(run.id, 'stage.rollback')).toEqual([{ from: 'accept', to: 'implement' }]);
+      // The coder got why, with the service's output.
+      const second = coderCalls()[1]?.prompt ?? '';
+      expect(second).toContain('「验收」没有通过');
+      expect(second).toContain('服务没有就绪');
+      expect(second).toContain('boom: the service cannot start');
+      const services = s.services();
+      expect(services.map((sv) => sv.mode)).toEqual(['exit', 'ok']);
+      for (const service of services) expect(groupGone(service.pgid)).toBe(true);
+    });
+
+    it('stops the service and puts the work back when paused while its agent checks', async () => {
+      const s = serviceScripts();
+      let checking = false;
+      h = await acceptHarness({
+        workflow: servingWorkflow(),
+        scripts: {
+          acceptor: (ctx) => {
+            writeFile(join(ctx.input.workdir, 'scratch.txt'), 'left by the acceptance\n');
+            checking = true;
+            // Until it is stopped.
+            return new Promise<FakeOutcome>((resolve) => {
+              ctx.signal.addEventListener('abort', () => resolve(acceptance()), { once: true });
+            });
+          },
+        },
+      });
+      setServe(s.startCommand);
+      const run = h.run();
+      await waitFor(() => checking, 'the acceptance agent to start checking');
+      const service = s.services()[0] as ServiceSeen;
+      expect(groupGone(service.pgid)).toBe(false);
+      expect((await h.master.engine.pause(run.id)).status).toBe('paused');
+      // Once it returns: nothing of the service is left, nor what the agent wrote.
+      expect(groupGone(service.pgid)).toBe(true);
+      const workdir = store().getRun(run.id).worktreePath as string;
+      expect(existsSync(join(workdir, 'scratch.txt'))).toBe(false);
+      expect(discardedOf(run.id)).toEqual([expect.objectContaining({ uncommitted: true })]);
+    });
+
+    it('records stage.no_service and checks without a service when the repo has no start command', async () => {
+      h = await acceptHarness({ workflow: servingWorkflow() });
+      const run = h.run();
+      await h.waitStatus(run.id, 'completed');
+      expect(stageRun(run.id, 'accept')?.status).toBe('passed');
+      expect(eventsOf(run.id, 'stage.no_service')).toEqual([{ stageId: 'accept' }]);
+      const [call] = acceptorCalls();
+      expect(acceptorCalls()).toHaveLength(1);
+      expect(call?.env?.ARES1_SERVICE_URL).toBeUndefined();
+      expect(call?.env?.GH_TOKEN).toBe(AGENT_GH_TOKEN);
+      expect(call?.prompt).toContain('这个阶段没有启动服务');
+      const accept = stageRun(run.id, 'accept') as StageRun;
+      expect(existsSync(serveLog(run.id, accept.id))).toBe(false);
+    });
   });
 });
 

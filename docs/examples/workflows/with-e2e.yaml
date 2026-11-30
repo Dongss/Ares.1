@@ -41,7 +41,7 @@ stages:
     serve: true                # 先用仓库登记的服务启动命令起服务：分配一个空闲的本机端口，等服务就绪后才运行命令，
                                # 命令里用 $PORT 和 $ARES1_SERVICE_URL（http://127.0.0.1:<端口>）访问它，阶段结束后停掉服务；
                                # 几个 Run 同时执行时各用各的端口。服务没有就绪时按命令失败回到 on_fail。
-                               # 仓库没登记启动命令时照常运行命令。只有 command 阶段能写 serve，不写等于 false
+                               # 仓库没登记启动命令时照常运行命令。只有 command 和 acceptance 阶段能写 serve，不写等于 false
     verify:
       commands:                # 依次运行，有一条失败就停下、回到 on_fail；不写 verify 就运行仓库登记的检查命令
         - npx playwright test  # playwright 的配置里用 baseURL: process.env.ARES1_SERVICE_URL 指向 Master 起的服务

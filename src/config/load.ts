@@ -854,13 +854,13 @@ export function validateTemplate(
         }),
       );
     }
-    if (s.serve !== undefined) {
-      // Only a stage that runs commands has anything to use the service with; even `serve: false`
-      // is refused, as it suggests the stage could have one.
+    if (s.serve !== undefined && s.kind !== 'acceptance') {
+      // Only a stage that runs commands, or whose agent uses the product, has anything to use the
+      // service with; even `serve: false` is refused, as it suggests the stage could have one.
       errors.push(
         where({
-          zh: `serve（为 Run 起服务）只能用在 command（命令）阶段，${s.kind} 阶段不能用`,
-          en: `serve (starting a service for the Run) only applies to command stages, not to ${article} ${s.kind} stage`,
+          zh: `serve（为 Run 起服务）只能用在 command（命令）或 acceptance（验收）阶段，${s.kind} 阶段不能用`,
+          en: `serve (starting a service for the Run) only applies to command and acceptance stages, not to ${article} ${s.kind} stage`,
         }),
       );
     }

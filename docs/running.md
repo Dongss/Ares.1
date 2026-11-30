@@ -22,7 +22,7 @@ node dist/cli.js      # 数据目录 ~/.ares1（或 $ARES1_HOME），端口 4870
 | `agents.yaml` | Agent 定义（CLI + 模型 + 运行参数） |
 | `workflows/` | 流程模板（仓库也可以自带，见「仓库自带的流程模板」） |
 | `data/ares1.db` | 运行状态（SQLite），升级迁移前自动备份成 `ares1.db.bak-v<版本>-<时间>`，只保留最近 5 份，更早的在迁移成功后自动删掉；旧版本遇到比自己新的库时恢复备份，较新的库改名成 `ares1.db.newer-v<版本>-<时间>` 留着（见「稳定副本和自动升级」） |
-| `data/logs/` | 执行日志：`<Run id>/` 下每次 Agent 执行的原始输出（`<执行 id>.jsonl` 和 `.jsonl.stderr`）、看板展示用的精简事件（`.events.jsonl`）、检查命令的输出（`.verify.log`），以及 `setup.log`、`command-*.log`、`serve-*.log`（命令阶段起的服务的输出）、`merge-*.log`；`scouts/` 下是侦察的原始输出；`trial-<仓库名>.log` 是仓库最近一次试运行的输出，命令和试的服务的都在里面（见「试运行准备命令和检查命令」）。原始输出在 Run 或侦察结束 30 天后自动删掉，其余一直保留（见下面「原始日志的保留期」） |
+| `data/logs/` | 执行日志：`<Run id>/` 下每次 Agent 执行的原始输出（`<执行 id>.jsonl` 和 `.jsonl.stderr`）、看板展示用的精简事件（`.events.jsonl`）、检查命令的输出（`.verify.log`），以及 `setup.log`、`command-*.log`、`serve-*.log`（命令阶段、验收阶段起的服务的输出）、`merge-*.log`；`scouts/` 下是侦察的原始输出；`trial-<仓库名>.log` 是仓库最近一次试运行的输出，命令和试的服务的都在里面（见「试运行准备命令和检查命令」）。原始输出在 Run 或侦察结束 30 天后自动删掉，其余一直保留（见下面「原始日志的保留期」） |
 | `data/artifacts/` | 评审意见等产物 |
 | `data/agent-gh-config/` | 给 Agent 用的空 gh 配置目录，每次用之前清空（见「Agent 拿不到 GitHub 和 GitLab 凭据」） |
 | `worktrees/` | 每个 Run 的工作目录；`scouts/` 下是侦察的临时工作目录，`trial-<仓库 id>-<随机串>` 是试运行的临时工作目录，用完就删 |
@@ -1257,7 +1257,7 @@ defaults:
         - npx playwright test   # playwright 的配置里用 baseURL: process.env.ARES1_SERVICE_URL
 ```
 
-- `serve` 只能写在 `kind: command` 的阶段上，不写等于 `false`。写在别的阶段上（包括写 `serve: false`）是配置错误，加载模板时报错，这个模板不能用。
+- `serve` 只能写在 `kind: command` 和 `kind: acceptance`（验收阶段：Master 同样起服务，把 `PORT`、`ARES1_SERVICE_URL` 交给验收 Agent，提示词里也写明地址，Agent 结束后停掉服务）的阶段上，不写等于 `false`。写在别的阶段上（包括写 `serve: false`）是配置错误，加载模板时报错，这个模板不能用。
 - 阶段开始时，Master 先为这个 Run 分配一个本机空闲的端口，再在 Run 的工作目录里用 `/bin/sh -c` 运行仓库的启动命令。它在自己独立的进程组里运行，环境和检查命令一样拿不到 GitHub 和 GitLab 凭据（见「Agent 拿不到 GitHub 和 GitLab 凭据」），另外有 `PORT=<端口>` 和 `ARES1_SERVICE_URL=http://127.0.0.1:<端口>`（不带就绪路径）。服务要监听 `PORT`。
 - 然后对 `http://127.0.0.1:$PORT<就绪路径>` 轮询，收到任何状态码小于 500 的响应就算就绪，之后才依次运行这一阶段的命令。每条命令的环境里都有同样的 `PORT` 和 `ARES1_SERVICE_URL`，用它们访问服务，不要写死端口。
 - 服务没有就绪：启动命令在就绪之前就结束了（提前退出），或者过了就绪超时还没就绪，都按命令失败处理，这一阶段的命令一条都不跑。Run 详情页在这一阶段下多一条没通过的检查「启动服务：<启动命令>」；阶段标为没通过（原因是「检查没有通过」），回退到 `on_fail` 指向的阶段，计入 `max_loops`，和命令失败完全一样。交给那个阶段 Agent 的反馈写着「服务没有就绪」、启动命令、原因（提前退出及退出码，或者多少秒内没有就绪）和服务输出的末尾。

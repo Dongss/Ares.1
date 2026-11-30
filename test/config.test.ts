@@ -1926,19 +1926,19 @@ stages:
 
       // Even serve: false is refused elsewhere, as if the stage could have a service.
       expect(errors('agent.yaml')).toEqual([
-        '阶段 implement：serve（为 Run 起服务）只能用在 command（命令）阶段，agent 阶段不能用',
+        '阶段 implement：serve（为 Run 起服务）只能用在 command（命令）或 acceptance（验收）阶段，agent 阶段不能用',
       ]);
       expect(errors('review.yaml')).toEqual([
-        '阶段 review：serve（为 Run 起服务）只能用在 command（命令）阶段，review 阶段不能用',
+        '阶段 review：serve（为 Run 起服务）只能用在 command（命令）或 acceptance（验收）阶段，review 阶段不能用',
       ]);
       expect(errors('assess.yaml')).toEqual([
-        '阶段 assess：serve（为 Run 起服务）只能用在 command（命令）阶段，assess 阶段不能用',
+        '阶段 assess：serve（为 Run 起服务）只能用在 command（命令）或 acceptance（验收）阶段，assess 阶段不能用',
       ]);
       expect(errors('placeholder.yaml')).toEqual([
-        '阶段 e2e：serve（为 Run 起服务）只能用在 command（命令）阶段，placeholder 阶段不能用',
+        '阶段 e2e：serve（为 Run 起服务）只能用在 command（命令）或 acceptance（验收）阶段，placeholder 阶段不能用',
       ]);
       expect(errors('merge.yaml')).toEqual([
-        '阶段 merge：serve（为 Run 起服务）只能用在 command（命令）阶段，merge 阶段不能用',
+        '阶段 merge：serve（为 Run 起服务）只能用在 command（命令）或 acceptance（验收）阶段，merge 阶段不能用',
       ]);
       for (const id of ['a1', 'a2', 'a3', 'a4', 'a5']) expect(cfg.templates.has(id)).toBe(false);
 
@@ -1946,16 +1946,16 @@ stages:
       writeFile(paths.configFile, 'language: en\n');
       const en = load();
       expect(en.errors['workflows/agent.yaml']).toEqual([
-        'Stage implement: serve (starting a service for the Run) only applies to command stages, not to an agent stage',
+        'Stage implement: serve (starting a service for the Run) only applies to command and acceptance stages, not to an agent stage',
       ]);
       expect(en.errors['workflows/assess.yaml']).toEqual([
-        'Stage assess: serve (starting a service for the Run) only applies to command stages, not to an assess stage',
+        'Stage assess: serve (starting a service for the Run) only applies to command and acceptance stages, not to an assess stage',
       ]);
       expect(en.errors['workflows/review.yaml']).toEqual([
-        'Stage review: serve (starting a service for the Run) only applies to command stages, not to a review stage',
+        'Stage review: serve (starting a service for the Run) only applies to command and acceptance stages, not to a review stage',
       ]);
       expect(en.errors['workflows/merge.yaml']).toEqual([
-        'Stage merge: serve (starting a service for the Run) only applies to command stages, not to a merge stage',
+        'Stage merge: serve (starting a service for the Run) only applies to command and acceptance stages, not to a merge stage',
       ]);
       expect(Object.values(en.errors).flat().join('\n')).not.toMatch(/[一-鿿]/);
     });
@@ -2019,8 +2019,16 @@ stages:
         ),
         'candidates.yaml': tpl('candidates', ', agent_candidates: [claude-reviewer, claude-coder]'),
         'back.yaml': tpl('back', ', agent: claude-reviewer, on_fail: implement'),
+        'serve.yaml': tpl('serve', ', agent: claude-reviewer, serve: true'),
+        'no-serve.yaml': tpl('no-serve', ', agent: claude-reviewer, serve: false'),
       });
-      for (const file of ['one.yaml', 'candidates.yaml', 'back.yaml']) {
+      for (const file of [
+        'one.yaml',
+        'candidates.yaml',
+        'back.yaml',
+        'serve.yaml',
+        'no-serve.yaml',
+      ]) {
         expect(cfg.errors[`workflows/${file}`]).toBeUndefined();
         expect(cfg.warnings[`workflows/${file}`]).toBeUndefined();
       }
@@ -2038,6 +2046,10 @@ stages:
       expect(runsAgent('acceptance')).toBe(true);
       expect(runsNoCommands('acceptance')).toBe(true);
       expect(stageVerifyCommands(accept, ['npm test'])).toEqual([]);
+      // It may start the repo's service for its agent.
+      expect(accept.serve).toBeUndefined();
+      expect(acceptOf(cfg.templates.get('serve') as WorkflowTemplate).serve).toBe(true);
+      expect(acceptOf(cfg.templates.get('no-serve') as WorkflowTemplate).serve).toBe(false);
       // The nearest earlier agent stage, unless on_fail says otherwise.
       expect(defaultRollbackTarget(one, 'accept')).toBe('docs');
       expect(failTarget(one, 'accept')).toBe('docs');
@@ -2045,13 +2057,12 @@ stages:
       expect(rollbackTarget(one, 'accept', 'reject')).toBe('docs');
     });
 
-    it('need an agent, and cannot split into tasks, run verify commands or start a service', () => {
+    it('need an agent, and cannot split into tasks or run verify commands', () => {
       const { paths, cfg } = load({
         'none.yaml': tpl('a1', ''),
         'planning.yaml': tpl('a2', ', agent: claude-reviewer, planning: llm'),
         'auto.yaml': tpl('a3', ', agent: claude-reviewer, planning: auto'),
         'verify.yaml': tpl('a4', ', agent: claude-reviewer, verify: { commands: [npm test] }'),
-        'serve.yaml': tpl('a5', ', agent: claude-reviewer, serve: true'),
         'both.yaml': tpl('a6', ', agent: claude-reviewer, agent_candidates: [claude-coder]'),
         'missing.yaml': tpl('a7', ', agent: nobody'),
         // An empty list runs nothing either: the same as not writing it.
@@ -2070,12 +2081,9 @@ stages:
       expect(errors('verify.yaml')).toEqual([
         '阶段 accept：acceptance（验收）阶段由 Agent 实际操作产品来核对验收标准，不改代码，不运行检查命令，不能配置 verify.commands；要运行命令核对，请另加一个 command（命令）阶段',
       ]);
-      expect(errors('serve.yaml')).toEqual([
-        '阶段 accept：serve（为 Run 起服务）只能用在 command（命令）阶段，acceptance 阶段不能用',
-      ]);
       expect(errors('both.yaml')?.join('\n')).toMatch(/agent 和 agent_candidates 只能写一个/);
       expect(errors('missing.yaml')).toEqual(['阶段 accept：Agent nobody 不存在或未启用']);
-      for (const id of ['a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7']) {
+      for (const id of ['a1', 'a2', 'a3', 'a4', 'a6', 'a7']) {
         expect(cfg.templates.has(id)).toBe(false);
       }
       expect(errors('empty.yaml')).toBeUndefined();
@@ -2088,9 +2096,6 @@ stages:
       ]);
       expect(en.errors['workflows/verify.yaml']).toEqual([
         'Stage accept: an acceptance stage has an agent check the acceptance criteria by using the product; it changes no code and runs no verify commands, so it cannot have verify.commands. To check with commands, add a command stage',
-      ]);
-      expect(en.errors['workflows/serve.yaml']).toEqual([
-        'Stage accept: serve (starting a service for the Run) only applies to command stages, not to an acceptance stage',
       ]);
       expect(Object.values(en.errors).flat().join('\n')).not.toMatch(/[一-鿿]/);
     });
