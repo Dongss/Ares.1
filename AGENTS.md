@@ -114,6 +114,8 @@ src/
     agents.ts, stats.ts, workspaces.ts, iterations.ts, proposals.ts, diff.ts   Agents, Stats,
                       Workspaces, Iterations and local proposals data, diffs
     acceptance.ts     a Run's acceptance results, read from its acceptance stages' artifacts
+    services.ts       the service each round of a Run's stages with serve: true ran against, read
+                      from its events and the end of its log
     cost.ts           whether a cost is unknown (shared with the dashboard)
     static.ts         serves the built dashboard
 scripts/

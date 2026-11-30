@@ -1280,6 +1280,13 @@ describe('engine: command stages with a service (serve: true)', () => {
     // Stopped before the stage passed, the process it started as well.
     expect(groupGone(service.pgid)).toBe(true);
     expect(eventTypes(run.id)).not.toContain('stage.no_service');
+    // Its address recorded with the round once it answered, for the dashboard.
+    expect(
+      store()
+        .listEvents(run.id)
+        .filter((e) => e.type.startsWith('stage.service_'))
+        .map((e) => [e.type, e.data]),
+    ).toEqual([['stage.service_ready', { stageId: 'e2e', stageRunId: e2e.id, url: service.url }]]);
   });
 
   it('goes back to on_fail with the end of its output when the service exits, counted toward max_loops', async () => {
@@ -1328,6 +1335,19 @@ describe('engine: command stages with a service (serve: true)', () => {
     const services = s.services();
     expect(services.map((sv) => sv.mode)).toEqual(['exit', 'exit']);
     for (const service of services) expect(groupGone(service.pgid)).toBe(true);
+    // Each round's start that did not answer, recorded with the round; none was ready.
+    const second = stageRun(run.id, 'e2e', 2) as StageRun;
+    expect(
+      store()
+        .listEvents(run.id)
+        .filter((e) => e.type.startsWith('stage.service_'))
+        .map((e) => [e.type, e.data]),
+    ).toEqual(
+      [first, second].map((sr) => [
+        'stage.service_not_ready',
+        { stageId: 'e2e', stageRunId: sr.id, reason: 'exited', exitCode: 1 },
+      ]),
+    );
   });
 
   it('fails the stage when the service is not ready in time, and passes once the coder fixes it', async () => {
@@ -1434,8 +1454,9 @@ describe('engine: command stages with a service (serve: true)', () => {
         .listEvents(run.id)
         .filter((e) => e.type === 'stage.no_service')
         .map((e) => e.data),
-    ).toEqual([{ stageId: 'e2e' }]);
+    ).toEqual([{ stageId: 'e2e', stageRunId: e2e.id }]);
     expect(existsSync(serveLog(run.id, e2e.id))).toBe(false);
+    expect(eventTypes(run.id).filter((type) => type.startsWith('stage.service_'))).toEqual([]);
   });
 
   it('starts no service for a stage with nothing to run', async () => {
@@ -2632,6 +2653,9 @@ describe('engine: acceptance stages', () => {
       // Stopped once the stage ended, the process it started as well.
       expect(groupGone(service.pgid)).toBe(true);
       expect(eventsOf(run.id, 'stage.no_service')).toEqual([]);
+      expect(eventsOf(run.id, 'stage.service_ready')).toEqual([
+        { stageId: 'accept', stageRunId: accept.id, url },
+      ]);
       // Not a coding agent's environment: the other agents ran without the service.
       for (const other of h.fake.calls.filter((c) => c.model !== 'acceptor')) {
         expect(other.env?.ARES1_SERVICE_URL).toBeUndefined();
@@ -2691,6 +2715,14 @@ describe('engine: acceptance stages', () => {
       const services = s.services();
       expect(services.map((sv) => sv.mode)).toEqual(['exit', 'ok']);
       for (const service of services) expect(groupGone(service.pgid)).toBe(true);
+      // The first round's service did not answer, the second's did.
+      const again = stageRun(run.id, 'accept', 2) as StageRun;
+      expect(eventsOf(run.id, 'stage.service_not_ready')).toEqual([
+        { stageId: 'accept', stageRunId: first.id, reason: 'exited', exitCode: 1 },
+      ]);
+      expect(eventsOf(run.id, 'stage.service_ready')).toEqual([
+        { stageId: 'accept', stageRunId: again.id, url: services[1]?.url },
+      ]);
     });
 
     it('stops the service and puts the work back when paused while its agent checks', async () => {
@@ -2727,7 +2759,10 @@ describe('engine: acceptance stages', () => {
       const run = h.run();
       await h.waitStatus(run.id, 'completed');
       expect(stageRun(run.id, 'accept')?.status).toBe('passed');
-      expect(eventsOf(run.id, 'stage.no_service')).toEqual([{ stageId: 'accept' }]);
+      expect(eventsOf(run.id, 'stage.no_service')).toEqual([
+        { stageId: 'accept', stageRunId: stageRun(run.id, 'accept')?.id },
+      ]);
+      expect(eventsOf(run.id, 'stage.service_ready')).toEqual([]);
       const [call] = acceptorCalls();
       expect(acceptorCalls()).toHaveLength(1);
       expect(call?.env?.ARES1_SERVICE_URL).toBeUndefined();

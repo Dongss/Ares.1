@@ -5,12 +5,14 @@ import type {
   ConfigView,
   ConflictWait,
   RunDetail,
+  StageServiceView,
 } from '../../../src/api/types.js';
 import {
   changeRequestTerms,
   effectiveBudget,
   REDO_BACKOFF_MAX_HOURS,
 } from '../../../src/config/flow.js';
+import type { StageDef } from '../../../src/config/schema.js';
 import type { PlanStep } from '../../../src/engine/plan.js';
 import { t } from '../../../src/i18n.js';
 import type {
@@ -50,6 +52,7 @@ import {
   goalTitle,
   missingCommandText,
   runTimePartTexts,
+  SERVICE_STATE,
   STAGE_STATUS,
   shortSha,
   TASK_STATUS,
@@ -83,6 +86,8 @@ import {
   replyDeadlineOf,
   runPlatform,
   runStatusBadge,
+  serviceLogText,
+  serviceNote,
   sizeText,
   untrustedIssueText,
   waitingForPr,
@@ -200,7 +205,9 @@ export function RunDetailPage(props: {
       {tab === 'diff' && (
         <DiffPanel runId={id} commit={commit} onShowAll={() => setCommit(undefined)} />
       )}
-      {tab === 'events' && <EventsPanel runId={id} platform={platform} />}
+      {tab === 'events' && (
+        <EventsPanel runId={id} platform={platform} stages={d.run.template.stages} />
+      )}
     </div>
   );
 }
@@ -1066,6 +1073,7 @@ function StageBlock(props: {
   const approvals = detail.approvals.filter((a) => a.stageRunId === sr.id);
   const artifacts = detail.artifacts.filter((a) => a.stageRunId === sr.id);
   const accepted = detail.acceptance.filter((a) => a.stageRunId === sr.id);
+  const service = detail.services.find((s) => s.stageRunId === sr.id);
   const def = detail.run.template.stages.find((s) => s.id === sr.stageId);
   const kind = def?.kind;
   const placeholder = kind === 'placeholder';
@@ -1124,6 +1132,12 @@ function StageBlock(props: {
           <Pre>{sr.feedback}</Pre>
         </Collapsible>
       )}
+      {/* The conclusion first: what was checked and why it passed or not, before the agent's
+          executions that came to it. */}
+      {accepted.map((result) => (
+        <AcceptanceReport key={result.artifactId} result={result} />
+      ))}
+      {service && <ServicePanel service={service} kind={kind} />}
       {tasks.map(({ task, step }) => (
         <TaskBlock
           key={task.id}
@@ -1134,9 +1148,6 @@ function StageBlock(props: {
         />
       ))}
       {checks.length > 0 && <CheckList checks={checks} />}
-      {accepted.map((result) => (
-        <AcceptanceReport key={result.artifactId} result={result} />
-      ))}
       {approvals.map((a) => (
         <ApprovalLine key={a.id} approval={a} />
       ))}
@@ -1375,6 +1386,38 @@ function AcceptanceReport({ result }: { result: AcceptanceResultView }) {
   );
 }
 
+/**
+ * The service a stage round with `serve: true` started for its commands or its agent: whether it
+ * became ready, its address, and the end of its log, open when it did not become ready.
+ */
+function ServicePanel({
+  service,
+  kind,
+}: {
+  service: StageServiceView;
+  kind: StageDef['kind'] | undefined;
+}) {
+  const state = SERVICE_STATE[service.state];
+  return (
+    <div className="service">
+      <div className="service-head">
+        <span>{t({ zh: '服务', en: 'Service' })}</span>
+        <Badge tone={state.tone}>{state.label}</Badge>
+        {service.url && <code>{service.url}</code>}
+      </div>
+      <p className="hint">{serviceNote(service, kind)}</p>
+      {service.log && (
+        <Collapsible
+          defaultOpen={service.state === 'not_ready'}
+          title={t({ zh: '服务日志末尾', en: 'End of the service log' })}
+        >
+          <Pre>{serviceLogText(service)}</Pre>
+        </Collapsible>
+      )}
+    </div>
+  );
+}
+
 function ApprovalLine({ approval }: { approval: Approval }) {
   const label =
     approval.status === 'pending'
@@ -1393,8 +1436,19 @@ function ApprovalLine({ approval }: { approval: Approval }) {
   );
 }
 
-/** `platform`: the code host the Run goes with, named by the events about its commits. */
-function EventsPanel({ runId, platform }: { runId: string; platform: HostPlatform }) {
+/**
+ * `platform`: the code host the Run goes with, named by the events about its commits. `stages`:
+ * the Run's template's, which tell what kind of stage an event is about.
+ */
+function EventsPanel({
+  runId,
+  platform,
+  stages,
+}: {
+  runId: string;
+  platform: HostPlatform;
+  stages: readonly Pick<StageDef, 'id' | 'kind'>[];
+}) {
   const events = useResource(() => api.runEvents(runId), runId);
   useReloadOn(events.reload, (e) => e.runId === runId, 500);
   if (events.error) return <ErrorBox>{events.error}</ErrorBox>;
@@ -1404,7 +1458,7 @@ function EventsPanel({ runId, platform }: { runId: string; platform: HostPlatfor
       <table className="events">
         <tbody>
           {events.data.map((e) => {
-            const text = eventText(e, undefined, platform);
+            const text = eventText(e, undefined, platform, stages);
             return (
               <tr key={e.id}>
                 <td className="muted">{formatTime(e.ts)}</td>

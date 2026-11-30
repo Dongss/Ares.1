@@ -70,6 +70,7 @@ import { isCostUnknown } from './cost.js';
 import { diffView, runDiffRange } from './diff.js';
 import { iterationView } from './iterations.js';
 import { proposalSettings, proposalView } from './proposals.js';
+import { stageServices } from './services.js';
 import { mountDashboard } from './static.js';
 import { collectStats, STATS_RANGES } from './stats.js';
 import type {
@@ -769,6 +770,9 @@ export function createApi(deps: ApiDeps): Hono {
       approvals: store.listApprovals(id),
       artifacts,
       acceptance: acceptanceResults(artifacts, stageRuns),
+      services: stageServices(run, stageRuns, store.listEvents(id), (stageRunId) =>
+        engine.serveLogPath(id, stageRunId),
+      ),
       times: storedRunTimes(store, run),
       ...(await engine.inspectWorkspace(run)),
       rateLimited: engine.rateLimited(run),

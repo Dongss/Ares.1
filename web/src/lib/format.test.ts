@@ -20,6 +20,7 @@ import {
   parseLines,
   RUN_STATUS,
   runTimePartTexts,
+  SERVICE_STATE,
   stripAnsi,
 } from './format.js';
 
@@ -463,6 +464,22 @@ describe('format helpers in English', () => {
     });
     const labels = [...Object.values(ACCEPTANCE_VERDICT), ...Object.values(ACCEPTANCE_RESULT)];
     expect(labels.map((l) => l.label).join(' ')).not.toMatch(/[\u4e00-\u9fff]/);
+  });
+
+  it("names where a stage round's service stands in the language in use, read when shown", () => {
+    expect(SERVICE_STATE.ready).toMatchObject({ label: '\u5df2\u5c31\u7eea', tone: 'success' });
+    expect(SERVICE_STATE.not_ready).toMatchObject({
+      label: '\u6ca1\u6709\u5c31\u7eea',
+      tone: 'danger',
+    });
+    expect(SERVICE_STATE.none).toMatchObject({ label: '\u6ca1\u6709\u670d\u52a1', tone: 'muted' });
+    setLang('en');
+    expect(Object.values(SERVICE_STATE).map((s) => s.label)).toEqual([
+      'Ready',
+      'Not ready',
+      'Starting',
+      'No service',
+    ]);
   });
 
   it('excerpts English command failures and review issues the same way', () => {

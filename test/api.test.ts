@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parse as parseYaml } from 'yaml';
 import type { FakeContext } from '../src/adapters/fake.js';
 import { AGENT_GH_TOKEN, AGENT_GITLAB_TOKEN } from '../src/adapters/process.js';
+import { stageServices } from '../src/api/services.js';
 import { statsSince } from '../src/api/stats.js';
 import type {
   AcceptanceResultView,
@@ -31,10 +32,12 @@ import type {
   RepoTrial,
   RepoTrialService,
   RunSummary,
+  StageServiceView,
   StatsView,
 } from '../src/api/types.js';
 import { SCOUT_FAILURE_NOTIFY_AFTER, SCOUT_GOAL_MAX } from '../src/config/flow.js';
 import { findTemplate, githubConfigKey, gitlabConfigKey } from '../src/config/load.js';
+import { TemplateSchema } from '../src/config/schema.js';
 import { InvalidInputError, InvalidStateError } from '../src/engine/engine.js';
 import { storedRunTimes } from '../src/engine/times.js';
 import { setLang } from '../src/i18n.js';
@@ -50,6 +53,7 @@ import type {
   Run,
   RunStatus,
   Scout,
+  StageRun,
 } from '../src/store/types.js';
 import {
   ASSESS_AGENTS_YAML,
@@ -861,8 +865,9 @@ describe('HTTP API', () => {
     // The approval asked for is not decided yet, so it does not count.
     expect(detail.json.times).toMatchObject({ totalMs: null, approvalMs: 0 });
     expect(detail.json.times).toEqual(storedRunTimes(h.master.store, h.master.store.getRun(id)));
-    // No acceptance stage in the template, so nothing was checked.
+    // No acceptance stage in the template, so nothing was checked, and no stage starts a service.
     expect(detail.json.acceptance).toEqual([]);
+    expect(detail.json.services).toEqual([]);
     const reviewArtifact = detail.json.artifacts.find((a: { name: string }) => a.name === 'review');
     const artifact = await call('GET', `/api/runs/${id}/artifacts/${reviewArtifact.id}`);
     expect(artifact.text).toContain('评审结论');
@@ -972,6 +977,172 @@ describe('HTTP API', () => {
     expect(
       again.json.artifacts.filter((a: { kind: string }) => a.kind === 'acceptance'),
     ).toHaveLength(2);
+  });
+
+  it('gives the service a stage round with serve: true ran against: its address and the end of its log', async () => {
+    const node = JSON.stringify(process.execPath);
+    const dir = tmpDir('ares1-api-serve-');
+    writeFile(
+      join(dir, 'server.mjs'),
+      [
+        "import { createServer } from 'node:http';",
+        "createServer((req, res) => res.end('ok')).listen(Number(process.env.PORT), '127.0.0.1', () =>",
+        "  console.log('listening on ' + process.env.PORT),",
+        ');',
+      ].join('\n'),
+    );
+    const check = `${node} -e "fetch(process.env.ARES1_SERVICE_URL).then((r) => process.exit(r.ok ? 0 : 1))"`;
+    const workflow = TEST_WORKFLOW_YAML.replace(
+      '  - id: merge\n',
+      `  - id: e2e\n    name: E2E\n    kind: command\n    serve: true\n    verify:\n      commands: [${JSON.stringify(check)}]\n  - id: merge\n`,
+    );
+    h = await harness({ workflow });
+    const startCommand = `exec ${node} ${JSON.stringify(join(dir, 'server.mjs'))}`;
+    expect(
+      (await call('PATCH', '/api/repos/demo', { serve: { command: startCommand } })).status,
+    ).toBe(200);
+    const id = h.run('加首页').id;
+    await h.waitStatus(id, 'waiting_approval');
+
+    const e2e = h.master.store.listStageRuns(id).find((sr) => sr.stageId === 'e2e');
+    if (!e2e) throw new Error('no e2e round');
+    expect(e2e.status).toBe('passed');
+    const ready = h.master.store.listEvents(id).find((e) => e.type === 'stage.service_ready');
+    const url = ready?.data.url as string;
+    expect(url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    const detail = await call('GET', `/api/runs/${id}`);
+    expect(detail.json.services).toEqual([
+      {
+        stageRunId: e2e.id,
+        stageId: 'e2e',
+        round: 1,
+        state: 'ready',
+        url,
+        log: expect.any(String),
+        logTruncated: false,
+      },
+    ] satisfies StageServiceView[]);
+    const log: string = detail.json.services[0].log;
+    expect(log.startsWith(`$ ${startCommand}\n`)).toBe(true);
+    expect(log).toContain(`listening on ${url.split(':').at(-1)}`);
+    expect(log).toContain(`[ready after `);
+  });
+
+  describe('the service of a stage round (stageServices)', () => {
+    const template = TemplateSchema.parse({
+      id: 'dev',
+      stages: [
+        { id: 'implement', agent: 'coder' },
+        { id: 'e2e', kind: 'command', serve: true },
+        { id: 'accept', kind: 'acceptance', agent: 'acceptor', serve: true },
+        { id: 'smoke', kind: 'command' },
+      ],
+    });
+    const round = (id: string, stageId: string, extra: Partial<StageRun> = {}) =>
+      ({ id, stageId, round: 1, status: 'passed', ...extra }) as StageRun;
+    const services = (
+      stageRuns: StageRun[],
+      events: { type: string; data: Record<string, unknown> }[],
+      logs: Record<string, string> = {},
+      status: RunStatus = 'running',
+    ) => {
+      const dir = tmpDir('ares1-api-serve-logs-');
+      for (const [stageRunId, text] of Object.entries(logs)) {
+        writeFile(join(dir, `${stageRunId}.log`), text);
+      }
+      return stageServices({ template, status }, stageRuns, events, (stageRunId) =>
+        join(dir, `${stageRunId}.log`),
+      );
+    };
+
+    it('goes by the last event of the round, and leaves out rounds that came to no service', () => {
+      const views = services(
+        [
+          round('sr-impl', 'implement'),
+          round('sr-ready', 'e2e'),
+          round('sr-again', 'e2e', { round: 2, status: 'failed' }),
+          round('sr-none', 'accept'),
+          round('sr-later', 'accept', { round: 2, status: 'pending' }),
+          round('sr-smoke', 'smoke'),
+        ],
+        [
+          {
+            type: 'stage.service_ready',
+            data: { stageId: 'e2e', stageRunId: 'sr-ready', url: 'u1' },
+          },
+          // A round that answered once, then did not on the next start.
+          {
+            type: 'stage.service_ready',
+            data: { stageId: 'e2e', stageRunId: 'sr-again', url: 'u2' },
+          },
+          {
+            type: 'stage.service_not_ready',
+            data: { stageId: 'e2e', stageRunId: 'sr-again', reason: 'timeout', exitCode: null },
+          },
+          { type: 'stage.no_service', data: { stageId: 'accept', stageRunId: 'sr-none' } },
+          // Before stage rounds were recorded with it: matches no round.
+          { type: 'stage.no_service', data: { stageId: 'accept' } },
+        ],
+        { 'sr-ready': '$ npm start\nlistening\n', 'sr-smoke': 'not a service log\n' },
+      );
+      expect(views).toEqual([
+        {
+          stageRunId: 'sr-ready',
+          stageId: 'e2e',
+          round: 1,
+          state: 'ready',
+          url: 'u1',
+          log: '$ npm start\nlistening',
+          logTruncated: false,
+        },
+        {
+          stageRunId: 'sr-again',
+          stageId: 'e2e',
+          round: 2,
+          state: 'not_ready',
+          url: null,
+          log: '',
+          logTruncated: false,
+        },
+        {
+          stageRunId: 'sr-none',
+          stageId: 'accept',
+          round: 1,
+          state: 'none',
+          url: null,
+          log: '',
+          logTruncated: false,
+        },
+      ] satisfies StageServiceView[]);
+    });
+
+    it('says a service with a log and no outcome yet is starting only while its round executes', () => {
+      const logs = { 'sr-1': '$ npm start\n' };
+      const executing = [round('sr-1', 'e2e', { status: 'executing' })];
+      expect(services(executing, [], logs).map((v) => v.state)).toEqual(['starting']);
+      // Paused, or ended before it answered.
+      expect(services(executing, [], logs, 'paused').map((v) => v.state)).toEqual(['not_ready']);
+      const failed = [round('sr-1', 'e2e', { status: 'failed' })];
+      expect(services(failed, [], logs).map((v) => v.state)).toEqual(['not_ready']);
+    });
+
+    it('gives the last lines of a long log, saying it was cut', () => {
+      const lines = Array.from({ length: 200 }, (_, i) => `line ${i + 1}`);
+      const [view] = services([round('sr-1', 'e2e')], [], { 'sr-1': `${lines.join('\n')}\n` });
+      expect(view?.logTruncated).toBe(true);
+      expect(view?.log.split('\n')).toEqual(lines.slice(-50));
+      // Read from the end of the file: the line it starts in the middle of is left out.
+      const [cut] = services([round('sr-1', 'e2e')], [], {
+        'sr-1': `${'x'.repeat(100_000)}\nend\n`,
+      });
+      expect(cut).toMatchObject({ log: 'end', logTruncated: true });
+      // A long last line: its last characters.
+      const [long] = services([round('sr-1', 'e2e')], [], {
+        'sr-1': `start\n${'y'.repeat(9000)}z`,
+      });
+      expect(long?.logTruncated).toBe(true);
+      expect(long?.log).toBe(`${'y'.repeat(3999)}z`);
+    });
   });
 
   it("gives a Run's pull request (deliver: pr), and refuses to retry one waiting for it", async () => {

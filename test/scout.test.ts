@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { strictOutputSchema } from '../src/adapters/codex.js';
+import type { FakeOutcome } from '../src/adapters/fake.js';
 import { storedRunTimes } from '../src/engine/times.js';
 import {
   FOOTER_MARKER,
@@ -43,12 +44,14 @@ import type { UpgradeFailure } from '../src/upgrade/upgrader.js';
 import {
   ASSESS_AGENTS_YAML,
   ASSESS_WORKFLOW_YAML,
+  acceptance,
   assessment,
   done,
   git,
   type Harness,
   harness,
   review,
+  TEST_AGENTS_YAML,
   waitFor,
   writeFile,
 } from './helpers.js';
@@ -594,6 +597,133 @@ describe('runDigest', () => {
     expect(line).toBeDefined();
     expect(line?.length).toBeLessThanOrEqual(2 + 200 + 1);
     expect(line?.endsWith('…')).toBe(true);
+  });
+});
+
+describe('runDigest: failed acceptance rounds', () => {
+  afterEach(() => setLang('zh'));
+  const agents = `${TEST_AGENTS_YAML}  acceptor:\n    cli: fake\n    model: acceptor\n`;
+  /** Coding → acceptance → merge waiting for approval; names in Chinese unless given. */
+  const workflow = (names = { implement: '编码', accept: '验收', merge: '合并' }) => `
+id: dev
+defaults:
+  max_loops: 3
+stages:
+  - id: implement
+    name: ${names.implement}
+    agent: coder
+  - id: accept
+    name: ${names.accept}
+    kind: acceptance
+    agent: acceptor
+  - id: merge
+    name: ${names.merge}
+    kind: merge
+    gate: true
+`;
+  /** A harness whose acceptance agent reports `first`, then passes. */
+  const acceptOnce = async (first: FakeOutcome, names?: Parameters<typeof workflow>[0]) => {
+    const hh = await harness({ agents, workflow: workflow(names) });
+    let accepted = 0;
+    hh.scripts.acceptor = () => {
+      accepted++;
+      return accepted === 1 ? first : acceptance();
+    };
+    return hh;
+  };
+  const failing = (i: number) => ({
+    criterion: `第 ${i} 条标准`,
+    result: 'fail' as const,
+    evidence: `运行 curl 看到第 ${i} 处\n报错`,
+  });
+
+  it('lists each criterion that failed with its evidence, and counts those not checked', async () => {
+    h = await acceptOnce(
+      acceptance(
+        [
+          { criterion: '首页显示 ok', result: 'pass', evidence: 'curl 返回 200' },
+          {
+            criterion: '导出 CSV',
+            result: 'fail',
+            evidence: 'POST /api/export 返回 500\n响应体：Internal Server Error',
+          },
+          { criterion: '支付成功', result: 'skipped', evidence: '要用真实付款，没法核对' },
+        ],
+        { summary: '导出接口报错，其余通过' },
+      ),
+    );
+    const run = h.run();
+    await h.waitStatus(run.id, 'waiting_approval');
+
+    const lines = digest(h).split('\n');
+    const at = lines.findIndex((l) => l.startsWith('  验收第 1 轮'));
+    expect(lines.slice(at, at + 2)).toEqual([
+      '  验收第 1 轮没通过：没通过的标准 1 条（另有没核对的 1 条）；总结：导出接口报错，其余通过',
+      '    - 导出 CSV：POST /api/export 返回 500 响应体：Internal Server Error',
+    ]);
+    expect(lines.filter((l) => l.startsWith('    '))).toHaveLength(1);
+    // Neither what passed nor what could not be checked is listed.
+    expect(lines.join('\n')).not.toContain('首页显示 ok');
+    expect(lines.join('\n')).not.toContain('要用真实付款');
+    // The second round passed.
+    expect(lines.join('\n')).not.toContain('验收第 2 轮');
+  });
+
+  it('lists up to five failed criteria and counts the rest', async () => {
+    const failed = Array.from({ length: 7 }, (_, i) => failing(i + 1));
+    h = await acceptOnce(acceptance(failed, { summary: '大部分没做' }));
+    const run = h.run();
+    await h.waitStatus(run.id, 'waiting_approval');
+
+    const lines = digest(h).split('\n');
+    const at = lines.findIndex((l) => l.startsWith('  验收第 1 轮'));
+    expect(lines.slice(at, at + 7)).toEqual([
+      '  验收第 1 轮没通过：没通过的标准 7 条；总结：大部分没做',
+      ...[1, 2, 3, 4, 5].map((i) => `    - 第 ${i} 条标准：运行 curl 看到第 ${i} 处 报错`),
+      '    …另有 2 条',
+    ]);
+  });
+
+  it("falls back to the round's feedback when its report cannot be read", async () => {
+    h = await acceptOnce(acceptance([failing(1)], { summary: '首页报错' }));
+    const run = h.run();
+    await h.waitStatus(run.id, 'waiting_approval');
+    const { store } = h.master;
+    for (const attempt of store.listRunAttempts(run.id)) {
+      if (attempt.agentId === 'acceptor') {
+        store.updateAttempt(attempt.id, { structured: null, finalMessage: '看不懂的输出' });
+      }
+    }
+
+    const lines = digest(h).split('\n');
+    const line = lines.find((l) => l.startsWith('  验收第 1 轮')) ?? '';
+    expect(line.startsWith('  验收第 1 轮验收未通过：验收结论：首页报错')).toBe(true);
+    expect(line).toContain('第 1 条标准');
+  });
+
+  it('says so in English, with no Chinese left', async () => {
+    setLang('en');
+    h = await acceptOnce(
+      acceptance(
+        [
+          { criterion: 'The export works', result: 'fail', evidence: 'POST /api/export gave 500' },
+          { criterion: 'Payment succeeds', result: 'skipped', evidence: 'Needs a real card' },
+        ],
+        { summary: 'The export fails' },
+      ),
+      { implement: 'Implement', accept: 'Acceptance', merge: 'Merge' },
+    );
+    const run = h.run('Add an export');
+    await h.waitStatus(run.id, 'waiting_approval');
+
+    const text = digest(h);
+    const lines = text.split('\n');
+    const at = lines.findIndex((l) => l.startsWith('  Acceptance round 1'));
+    expect(lines.slice(at, at + 2)).toEqual([
+      '  Acceptance round 1 failed: 1 criterion not met (and 1 not checked); summary: The export fails',
+      '    - The export works: POST /api/export gave 500',
+    ]);
+    expect(text).not.toMatch(/[一-鿿]/);
   });
 });
 

@@ -42,6 +42,8 @@ import {
   replyDeadlineOf,
   runPlatform,
   runStatusBadge,
+  serviceLogText,
+  serviceNote,
   sizeText,
   splitPatch,
   untrustedIssueText,
@@ -1053,6 +1055,7 @@ describe('a review stopped halfway whose work could not be put back', () => {
     expect(eventText(deferred)).toBe(
       '评审中途停下时，没能丢掉评审者留下的改动、把工作目录放回评审开始时的提交；Run 再开始执行时先补做，再检查工作目录、重新评审',
     );
+    // Without the data of what was dropped, only the data shows (with it, see below).
     expect(eventText({ type: 'review.changes_discarded', data: {} })).toBeNull();
   });
 
@@ -1108,6 +1111,166 @@ describe('a command stage with serve: true in a repo without a start command', (
       'This command stage starts a service for the Run (serve: true), but the repo registers no start command: the commands run as usual, without a service, PORT or ARES1_SERVICE_URL',
     );
     expect(text).not.toMatch(/[一-鿿]/);
+  });
+});
+
+describe("a stage's service, by the kind of the stage", () => {
+  afterEach(() => setLang('zh'));
+  const stages = [
+    { id: 'e2e', kind: 'command' as const },
+    { id: 'accept', kind: 'acceptance' as const },
+  ];
+  const of = (type: string, data: Record<string, unknown>) =>
+    eventText({ type, data }, undefined, 'github', stages);
+  const url = 'http://127.0.0.1:4100';
+  const events = (stageId: string) =>
+    [
+      ['stage.no_service', { stageId, stageRunId: 'sr' }],
+      ['stage.service_ready', { stageId, stageRunId: 'sr', url }],
+      ['stage.service_not_ready', { stageId, stageRunId: 'sr', reason: 'exited', exitCode: 1 }],
+      ['stage.service_not_ready', { stageId, stageRunId: 'sr', reason: 'timeout', exitCode: null }],
+    ] as const;
+
+  it('says an acceptance agent checks without a service by running the project commands', () => {
+    expect(events('accept').map(([type, data]) => of(type, data))).toEqual([
+      '这个验收阶段要为 Run 起服务（serve: true），但仓库没有登记服务启动命令：Agent 不起服务，运行项目自己的命令去核对，环境里也没有 PORT 和 ARES1_SERVICE_URL',
+      `服务在 ${url} 就绪，交给验收 Agent 对着它核对；Agent 结束后停掉`,
+      '服务没有就绪（启动命令提前退出，退出码 1）：不启动验收 Agent；原因和服务输出的末尾见这一阶段没通过的检查「启动服务」',
+      '服务没有就绪（过了就绪超时）：不启动验收 Agent；原因和服务输出的末尾见这一阶段没通过的检查「启动服务」',
+    ]);
+  });
+
+  it("says a command stage's commands use it, also for a stage of no known kind", () => {
+    const texts = events('e2e').map(([type, data]) => of(type, data));
+    expect(texts).toEqual([
+      '这个命令阶段要为 Run 起服务（serve: true），但仓库没有登记服务启动命令：命令照常运行，没有服务，也不给 PORT 和 ARES1_SERVICE_URL',
+      `服务在 ${url} 就绪，开始运行这一阶段的命令（用 $PORT 和 $ARES1_SERVICE_URL 访问它）；命令跑完后停掉`,
+      '服务没有就绪（启动命令提前退出，退出码 1）：这一阶段的命令不运行；原因和服务输出的末尾见这一阶段没通过的检查「启动服务」',
+      '服务没有就绪（过了就绪超时）：这一阶段的命令不运行；原因和服务输出的末尾见这一阶段没通过的检查「启动服务」',
+    ]);
+    // Not in the template (any more): as a command stage's, which could have one first.
+    expect(events('gone').map(([type, data]) => of(type, data))).toEqual(texts);
+    // A ready event without its address shows only its data.
+    expect(of('stage.service_ready', { stageId: 'e2e' })).toBeNull();
+  });
+
+  it('in English', () => {
+    setLang('en');
+    const texts = [...events('accept'), ...events('e2e')].map(([type, data]) => of(type, data));
+    expect(texts.slice(0, 3)).toEqual([
+      "This acceptance stage starts a service for the Run (serve: true), but the repo registers no start command: the agent checks without a service by running the project's own commands, without PORT or ARES1_SERVICE_URL",
+      `The service is ready at ${url}, for the acceptance agent to check against; it stops once the agent is done`,
+      'The service did not become ready (the start command exited early with code 1), so the acceptance agent does not start; the stage\'s failed check "Start the service" has why and the end of its output',
+    ]);
+    expect(texts[7]).toBe(
+      'The service did not become ready (it timed out), so the stage\'s commands do not run; the stage\'s failed check "Start the service" has why and the end of its output',
+    );
+    for (const text of texts) expect(text).not.toMatch(/[一-鿿]/);
+  });
+});
+
+describe('what a review or an acceptance left, dropped as it changes no code', () => {
+  afterEach(() => setLang('zh'));
+  const discarded = (type: string, data: Record<string, unknown>) =>
+    eventText({
+      type,
+      data: { attemptId: 'att', fromHead: 'abcdef1234567', toHead: 'fff0000', ...data },
+    });
+
+  it('says what was dropped and where the worktree is back', () => {
+    expect(
+      discarded('acceptance.changes_discarded', {
+        discardedCommits: ['c2', 'c1'],
+        uncommitted: true,
+      }),
+    ).toBe(
+      '验收不改代码：丢掉了验收 Agent 留下的 2 个提交、未提交的改动；工作目录回到验收开始时的提交 abcdef12',
+    );
+    expect(
+      discarded('acceptance.changes_discarded', { discardedCommits: [], uncommitted: true }),
+    ).toBe(
+      '验收不改代码：丢掉了验收 Agent 留下的未提交的改动；工作目录回到验收开始时的提交 abcdef12',
+    );
+    expect(
+      discarded('review.changes_discarded', {
+        discardedCommits: [],
+        uncommitted: false,
+        checkedOut: 'scratch',
+      }),
+    ).toBe(
+      '评审不改代码：评审者切到了分支 scratch，已切回 Run 的分支；工作目录回到评审开始时的提交 abcdef12',
+    );
+    expect(
+      discarded('review.changes_discarded', {
+        discardedCommits: ['c1'],
+        uncommitted: false,
+        checkedOut: null,
+      }),
+    ).toBe(
+      '评审不改代码：丢掉了评审者留下的 1 个提交；评审者切到了游离的 HEAD，已切回 Run 的分支；工作目录回到评审开始时的提交 abcdef12',
+    );
+  });
+
+  it('in English', () => {
+    setLang('en');
+    const texts = [
+      discarded('acceptance.changes_discarded', { discardedCommits: ['c1'], uncommitted: true }),
+      discarded('review.changes_discarded', {
+        discardedCommits: ['c2', 'c1'],
+        uncommitted: false,
+        checkedOut: null,
+      }),
+    ];
+    expect(texts).toEqual([
+      'An acceptance changes no code: what the acceptance agent left (1 commit, uncommitted changes) was dropped; the working directory is back on abcdef12, where the acceptance started',
+      "A review changes no code: what the reviewer left (2 commits) was dropped; the reviewer had switched to a detached HEAD, so the Run's branch was checked out again; the working directory is back on abcdef12, where the review started",
+    ]);
+    for (const text of texts) expect(text).not.toMatch(/[一-鿿]/);
+  });
+});
+
+describe('the service of a stage round on the Run page', () => {
+  afterEach(() => setLang('zh'));
+  const url = 'http://127.0.0.1:4100';
+  const states = ['ready', 'not_ready', 'starting', 'none'] as const;
+  const notes = (kind: 'command' | 'acceptance' | undefined) =>
+    states.map((state) => serviceNote({ state, url: state === 'ready' ? url : null }, kind));
+
+  it('says where it answered and who used it, or why there was none', () => {
+    expect(notes('acceptance')).toEqual([
+      `服务在 ${url} 就绪，验收 Agent 对着它核对；阶段结束后停掉，这个地址随之失效`,
+      '服务没有就绪，验收 Agent 没有启动；服务日志的末尾写着它的输出',
+      '正在启动服务，就绪后再启动验收 Agent',
+      '仓库没有登记服务启动命令，没有起服务：Agent 运行项目自己的命令去核对',
+    ]);
+    expect(notes('command')).toEqual([
+      `服务在 ${url} 就绪，命令通过 $PORT 和 $ARES1_SERVICE_URL 访问它；阶段结束后停掉，这个地址随之失效`,
+      '服务没有就绪，这一阶段的命令没有运行；服务日志的末尾写着它的输出',
+      '正在启动服务，就绪后再运行这一阶段的命令',
+      '仓库没有登记服务启动命令，没有起服务：命令照常运行，没有 PORT 和 ARES1_SERVICE_URL',
+    ]);
+    expect(notes(undefined)).toEqual(notes('command'));
+  });
+
+  it('shows the end of its log without terminal colors, saying when it was cut', () => {
+    const log = '\u001b[32mready\u001b[39m\nstep 1\rstep 2';
+    expect(serviceLogText({ log, logTruncated: false })).toBe('ready\nstep 2');
+    expect(serviceLogText({ log: 'last', logTruncated: true })).toBe('…（前面的省略了）\nlast');
+  });
+
+  it('in English', () => {
+    setLang('en');
+    const texts = [...notes('acceptance'), ...notes('command')];
+    expect(texts[0]).toBe(
+      `The service was ready at ${url}, and the acceptance agent checked against it; it stops when the stage ends, and the address with it`,
+    );
+    expect(texts[7]).toBe(
+      'The repo registers no start command, so no service was started: the commands run as usual, without PORT or ARES1_SERVICE_URL',
+    );
+    expect(serviceLogText({ log: 'last', logTruncated: true })).toBe(
+      '…(earlier lines left out)\nlast',
+    );
+    for (const text of texts) expect(text).not.toMatch(/[一-鿿]/);
   });
 });
 

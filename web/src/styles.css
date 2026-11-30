@@ -964,6 +964,23 @@ textarea:focus {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+/* the service a stage round with serve: true started: state, address, end of its log */
+.service {
+  margin: 8px 0;
+}
+.service-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-weight: 600;
+}
+.service-head code {
+  font-weight: 400;
+}
+.service .hint {
+  margin: 4px 0;
+}
 .approval {
   margin: 6px 0;
   padding: 6px 10px;

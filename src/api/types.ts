@@ -274,6 +274,12 @@ export interface RunDetail {
    */
   acceptance: AcceptanceResultView[];
   /**
+   * The service each round of the Run's stages with `serve: true` (command and acceptance stages)
+   * ran against, oldest first: whether it became ready, its address and the end of its log. A
+   * round that has not come to its service yet is left out.
+   */
+  services: StageServiceView[];
+  /**
    * The Run's time split into agent work, queueing and waiting for people, as the scout's digest
    * and the issue's closing comment split it. Only parts that ended count while the Run goes on.
    */
@@ -341,6 +347,35 @@ export interface AcceptanceResultView {
   verdict: 'pass' | 'fail';
   checks: AcceptanceCheckView[];
   summary: string;
+}
+
+/**
+ * Where the service of a stage round stands, by how its last start went: `ready` it answered
+ * (`stage.service_ready`); `not_ready` it did not, and the round's failed check 「启动服务：…」
+ * says why (`stage.service_not_ready`), or it was stopped before it answered; `starting` it is
+ * being started now; `none` the repo registers no start command, so the round ran without one
+ * (`stage.no_service`).
+ */
+export type StageServiceState = 'ready' | 'not_ready' | 'starting' | 'none';
+
+/** The service one round of a stage with `serve: true` started for its commands or agent. */
+export interface StageServiceView {
+  stageRunId: string;
+  stageId: string;
+  round: number;
+  state: StageServiceState;
+  /**
+   * Its address (`http://127.0.0.1:<port>`) when `ready`; null otherwise. On the Master's
+   * machine, and only while the stage round runs: the service is stopped when the round ends.
+   */
+  url: string | null;
+  /**
+   * The end of its log (`serve-<stage round id>.log`): the start command, its output, when it was
+   * ready and how it ended, each start of the round appended. '' without a log.
+   */
+  log: string;
+  /** Whether the log goes on before `log`, cut to its last lines. */
+  logTruncated: boolean;
 }
 
 /** A Run waiting for its agent's quota: which agent hit the limit and when the Run goes on. */

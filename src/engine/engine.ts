@@ -4050,8 +4050,9 @@ export class Engine {
    * Master stopping: they abort `signal` and wait for the stage to return), the service's whole
    * process group is stopped, and gone, before this returns, so that it no longer writes to the
    * worktree when the caller puts the work back. A service that does not become ready stops
-   * itself and `body` does not run (`not_ready`, for `serviceNotReady`). Without `serve: true`
-   * `body` runs without a service; a repo that registers no start command also gets
+   * itself and `body` does not run (`not_ready`, for `serviceNotReady`). A service that answers
+   * gets `stage.service_ready` with its address, which the dashboard shows with the round. Without
+   * `serve: true` `body` runs without a service; a repo that registers no start command also gets
    * `stage.no_service`. Stopped before `body` could start: `aborted`.
    */
   private async withStageService<T>(
@@ -4065,7 +4066,7 @@ export class Engine {
     const serve = eff.def.serve === true ? this.store.getRepo(run.repoId).serve : null;
     if (eff.def.serve === true && !serve) {
       this.store.tx(() => {
-        this.store.event(run.id, 'stage.no_service', { stageId: sr.stageId });
+        this.store.event(run.id, 'stage.no_service', { stageId: sr.stageId, stageRunId: sr.id });
       });
     }
     if (!serve) {
@@ -4078,13 +4079,21 @@ export class Engine {
         command: serve.command,
         cwd: this.workdir(run),
         env,
-        logPath: join(this.runLogDir(run.id), `serve-${sr.id}.log`),
+        logPath: this.serveLogPath(run.id, sr.id),
         readyPath: serve.readyPath,
         readyTimeoutMs: serve.readyTimeoutSeconds * 1000,
         signal,
       });
       if (!started.ok) return { kind: 'not_ready', command: serve.command, failure: started };
       service = started;
+      const { url } = started;
+      this.store.tx(() => {
+        this.store.event(run.id, 'stage.service_ready', {
+          stageId: sr.stageId,
+          stageRunId: sr.id,
+          url,
+        });
+      });
       if (signal.aborted) return { kind: 'aborted' };
       return { kind: 'ran', value: await body(service) };
     } finally {
@@ -4099,7 +4108,9 @@ export class Engine {
    * to start the service again later. Otherwise the stage fails like a failed command: the
    * rollback goes to `failTarget` with why and the end of the service's output as feedback,
    * counted toward max_loops. `task`: an acceptance's, whose agent did not run; it is cancelled
-   * with the stage round, as the round's agent never will.
+   * with the stage round, as the round's agent never will. Either way `stage.service_not_ready`
+   * records it, so that the dashboard tells which start a round ended with when it started its
+   * service more than once.
    */
   private serviceNotReady(
     run: Run,
@@ -4113,6 +4124,12 @@ export class Engine {
     const missing =
       result.reason === 'exited' && result.exitCode === 127 ? commandMissing(command, env) : null;
     this.store.tx(() => {
+      this.store.event(run.id, 'stage.service_not_ready', {
+        stageId: sr.stageId,
+        stageRunId: sr.id,
+        reason: result.reason,
+        exitCode: result.exitCode,
+      });
       this.store.addCheck({
         runId: run.id,
         stageRunId: sr.id,
@@ -5392,6 +5409,14 @@ export class Engine {
 
   private runLogDir(runId: string): string {
     return join(this.deps.paths.logsDir, runId);
+  }
+
+  /**
+   * Where the output of the service a stage round started goes (`withStageService`); one file a
+   * round, each start of it appended. The dashboard shows its end.
+   */
+  serveLogPath(runId: string, stageRunId: string): string {
+    return join(this.runLogDir(runId), `serve-${stageRunId}.log`);
   }
 
   private agentTimeoutMs(eff: EffectiveStage, agent: AgentConfig): number {

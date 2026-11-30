@@ -1,5 +1,9 @@
 import { isCostUnknown } from '../../../src/api/cost.js';
-import type { AcceptanceCheckView, AcceptanceResultView } from '../../../src/api/types.js';
+import type {
+  AcceptanceCheckView,
+  AcceptanceResultView,
+  StageServiceState,
+} from '../../../src/api/types.js';
 import { agentEffort } from '../../../src/config/effort.js';
 import type { AgentConfig } from '../../../src/config/schema.js';
 import { type RunTimes, runTimeParts } from '../../../src/engine/times.js';
@@ -112,6 +116,14 @@ export const ACCEPTANCE_RESULT: Record<
   pass: markedBadge('通过', 'Passed', 'success', '✓'),
   fail: markedBadge('没通过', 'Failed', 'danger', '✗'),
   skipped: markedBadge('没有核对', 'Not checked', 'muted', '–'),
+};
+
+/** Where the service of a stage round with `serve: true` stands. */
+export const SERVICE_STATE: Record<StageServiceState, { label: string; tone: Tone }> = {
+  ready: badge('已就绪', 'Ready', 'success'),
+  not_ready: badge('没有就绪', 'Not ready', 'danger'),
+  starting: badge('启动中', 'Starting', 'active'),
+  none: badge('没有服务', 'No service', 'muted'),
 };
 
 /** A `badge` with a mark; not spread from one, which would read the label at import. */

@@ -18,7 +18,7 @@ import type {
   WorkflowTemplate,
 } from '../../../src/config/schema.js';
 import { waitText } from '../../../src/engine/discussion.js';
-import { t } from '../../../src/i18n.js';
+import { join, t } from '../../../src/i18n.js';
 import type { RunStatus, StageRun } from '../../../src/store/types.js';
 import type { Tone } from './format.js';
 
@@ -241,6 +241,50 @@ export function serveText(stage: Pick<FlowStage, 'kind' | 'serve' | 'commands'>)
   return t({
     zh: '先用仓库登记的启动命令起服务，命令里用 $PORT 和 $ARES1_SERVICE_URL 访问它，阶段结束后停掉',
     en: "First starts the service with the repo's start command; the commands reach it through $PORT and $ARES1_SERVICE_URL, and it stops when the stage ends",
+  });
+}
+
+/**
+ * Who runs a stage: its one agent, or, for a stage with several `agent_candidates`, the one picked
+ * from them by difficulty; `none` when it names no agent. To start a sentence with, unless
+ * `inSentence` (in English, the words then start in lower case; agent ids stay as they are).
+ */
+export function stageAgentText(
+  stage: Pick<FlowStage, 'agents' | 'byDifficulty'>,
+  none: string,
+  inSentence = false,
+): string {
+  const ids = stage.agents.map((a) => a.id);
+  if (ids.length === 0) return none;
+  if (!stage.byDifficulty || ids.length === 1) return join(ids);
+  return t({
+    zh: `按难度从 ${join(ids)} 中选出的 Agent`,
+    en: `${inSentence ? 'the' : 'The'} agent picked by difficulty from ${join(ids)}`,
+  });
+}
+
+/**
+ * What an acceptance stage does, in the order it does it, never changing code: with `serve: true`
+ * the Master starts the service first, then the stage's agent (or the one picked by difficulty
+ * from its candidates, `stageAgentText`) checks the acceptance criteria against it; without, the
+ * agent checks them with the project's own commands.
+ */
+export function acceptanceText(
+  stage: Pick<FlowStage, 'serve' | 'agents' | 'byDifficulty'>,
+): string {
+  if (stage.serve) {
+    const agent = stageAgentText(stage, t({ zh: '验收 Agent', en: 'the acceptance agent' }), true);
+    // 「再由 claude」 but 「再由按难度…」: a space only before Latin letters.
+    const space = /^[A-Za-z0-9]/.test(agent) ? ' ' : '';
+    return t({
+      zh: `Master 先启动服务，再由${space}${agent} 对着它逐条核对验收标准，不改代码`,
+      en: `The Master starts the service first, then ${agent} checks the acceptance criteria one by one against it, without changing code`,
+    });
+  }
+  const agent = stageAgentText(stage, t({ zh: '验收 Agent', en: 'The acceptance agent' }));
+  return t({
+    zh: `${agent} 运行项目自己的命令逐条核对验收标准，不改代码`,
+    en: `${agent} checks the acceptance criteria one by one with the project's own commands, without changing code`,
   });
 }
 

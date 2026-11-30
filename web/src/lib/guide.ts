@@ -28,7 +28,7 @@ import { join, t } from '../../../src/i18n.js';
 import { BLOCK_KIND, NOTICE_KINDS, type NoticeKind } from '../../../src/notify/notice.js';
 import type { BlockKind, HostPlatform } from '../../../src/store/types.js';
 import { findRepoTemplate } from './config.js';
-import { buildFlow, type FlowStage } from './flow.js';
+import { acceptanceText, buildFlow, type FlowStage, stageAgentText } from './flow.js';
 import { formatCost, formatMinutes, type Tone } from './format.js';
 import {
   acceptRanges,
@@ -642,23 +642,6 @@ export function cycleSteps(input: GuideInput, rule?: AutoAcceptRule): CycleStep[
   return [scoutStep, propose, accept, run, push, upgradeStep, rescout];
 }
 
-/**
- * Who runs a stage, to start a sentence with: its one agent, or, for a stage with several
- * `agent_candidates`, the one picked from them by difficulty; `none` when it names no agent.
- */
-export function stageAgentText(
-  stage: Pick<FlowStage, 'agents' | 'byDifficulty'>,
-  none: string,
-): string {
-  const ids = stage.agents.map((a) => a.id);
-  if (ids.length === 0) return none;
-  if (!stage.byDifficulty || ids.length === 1) return join(ids);
-  return t({
-    zh: `按难度从 ${join(ids)} 中选出的 Agent`,
-    en: `The agent picked by difficulty from ${join(ids)}`,
-  });
-}
-
 /** The stages of a Run from an issue, as the Run step shows them; null without a flow. */
 export function runStages(
   input: Pick<GuideInput, 'flow' | 'github' | 'targetBranch'>,
@@ -773,45 +756,42 @@ export function runStages(
             }`,
           })
         : s.kind === 'acceptance'
-          ? acceptanceWork(agent, s)
+          ? acceptanceWork(s)
           : t({
               zh: `${agent} 执行，检查命令通过才算完成`,
               en: `${agent} does the work; it is done only when the checks pass`,
             });
+    // The Master starts the service an acceptance checks against, before its agent runs.
+    const actors: Actor[] = s.kind === 'acceptance' && s.serve ? ['master', 'ai'] : ['ai'];
     return s.gate
       ? {
           id,
           name,
-          actors: ['ai', 'human'],
+          actors: [...actors, 'human'],
           note: t({
             zh: `${work}，${s.kind === 'acceptance' ? '通过' : '完成'}后等你审批`,
             en: `${work}; then waits for your approval`,
           }),
         }
-      : { id, name, actors: ['ai'], note: work };
+      : { id, name, actors, note: work };
   });
 }
 
 /**
- * What an acceptance stage does, for `runStages`: who checks the criteria, against what (the
- * running service with `serve: true`, else the project's own commands), and where a failure goes.
+ * What an acceptance stage does, for `runStages`: as the flow chart says it (`acceptanceText`:
+ * the service started first with `serve: true`, then who checks the criteria), and where a failure
+ * goes.
  */
-function acceptanceWork(agent: string, s: Pick<FlowStage, 'serve' | 'onFail'>): string {
+function acceptanceWork(
+  s: Pick<FlowStage, 'serve' | 'agents' | 'byDifficulty' | 'onFail'>,
+): string {
   const back = s.onFail
     ? t({
         zh: `，有没通过的就带着证据回到「${s.onFail.name}」`,
         en: `; anything that fails goes back to "${s.onFail.name}" with the evidence`,
       })
     : '';
-  return s.serve
-    ? t({
-        zh: `${agent} 对着跑起来的服务逐条核对验收标准，不改代码${back}`,
-        en: `${agent} checks the acceptance criteria one by one against the running service, without changing code${back}`,
-      })
-    : t({
-        zh: `${agent} 运行项目自己的命令逐条核对验收标准，不改代码${back}`,
-        en: `${agent} checks the acceptance criteria one by one with the project's own commands, without changing code${back}`,
-      });
+  return `${acceptanceText(s)}${back}`;
 }
 
 /** Autonomy levels: L0 a human accepts, L1 accepted automatically, L2 also merged without approval. */

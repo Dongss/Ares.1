@@ -638,11 +638,24 @@ describe('the Run stages', () => {
       actors: ['ai'],
       note: 'claude-reviewer 运行项目自己的命令逐条核对验收标准，不改代码，有没通过的就带着证据回到「编码」',
     });
+    // The service first, which the Master starts, then the agent that accepts.
     expect(acceptWith({ serve: true, gate: true })).toEqual({
       id: 'e2e',
       name: '验收',
-      actors: ['ai', 'human'],
-      note: 'claude-reviewer 对着跑起来的服务逐条核对验收标准，不改代码，有没通过的就带着证据回到「编码」，通过后等你审批',
+      actors: ['master', 'ai', 'human'],
+      note: 'Master 先启动服务，再由 claude-reviewer 对着它逐条核对验收标准，不改代码，有没通过的就带着证据回到「编码」，通过后等你审批',
+    });
+    expect(
+      acceptWith({
+        serve: true,
+        agent: undefined,
+        agent_candidates: ['claude-reviewer', 'cheap-coder'],
+      }),
+    ).toEqual({
+      id: 'e2e',
+      name: '验收',
+      actors: ['master', 'ai'],
+      note: 'Master 先启动服务，再由按难度从 claude-reviewer、cheap-coder 中选出的 Agent 对着它逐条核对验收标准，不改代码，有没通过的就带着证据回到「编码」',
     });
     expect(acceptWith({ on_fail: 'review' })?.note).toBe(
       'claude-reviewer 运行项目自己的命令逐条核对验收标准，不改代码，有没通过的就带着证据回到「评审」',
@@ -653,7 +666,16 @@ describe('the Run stages', () => {
     );
     const english = acceptWith({ serve: true, gate: true })?.note;
     expect(english).toBe(
-      'claude-reviewer checks the acceptance criteria one by one against the running service, without changing code; anything that fails goes back to "编码" with the evidence; then waits for your approval',
+      'The Master starts the service first, then claude-reviewer checks the acceptance criteria one by one against it, without changing code; anything that fails goes back to "编码" with the evidence; then waits for your approval',
+    );
+    expect(
+      acceptWith({
+        serve: true,
+        agent: undefined,
+        agent_candidates: ['claude-reviewer', 'cheap-coder'],
+      })?.note,
+    ).toBe(
+      'The Master starts the service first, then the agent picked by difficulty from claude-reviewer, cheap-coder checks the acceptance criteria one by one against it, without changing code; anything that fails goes back to "编码" with the evidence',
     );
   });
 

@@ -16,6 +16,8 @@ import {
   unmetDependencies,
 } from '../config/flow.js';
 import {
+  type AcceptanceReport,
+  AcceptanceReportSchema,
   deniedOperations,
   parseReport,
   type ResultProblemKind,
@@ -857,6 +859,15 @@ const MAX_SUGGESTIONS = 3;
  */
 const REVIEW_ISSUE_CHARS = 400;
 
+/** Failed criteria listed per failed acceptance round; more are only counted. */
+const MAX_FAILED_CRITERIA = 5;
+
+/**
+ * Characters kept of each failed acceptance criterion listed, its evidence included: as with a
+ * review issue, the evidence after the criterion is what tells the scout how the failure showed.
+ */
+const CRITERION_CHARS = 400;
+
 /** Denied operations listed per stage round (or step of it); more are only counted. */
 const MAX_DENIED = 3;
 
@@ -1012,6 +1023,31 @@ function reviewOf(attempts: Attempt[]): ReviewReport | null {
   return parsed.ok ? parsed.value : null;
 }
 
+/**
+ * The acceptance report of a stage round, as the last acceptance agent that finished gave it, by
+ * the same contract the engine saved it by (`AcceptanceReportSchema`); null if none finished or
+ * its report cannot be read.
+ */
+function acceptanceOf(attempts: Attempt[]): AcceptanceReport | null {
+  const attempt = attempts.findLast((a) => a.outcome === 'passed');
+  if (!attempt) return null;
+  const parsed = parseReport(
+    AcceptanceReportSchema,
+    attempt.structured,
+    attempt.finalMessage ?? '',
+  );
+  return parsed.ok ? parsed.value : null;
+}
+
+/** 「    - 首页显示 ok：curl 返回 500」, a failed criterion with its evidence, under its round. */
+function criterionLine(check: AcceptanceReport['checks'][number]): string {
+  const text = t({
+    zh: `${check.criterion}：${check.evidence}`,
+    en: `${check.criterion}: ${check.evidence}`,
+  });
+  return `    - ${oneLine(text, CRITERION_CHARS)}`;
+}
+
 /** 「    - [src/a.ts] 没有处理空输入」, a review issue on its own line under its round. */
 function issueLine(issue: ReviewReport['issues'][number]): string {
   const where = issue.file ? `[${issue.file}] ` : '';
@@ -1030,8 +1066,10 @@ const parallelConflictText = (runIds: string[]) =>
 
 /**
  * Why a stage round failed. A failed review lists each must-fix issue on its own line, so a long
- * review summary cannot crowd them out; suggestions are only counted. A merge conflict says which
- * Runs worked side by side with this one meanwhile (`parallel`), if any.
+ * review summary cannot crowd them out; suggestions are only counted. A failed acceptance lists
+ * the same way each criterion that failed, with its evidence; those it could not check are only
+ * counted. Either falls back to the round's feedback when its report cannot be read. A merge
+ * conflict says which Runs worked side by side with this one meanwhile (`parallel`), if any.
  */
 function failLines(
   sr: StageRun,
@@ -1054,6 +1092,23 @@ function failLines(
     ];
     for (const issue of must.slice(0, MAX_MUST_ISSUES)) lines.push(issueLine(issue));
     if (must.length > MAX_MUST_ISSUES) lines.push(`    ${moreText(must.length - MAX_MUST_ISSUES)}`);
+    return lines;
+  }
+  const acceptance = sr.failReason === 'acceptance' ? acceptanceOf(attempts) : null;
+  if (acceptance) {
+    const failed = acceptance.checks.filter((c) => c.result === 'fail');
+    const skipped = acceptance.checks.filter((c) => c.result === 'skipped').length;
+    const summary = oneLine(acceptance.summary, 100);
+    const lines = [
+      t({
+        zh: `${head}没通过：没通过的标准 ${failed.length} 条${skipped > 0 ? `（另有没核对的 ${skipped} 条）` : ''}${summary ? `；总结：${summary}` : ''}`,
+        en: `${head} failed: ${failed.length} ${failed.length === 1 ? 'criterion' : 'criteria'} not met${skipped > 0 ? ` (and ${skipped} not checked)` : ''}${summary ? `; summary: ${summary}` : ''}`,
+      }),
+    ];
+    for (const check of failed.slice(0, MAX_FAILED_CRITERIA)) lines.push(criterionLine(check));
+    if (failed.length > MAX_FAILED_CRITERIA) {
+      lines.push(`    ${moreText(failed.length - MAX_FAILED_CRITERIA)}`);
+    }
     return lines;
   }
   const besideOthers = sr.failReason === 'conflict' && parallel.length > 0;

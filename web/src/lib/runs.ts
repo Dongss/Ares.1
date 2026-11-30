@@ -4,6 +4,7 @@ import type {
   RepoSourceView,
   RunDetail,
   RunSummary,
+  StageServiceView,
 } from '../../../src/api/types.js';
 import { brandTitle } from '../../../src/brand.js';
 import {
@@ -16,6 +17,7 @@ import {
   runRawLogsExpired,
   sizeMeanings,
 } from '../../../src/config/flow.js';
+import type { StageDef } from '../../../src/config/schema.js';
 import {
   assessedDifficulty,
   assessedSize,
@@ -48,6 +50,7 @@ import {
   missingCommandText,
   RUN_STATUS,
   shortSha,
+  stripAnsi,
   type Tone,
 } from './format.js';
 import { platformName } from './issues.js';
@@ -1048,20 +1051,216 @@ export function issueCommandEventText(event: Pick<EventRow, 'type' | 'data'>): s
   }
 }
 
+/** Whether the stage an event names (`data.stageId`) is an acceptance stage of `stages`. */
+const ofAcceptance = (
+  event: Pick<EventRow, 'data'>,
+  stages: readonly Pick<StageDef, 'id' | 'kind'>[],
+) => stages.find((s) => s.id === event.data.stageId)?.kind === 'acceptance';
+
+/**
+ * The events of a stage's service (`serve: true`): ready, not ready, or none for want of a start
+ * command. An acceptance stage's is for its agent, a command stage's (or one of no known kind,
+ * as before acceptance stages could have one) for its commands. null for other events.
+ */
+function serviceEventText(
+  event: Pick<EventRow, 'type' | 'data'>,
+  stages: readonly Pick<StageDef, 'id' | 'kind'>[],
+): string | null {
+  const acceptance = ofAcceptance(event, stages);
+  if (event.type === 'stage.no_service') {
+    return acceptance
+      ? t({
+          zh: '这个验收阶段要为 Run 起服务（serve: true），但仓库没有登记服务启动命令：Agent 不起服务，运行项目自己的命令去核对，环境里也没有 PORT 和 ARES1_SERVICE_URL',
+          en: "This acceptance stage starts a service for the Run (serve: true), but the repo registers no start command: the agent checks without a service by running the project's own commands, without PORT or ARES1_SERVICE_URL",
+        })
+      : t({
+          zh: '这个命令阶段要为 Run 起服务（serve: true），但仓库没有登记服务启动命令：命令照常运行，没有服务，也不给 PORT 和 ARES1_SERVICE_URL',
+          en: 'This command stage starts a service for the Run (serve: true), but the repo registers no start command: the commands run as usual, without a service, PORT or ARES1_SERVICE_URL',
+        });
+  }
+  if (event.type === 'stage.service_ready') {
+    const { url } = event.data;
+    if (typeof url !== 'string') return null;
+    return acceptance
+      ? t({
+          zh: `服务在 ${url} 就绪，交给验收 Agent 对着它核对；Agent 结束后停掉`,
+          en: `The service is ready at ${url}, for the acceptance agent to check against; it stops once the agent is done`,
+        })
+      : t({
+          zh: `服务在 ${url} 就绪，开始运行这一阶段的命令（用 $PORT 和 $ARES1_SERVICE_URL 访问它）；命令跑完后停掉`,
+          en: `The service is ready at ${url}, so the stage's commands run, reaching it through $PORT and $ARES1_SERVICE_URL; it stops once they are done`,
+        });
+  }
+  if (event.type === 'stage.service_not_ready') {
+    const { reason, exitCode } = event.data;
+    const why =
+      reason === 'timeout'
+        ? t({ zh: '过了就绪超时', en: 'it timed out' })
+        : typeof exitCode === 'number'
+          ? t({
+              zh: `启动命令提前退出，退出码 ${exitCode}`,
+              en: `the start command exited early with code ${exitCode}`,
+            })
+          : t({ zh: '启动命令提前退出', en: 'the start command exited early' });
+    return acceptance
+      ? t({
+          zh: `服务没有就绪（${why}）：不启动验收 Agent；原因和服务输出的末尾见这一阶段没通过的检查「启动服务」`,
+          en: `The service did not become ready (${why}), so the acceptance agent does not start; the stage's failed check "Start the service" has why and the end of its output`,
+        })
+      : t({
+          zh: `服务没有就绪（${why}）：这一阶段的命令不运行；原因和服务输出的末尾见这一阶段没通过的检查「启动服务」`,
+          en: `The service did not become ready (${why}), so the stage's commands do not run; the stage's failed check "Start the service" has why and the end of its output`,
+        });
+  }
+  return null;
+}
+
+/**
+ * What a review or an acceptance left in the worktree and the Master dropped, as they change no
+ * code (`review.changes_discarded` / `acceptance.changes_discarded`): its commits, uncommitted
+ * changes, and the Run's branch checked out again when it had switched away. null for other
+ * events.
+ */
+function checkerDiscardText(event: Pick<EventRow, 'type' | 'data'>): string | null {
+  const review = event.type === 'review.changes_discarded';
+  if (!review && event.type !== 'acceptance.changes_discarded') return null;
+  const { fromHead, discardedCommits, uncommitted, checkedOut } = event.data;
+  if (typeof fromHead !== 'string') return null;
+  const commits = Array.isArray(discardedCommits) ? discardedCommits.length : 0;
+  const parts = [
+    ...(commits > 0
+      ? [t({ zh: `${commits} 个提交`, en: `${commits} ${commits === 1 ? 'commit' : 'commits'}` })]
+      : []),
+    ...(uncommitted === true ? [t({ zh: '未提交的改动', en: 'uncommitted changes' })] : []),
+  ];
+  // With the space Chinese text leaves after a Latin word: 「验收 Agent 留下的」.
+  const who = review
+    ? t({ zh: '评审者', en: 'the reviewer' })
+    : t({ zh: '验收 Agent ', en: 'the acceptance agent' });
+  const pieces: string[] = [];
+  if (parts.length > 0) {
+    // 「留下的 2 个提交」 but 「留下的未提交的改动」.
+    const space = commits > 0 ? ' ' : '';
+    pieces.push(
+      t({
+        zh: `丢掉了${who}留下的${space}${join(parts)}`,
+        en: `what ${who} left (${join(parts)}) was dropped`,
+      }),
+    );
+  }
+  if (checkedOut === null || typeof checkedOut === 'string') {
+    const where =
+      checkedOut === null
+        ? t({ zh: '游离的 HEAD', en: 'a detached HEAD' })
+        : t({ zh: `分支 ${checkedOut}`, en: `the branch ${checkedOut}` });
+    pieces.push(
+      t({
+        zh: `${who}切到了${where}，已切回 Run 的分支`,
+        en: `${who} had switched to ${where}, so the Run's branch was checked out again`,
+      }),
+    );
+  }
+  const sha = shortSha(fromHead);
+  return review
+    ? t({
+        zh: `评审不改代码：${[...pieces, `工作目录回到评审开始时的提交 ${sha}`].join('；')}`,
+        en: `A review changes no code: ${[...pieces, `the working directory is back on ${sha}, where the review started`].join('; ')}`,
+      })
+    : t({
+        zh: `验收不改代码：${[...pieces, `工作目录回到验收开始时的提交 ${sha}`].join('；')}`,
+        en: `An acceptance changes no code: ${[...pieces, `the working directory is back on ${sha}, where the acceptance started`].join('; ')}`,
+      });
+}
+
+/**
+ * The service of a stage round with `serve: true` (`StageServiceView`) in a sentence, for its
+ * stage on the Run's page: where it answered and who used it, why there is none, or that it did
+ * not become ready. `kind`: its stage's; an acceptance stage's service is for its agent, a
+ * command stage's for its commands.
+ */
+export function serviceNote(
+  view: Pick<StageServiceView, 'state' | 'url'>,
+  kind: StageDef['kind'] | undefined,
+): string {
+  const acceptance = kind === 'acceptance';
+  switch (view.state) {
+    case 'ready': {
+      const url = view.url ?? '';
+      return acceptance
+        ? t({
+            zh: `服务在 ${url} 就绪，验收 Agent 对着它核对；阶段结束后停掉，这个地址随之失效`,
+            en: `The service was ready at ${url}, and the acceptance agent checked against it; it stops when the stage ends, and the address with it`,
+          })
+        : t({
+            zh: `服务在 ${url} 就绪，命令通过 $PORT 和 $ARES1_SERVICE_URL 访问它；阶段结束后停掉，这个地址随之失效`,
+            en: `The service was ready at ${url}, and the commands reached it through $PORT and $ARES1_SERVICE_URL; it stops when the stage ends, and the address with it`,
+          });
+    }
+    case 'not_ready':
+      return acceptance
+        ? t({
+            zh: '服务没有就绪，验收 Agent 没有启动；服务日志的末尾写着它的输出',
+            en: 'The service did not become ready, so the acceptance agent did not start; the end of its log has its output',
+          })
+        : t({
+            zh: '服务没有就绪，这一阶段的命令没有运行；服务日志的末尾写着它的输出',
+            en: "The service did not become ready, so the stage's commands did not run; the end of its log has its output",
+          });
+    case 'starting':
+      return acceptance
+        ? t({
+            zh: '正在启动服务，就绪后再启动验收 Agent',
+            en: 'Starting the service; the acceptance agent starts once it is ready',
+          })
+        : t({
+            zh: '正在启动服务，就绪后再运行这一阶段的命令',
+            en: "Starting the service; the stage's commands run once it is ready",
+          });
+    case 'none':
+      return acceptance
+        ? t({
+            zh: '仓库没有登记服务启动命令，没有起服务：Agent 运行项目自己的命令去核对',
+            en: "The repo registers no start command, so no service was started: the agent checks with the project's own commands",
+          })
+        : t({
+            zh: '仓库没有登记服务启动命令，没有起服务：命令照常运行，没有 PORT 和 ARES1_SERVICE_URL',
+            en: 'The repo registers no start command, so no service was started: the commands run as usual, without PORT or ARES1_SERVICE_URL',
+          });
+  }
+}
+
+/**
+ * The end of a stage round's service log as the Run's page shows it: terminal colors and lines a
+ * carriage return wrote over taken out, and a first line saying the log goes on before when it
+ * was cut.
+ */
+export function serviceLogText(view: Pick<StageServiceView, 'log' | 'logTruncated'>): string {
+  const text = view.log.split('\n').map(stripAnsi).join('\n');
+  if (!view.logTruncated) return text;
+  return `${t({ zh: '…（前面的省略了）', en: '…(earlier lines left out)' })}\n${text}`;
+}
+
 /**
  * The event in words, for the events list, from its structured data; null for events that only
  * show their data. `platform`: the code host the Run goes with (`runPlatform`), named where an
  * event is about its commits, and whose words the merge stage's wait for a pull request uses (a
- * merge request on GitLab); the events about the pull request itself name their own.
+ * merge request on GitLab); the events about the pull request itself name their own. `stages`:
+ * the Run's template's stages, which tell what kind of stage an event about one is (a command
+ * stage's service is for its commands, an acceptance stage's for its agent).
  */
 export function eventText(
   event: Pick<EventRow, 'type' | 'data'>,
   now = new Date(),
   platform: HostPlatform = 'github',
+  stages: readonly Pick<StageDef, 'id' | 'kind'>[] = [],
 ): string | null {
   if (event.type === 'agent.selected') return agentSelectedText(event.data);
   const command = issueCommandEventText(event);
   if (command !== null) return command;
+  const service = serviceEventText(event, stages);
+  if (service !== null) return service;
+  const discarded = checkerDiscardText(event);
+  if (discarded !== null) return discarded;
   if (event.type === 'task.rate_limited') {
     const { agentId, retryAt } = event.data;
     if (typeof agentId === 'string' && typeof retryAt === 'string') {
@@ -1117,12 +1316,6 @@ export function eventText(
         en: `${target} has the commit ${shortSha(remote)} from ${host} this Run was to merge already (the Master merged it by itself, or another Run did), so nothing is left to merge: the Run completed without starting another agent`,
       });
     }
-  }
-  if (event.type === 'stage.no_service') {
-    return t({
-      zh: '这个命令阶段要为 Run 起服务（serve: true），但仓库没有登记服务启动命令：命令照常运行，没有服务，也不给 PORT 和 ARES1_SERVICE_URL',
-      en: 'This command stage starts a service for the Run (serve: true), but the repo registers no start command: the commands run as usual, without a service, PORT or ARES1_SERVICE_URL',
-    });
   }
   if (event.type === 'task.verify_resumed') {
     return t({

@@ -4,6 +4,7 @@ import { setLang } from '../../../src/i18n.js';
 import type { StageRun } from '../../../src/store/types.js';
 import {
   type AgentConfigState,
+  acceptanceText,
   assessInDoubt,
   buildFlow,
   candidatesRuleText,
@@ -12,6 +13,7 @@ import {
   planningText,
   reworkText,
   serveText,
+  stageAgentText,
   stageProgress,
   tierCostText,
 } from './flow.js';
@@ -507,6 +509,72 @@ describe('command stages', () => {
       const text = serveText(accept as FlowStage);
       expect(text).toMatch(/^First starts the service .* acceptance agent/);
       expect(text).not.toMatch(/[一-鿿]/);
+    } finally {
+      setLang('zh');
+    }
+  });
+
+  it('say an acceptance stage starts the service first, then which agent accepts', () => {
+    const withAccept = (accept: Record<string, unknown>) =>
+      TemplateSchema.parse({
+        id: 'a',
+        stages: [
+          { id: 'code', name: '编码', agent: 'coder' },
+          { id: 'accept', name: '验收', kind: 'acceptance', ...accept },
+        ],
+      });
+    const accepting = (accept: Record<string, unknown>) =>
+      buildFlow({ template: withAccept(accept), repoVerifyCommands: ['npm test'], agents })[1];
+    const texts = () =>
+      [
+        { agent: 'reviewer', serve: true },
+        { agent_candidates: ['coder', 'reviewer'], serve: true },
+        { agent: 'reviewer' },
+        { agent_candidates: ['coder', 'reviewer'] },
+        // One candidate: picked whatever the difficulty.
+        { agent_candidates: ['reviewer'], serve: true },
+      ].map((accept) => acceptanceText(accepting(accept) as FlowStage));
+    expect(texts()).toEqual([
+      'Master 先启动服务，再由 reviewer 对着它逐条核对验收标准，不改代码',
+      'Master 先启动服务，再由按难度从 coder、reviewer 中选出的 Agent 对着它逐条核对验收标准，不改代码',
+      'reviewer 运行项目自己的命令逐条核对验收标准，不改代码',
+      '按难度从 coder、reviewer 中选出的 Agent 运行项目自己的命令逐条核对验收标准，不改代码',
+      'Master 先启动服务，再由 reviewer 对着它逐条核对验收标准，不改代码',
+    ]);
+    setLang('en');
+    try {
+      const english = texts();
+      expect(english.slice(0, 4)).toEqual([
+        'The Master starts the service first, then reviewer checks the acceptance criteria one by one against it, without changing code',
+        'The Master starts the service first, then the agent picked by difficulty from coder, reviewer checks the acceptance criteria one by one against it, without changing code',
+        "reviewer checks the acceptance criteria one by one with the project's own commands, without changing code",
+        "The agent picked by difficulty from coder, reviewer checks the acceptance criteria one by one with the project's own commands, without changing code",
+      ]);
+      for (const text of english) expect(text).not.toMatch(/[一-鿿]/);
+    } finally {
+      setLang('zh');
+    }
+  });
+
+  it('name who runs a stage, to start a sentence with or within one', () => {
+    const stage = (ids: string[], byDifficulty: boolean) => ({
+      agents: ids.map((id) => unknown(id, 'ok')),
+      byDifficulty,
+    });
+    expect(stageAgentText(stage([], false), '无')).toBe('无');
+    expect(stageAgentText(stage(['coder'], true), '无')).toBe('coder');
+    expect(stageAgentText(stage(['coder', 'reviewer'], true), '无')).toBe(
+      '按难度从 coder、reviewer 中选出的 Agent',
+    );
+    setLang('en');
+    try {
+      const two = stage(['coder', 'reviewer'], true);
+      expect(stageAgentText(two, 'none')).toBe(
+        'The agent picked by difficulty from coder, reviewer',
+      );
+      expect(stageAgentText(two, 'none', true)).toBe(
+        'the agent picked by difficulty from coder, reviewer',
+      );
     } finally {
       setLang('zh');
     }
