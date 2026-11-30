@@ -1,9 +1,14 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  ACCEPTANCE_REPORT_JSON_SCHEMA,
+  type AcceptanceReport,
+  AcceptanceReportSchema,
   ASSESS_REPORT_JSON_SCHEMA,
   AssessReportSchema,
   deniedOperations,
   extractStructured,
+  formatAcceptanceFailures,
+  formatAcceptanceReport,
   formatPlan,
   formatReviewIssues,
   MAX_PLAN_TASKS,
@@ -201,6 +206,171 @@ describe('agent output contracts', () => {
   });
 });
 
+const acceptance = (report: Partial<AcceptanceReport> = {}): AcceptanceReport => ({
+  verdict: 'fail',
+  checks: [
+    { criterion: '首页能打开', result: 'pass', evidence: 'curl / 返回 200' },
+    {
+      criterion: '提交表单后列表里有新条目',
+      result: 'fail',
+      evidence: 'POST /items 返回 500\n响应：{"error":"db locked"}',
+    },
+    { criterion: '付款成功后发邮件', result: 'skipped', evidence: '要用真实的付款账号' },
+  ],
+  summary: '表单提交失败',
+  ...report,
+});
+
+describe('acceptance report contract', () => {
+  it('takes a verdict, checks with a result and evidence each, and a summary', () => {
+    const report = acceptance();
+    expect(parseReport(AcceptanceReportSchema, undefined, JSON.stringify(report))).toEqual({
+      ok: true,
+      value: report,
+    });
+    const passed = acceptance({
+      verdict: 'pass',
+      checks: [
+        { criterion: ' 首页能打开 ', result: 'pass', evidence: ' curl / 返回 200 ' },
+        { criterion: '付款成功后发邮件', result: 'skipped', evidence: '要用真实的付款账号' },
+      ],
+    });
+    const parsed = parseReport(AcceptanceReportSchema, passed, '');
+    expect(parsed.ok).toBe(true);
+    // Trimmed like the other contracts' texts.
+    expect(parsed.ok && parsed.value.checks[0]).toEqual({
+      criterion: '首页能打开',
+      result: 'pass',
+      evidence: 'curl / 返回 200',
+    });
+  });
+
+  it('rejects missing or unknown fields and empty texts', () => {
+    const check = { criterion: 'c', result: 'pass', evidence: 'e' };
+    for (const bad of [
+      { verdict: 'ok', checks: [check], summary: 's' },
+      { verdict: 'pass', checks: [], summary: 's' },
+      { verdict: 'pass', checks: [check] },
+      { verdict: 'pass', checks: [check], summary: ' ' },
+      { verdict: 'pass', checks: [{ ...check, result: 'passed' }], summary: 's' },
+      { verdict: 'pass', checks: [{ ...check, criterion: '' }], summary: 's' },
+      { verdict: 'pass', checks: [{ ...check, evidence: '  ' }], summary: 's' },
+      { verdict: 'pass', checks: [{ criterion: 'c', result: 'pass' }], summary: 's' },
+      { checks: [check], summary: 's' },
+    ]) {
+      expect(parseReport(AcceptanceReportSchema, bad, '').ok, JSON.stringify(bad)).toBe(false);
+    }
+  });
+
+  it('reworks a verdict that disagrees with the checks', () => {
+    const passWithFailure = parseReport(
+      AcceptanceReportSchema,
+      acceptance({ verdict: 'pass' }),
+      '',
+    );
+    expect(passWithFailure.ok ? '' : passWithFailure.error).toBe(
+      'JSON 结果不符合约定：verdict: 有 result 为 fail 的条目时 verdict 要为 fail',
+    );
+    const failWithout = parseReport(
+      AcceptanceReportSchema,
+      acceptance({
+        checks: [{ criterion: '首页能打开', result: 'pass', evidence: 'curl / 返回 200' }],
+      }),
+      '',
+    );
+    expect(failWithout.ok ? '' : failWithout.error).toBe(
+      'JSON 结果不符合约定：checks: verdict 为 fail 时要在 checks 里写明哪些条目没通过（result 为 fail）和证据',
+    );
+    // Skipped checks alone do not fail the acceptance.
+    const skipped = acceptance({
+      verdict: 'pass',
+      checks: [{ criterion: '付款成功后发邮件', result: 'skipped', evidence: '要用真实账号' }],
+    });
+    expect(parseReport(AcceptanceReportSchema, skipped, '').ok).toBe(true);
+  });
+
+  it('exports a JSON schema usable with --json-schema, protocol words unchanged', () => {
+    expect(ACCEPTANCE_REPORT_JSON_SCHEMA).toMatchObject({
+      type: 'object',
+      properties: {
+        verdict: { type: 'string', enum: ['pass', 'fail'] },
+        checks: {
+          type: 'array',
+          minItems: 1,
+          items: {
+            type: 'object',
+            properties: { result: { type: 'string', enum: ['pass', 'fail', 'skipped'] } },
+          },
+        },
+        summary: { type: 'string' },
+      },
+    });
+    expect((ACCEPTANCE_REPORT_JSON_SCHEMA as { required: string[] }).required.sort()).toEqual([
+      'checks',
+      'summary',
+      'verdict',
+    ]);
+    const items = (
+      ACCEPTANCE_REPORT_JSON_SCHEMA as { properties: { checks: { items: { required: string[] } } } }
+    ).properties.checks.items;
+    expect(items.required.sort()).toEqual(['criterion', 'evidence', 'result']);
+    expect(ACCEPTANCE_REPORT_JSON_SCHEMA).not.toHaveProperty('$schema');
+  });
+
+  it('formats the whole result for people, every check with its result and evidence', () => {
+    expect(formatAcceptanceReport(acceptance())).toBe(
+      [
+        '验收结论：没有通过',
+        '表单提交失败',
+        '',
+        '1. [通过] 首页能打开',
+        '   证据：curl / 返回 200',
+        '',
+        '2. [没通过] 提交表单后列表里有新条目',
+        '   证据：POST /items 返回 500',
+        '   响应：{"error":"db locked"}',
+        '',
+        '3. [没有核对] 付款成功后发邮件',
+        '   证据：要用真实的付款账号',
+      ].join('\n'),
+    );
+    const passed = acceptance({
+      verdict: 'pass',
+      checks: [{ criterion: '首页能打开', result: 'pass', evidence: 'curl / 返回 200' }],
+      summary: '都通过了',
+    });
+    expect(formatAcceptanceReport(passed)).toBe(
+      '验收结论：通过\n都通过了\n\n1. [通过] 首页能打开\n   证据：curl / 返回 200',
+    );
+  });
+
+  it('sends back only the failed checks with their evidence, after the summary', () => {
+    const report = acceptance({
+      checks: [
+        ...acceptance().checks,
+        { criterion: '删除后列表变短', result: 'fail', evidence: 'DELETE /items/1 返回 404' },
+      ],
+    });
+    expect(formatAcceptanceFailures(report)).toBe(
+      [
+        '验收结论：表单提交失败',
+        '',
+        '以下验收条目没有通过：',
+        '',
+        '1. 提交表单后列表里有新条目',
+        '   证据：POST /items 返回 500',
+        '   响应：{"error":"db locked"}',
+        '',
+        '2. 删除后列表变短',
+        '   证据：DELETE /items/1 返回 404',
+      ].join('\n'),
+    );
+    const feedback = formatAcceptanceFailures(report);
+    expect(feedback).not.toContain('首页能打开');
+    expect(feedback).not.toContain('付款成功后发邮件');
+  });
+});
+
 describe('agent output contracts in English', () => {
   afterEach(() => setLang('zh'));
 
@@ -222,5 +392,51 @@ describe('agent output contracts in English', () => {
     });
     const bad = parseReport(TaskReportSchema, { status: 'maybe', summary: 'x' }, '');
     expect(bad.ok ? '' : bad.error).toMatch(/^The JSON result does not match the agreed format: /);
+  });
+
+  it('formats an acceptance result and its failures in English', () => {
+    setLang('en');
+    const report: AcceptanceReport = {
+      verdict: 'fail',
+      checks: [
+        { criterion: 'The home page opens', result: 'pass', evidence: 'curl / gave 200' },
+        { criterion: 'A new item shows up', result: 'fail', evidence: 'POST /items gave 500' },
+        { criterion: 'An email is sent', result: 'skipped', evidence: 'needs a real account' },
+      ],
+      summary: 'Submitting the form fails',
+    };
+    const CJK = /[一-鿿]/;
+    const text = formatAcceptanceReport(report);
+    expect(text).toBe(
+      [
+        'Acceptance: failed',
+        'Submitting the form fails',
+        '',
+        '1. [Passed] The home page opens',
+        '   Evidence: curl / gave 200',
+        '',
+        '2. [Failed] A new item shows up',
+        '   Evidence: POST /items gave 500',
+        '',
+        '3. [Not checked] An email is sent',
+        '   Evidence: needs a real account',
+      ].join('\n'),
+    );
+    const feedback = formatAcceptanceFailures(report);
+    expect(feedback).toBe(
+      'Acceptance: Submitting the form fails\n\nThis criterion failed:\n\n1. A new item shows up\n   Evidence: POST /items gave 500',
+    );
+    const two = formatAcceptanceFailures({
+      ...report,
+      checks: [...report.checks, { criterion: 'x', result: 'fail', evidence: 'y' }],
+    });
+    expect(two).toContain('These criteria failed:');
+    const mismatch = parseReport(AcceptanceReportSchema, { ...report, verdict: 'pass' }, '');
+    expect(mismatch.ok ? '' : mismatch.error).toBe(
+      'The JSON result does not match the agreed format: verdict: with a check whose result is fail, verdict must be fail',
+    );
+    for (const s of [text, feedback, two, mismatch.ok ? '' : mismatch.error]) {
+      expect(s).not.toMatch(CJK);
+    }
   });
 });

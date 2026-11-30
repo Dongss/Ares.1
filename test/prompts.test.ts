@@ -3,9 +3,15 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { PROPOSAL_SIZES, sizeMeanings } from '../src/config/flow.js';
 import type { StageDef } from '../src/config/schema.js';
-import { formatFeedback, formatReviewIssues, resultProblem } from '../src/engine/contracts.js';
+import {
+  AcceptanceReportSchema,
+  formatFeedback,
+  formatReviewIssues,
+  resultProblem,
+} from '../src/engine/contracts.js';
 import { commitMessage } from '../src/engine/engine.js';
 import {
+  acceptancePrompt,
   assessmentArtifact,
   assessPrompt,
   type MergeInProgress,
@@ -367,6 +373,113 @@ describe('prompts', () => {
     expect(assessPrompt(ctx({ id: 'assess', kind: 'assess' }), [], null)).not.toContain(
       '之前的尝试',
     );
+  });
+});
+
+describe('acceptance prompts', () => {
+  afterEach(() => setLang('zh'));
+  // The kind is not in the stage schema yet; the prompt only reads id, name and instructions.
+  const acceptanceCtx = (extra: Partial<PromptContext> = {}): PromptContext => ({
+    ...ctx({ id: 'accept', instructions: '重点看 {{goal}} 的首页' }),
+    goal: '添加首页\n\n验收标准：\n- [ ] 打开 / 能看到标题',
+    inputs: [{ name: 'assessment', content: '需求评估结论：按原需求开工' }],
+    ...extra,
+  });
+  const stat = ' src/home.ts | 10 ++++\n 1 file changed, 10 insertions(+)';
+
+  it('gives the service address and asks to check against it for real, with evidence', () => {
+    const prompt = acceptancePrompt(acceptanceCtx(), 'abc123', stat, {
+      url: 'http://127.0.0.1:41234',
+    });
+    expect(prompt.startsWith('你是战神一号调度的验收 Agent。')).toBe(true);
+    expect(prompt).not.toContain('ares1');
+    expect(prompt).toContain('相对基线 commit abc123');
+    expect(prompt).toContain('`git diff abc123...HEAD`');
+    // The goal with its criteria, the assessment, the changes and the stage's instructions.
+    expect(prompt).toContain('## 目标\n\n添加首页\n\n验收标准：\n- [ ] 打开 / 能看到标题');
+    expect(prompt).toContain('## 参考资料\n\n### assessment\n\n需求评估结论：按原需求开工');
+    expect(prompt).toContain(`## 改动概览\n\n\`\`\`\n${stat}\n\`\`\``);
+    expect(prompt).toContain('## 验收要求\n\n重点看 添加首页');
+    expect(prompt).toContain(
+      '## 服务\n\nMaster 已经在当前代码上启动了这个项目的服务，地址是 http://127.0.0.1:41234（环境变量 ARES1_SERVICE_URL 也是这个地址）',
+    );
+    expect(prompt).toContain('实际调用接口、运行命令，或者用本机已有的工具');
+    expect(prompt).toContain('不要只读代码就下结论');
+    expect(prompt).toContain('不要自己停掉或重启它');
+    expect(prompt).not.toContain('没有启动服务');
+    expect(prompt).toContain('逐条核对验收标准');
+    expect(prompt).toContain('做了什么');
+    expect(prompt).toContain('看到了什么');
+    expect(prompt).toContain('有任何一条为 fail 时 verdict 为 fail，否则为 pass');
+    expect(prompt).toContain('不要修改任何文件，也不要执行 git commit 或 git push');
+    expect(prompt).toContain('验收结束后都会被丢掉');
+    expect(prompt).toContain(
+      '需求、讨论和 issue 的内容都已经写在这里，不要自己去 GitHub 或 GitLab 读 issue 或评论',
+    );
+    expect(prompt).toContain('summary 和每条的 criterion、evidence 都用中文书写');
+    // The example output is valid JSON of the contract, field names and values untranslated.
+    const example = prompt.match(/```json\n([\s\S]*?)```/)?.[1] ?? '';
+    expect(AcceptanceReportSchema.safeParse(JSON.parse(example)).success).toBe(true);
+    // Neither a previous round nor notes in the first round.
+    expect(prompt).not.toContain('上一轮验收');
+    expect(prompt).not.toContain('## 补充说明');
+  });
+
+  it('says when there is no service and asks to run the project’s own commands', () => {
+    const prompt = acceptancePrompt(acceptanceCtx({ inputs: [] }), 'abc123', '', null);
+    expect(prompt).toContain('## 服务\n\n这个阶段没有启动服务。请运行项目自己的命令去核对');
+    expect(prompt).toContain('核对完把你启动的进程都停掉');
+    expect(prompt).not.toContain('ARES1_SERVICE_URL');
+    expect(prompt).toContain('（没有改动）');
+    expect(prompt).not.toContain('## 参考资料');
+  });
+
+  it("hands over the notes and the previous round's result", () => {
+    const previous = '验收结论：没有通过\n表单提交失败\n\n1. [没通过] 提交表单';
+    const prompt = acceptancePrompt(
+      acceptanceCtx({ stageFeedback: '人工重试：先看表单' }),
+      'abc123',
+      stat,
+      null,
+      { round: 1, text: previous },
+    );
+    expect(prompt).toContain('## 补充说明\n\n人工重试：先看表单');
+    expect(prompt).toContain(`## 上一轮验收的结果（第 1 轮）`);
+    expect(prompt).toContain(previous);
+    expect(prompt).toContain('上一轮没通过的条目，这次要重新实际核对，不要沿用上一轮的结论');
+    expect(prompt.indexOf('## 改动概览')).toBeLessThan(prompt.indexOf('## 上一轮验收的结果'));
+  });
+
+  it('writes the acceptance prompt in English, with or without a service', () => {
+    setLang('en');
+    const enCtx = acceptanceCtx({
+      goal: 'Add a home page\n\nAcceptance criteria:\n- [ ] / shows the title',
+      stage: { id: 'accept', instructions: 'Look at the home page of {{goal}}' } as StageDef,
+      inputs: [{ name: 'assessment', content: 'Go ahead' }],
+      stageFeedback: 'Retried by a human',
+    });
+    const prompts = {
+      service: acceptancePrompt(enCtx, 'abc123', stat, { url: 'http://127.0.0.1:41234' }),
+      none: acceptancePrompt(enCtx, 'abc123', '', null, { round: 2, text: 'Acceptance: failed' }),
+    };
+    const CJK = /[一-鿿]/;
+    for (const [name, prompt] of Object.entries(prompts)) {
+      expect(prompt, name).not.toMatch(CJK);
+      expect(prompt, name).toContain('You are an acceptance agent scheduled by Ares.1.');
+      expect(prompt, name).toContain('Write summary and every criterion and evidence in English.');
+      expect(prompt, name).toContain(
+        'do not modify any file, and do not run git commit or git push',
+      );
+      expect(prompt, name).toContain('do not read issues or comments on GitHub or GitLab yourself');
+      const example = prompt.match(/```json\n([\s\S]*?)```/)?.[1] ?? '';
+      expect(AcceptanceReportSchema.safeParse(JSON.parse(example)).success, name).toBe(true);
+    }
+    expect(prompts.service).toContain(
+      "The Master has started this project's service on the current code, at http://127.0.0.1:41234",
+    );
+    expect(prompts.none).toContain('No service was started for this stage.');
+    expect(prompts.none).toContain('(no changes)');
+    expect(prompts.none).toContain('## The previous acceptance (round 2)');
   });
 });
 

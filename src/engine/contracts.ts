@@ -84,6 +84,55 @@ export const PlanReportSchema = z.object({
 });
 export type PlanReport = z.infer<typeof PlanReportSchema>;
 
+/** What an acceptance agent found for one criterion; `skipped` when it could not check it. */
+export const ACCEPTANCE_RESULTS = ['pass', 'fail', 'skipped'] as const;
+export type AcceptanceResult = (typeof ACCEPTANCE_RESULTS)[number];
+
+export const AcceptanceCheckSchema = z.object({
+  criterion: z.string().trim().min(1),
+  result: z.enum(ACCEPTANCE_RESULTS),
+  /** What the agent did and what it saw; for a skipped criterion, why it could not check it. */
+  evidence: z.string().trim().min(1),
+});
+export type AcceptanceCheck = z.infer<typeof AcceptanceCheckSchema>;
+
+/**
+ * An acceptance stage: an agent checks the goal's acceptance criteria one by one against the
+ * running product, with evidence. The verdict has to agree with the checks: fail exactly when a
+ * check failed. A pass with a failed check would merge what the agent saw broken, and a fail
+ * without one would send coding back with nothing to fix; either way the output is reworked.
+ */
+export const AcceptanceReportSchema = z
+  .object({
+    verdict: z.enum(['pass', 'fail']),
+    checks: z.array(AcceptanceCheckSchema).min(1),
+    summary: z.string().trim().min(1),
+  })
+  .superRefine((report, ctx) => {
+    const failed = report.checks.some((c) => c.result === 'fail');
+    if (report.verdict === 'pass' && failed) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['verdict'],
+        message: t({
+          zh: '有 result 为 fail 的条目时 verdict 要为 fail',
+          en: 'with a check whose result is fail, verdict must be fail',
+        }),
+      });
+    }
+    if (report.verdict === 'fail' && !failed) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['checks'],
+        message: t({
+          zh: 'verdict 为 fail 时要在 checks 里写明哪些条目没通过（result 为 fail）和证据',
+          en: 'with verdict fail, say in checks which criteria failed (result fail) and the evidence',
+        }),
+      });
+    }
+  });
+export type AcceptanceReport = z.infer<typeof AcceptanceReportSchema>;
+
 /**
  * JSON Schema for `claude --json-schema`. The `$schema` (draft 2020-12) marker zod adds is
  * rejected by Claude Code ("no schema with key or ref"), so it is removed.
@@ -97,6 +146,7 @@ export const TASK_REPORT_JSON_SCHEMA = toCliJsonSchema(TaskReportSchema);
 export const REVIEW_REPORT_JSON_SCHEMA = toCliJsonSchema(ReviewReportSchema);
 export const ASSESS_REPORT_JSON_SCHEMA = toCliJsonSchema(AssessReportSchema);
 export const PLAN_REPORT_JSON_SCHEMA = toCliJsonSchema(PlanReportSchema);
+export const ACCEPTANCE_REPORT_JSON_SCHEMA = toCliJsonSchema(AcceptanceReportSchema);
 
 /**
  * Find the structured result: the CLI's own structured output if any, otherwise the last
@@ -237,4 +287,63 @@ export function formatReviewIssues(report: ReviewReport): string {
   });
   const head = t({ zh: `评审结论：${report.summary}`, en: `Review: ${report.summary}` });
   return [head, ...lines].join('\n');
+}
+
+function acceptanceResultLabel(result: AcceptanceResult): string {
+  switch (result) {
+    case 'pass':
+      return t({ zh: '通过', en: 'Passed' });
+    case 'fail':
+      return t({ zh: '没通过', en: 'Failed' });
+    case 'skipped':
+      return t({ zh: '没有核对', en: 'Not checked' });
+  }
+}
+
+/**
+ * One check as a numbered item: the criterion, then the evidence below it, indented so that
+ * evidence over several lines (a command's output, say) stays inside the item.
+ */
+function acceptanceItem(check: AcceptanceCheck, n: number, label?: string): string {
+  const [first = '', ...more] = check.evidence.trim().split('\n');
+  const evidence = [
+    t({ zh: `证据：${first}`, en: `Evidence: ${first}` }),
+    ...more.map((line) => line.trimEnd()),
+  ]
+    .map((line) => (line ? `   ${line}` : line))
+    .join('\n');
+  const tag = label ? `[${label}] ` : '';
+  return `${n}. ${tag}${check.criterion}\n${evidence}`;
+}
+
+/** An acceptance stage's whole result as people read it: the verdict, then every check. */
+export function formatAcceptanceReport(report: AcceptanceReport): string {
+  const verdict =
+    report.verdict === 'pass'
+      ? t({ zh: '验收结论：通过', en: 'Acceptance: passed' })
+      : t({ zh: '验收结论：没有通过', en: 'Acceptance: failed' });
+  const items = report.checks.map((check, i) =>
+    acceptanceItem(check, i + 1, acceptanceResultLabel(check.result)),
+  );
+  return `${verdict}\n${report.summary.trim()}\n\n${items.join('\n\n')}`;
+}
+
+/**
+ * The feedback a failed acceptance sends back to the stage it rolls back to: the summary, then
+ * only the criteria that failed, each with its evidence, so that the coding agent knows what to fix
+ * and how it was seen to fail.
+ */
+export function formatAcceptanceFailures(report: AcceptanceReport): string {
+  const failed = report.checks.filter((c) => c.result === 'fail');
+  const head = t({
+    zh: `验收结论：${report.summary.trim()}`,
+    en: `Acceptance: ${report.summary.trim()}`,
+  });
+  if (failed.length === 0) return head;
+  const intro = t({
+    zh: '以下验收条目没有通过：',
+    en: failed.length === 1 ? 'This criterion failed:' : 'These criteria failed:',
+  });
+  const items = failed.map((check, i) => acceptanceItem(check, i + 1));
+  return `${head}\n\n${intro}\n\n${items.join('\n\n')}`;
 }

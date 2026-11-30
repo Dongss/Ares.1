@@ -759,6 +759,167 @@ End your last reply with a JSON code block:
 }
 
 // ---------------------------------------------------------------------------
+// Acceptance
+// ---------------------------------------------------------------------------
+
+/** The acceptance result of this stage's previous round, handed to the next round's agent. */
+export interface PreviousAcceptance {
+  round: number;
+  /** The previous round's result as `formatAcceptanceReport` wrote it. */
+  text: string;
+}
+
+/** The service an acceptance stage checks against, once it answers. */
+export interface AcceptanceService {
+  url: string;
+}
+
+function previousAcceptanceSection(previous: PreviousAcceptance | undefined): string {
+  if (!previous) return '';
+  return t({
+    zh: `## 上一轮验收的结果（第 ${previous.round} 轮）
+
+上一轮验收的结果如下，编码阶段已经据此返工：
+
+${previous.text.trim()}
+
+上一轮没通过的条目，这次要重新实际核对，不要沿用上一轮的结论；然后照常核对全部验收标准。在 summary 中说明上一轮没通过的条目现在是否已经通过。
+
+`,
+    en: `## The previous acceptance (round ${previous.round})
+
+The previous acceptance found the following, and the coding stage has reworked accordingly:
+
+${previous.text.trim()}
+
+Check the criteria that failed last time again, for real, rather than carrying over the previous conclusions; then check all the acceptance criteria as usual. Say in summary whether the criteria that failed last time pass now.
+
+`,
+  });
+}
+
+function acceptanceServiceSection(service: AcceptanceService | null): string {
+  if (service) {
+    return t({
+      zh: `## 服务
+
+Master 已经在当前代码上启动了这个项目的服务，地址是 ${service.url}（环境变量 ARES1_SERVICE_URL 也是这个地址）。请对着它核对：实际调用接口、运行命令，或者用本机已有的工具（比如 curl、已经装好的浏览器）打开页面，不要只读代码就下结论。服务由 Master 启动，验收结束后由 Master 停掉，不要自己停掉或重启它。
+
+`,
+      en: `## Service
+
+The Master has started this project's service on the current code, at ${service.url} (the environment variable ARES1_SERVICE_URL holds the same address). Check against it: actually call its endpoints, run commands, or open its pages with the tools already on this machine (such as curl or a browser that is already installed); do not conclude from reading the code alone. The Master started the service and stops it after the acceptance; do not stop or restart it yourself.
+
+`,
+    });
+  }
+  return t({
+    zh: `## 服务
+
+这个阶段没有启动服务。请运行项目自己的命令去核对（比如它的命令行、脚本或测试），不要只读代码就下结论。有的条目要把项目跑起来才能核对时，可以按项目文档自己启动，核对完把你启动的进程都停掉。
+
+`,
+    en: `## Service
+
+No service was started for this stage. Check by running the project's own commands (its command line, scripts or tests, say); do not conclude from reading the code alone. When a criterion can only be checked with the project running, you may start it as its documents say, and stop every process you started once you are done.
+
+`,
+  });
+}
+
+/**
+ * The acceptance stage: an agent uses what the changes built, the running service when there is
+ * one, and checks the goal's acceptance criteria one by one with evidence. It changes nothing:
+ * whatever it leaves in the worktree is discarded after it.
+ * @param service the service started for the stage, once it answers; null without one.
+ * @param previous from round 2 on, the previous round's result, so the agent checks again what
+ *   failed there.
+ */
+export function acceptancePrompt(
+  ctx: PromptContext,
+  baseCommit: string,
+  diffStat: string,
+  service: AcceptanceService | null,
+  previous?: PreviousAcceptance,
+): string {
+  const instructions = ctx.stage.instructions ? fill(ctx.stage.instructions, ctx.goal).trim() : '';
+  const requirements = instructions
+    ? t({
+        zh: `## 验收要求\n\n${instructions}\n\n`,
+        en: `## Acceptance instructions\n\n${instructions}\n\n`,
+      })
+    : '';
+  const notes = ctx.stageFeedback
+    ? t({
+        zh: `## 补充说明\n\n${ctx.stageFeedback}\n\n`,
+        en: `## Additional notes\n\n${ctx.stageFeedback}\n\n`,
+      })
+    : '';
+  const serviceSection = acceptanceServiceSection(service);
+  const rest = `${previousAcceptanceSection(previous)}${inputsSection(ctx.inputs)}${notes}`;
+  return t({
+    zh: `你是${brandName()}调度的验收 Agent。当前分支相对基线 commit ${baseCommit} 做了改动（可以运行 \`git diff ${baseCommit}...HEAD\` 查看）。请像使用者一样实际操作这些改动做出来的产品，逐条核对目标里的验收标准是否达成，每条都给出证据。
+
+## 目标
+
+${ctx.goal}
+
+${requirements}${serviceSection}## 改动概览
+
+\`\`\`
+${diffStat || '（没有改动）'}
+\`\`\`
+
+${rest}## 规则
+
+- 逐条核对验收标准：目标里写了验收标准的，每条都要核对，criterion 照着写下这一条；目标里没有写的，从目标中归纳出几条可以实际核对的标准。
+- 每条的 evidence 写下你做了什么（运行的命令、发出的请求、页面上的操作）和看到了什么（输出、响应、页面上的内容），具体到别人照着做能看到同样的结果。
+- result：核对后达成为 pass，没有达成为 fail；确实没办法在这里核对的（比如要用外部账号或真实付款）为 skipped，并在 evidence 里写明原因。能核对的都要实际核对。
+- 有任何一条为 fail 时 verdict 为 fail，否则为 pass。目标之外发现的、让目标没有达成的问题，也作为一条 fail 写进 checks。
+- 只核对，不要修改任何文件，也不要执行 git commit 或 git push。核对时产生的临时文件放到系统的临时目录；你在工作目录里留下的改动和提交，验收结束后都会被丢掉。
+${noCodeHostRule()}- summary 和每条的 criterion、evidence 都用中文书写。
+
+## 输出格式
+
+最后一条回复以一个 JSON 代码块结束：
+
+\`\`\`json
+{"verdict": "fail", "checks": [{"criterion": "验收标准", "result": "pass", "evidence": "做了什么、看到了什么"}, {"criterion": "另一条验收标准", "result": "fail", "evidence": "做了什么、看到了什么"}], "summary": "总体结论"}
+\`\`\`
+`,
+    en: `You are an acceptance agent scheduled by ${brandName()}. The current branch has changes against the base commit ${baseCommit} (run \`git diff ${baseCommit}...HEAD\` to see them). Use what these changes built as a user would, check one by one whether the acceptance criteria in the goal are met, and give evidence for each.
+
+## Goal
+
+${ctx.goal}
+
+${requirements}${serviceSection}## Changes at a glance
+
+\`\`\`
+${diffStat || '(no changes)'}
+\`\`\`
+
+${rest}## Rules
+
+- Check the acceptance criteria one by one: when the goal lists acceptance criteria, check every one of them, with criterion stating it; when it lists none, work out from the goal a few criteria that can actually be checked.
+- In each evidence, write what you did (the commands you ran, the requests you sent, what you did on a page) and what you saw (the output, the response, what the page showed), concretely enough that someone doing the same would see the same.
+- result: pass when the check shows the criterion is met, fail when it is not; skipped when it really cannot be checked here (it needs an outside account or a real payment, say), with the reason in evidence. Whatever can be checked has to be checked for real.
+- verdict is fail when any check fails, otherwise pass. A problem you find outside the criteria that keeps the goal from being met also goes into checks, as a fail.
+- Only check; do not modify any file, and do not run git commit or git push. Put temporary files you make while checking in the system's temporary directory; whatever changes and commits you leave in the working directory are discarded after the acceptance.
+${noCodeHostRule()}- Write summary and every criterion and evidence in English.
+
+## Output format
+
+End your last reply with a JSON code block:
+
+\`\`\`json
+{"verdict": "fail", "checks": [{"criterion": "an acceptance criterion", "result": "pass", "evidence": "what you did and what you saw"}, {"criterion": "another acceptance criterion", "result": "fail", "evidence": "what you did and what you saw"}], "summary": "overall conclusion"}
+\`\`\`
+`,
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Requirement assessment
 // ---------------------------------------------------------------------------
 
