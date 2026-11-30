@@ -112,12 +112,25 @@ describe('configuration examples (docs/examples)', () => {
     for (const tpl of bySize) expect(tpl.stages.some((s) => s.kind === 'assess')).toBe(true);
   });
 
-  it('shows a command stage starting a service for its commands', () => {
+  it('shows a command stage and an acceptance stage starting a service', () => {
     const cfg = loadExamples();
     const serving = [...cfg.templates.values()].flatMap((tpl) =>
-      tpl.stages.filter((s) => s.serve !== undefined),
+      tpl.stages.filter((s) => s.serve !== undefined).map((s) => [tpl.id, s.kind, s.serve]),
     );
-    expect(serving.map((s) => [s.kind, s.serve])).toEqual([['command', true]]);
+    expect(serving).toEqual([
+      ['with-e2e', 'command', true],
+      ['with-e2e', 'acceptance', true],
+    ]);
+    // A failed acceptance goes back to coding, before the merge.
+    const tpl = cfg.templates.get('with-e2e');
+    expect(tpl?.stages.map((s) => s.kind)).toEqual([
+      'agent',
+      'review',
+      'command',
+      'acceptance',
+      'merge',
+    ]);
+    expect(tpl?.stages.find((s) => s.kind === 'acceptance')?.on_fail).toBe('implement');
   });
 
   it('shows stages picking their agent by difficulty from agent_candidates', () => {

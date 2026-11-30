@@ -1,4 +1,4 @@
-# 自举用的流程：需求评估 → 编码 → 检查 → 评审 → E2E（占位）→ 合并前人工审批 → 合并
+# 自举用的流程：需求评估 → 编码 → 检查 → 评审 → 验收（对着跑起来的服务）→ 合并前人工审批 → 合并
 id: self-dev
 name: 自举开发
 
@@ -7,7 +7,7 @@ defaults:
     max_retries: 2               # 返工次数上限；Agent 出错时也按这个次数重试（带退避），两者分开计数
     on_agent_error: switch_agent # Agent 出错：重试用完后换另一个 Agent 再试，都不行就结束 Run、标为失败；human = 重试用完后卡住等人
     on_exhausted: fail           # 返工 max_retries 次仍未通过，或回退超过 max_loops：结束 Run、标为失败，从 issue 来的会带着原因自动重做；human = 卡住等人
-  max_loops: 3                 # 同一阶段最多回退重做几轮（评审打回、审批驳回都算）
+  max_loops: 3                 # 同一阶段最多回退重做几轮（评审打回、验收没通过、审批驳回都算）
 
 stages:
   - id: assess
@@ -37,14 +37,18 @@ stages:
     on_fail: implement
 
   - id: e2e
-    name: E2E
-    kind: placeholder          # 占位：暂未实现，执行到这一步直接通过
-    instructions: |
-      端到端测试（暂未实现）
-    # 想在这里运行项目自己的端到端测试、冒烟测试或部署前检查，就改成 kind: command 并写上命令
-    # （去掉上面的 instructions）。Master 在工作目录依次运行，不调 Agent；有命令失败时带着输出
-    # 回到 on_fail（不写就是前面最近的 Agent 阶段，即编码），计入 max_loops。不写 verify 就运行
-    # 仓库登记的检查命令。
+    name: 验收
+    kind: acceptance           # Agent 像使用者一样实际操作改动做出来的产品，逐条核对目标里的验收标准，
+                               # 每条写下证据；不改代码（它留下的改动和提交都会被丢掉），不运行检查命令
+    agent: claude-reviewer     # 以能执行命令的权限运行（核对要运行命令、调接口、开页面），不要求 CLI 支持只读
+    serve: true                # 先用仓库登记的服务启动命令为 Run 起服务，Agent 对着它核对（环境里有 $PORT 和
+                               # $ARES1_SERVICE_URL），结束后停掉；服务没有就绪时不启动 Agent，回到 on_fail。
+                               # 仓库没登记启动命令时不起服务，Agent 用项目自己的命令（命令行、脚本、测试）核对
+    inputs: [assessment]       # 评估结论放进提示词，按讨论后修改的需求核对
+    on_fail: implement         # 有条目没通过时带着没通过的条目和证据回到编码，计入 max_loops
+    # 想改用项目自己的端到端测试、冒烟测试，就改成 kind: command（去掉 agent 和 inputs），serve: true 留着，
+    # 写上命令；Master 起服务后在工作目录依次运行，不调 Agent，命令失败时带着输出回到 on_fail。
+    # 不写 verify 就运行仓库登记的检查命令。
     # kind: command
     # verify:
     #   commands: ["npx playwright test"]

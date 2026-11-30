@@ -1,16 +1,18 @@
-# 带 E2E 的流程：编码 → 评审 → E2E → 合并。
+# 带 E2E 的流程：编码 → 评审 → E2E → 验收 → 合并。
 #
 # 适合有端到端测试、冒烟测试的项目（前端、带数据库的服务等）：单元测试之外，合并前再把整个应用跑起来测一遍。
 # E2E 是 kind: command 的阶段：Master 在 Run 的工作目录里依次运行命令，不调用 Agent；
 # 有命令失败时，带着失败的命令和输出的末尾回到编码阶段（on_fail），由编码 Agent 按输出修改。
-# 它写了 serve: true：Master 先用仓库登记的服务启动命令为这个 Run 起服务，命令对着跑起来的服务做检查。
-# 合并之前还有一段注释掉的验收阶段（kind: acceptance）：没有端到端测试的项目，可以让 Agent 对着服务逐条核对验收标准。
+# 验收是 kind: acceptance 的阶段：Agent 像使用者一样实际操作跑起来的产品，逐条核对目标里的验收标准，
+# 不改代码，没通过就带着没通过的条目和证据回到编码。
+# 两个阶段都写了 serve: true：Master 先用仓库登记的服务启动命令为这个 Run 起服务，命令或 Agent 对着它检查，
+# 阶段结束后停掉；两个阶段各起一次，各自重新分配端口。
 #
 # 命令要用到的浏览器、依赖，在看板的仓库登记里用准备命令装好（见 README.md）。
 
 id: with-e2e
 name: 带 E2E
-description: 编码 → 评审 → E2E（命令阶段）→ 合并；E2E 失败时回到编码
+description: 编码 → 评审 → E2E（命令阶段）→ 验收（Agent 阶段）→ 合并；E2E 或验收没通过时回到编码
 
 defaults:
   escalate:
@@ -18,7 +20,7 @@ defaults:
     on_agent_error: switch_agent # 重试用完后换一个 Agent 再试，都不行就结束 Run、标为失败
     on_budget_exceeded: abort    # 花费达到 budget_usd 后结束 Run、标为失败
     on_exhausted: fail           # 返工或回退用完后结束 Run、标为失败，从 issue 来的会带着原因自动重做
-  max_loops: 3                 # E2E 失败、评审打回、审批驳回都会回退，同一阶段最多回退重做 3 轮
+  max_loops: 3                 # E2E 失败、验收没通过、评审打回、审批驳回都会回退，同一阶段最多回退重做 3 轮
   budget_usd: 30               # 单个 Run 的预算（美元）；不写 = 不限
 
 stages:
@@ -58,22 +60,22 @@ stages:
                                # 指向不是 Agent 阶段（比如评审）时没人改代码，只会重跑同样的代码（加载时会警告）
     # 命令跑完后留在工作目录里、没被 git 忽略的文件（报告、截图等）会被丢掉，不会被提交
 
-  # 验收阶段（默认不启用：去掉下面各行开头的「# 」就能用，放在合并之前）。
   # 评审只看 diff，E2E 只跑项目写好的测试；验收让 Agent 像使用者一样实际操作跑起来的产品，逐条核对目标里的
-  # 验收标准，每条写下做了什么、看到了什么。没写端到端测试的项目也能在合并前发现运行时的问题。
-  # - id: acceptance
-  #   name: 验收
-  #   kind: acceptance         # 由 Agent 执行，要写 agent 或 agent_candidates；不能写 planning: llm / auto，也不能写 verify.commands
-  #   agent: claude-reviewer   # 以能执行命令的权限运行，不要求 CLI 支持只读；它留下的改动和提交在验收后都会被丢掉
-  #                            # （记 acceptance.changes_discarded），验收不改代码，也不运行检查命令
-  #   serve: true              # 和 E2E 一样先起服务：Agent 的环境里有 $PORT 和 $ARES1_SERVICE_URL，提示词里也写明地址，
-  #                            # Agent 结束后停掉服务；服务没有就绪时不启动 Agent，回到 on_fail。
-  #                            # 仓库没登记启动命令时不起服务（记 stage.no_service），Agent 运行项目自己的命令去核对
-  #   instructions: |          # 可选：提示词里的「验收要求」，比如要重点看什么、怎么登录测试账号
-  #     界面上的改动要在页面上实际操作一遍，不要只调接口。
-  #   on_fail: implement       # 有条目没通过（verdict: fail）时回到编码，没通过的条目和证据交给编码 Agent，计入 max_loops；
-  #                            # 不写也是前面最近的 Agent 阶段（这里就是编码）。指向不是 Agent 阶段时加载会警告
-  #   # gate: true             # 验收通过后等人审批
+  # 验收标准，每条写下做了什么、看到了什么，测试没覆盖到的运行时问题也能在合并前发现。
+  # 只想要其中一种时，删掉另一个阶段就行：没写端到端测试的项目删掉 E2E，只留验收（默认的 self-dev 模板就是这样）。
+  - id: acceptance
+    name: 验收
+    kind: acceptance           # 由 Agent 执行，要写 agent 或 agent_candidates；不能写 planning: llm / auto，也不能写 verify.commands
+    agent: claude-reviewer     # 以能执行命令的权限运行，不要求 CLI 支持只读；它留下的改动和提交在验收后都会被丢掉
+                               # （记 acceptance.changes_discarded），验收不改代码，也不运行检查命令
+    serve: true                # 和 E2E 一样先起服务：Agent 的环境里有 $PORT 和 $ARES1_SERVICE_URL，提示词里也写明地址，
+                               # Agent 结束后停掉服务；服务没有就绪时不启动 Agent，回到 on_fail。
+                               # 仓库没登记启动命令时不起服务（记 stage.no_service），Agent 运行项目自己的命令去核对
+    instructions: |            # 可选：提示词里的「验收要求」，比如要重点看什么、怎么登录测试账号
+      界面上的改动要在页面上实际操作一遍，不要只调接口。
+    on_fail: implement         # 有条目没通过（verdict: fail）时回到编码，没通过的条目和证据交给编码 Agent，计入 max_loops；
+                               # 不写也是前面最近的 Agent 阶段（这里就是编码）。指向不是 Agent 阶段时加载会警告
+    # gate: true               # 验收通过后等人审批
 
   - id: merge
     name: 合并

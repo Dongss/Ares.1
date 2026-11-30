@@ -679,6 +679,46 @@ describe('the Run stages', () => {
     );
   });
 
+  it('says an acceptance with serve: true starts no service in a repo without a start command', () => {
+    const withAcceptance = TemplateSchema.parse({
+      ...template,
+      stages: template.stages.map((s) =>
+        s.id === 'e2e'
+          ? { id: 'e2e', name: '验收', kind: 'acceptance', agent: 'claude-reviewer', serve: true }
+          : s,
+      ),
+    });
+    const cfg = { ...config, templates: [withAcceptance] } as typeof config;
+    const acceptIn = (repoServes: boolean | null) =>
+      runStages({
+        ...input(manualRepo),
+        flow: issueFlow(cfg, manualRepo, ['npm test']),
+        repoServes,
+      })?.find((s) => s.id === 'e2e');
+    // As the engine does it: no service (stage.no_service), the agent checks with the project's own
+    // commands.
+    expect(acceptIn(false)).toEqual({
+      id: 'e2e',
+      name: '验收',
+      actors: ['ai'],
+      note: '仓库没登记服务启动命令，不起服务：claude-reviewer 运行项目自己的命令逐条核对验收标准，不改代码，有没通过的就带着证据回到「编码」',
+    });
+    const served = {
+      id: 'e2e',
+      name: '验收',
+      actors: ['master', 'ai'],
+      note: 'Master 先启动服务，再由 claude-reviewer 对着它逐条核对验收标准，不改代码，有没通过的就带着证据回到「编码」',
+    };
+    expect(acceptIn(true)).toEqual(served);
+    // Not known: as the template says.
+    expect(acceptIn(null)).toEqual(served);
+    setLang('en');
+    const english = acceptIn(false)?.note ?? '';
+    expect(english).toBe(
+      'The repo registers no start command, so no service is started: claude-reviewer checks the acceptance criteria one by one with the project\'s own commands, without changing code; anything that fails goes back to "编码" with the evidence',
+    );
+  });
+
   it('says an agent is picked by difficulty from the candidates of a stage', () => {
     const withCandidates = TemplateSchema.parse({
       ...template,

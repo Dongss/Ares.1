@@ -136,9 +136,19 @@ describe('config', () => {
       'assess:assess',
       'implement:agent',
       'review:review',
-      'e2e:placeholder',
+      'e2e:acceptance',
       'merge:merge',
     ]);
+    // Acceptance against the repo's service, by an agent that may run commands; a failure goes back
+    // to coding with what failed.
+    const e2e = t?.stages.find((s) => s.id === 'e2e');
+    expect(e2e).toMatchObject({
+      name: '验收',
+      agent: 'claude-reviewer',
+      serve: true,
+      on_fail: 'implement',
+      inputs: ['assessment'],
+    });
     // Nobody replying to the assessment does not stop the Run for good.
     expect(t?.stages[0]?.reply_timeout_hours).toBe(24);
     // Coding and review work from the requirement as the assessment confirmed it.
@@ -150,6 +160,30 @@ describe('config', () => {
     expect(loadConfig(paths, ['claude-code']).errors['workflows/self-dev.yaml']?.[0]).toMatch(
       /assess（需求评估）阶段要以只读方式运行/,
     );
+  });
+
+  it('initHome writes the English defaults the same way, without Chinese left', () => {
+    setLang('en');
+    const paths = home();
+    const text = readFileSync(join(paths.workflowsDir, 'self-dev.yaml'), 'utf8');
+    expect(text).not.toMatch(/[一-鿿]/);
+    const cfg = loadConfig(paths, ['claude-code'], ['claude-code']);
+    expect(cfg.errors).toEqual({});
+    expect(cfg.warnings).toEqual({});
+    const t = cfg.templates.get('self-dev');
+    expect(t?.stages.map((s) => `${s.id}:${s.kind}`)).toEqual([
+      'assess:assess',
+      'implement:agent',
+      'review:review',
+      'e2e:acceptance',
+      'merge:merge',
+    ]);
+    expect(t?.stages.find((s) => s.id === 'e2e')).toMatchObject({
+      name: 'Acceptance',
+      agent: 'claude-reviewer',
+      serve: true,
+      on_fail: 'implement',
+    });
   });
 
   it('does not overwrite existing files', () => {

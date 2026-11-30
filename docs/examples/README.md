@@ -8,7 +8,7 @@
 | [`agents.yaml`](agents.yaml) | 6 个 Agent：编码用的强模型配高 effort（`claude-coder`），评审、需求评估、侦察用的便宜一档的模型（`claude-reviewer`），只改文件不执行命令的 `permission: safe`（`claude-docs`），cursor-agent 的另一家模型（`cursor-grok`，带 `price`），同样能以只读方式运行的 Codex CLI（`codex-reviewer`，Claude 额度用完时接着做需求评估、拆分任务和侦察），停用的 `enabled: false`（`claude-max`）；也演示了 `timeout_minutes`、`args` 的写法 |
 | [`workflows/light.yaml`](workflows/light.yaml) | 轻量：编码 → 评审 → 合并，不做需求评估。适合文档、小改动 |
 | [`workflows/strict.yaml`](workflows/strict.yaml) | 严格：需求评估 → 编码 → 评审 → 人工审批 → 合并。适合生产仓库；编码阶段用 `planning: auto`：需求评估给出的规模是 L 时先把需求拆成几步，再一步一步做、一步一步检查和提交 |
-| [`workflows/with-e2e.yaml`](workflows/with-e2e.yaml) | 带 E2E：编码 → 评审 → E2E（`kind: command`，比如 playwright，或 `docker compose up` 之后探活；`serve: true` 时 Master 先用仓库登记的启动命令起服务，命令用 `$ARES1_SERVICE_URL` 访问它）→ 合并，E2E 失败时回到编码；合并之前有一段注释掉的验收阶段（`kind: acceptance`：Agent 对着跑起来的服务逐条核对验收标准，不改代码，没通过就带着证据回到编码），去掉注释就能用 |
+| [`workflows/with-e2e.yaml`](workflows/with-e2e.yaml) | 带 E2E：编码 → 评审 → E2E（`kind: command`，比如 playwright，或 `docker compose up` 之后探活；`serve: true` 时 Master 先用仓库登记的启动命令起服务，命令用 `$ARES1_SERVICE_URL` 访问它）→ 验收（`kind: acceptance`，也是 `serve: true`：Agent 对着跑起来的服务逐条核对验收标准，不改代码）→ 合并，E2E 或验收没通过时带着输出、证据回到编码 |
 | [`workflows/cross-review.yaml`](workflows/cross-review.yaml) | 交叉评审：需求评估 → 编码 → 评审 → 合并。编码阶段从三个 Claude 的 Agent 里按难度挑（`claude-docs` / `claude-reviewer` / `claude-coder`），评审阶段从别家的 `codex-reviewer`、`cursor-grok` 里挑；Agent 出错时只在这个阶段的候选里换一个再试 |
 
 `cross-review.yaml` 演示了 `agent_candidates`：一个阶段列几个候选 Agent，Master 按需求评估给出的难度从中挑档次（`tier`）够用、成本（`cost`）最低的一个，模板里的注释写了每种难度会挑到谁。
@@ -56,7 +56,7 @@ cp docs/examples/workflows/*.yaml ~/.ares1/workflows/
 - **目标分支**：合并进哪个分支；不填就用仓库当前检出的分支（克隆时是远端的默认分支，新建空项目时是 `main`）。
 - **准备命令**：每个 Run 建好工作目录后运行一次，通常是安装依赖。每个 Run 的工作目录都是新的，所以每次都要装。有一条失败，Run 就结束、标为失败，从 issue 来的会自动重做。
 - **检查命令**：每次编码完成后运行，全部通过才算验收通过；没通过就带着输出返工。合并前同步了目标分支的新提交后也会再跑一遍；命令阶段没写 `verify.commands` 时也运行它们。
-- **服务启动命令**（登记后在「修改」的「服务」一栏填，用向导时在第 2 步填，可空）：命令阶段写了 `serve: true` 时，Master 先在 Run 的工作目录里运行它起服务，服务要监听环境变量 `PORT` 给的端口，比如 `npm start`、`node dist/server.js`。另有就绪路径（默认 `/`）和就绪超时（默认 120 秒），见 [`docs/running.md`](../running.md#服务启动命令)。常见项目的启动命令见下表最后一列；「按项目文件探测」也按这张表建议启动命令和就绪路径，列在「服务」一栏顶上，点「采用建议」才填进去，规则见下面的「按项目文件探测」。保存前可以点「试运行表单里的命令和服务」确认服务起得来，看板会写明是否就绪、地址和用时，没就绪时分开写超时还是进程提前退出，并能展开看服务输出的末尾。
+- **服务启动命令**（登记后在「修改」的「服务」一栏填，用向导时在第 2 步填，可空）：命令阶段或验收阶段写了 `serve: true` 时（默认的 `self-dev` 模板的验收阶段和 `with-e2e.yaml` 的两个阶段都写了），Master 先在 Run 的工作目录里运行它起服务，服务要监听环境变量 `PORT` 给的端口，比如 `npm start`、`node dist/server.js`。不登记时这些阶段照常跑：命令阶段的命令照常运行，验收 Agent 用项目自己的命令核对。另有就绪路径（默认 `/`）和就绪超时（默认 120 秒），见 [`docs/running.md`](../running.md#服务启动命令)。常见项目的启动命令见下表最后一列；「按项目文件探测」也按这张表建议启动命令和就绪路径，列在「服务」一栏顶上，点「采用建议」才填进去，规则见下面的「按项目文件探测」。保存前可以点「试运行表单里的命令和服务」确认服务起得来，看板会写明是否就绪、地址和用时，没就绪时分开写超时还是进程提前退出，并能展开看服务输出的末尾。
 
 每行一条命令，在 Run 的工作目录里用 `/bin/sh -c` 依次运行，有一条失败就不再往下跑。常见项目可以这样填：
 
@@ -76,6 +76,8 @@ cp docs/examples/workflows/*.yaml ~/.ares1/workflows/
 | Makefile（有 test 目标） | （无） | `make test` | （无） |
 
 `npm run build` 这类脚本名按项目 `package.json` 里实际有的写，Node 各行的启动命令假设 `scripts` 里有 `dev`；pip 的 `'.[dev]'` 假设开发依赖（pytest、ruff）写在 `pyproject.toml` 的 `dev` 可选依赖里，按项目实际情况改。Django 那一行假设依赖写在 `requirements.txt` 里，准备命令和检查命令同「只有 requirements.txt」那一行；用 uv 管理时准备命令和检查命令按 uv 那一行，启动命令是 `uv run python manage.py runserver 127.0.0.1:$PORT`。启动命令的就绪路径都是 `/`，就绪超时用默认的 120 秒。
+
+Ares.1 自己的仓库登记时，启动命令先构建、再用临时的数据目录和 Master 分配的端口启动一个 Master：`npm run build && node dist/cli.js --home "$(mktemp -d)" --port "$PORT"`，就绪路径 `/api/health`，就绪超时用默认的 120 秒（构建也算在里面，机器慢时再调大）。这样验收 Agent 能对着跑起来的看板和 API 核对改动，为什么这样写见 [`docs/running.md`](../running.md#给-ares1-自己登记启动命令) 的「给 Ares.1 自己登记启动命令」。
 
 ### 按项目文件探测
 

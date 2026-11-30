@@ -6,13 +6,18 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FakeAdapter, type FakeContext, type FakeOutcome } from '../src/adapters/fake.js';
 import { AGENT_GH_TOKEN, AGENT_GITLAB_TOKEN } from '../src/adapters/process.js';
 import type { AgentAdapter } from '../src/adapters/types.js';
+import { defaultSelfDevYaml } from '../src/config/defaults.js';
 import {
   backoffMs,
   RATE_LIMIT_WAIT,
   REDO_BACKOFF_MAX_HOURS,
   rateLimitDelayMs,
 } from '../src/config/flow.js';
-import { PLAN_REPORT_JSON_SCHEMA } from '../src/engine/contracts.js';
+import {
+  ACCEPTANCE_REPORT_JSON_SCHEMA,
+  ASSESS_REPORT_JSON_SCHEMA,
+  PLAN_REPORT_JSON_SCHEMA,
+} from '../src/engine/contracts.js';
 import { AGENT_RETRY_BACKOFF, InvalidStateError } from '../src/engine/engine.js';
 import { LABELS, RETRIES_EXHAUSTED_MARKER } from '../src/github/issues.js';
 import type { PrReworkKind } from '../src/github/pr-rework.js';
@@ -2771,6 +2776,121 @@ describe('engine: acceptance stages', () => {
       const accept = stageRun(run.id, 'accept') as StageRun;
       expect(existsSync(serveLog(run.id, accept.id))).toBe(false);
     });
+  });
+});
+
+describe('engine: the default self-dev template', () => {
+  const store = () => (h as Harness).master.store;
+  /** The default template's agents, as fakes: claude-reviewer assesses, reviews and accepts. */
+  const SELF_DEV_AGENTS_YAML = `
+agents:
+  claude-coder:
+    cli: fake
+    model: coder
+  claude-reviewer:
+    cli: fake
+    model: reviewer
+`;
+  /** claude-reviewer's answer in each stage it does, told apart by the output asked of it. */
+  const reviewer: Script = (ctx) => {
+    if (ctx.input.outputSchema === ASSESS_REPORT_JSON_SCHEMA)
+      return assessment('go', { size: 'S' });
+    if (ctx.input.outputSchema === ACCEPTANCE_REPORT_JSON_SCHEMA) return acceptance();
+    return review();
+  };
+  const selfDevHarness = (workflow: string) =>
+    harness({
+      agents: SELF_DEV_AGENTS_YAML,
+      workflow,
+      scripts: {
+        coder: (ctx) => {
+          writeFile(join(ctx.input.workdir, 'feature.txt'), 'ok\n');
+          return done('写了 feature.txt');
+        },
+        reviewer,
+      },
+    });
+  /** Runs `goal` with the self-dev template until it merges, approving the merge. */
+  const runToMerge = async () => {
+    const harnessed = h as Harness;
+    const run = harnessed.master.engine.createRun({
+      repo: 'demo',
+      template: 'self-dev',
+      goal: '添加 feature.txt',
+    });
+    await harnessed.waitStatus(run.id, 'waiting_approval');
+    harnessed.master.engine.approve(run.id);
+    await harnessed.waitStatus(run.id, 'completed');
+    expect(git(harnessed.repoDir, 'show', 'main:feature.txt')).toBe('ok');
+    return run;
+  };
+  const stagesOf = (runId: string) =>
+    store()
+      .listStageRuns(runId)
+      .map((sr) => [sr.stageId, sr.status]);
+  const acceptorCalls = () =>
+    (h as Harness).fake.calls.filter((c) => c.outputSchema === ACCEPTANCE_REPORT_JSON_SCHEMA);
+
+  it('accepts without a service in a repo that registers no start command, then merges', async () => {
+    h = await selfDevHarness(defaultSelfDevYaml());
+    expect(h.repo.serve).toBeNull();
+    const run = await runToMerge();
+    expect(stagesOf(run.id)).toEqual([
+      ['assess', 'passed'],
+      ['implement', 'passed'],
+      ['review', 'passed'],
+      ['e2e', 'passed'],
+      ['merge', 'passed'],
+    ]);
+    const e2e = store()
+      .listStageRuns(run.id)
+      .find((sr) => sr.stageId === 'e2e') as StageRun;
+    expect(
+      store()
+        .listEvents(run.id)
+        .filter((e) => e.type === 'stage.no_service')
+        .map((e) => e.data),
+    ).toEqual([{ stageId: 'e2e', stageRunId: e2e.id }]);
+    // The acceptance agent checked with the project's own commands, with permission to run them.
+    const [call] = acceptorCalls();
+    expect(acceptorCalls()).toHaveLength(1);
+    expect(call?.model).toBe('reviewer');
+    expect(call?.readOnly).toBeFalsy();
+    expect(call?.env?.ARES1_SERVICE_URL).toBeUndefined();
+    expect(call?.prompt).toContain('这个阶段没有启动服务');
+    // It had the assessment to check by.
+    expect(call?.prompt).toContain('评估结论：go');
+    expect(
+      store()
+        .listChecks(run.id)
+        .filter((c) => c.stageRunId === e2e.id)
+        .map((c) => [c.kind, c.passed]),
+    ).toEqual([['acceptance', true]]);
+  });
+
+  it('still runs an old one from a data directory, whose E2E stage is a placeholder', async () => {
+    // Templates already installed are not updated: such a one says what the default used to.
+    const old = defaultSelfDevYaml().replace(
+      /^ {2}- id: e2e\n[\s\S]*?\n\n(?= {2}- id: merge)/m,
+      '  - id: e2e\n    name: E2E\n    kind: placeholder          # 占位：暂未实现，执行到这一步直接通过\n    instructions: |\n      端到端测试（暂未实现）\n\n',
+    );
+    expect(old).not.toBe(defaultSelfDevYaml());
+    expect(old).not.toContain('kind: acceptance');
+    h = await selfDevHarness(old);
+    const run = await runToMerge();
+    expect(stagesOf(run.id)).toEqual([
+      ['assess', 'passed'],
+      ['implement', 'passed'],
+      ['review', 'passed'],
+      ['e2e', 'passed'],
+      ['merge', 'passed'],
+    ]);
+    expect(acceptorCalls()).toEqual([]);
+    expect(
+      store()
+        .listEvents(run.id)
+        .map((e) => e.type),
+    ).not.toContain('stage.no_service');
   });
 });
 

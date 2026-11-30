@@ -148,6 +148,11 @@ export interface GuideInput {
   flow: IssueFlow | null;
   /** The registered repo's target branch; null when not known. */
   targetBranch: string | null;
+  /**
+   * Whether the registered repo has a start command for stages with `serve: true`; null or
+   * omitted when not known (no registered repo), which describes them as the template says.
+   */
+  repoServes?: boolean | null;
   upgrade: Pick<UpgradeStatus, 'auto' | 'installDir'>;
 }
 
@@ -644,7 +649,7 @@ export function cycleSteps(input: GuideInput, rule?: AutoAcceptRule): CycleStep[
 
 /** The stages of a Run from an issue, as the Run step shows them; null without a flow. */
 export function runStages(
-  input: Pick<GuideInput, 'flow' | 'github' | 'targetBranch'>,
+  input: Pick<GuideInput, 'flow' | 'github' | 'targetBranch' | 'repoServes'>,
 ): CycleStage[] | null {
   if (!input.flow) return null;
   const target = input.targetBranch ?? t({ zh: '目标分支', en: 'the target branch' });
@@ -756,13 +761,15 @@ export function runStages(
             }`,
           })
         : s.kind === 'acceptance'
-          ? acceptanceWork(s)
+          ? acceptanceWork(s, input.repoServes === false)
           : t({
               zh: `${agent} 执行，检查命令通过才算完成`,
               en: `${agent} does the work; it is done only when the checks pass`,
             });
-    // The Master starts the service an acceptance checks against, before its agent runs.
-    const actors: Actor[] = s.kind === 'acceptance' && s.serve ? ['master', 'ai'] : ['ai'];
+    // The Master starts the service an acceptance checks against, before its agent runs; not in
+    // a repo without a start command (`stage.no_service`).
+    const serves = s.kind === 'acceptance' && s.serve && input.repoServes !== false;
+    const actors: Actor[] = serves ? ['master', 'ai'] : ['ai'];
     return s.gate
       ? {
           id,
@@ -780,10 +787,12 @@ export function runStages(
 /**
  * What an acceptance stage does, for `runStages`: as the flow chart says it (`acceptanceText`:
  * the service started first with `serve: true`, then who checks the criteria), and where a failure
- * goes.
+ * goes. `noStartCommand`: the repo registers no start command, so a stage with `serve: true` starts
+ * no service and its agent checks with the project's own commands, as the engine does.
  */
 function acceptanceWork(
   s: Pick<FlowStage, 'serve' | 'agents' | 'byDifficulty' | 'onFail'>,
+  noStartCommand: boolean,
 ): string {
   const back = s.onFail
     ? t({
@@ -791,6 +800,12 @@ function acceptanceWork(
         en: `; anything that fails goes back to "${s.onFail.name}" with the evidence`,
       })
     : '';
+  if (s.serve && noStartCommand) {
+    return t({
+      zh: `仓库没登记服务启动命令，不起服务：${acceptanceText({ ...s, serve: false })}${back}`,
+      en: `The repo registers no start command, so no service is started: ${acceptanceText({ ...s, serve: false })}${back}`,
+    });
+  }
   return `${acceptanceText(s)}${back}`;
 }
 

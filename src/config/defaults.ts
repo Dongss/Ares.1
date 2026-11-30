@@ -242,7 +242,7 @@ agents:
  */
 export function defaultSelfDevYaml(): string {
   return t({
-    zh: `# 自举用的流程：需求评估 → 编码 → 检查 → 评审 → E2E（占位）→ 合并前人工审批 → 合并
+    zh: `# 自举用的流程：需求评估 → 编码 → 检查 → 评审 → 验收（对着跑起来的服务）→ 合并前人工审批 → 合并
 id: self-dev
 name: 自举开发
 
@@ -251,7 +251,7 @@ defaults:
     max_retries: 2               # 返工次数上限；Agent 出错时也按这个次数重试（带退避），两者分开计数
     on_agent_error: switch_agent # Agent 出错：重试用完后换另一个 Agent 再试，都不行就结束 Run、标为失败；human = 重试用完后卡住等人
     on_exhausted: fail           # 返工 max_retries 次仍未通过，或回退超过 max_loops：结束 Run、标为失败，从 issue 来的会带着原因自动重做；human = 卡住等人
-  max_loops: 3                 # 同一阶段最多回退重做几轮（评审打回、审批驳回都算）
+  max_loops: 3                 # 同一阶段最多回退重做几轮（评审打回、验收没通过、审批驳回都算）
 
 stages:
   - id: assess
@@ -281,14 +281,18 @@ stages:
     on_fail: implement
 
   - id: e2e
-    name: E2E
-    kind: placeholder          # 占位：暂未实现，执行到这一步直接通过
-    instructions: |
-      端到端测试（暂未实现）
-    # 想在这里运行项目自己的端到端测试、冒烟测试或部署前检查，就改成 kind: command 并写上命令
-    # （去掉上面的 instructions）。Master 在工作目录依次运行，不调 Agent；有命令失败时带着输出
-    # 回到 on_fail（不写就是前面最近的 Agent 阶段，即编码），计入 max_loops。不写 verify 就运行
-    # 仓库登记的检查命令。
+    name: 验收
+    kind: acceptance           # Agent 像使用者一样实际操作改动做出来的产品，逐条核对目标里的验收标准，
+                               # 每条写下证据；不改代码（它留下的改动和提交都会被丢掉），不运行检查命令
+    agent: claude-reviewer     # 以能执行命令的权限运行（核对要运行命令、调接口、开页面），不要求 CLI 支持只读
+    serve: true                # 先用仓库登记的服务启动命令为 Run 起服务，Agent 对着它核对（环境里有 $PORT 和
+                               # $ARES1_SERVICE_URL），结束后停掉；服务没有就绪时不启动 Agent，回到 on_fail。
+                               # 仓库没登记启动命令时不起服务，Agent 用项目自己的命令（命令行、脚本、测试）核对
+    inputs: [assessment]       # 评估结论放进提示词，按讨论后修改的需求核对
+    on_fail: implement         # 有条目没通过时带着没通过的条目和证据回到编码，计入 max_loops
+    # 想改用项目自己的端到端测试、冒烟测试，就改成 kind: command（去掉 agent 和 inputs），serve: true 留着，
+    # 写上命令；Master 起服务后在工作目录依次运行，不调 Agent，命令失败时带着输出回到 on_fail。
+    # 不写 verify 就运行仓库登记的检查命令。
     # kind: command
     # verify:
     #   commands: ["npx playwright test"]
@@ -299,7 +303,7 @@ stages:
     gate: true
     on_reject: implement
 `,
-    en: `# The self-development flow: assess → code → verify → review → E2E (placeholder) → approval before merging → merge
+    en: `# The self-development flow: assess → code → verify → review → acceptance (against the running service) → approval before merging → merge
 id: self-dev
 name: Self-development
 
@@ -308,7 +312,7 @@ defaults:
     max_retries: 2               # reworks allowed; an agent that errors is also retried this many times (with a backoff), counted apart
     on_agent_error: switch_agent # agent errors: once the retries are used up, another agent tries; if none succeeds, the Run ends as failed; human = wait for a human once the retries are used up
     on_exhausted: fail           # still failing after max_retries reworks, or rolled back more than max_loops times: the Run ends as failed, and a Run from an issue is redone with the reason; human = wait for a human
-  max_loops: 3                 # how many times a stage may be redone after rollbacks (sent back by a review or rejected at approval)
+  max_loops: 3                 # how many times a stage may be redone after rollbacks (sent back by a review, failed at acceptance or rejected at approval)
 
 stages:
   - id: assess
@@ -339,15 +343,23 @@ stages:
     on_fail: implement
 
   - id: e2e
-    name: E2E
-    kind: placeholder          # placeholder: not implemented yet, this step passes right away
-    instructions: |
-      End-to-end tests (not implemented yet)
-    # To run the project's own end-to-end tests, smoke tests or pre-deployment checks here, change
-    # it to kind: command and write the commands (and drop the instructions above). The Master runs
-    # them in order in the worktree, without an agent; when one fails, the stage goes back to
-    # on_fail (by default the nearest earlier agent stage, i.e. coding) with the output, counted
-    # toward max_loops. Without verify it runs the repo's verify commands.
+    name: Acceptance
+    kind: acceptance           # an agent uses what the change built as a user would and checks the goal's acceptance
+                               # criteria one by one, with evidence; it changes no code (whatever it leaves, commits
+                               # too, is dropped) and runs no verify commands
+    agent: claude-reviewer     # runs with permission to run commands (checking means commands, API calls, pages), so
+                               # its CLI need not support read-only
+    serve: true                # the Master first starts the service with the repo's registered start command, which the
+                               # agent checks against ($PORT and $ARES1_SERVICE_URL in its environment), and stops it
+                               # afterwards; a service that does not become ready goes back to on_fail without the agent.
+                               # A repo with no start command gets no service: the agent checks with the project's own
+                               # commands (command line, scripts, tests)
+    inputs: [assessment]       # the assessment goes into the prompt, to check the requirement as revised in the discussion
+    on_fail: implement         # back to coding with the failed criteria and their evidence, counted toward max_loops
+    # To use the project's own end-to-end or smoke tests instead, change it to kind: command (drop agent and
+    # inputs), keep serve: true and write the commands; the Master starts the service and runs them in order in
+    # the worktree, without an agent, and goes back to on_fail with the output when one fails. Without verify it
+    # runs the repo's verify commands.
     # kind: command
     # verify:
     #   commands: ["npx playwright test"]

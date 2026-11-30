@@ -49,7 +49,8 @@ github:
 
   # 键是看板「仓库」页登记的仓库名，必须和那里的名字一模一样；没写进来的仓库不接 GitHub
   repos:
-    # 前端项目：每次合并前跑 E2E，有这道保险就让低风险的提案自动采纳、自动合并、自动推送
+    # 前端项目：每次合并前跑 E2E、再由 Agent 对着跑起来的服务验收（仓库在看板上登记了服务启动命令，
+    # 比如 npm run dev），有这道保险就让低风险的提案自动采纳、自动合并、自动推送
     my-web:
       issues_repo: my-org/my-web # 在哪个 GitHub 仓库读写 issue（owner/name）；不写 = 由 gh 按本地仓库的 remote 推断
       template: with-e2e       # 从 issue 建 Run 用的模板，即 workflows/ 里模板的 id

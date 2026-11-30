@@ -1293,7 +1293,7 @@ defaults:
 - 每轮都重新起服务：回退后再走到这一阶段、暂停后接着做、Master 重启后恢复，都会拿一个新端口重新起服务。
 - 限制：Master 崩溃（不是正常停止，比如被 `kill -9`、机器断电）时，正在运行的服务进程组没人停，会一直留着成为孤儿进程，这次不处理。Master 重启后这一阶段会拿新端口重新起服务，不受影响；留下的进程要手动结束，日志里 `[ready after …ms at http://127.0.0.1:<端口>]` 一行写着它占的端口。
 
-默认的 `self-dev.yaml` 里 E2E 阶段仍是 `kind: placeholder`，注释写了怎样改成命令阶段。数据目录里已经装好的模板不会自动更新，需要时手动改；放在仓库 `.ares1/workflows/` 里的模板跟着代码一起改（见「仓库自带的流程模板」）。带命令阶段的完整模板见 [`docs/examples/workflows/with-e2e.yaml`](examples/workflows/with-e2e.yaml)。
+默认的 `self-dev.yaml`（和 Ares.1 仓库自带的 `.ares1/workflows/self-dev.yaml`）里，合并前的 E2E 阶段（id 仍是 `e2e`，名字是「验收」）是写了 `serve: true` 的验收阶段：仓库登记了服务启动命令时，Agent 对着跑起来的服务核对验收标准；没登记时 Agent 用项目自己的命令核对，见下面「验收阶段」的「默认模板的验收」。项目有自己的端到端测试、想用它们时，照模板里的注释把这一阶段改成 `kind: command`（去掉 `agent`），`serve: true` 留着，在 `verify.commands` 里写上命令，就是上面的「起服务再跑命令」。数据目录里已经装好的旧模板不会自动更新，E2E 阶段还是 `kind: placeholder`（照常直接通过），怎样手动更新见「默认模板的验收」里的「更新数据目录里的旧模板」；放在仓库 `.ares1/workflows/` 里的模板跟着代码一起改（见「仓库自带的流程模板」）。命令阶段和验收阶段都有的完整模板见 [`docs/examples/workflows/with-e2e.yaml`](examples/workflows/with-e2e.yaml)。
 
 ## 验收阶段
 
@@ -1357,7 +1357,7 @@ Agent 最后回复的 JSON（字段名和枚举值在各种语言下都一样）
 - `verdict` 为 `fail`：阶段标为没通过，原因（`failReason`）是 `acceptance`，看板上写「验收没有通过」，侦察摘要（「最近的 Run」）里写「验收第 n 轮没通过」，下面列出没通过的条目和证据（见「侦察」）。Run 回退到 `on_fail` 指向的阶段，交给那个阶段 Agent 的反馈是验收的 summary 和没通过的条目，每条带着证据（通过的和 `skipped` 的不交），编码 Agent 由此知道要改什么、问题是怎么看到的。和评审打回一样计入 `max_loops`，用完后按 `on_exhausted` 处理（见下面的「返工或回退用完时」）。改完再走到验收阶段时是新的一轮，重新验收全部标准。
 - 每一轮得出结论（不管通过没有）后，结果作为这一阶段的产物存下来：产物的名字和类型都是 `acceptance`，文件是数据目录的 `data/artifacts/<Run id>/acceptance-<阶段 id>-r<轮次>-<随机串>.json`，内容就是上面的 JSON。同时记一条叫「验收」的检查（`kind` 为 `acceptance`），通过与否看 `verdict`，详情是结论、summary 和每条的结果、证据。输出不合格、Agent 出错、服务没起来的那几次没有结论，不存产物。
 - Run 详情页在验收阶段下按轮次列出验收结论、summary 和每一条：✓ 通过、✗ 没通过、– 没有核对，条目下面是证据。验收结果放在这一轮的最上面，Agent 的执行记录在它下面；写了 `serve: true` 的，结果下面是这一轮的服务（见下面「起服务」）。
-- 看板的流程图（「配置」页和 Run 详情页）和「说明」页按做的顺序写验收阶段：写了 `serve: true` 的写成「Master 先启动服务，再由 X 对着它逐条核对验收标准，不改代码」，没写的写成「X 运行项目自己的命令逐条核对验收标准，不改代码」。X 是阶段的 Agent，写了不止一个候选时是「按难度从 A、B 中选出的 Agent」，和评审阶段的写法一样。
+- 看板的流程图（「配置」页和 Run 详情页）和「说明」页按做的顺序写验收阶段：写了 `serve: true` 的写成「Master 先启动服务，再由 X 对着它逐条核对验收标准，不改代码」，没写的写成「X 运行项目自己的命令逐条核对验收标准，不改代码」。X 是阶段的 Agent，写了不止一个候选时是「按难度从 A、B 中选出的 Agent」，和评审阶段的写法一样。「说明」页讲的是选中的那个仓库：它没登记服务启动命令时，`serve: true` 的验收阶段写成「仓库没登记服务启动命令，不起服务：X 运行项目自己的命令逐条核对验收标准，不改代码」，和 Run 实际的做法一样（见下面「起服务」）。
 - API：`GET /api/runs/:id` 的 `acceptance` 是 Run 各个验收阶段每一轮的结果，从旧到新，从产物文件读出：
 
 ```json
@@ -1405,7 +1405,62 @@ Agent 最后回复的 JSON（字段名和枚举值在各种语言下都一样）
 - Agent 出错（CLI 报错、超时等）按 `escalate` 处理，和别的 Agent 阶段一样（见「Agent 出错时」）：重试、换 Agent（写了 `agent_candidates` 时只在候选里换），或者卡住等人。超时是 `timeout_minutes`；花费照常算进 Run 的花费，`budget_usd` 也照常在每次启动 Agent 之前检查。
 - 验收要实际操作产品，比评审花得多、用时长。小改动不一定值得：可以只在需要的模板里加验收阶段，用 `agent_candidates` 按难度交给便宜的 Agent，或者用 `instructions` 说明哪些条目只要粗看。
 
-默认的 `self-dev.yaml` 里没有验收阶段。带注释的示例见 [`docs/examples/workflows/with-e2e.yaml`](examples/workflows/with-e2e.yaml) 的末尾（默认注释掉，去掉注释就能用）。
+带注释的示例见 [`docs/examples/workflows/with-e2e.yaml`](examples/workflows/with-e2e.yaml)：E2E 命令阶段之后、合并之前的验收阶段。
+
+### 默认模板的验收
+
+第一次启动时写进数据目录的默认 `self-dev.yaml`（中文版和 Ares.1 仓库自带的 `.ares1/workflows/self-dev.yaml` 一字不差）在评审之后、合并之前有一个验收阶段，所有用默认模板的项目开箱就在合并前验收：
+
+```yaml
+  - id: e2e
+    name: 验收
+    kind: acceptance
+    agent: claude-reviewer     # 以能执行命令的权限运行
+    serve: true
+    inputs: [assessment]
+    on_fail: implement
+```
+
+- 阶段 id 沿用以前的 `e2e`，名字是「验收」（英文版是 Acceptance）。Agent 是默认的 `claude-reviewer`：验收要运行命令、调接口，以能执行命令的权限运行，不要求 CLI 支持只读（见上面的「写法」）。换别的 Agent 时也要选能执行命令的，`permission: safe` 的 Agent 不能运行命令，核对不了。
+- 仓库登记了服务启动命令：Master 先为这个 Run 起服务，Agent 对着它核对，见上面的「起服务」。
+- 仓库没登记启动命令：不起服务，记一条 `stage.no_service`，Agent 照常验收，用项目自己的命令（命令行、脚本、测试）核对。阶段不会因为没有服务而失败，通过与否只看 Agent 的结论，通过后照常进入合并。要让 Agent 对着跑起来的服务核对，就在「仓库」页给仓库登记启动命令（见「登记仓库」的「服务启动命令」）。
+- 没通过时带着没通过的条目和证据回到编码，计入 `max_loops`。
+- 想用项目自己的端到端测试代替 Agent 验收，照模板里的注释改成 `kind: command`（去掉 `agent`），`serve: true` 留着，写上 `verify.commands`（见「命令阶段」的「起服务再跑命令」）。两样都要时，参照 [`with-e2e.yaml`](examples/workflows/with-e2e.yaml) 放两个阶段。
+- 每个 Run 每一轮多一次验收 Agent 的调用，花费和用时都会增加（见上面的「出错和费用」）。小项目觉得不值得时，可以把这一阶段改成 `kind: placeholder`（去掉 `agent`、`serve`、`inputs` 和 `on_fail`），执行到这里直接通过。
+
+#### 给 Ares.1 自己登记启动命令
+
+Ares.1 用自己仓库的 `self-dev` 模板开发自己时，登记了启动命令，看板和 API 的改动就会被验收 Agent 实际跑一遍。在看板「仓库」页点 Ares.1 仓库的「修改」，在「服务」一栏填：
+
+- 启动命令：`npm run build && node dist/cli.js --home "$(mktemp -d)" --port "$PORT"`
+- 就绪路径：`/api/health`
+- 就绪超时：留空用默认的 120 秒，构建也算在里面，机器慢时调大。
+
+或者用 API（`:id` 是仓库的 id 或名字，见「服务启动命令」）：
+
+```bash
+curl -X PATCH http://127.0.0.1:4870/api/repos/<仓库名> \
+  -H 'Content-Type: application/json' \
+  -d '{"serve": {"command": "npm run build && node dist/cli.js --home \"$(mktemp -d)\" --port \"$PORT\"", "readyPath": "/api/health"}}'
+```
+
+为什么这样写：
+
+- 先构建：`npm run build` 编译 Master 到 `dist/`、构建看板到 `dist/web/`，验收的是这个 Run 的代码，不是正在运行的 Master。
+- `--home "$(mktemp -d)"`：每次用一个新建的空数据目录（在系统临时目录里），不碰 `~/.ares1` 里的数据，也不和正在运行的 Master 抢同一个数据库。空数据目录里没有登记的仓库，这个 Master 不会去读 GitHub、GitLab 或调度 Agent；`upgrade.auto` 默认关着，也不会自己升级。
+- `--port "$PORT"`：监听 Master 为这个 Run 分配的端口，不用 `config.yaml` 里的 4870（正在运行的 Master 占着它），几个 Run 同时验收时也各用各的端口。`--home`、`--port` 是 `ares1` 命令的参数，以 `src/cli.ts` 为准。
+- 就绪路径 `/api/health`：Master 启动完成、开始监听后它就返回 200。验收 Agent 环境里的 `$ARES1_SERVICE_URL` 就是这个 Master 的看板地址，API 在它下面的 `/api/`。
+- 验收结束后 Master 停掉整个进程组，临时 Master 收到 SIGTERM 正常退出；临时数据目录留在系统临时目录里，由系统清理。
+
+保存前可以点「试运行表单里的命令和服务」，确认服务能就绪（见「试运行准备命令和检查命令」）。
+
+#### 更新数据目录里的旧模板
+
+数据目录里已经装好的 `workflows/self-dev.yaml` 不会自动更新。旧版本的 E2E 阶段是 `kind: placeholder`，执行到这里直接通过，照常能用，只是没有验收。想用上验收，任选一种：
+
+1. 手动改：把旧模板里整个 `e2e` 阶段换成上面「默认模板的验收」里的那段 YAML（模板里有需求评估阶段时 `inputs: [assessment]` 要留着，否则加载时警告），保存后 Master 自动重新加载，之后新建的 Run 用新的流程；已经建好的 Run 仍按建 Run 时的模板走。
+2. 给 Ares.1 自己用的：删掉数据目录里的 `workflows/self-dev.yaml`，改用仓库自带的 `.ares1/workflows/self-dev.yaml`，它跟着代码更新，以后默认模板再改也不用手动同步（见「从数据目录的模板切换到仓库自带的」）。
+3. 让 Master 重新写一份默认模板：只删 `workflows/self-dev.yaml` 不会重新写入，Master 只在启动时发现整个 `workflows/` 目录不存在才写默认模板。所以先停掉 Master，把 `workflows/` 整个目录移走（里面别的模板先备份），再启动 Master，它会按 `config.yaml` 的 `language` 写入新的 `self-dev.yaml`，之后把备份的其他模板放回去。旧模板里自己改过的地方要照着重新改一遍。
 
 ## 返工或回退用完时
 
