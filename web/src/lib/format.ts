@@ -1,4 +1,5 @@
 import { isCostUnknown } from '../../../src/api/cost.js';
+import type { AcceptanceCheckView, AcceptanceResultView } from '../../../src/api/types.js';
 import { agentEffort } from '../../../src/config/effort.js';
 import type { AgentConfig } from '../../../src/config/schema.js';
 import { type RunTimes, runTimeParts } from '../../../src/engine/times.js';
@@ -90,6 +91,44 @@ export const FAIL_REASON: Record<StageFailReason, string> = {
     return t({ zh: '验收没有通过', en: 'Acceptance failed' });
   },
 };
+
+/** The verdict of one round of an acceptance stage. */
+export const ACCEPTANCE_VERDICT: Record<
+  AcceptanceResultView['verdict'],
+  { label: string; tone: Tone }
+> = {
+  pass: badge('验收通过', 'Accepted', 'success'),
+  fail: badge('验收没有通过', 'Not accepted', 'danger'),
+};
+
+/**
+ * What the acceptance agent found for one criterion, with the mark the list shows it by;
+ * `skipped`: it could not check it.
+ */
+export const ACCEPTANCE_RESULT: Record<
+  AcceptanceCheckView['result'],
+  { label: string; tone: Tone; mark: string }
+> = {
+  pass: markedBadge('通过', 'Passed', 'success', '✓'),
+  fail: markedBadge('没通过', 'Failed', 'danger', '✗'),
+  skipped: markedBadge('没有核对', 'Not checked', 'muted', '–'),
+};
+
+/** A `badge` with a mark; not spread from one, which would read the label at import. */
+function markedBadge(
+  zh: string,
+  en: string,
+  tone: Tone,
+  mark: string,
+): { label: string; tone: Tone; mark: string } {
+  return {
+    get label() {
+      return t({ zh, en });
+    },
+    tone,
+    mark,
+  };
+}
 
 const defaultEffort = () => t({ zh: '默认 effort', en: 'default effort' });
 

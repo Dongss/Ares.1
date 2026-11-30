@@ -905,6 +905,65 @@ textarea:focus {
 .check-fail .check-icon {
   color: var(--danger);
 }
+/* an acceptance round: verdict, summary, each criterion with its evidence */
+.acceptance-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.acceptance-summary {
+  margin: 4px 0 8px;
+  white-space: pre-wrap;
+}
+.acceptance-checks {
+  list-style: none;
+  margin: 4px 0;
+  padding: 0;
+}
+.acceptance-check {
+  display: flex;
+  gap: 6px;
+  padding: 6px 8px;
+  margin: 4px 0;
+  border-left: 3px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface-2);
+}
+.acceptance-pass {
+  border-left-color: var(--success);
+}
+.acceptance-fail {
+  border-left-color: var(--danger);
+  background: var(--danger-bg);
+}
+.acceptance-skipped {
+  border-left-color: var(--text-2);
+}
+.acceptance-mark {
+  flex: none;
+  width: 18px;
+  font-weight: 700;
+  color: var(--text-2);
+}
+.acceptance-pass .acceptance-mark {
+  color: var(--success);
+}
+.acceptance-fail .acceptance-mark {
+  color: var(--danger);
+}
+.acceptance-body {
+  min-width: 0;
+}
+.acceptance-criterion {
+  font-weight: 600;
+}
+.acceptance-evidence {
+  margin-top: 2px;
+  font-size: 12.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .approval {
   margin: 6px 0;
   padding: 6px 10px;

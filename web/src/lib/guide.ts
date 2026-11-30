@@ -772,22 +772,46 @@ export function runStages(
               s.onFail ? ` to "${s.onFail.name}"` : ''
             }`,
           })
-        : t({
-            zh: `${agent} 执行，检查命令通过才算完成`,
-            en: `${agent} does the work; it is done only when the checks pass`,
-          });
+        : s.kind === 'acceptance'
+          ? acceptanceWork(agent, s)
+          : t({
+              zh: `${agent} 执行，检查命令通过才算完成`,
+              en: `${agent} does the work; it is done only when the checks pass`,
+            });
     return s.gate
       ? {
           id,
           name,
           actors: ['ai', 'human'],
           note: t({
-            zh: `${work}，完成后等你审批`,
+            zh: `${work}，${s.kind === 'acceptance' ? '通过' : '完成'}后等你审批`,
             en: `${work}; then waits for your approval`,
           }),
         }
       : { id, name, actors: ['ai'], note: work };
   });
+}
+
+/**
+ * What an acceptance stage does, for `runStages`: who checks the criteria, against what (the
+ * running service with `serve: true`, else the project's own commands), and where a failure goes.
+ */
+function acceptanceWork(agent: string, s: Pick<FlowStage, 'serve' | 'onFail'>): string {
+  const back = s.onFail
+    ? t({
+        zh: `，有没通过的就带着证据回到「${s.onFail.name}」`,
+        en: `; anything that fails goes back to "${s.onFail.name}" with the evidence`,
+      })
+    : '';
+  return s.serve
+    ? t({
+        zh: `${agent} 对着跑起来的服务逐条核对验收标准，不改代码${back}`,
+        en: `${agent} checks the acceptance criteria one by one against the running service, without changing code${back}`,
+      })
+    : t({
+        zh: `${agent} 运行项目自己的命令逐条核对验收标准，不改代码${back}`,
+        en: `${agent} checks the acceptance criteria one by one with the project's own commands, without changing code${back}`,
+      });
 }
 
 /** Autonomy levels: L0 a human accepts, L1 accepted automatically, L2 also merged without approval. */

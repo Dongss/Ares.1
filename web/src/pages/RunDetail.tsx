@@ -1,6 +1,11 @@
 import { Fragment, useEffect, useState } from 'react';
 import { isCostUnknown } from '../../../src/api/cost.js';
-import type { ConfigView, ConflictWait, RunDetail } from '../../../src/api/types.js';
+import type {
+  AcceptanceResultView,
+  ConfigView,
+  ConflictWait,
+  RunDetail,
+} from '../../../src/api/types.js';
 import {
   changeRequestTerms,
   effectiveBudget,
@@ -26,6 +31,8 @@ import { newBudget, suggestedBudget } from '../lib/budget.js';
 import { repoSourceOf } from '../lib/config.js';
 import { buildFlow, stageProgress } from '../lib/flow.js';
 import {
+  ACCEPTANCE_RESULT,
+  ACCEPTANCE_VERDICT,
   ATTEMPT_OUTCOME,
   ATTEMPT_STATUS,
   agentOptionLabel,
@@ -1058,6 +1065,7 @@ function StageBlock(props: {
   const checks = detail.checks.filter((c) => c.stageRunId === sr.id && !c.attemptId);
   const approvals = detail.approvals.filter((a) => a.stageRunId === sr.id);
   const artifacts = detail.artifacts.filter((a) => a.stageRunId === sr.id);
+  const accepted = detail.acceptance.filter((a) => a.stageRunId === sr.id);
   const def = detail.run.template.stages.find((s) => s.id === sr.stageId);
   const kind = def?.kind;
   const placeholder = kind === 'placeholder';
@@ -1102,6 +1110,14 @@ function StageBlock(props: {
           })}
         </p>
       )}
+      {kind === 'acceptance' && (
+        <p className="hint">
+          {t({
+            zh: 'Agent 实际使用这一轮的成果，逐条核对目标的验收标准并写下证据；它不改代码，留下的改动和提交都会丢掉。没通过时带着没通过的条目和证据回退。',
+            en: "The agent uses what this round built and checks the goal's acceptance criteria one by one, writing down the evidence. It changes no code: whatever it leaves, commits included, is dropped. When it fails, the stage goes back with the failed criteria and their evidence.",
+          })}
+        </p>
+      )}
       {autoPlan && <p className="hint">{autoPlan}</p>}
       {sr.feedback && (
         <Collapsible title={t({ zh: '这一轮要处理的反馈', en: 'Feedback for this round' })}>
@@ -1118,6 +1134,9 @@ function StageBlock(props: {
         />
       ))}
       {checks.length > 0 && <CheckList checks={checks} />}
+      {accepted.map((result) => (
+        <AcceptanceReport key={result.artifactId} result={result} />
+      ))}
       {approvals.map((a) => (
         <ApprovalLine key={a.id} approval={a} />
       ))}
@@ -1311,6 +1330,48 @@ function CheckList({ checks }: { checks: CheckResult[] }) {
         </li>
       ))}
     </ul>
+  );
+}
+
+/**
+ * One round of an acceptance stage: its verdict and summary, then every criterion with its mark
+ * and evidence. Open by default, like a review: what failed and why is what a human comes for.
+ */
+function AcceptanceReport({ result }: { result: AcceptanceResultView }) {
+  const verdict = ACCEPTANCE_VERDICT[result.verdict];
+  return (
+    <Collapsible
+      defaultOpen
+      className="acceptance"
+      title={
+        <span className="acceptance-title">
+          <span>{t({ zh: '验收结果', en: 'Acceptance result' })}</span>
+          <Badge tone={verdict.tone}>{verdict.label}</Badge>
+        </span>
+      }
+    >
+      <p className="acceptance-summary">{result.summary}</p>
+      <ol className="acceptance-checks">
+        {result.checks.map((check, i) => {
+          const mark = ACCEPTANCE_RESULT[check.result];
+          return (
+            // biome-ignore lint/suspicious/noArrayIndexKey: a recorded list that never changes
+            <li key={i} className={`acceptance-check acceptance-${check.result}`}>
+              <span className="acceptance-mark" title={mark.label}>
+                {mark.mark}
+              </span>
+              <div className="acceptance-body">
+                <div className="acceptance-criterion">{check.criterion}</div>
+                <div className="acceptance-evidence">
+                  <span className="muted">{t({ zh: '证据：', en: 'Evidence: ' })}</span>
+                  {check.evidence}
+                </div>
+              </div>
+            </li>
+          );
+        })}
+      </ol>
+    </Collapsible>
   );
 }
 

@@ -113,6 +113,7 @@ src/
     types.ts          API data types, shared by Master and dashboard
     agents.ts, stats.ts, workspaces.ts, iterations.ts, proposals.ts, diff.ts   Agents, Stats,
                       Workspaces, Iterations and local proposals data, diffs
+    acceptance.ts     a Run's acceptance results, read from its acceptance stages' artifacts
     cost.ts           whether a cost is unknown (shared with the dashboard)
     static.ts         serves the built dashboard
 scripts/

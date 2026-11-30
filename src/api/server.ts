@@ -64,6 +64,7 @@ import {
   isGitRepo,
   validBranchName,
 } from '../workspace/git.js';
+import { acceptanceResults } from './acceptance.js';
 import { agentSummaries } from './agents.js';
 import { isCostUnknown } from './cost.js';
 import { diffView, runDiffRange } from './diff.js';
@@ -756,15 +757,18 @@ export function createApi(deps: ApiDeps): Hono {
     const run = store.getRun(id);
     const repo = store.getRepo(run.repoId);
     const redoAt = redoDueAt(run, sourcePollMinutes(config().master, repo.name));
+    const stageRuns = store.listStageRuns(id);
+    const artifacts = store.listArtifacts(id);
     return c.json({
       run,
       repo,
-      stageRuns: store.listStageRuns(id),
+      stageRuns,
       tasks: store.listRunTasks(id),
       attempts: store.listRunAttempts(id),
       checks: store.listChecks(id),
       approvals: store.listApprovals(id),
-      artifacts: store.listArtifacts(id),
+      artifacts,
+      acceptance: acceptanceResults(artifacts, stageRuns),
       times: storedRunTimes(store, run),
       ...(await engine.inspectWorkspace(run)),
       rateLimited: engine.rateLimited(run),

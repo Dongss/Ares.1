@@ -7,6 +7,7 @@ import type { FakeContext } from '../src/adapters/fake.js';
 import { AGENT_GH_TOKEN, AGENT_GITLAB_TOKEN } from '../src/adapters/process.js';
 import { statsSince } from '../src/api/stats.js';
 import type {
+  AcceptanceResultView,
   AgentEventRecord,
   AgentSummary,
   BacklogRepoStatus,
@@ -53,6 +54,7 @@ import type {
 import {
   ASSESS_AGENTS_YAML,
   ASSESS_WORKFLOW_YAML,
+  acceptance,
   assessment,
   blockOnAgentError,
   blockOverBudget,
@@ -859,6 +861,8 @@ describe('HTTP API', () => {
     // The approval asked for is not decided yet, so it does not count.
     expect(detail.json.times).toMatchObject({ totalMs: null, approvalMs: 0 });
     expect(detail.json.times).toEqual(storedRunTimes(h.master.store, h.master.store.getRun(id)));
+    // No acceptance stage in the template, so nothing was checked.
+    expect(detail.json.acceptance).toEqual([]);
     const reviewArtifact = detail.json.artifacts.find((a: { name: string }) => a.name === 'review');
     const artifact = await call('GET', `/api/runs/${id}/artifacts/${reviewArtifact.id}`);
     expect(artifact.text).toContain('评审结论');
@@ -887,6 +891,87 @@ describe('HTTP API', () => {
     expect(list.json[0].template).toBeUndefined();
     const events = await call('GET', `/api/runs/${id}/events`);
     expect(events.json.map((e: { type: string }) => e.type)).toContain('merge.done');
+  });
+
+  it('gives what each acceptance round found, oldest first', async () => {
+    const agents = `${TEST_AGENTS_YAML}  acceptor:\n    cli: fake\n    model: acceptor\n`;
+    const workflow = TEST_WORKFLOW_YAML.replace(
+      '  - id: merge\n',
+      '  - id: accept\n    name: 验收\n    kind: acceptance\n    agent: acceptor\n  - id: merge\n',
+    ).replace('    gate: true\n', '');
+    const broken = {
+      criterion: '首页显示 ok',
+      result: 'fail' as const,
+      evidence: 'curl http://localhost/ 返回 500',
+    };
+    const fixed = { ...broken, result: 'pass' as const, evidence: 'curl 返回 200，显示 ok' };
+    const skipped = {
+      criterion: '支付成功',
+      result: 'skipped' as const,
+      evidence: '要用真实付款，没法核对',
+    };
+    let coded = 0;
+    let accepted = 0;
+    h = await harness({
+      agents,
+      workflow,
+      scripts: {
+        coder: (ctx) => {
+          coded++;
+          writeFile(join(ctx.input.workdir, 'feature.txt'), `ok ${coded}\n`);
+          return done();
+        },
+        reviewer: () => review(),
+        acceptor: () => {
+          accepted++;
+          return accepted === 1
+            ? acceptance([broken, skipped], { summary: '首页报错' })
+            : acceptance([fixed, skipped], { summary: '都核对过了' });
+        },
+      },
+    });
+    const id = h.run('加首页').id;
+    await h.waitStatus(id, 'completed');
+
+    const rounds = h.master.store.listStageRuns(id).filter((sr) => sr.stageId === 'accept');
+    expect(rounds.map((sr) => [sr.round, sr.status])).toEqual([
+      [1, 'failed'],
+      [2, 'passed'],
+    ]);
+    const artifacts = h.master.store.listArtifacts(id).filter((a) => a.kind === 'acceptance');
+    expect(artifacts.map((a) => a.stageRunId)).toEqual(rounds.map((sr) => sr.id));
+    const [failedRound, passedRound] = rounds;
+    const [failedReport, passedReport] = artifacts;
+    if (!failedRound || !passedRound || !failedReport || !passedReport) throw new Error('rounds');
+    const detail = await call('GET', `/api/runs/${id}`);
+    expect(detail.json.acceptance).toEqual([
+      {
+        artifactId: failedReport.id,
+        stageRunId: failedRound.id,
+        stageId: 'accept',
+        round: 1,
+        verdict: 'fail',
+        checks: [broken, skipped],
+        summary: '首页报错',
+      },
+      {
+        artifactId: passedReport.id,
+        stageRunId: passedRound.id,
+        stageId: 'accept',
+        round: 2,
+        verdict: 'pass',
+        checks: [fixed, skipped],
+        summary: '都核对过了',
+      },
+    ] satisfies AcceptanceResultView[]);
+
+    // A report that cannot be read is left out; the artifact is still listed.
+    writeFile(failedReport.path, '{"verdict": "pass"');
+    const again = await call('GET', `/api/runs/${id}`);
+    expect(again.json.acceptance.map((a: AcceptanceResultView) => a.round)).toEqual([2]);
+    expect(
+      again.json.artifacts.filter((a: { kind: string }) => a.kind === 'acceptance'),
+    ).toHaveLength(2);
   });
 
   it("gives a Run's pull request (deliver: pr), and refuses to retry one waiting for it", async () => {

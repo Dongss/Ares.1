@@ -618,6 +618,45 @@ describe('the Run stages', () => {
     );
   });
 
+  it('says who accepts the work, against what, and where a failure goes back to', () => {
+    const acceptWith = (accept: Record<string, unknown>) => {
+      const withAcceptance = TemplateSchema.parse({
+        ...template,
+        stages: template.stages.map((s) =>
+          s.id === 'e2e'
+            ? { id: 'e2e', name: '验收', kind: 'acceptance', agent: 'claude-reviewer', ...accept }
+            : s,
+        ),
+      });
+      const cfg = { ...config, templates: [withAcceptance] } as typeof config;
+      const i = { ...input(manualRepo), flow: issueFlow(cfg, manualRepo, ['npm test']) };
+      return runStages(i)?.find((s) => s.id === 'e2e');
+    };
+    expect(acceptWith({})).toEqual({
+      id: 'e2e',
+      name: '验收',
+      actors: ['ai'],
+      note: 'claude-reviewer 运行项目自己的命令逐条核对验收标准，不改代码，有没通过的就带着证据回到「编码」',
+    });
+    expect(acceptWith({ serve: true, gate: true })).toEqual({
+      id: 'e2e',
+      name: '验收',
+      actors: ['ai', 'human'],
+      note: 'claude-reviewer 对着跑起来的服务逐条核对验收标准，不改代码，有没通过的就带着证据回到「编码」，通过后等你审批',
+    });
+    expect(acceptWith({ on_fail: 'review' })?.note).toBe(
+      'claude-reviewer 运行项目自己的命令逐条核对验收标准，不改代码，有没通过的就带着证据回到「评审」',
+    );
+    setLang('en');
+    expect(acceptWith({})?.note).toBe(
+      'claude-reviewer checks the acceptance criteria one by one with the project\'s own commands, without changing code; anything that fails goes back to "编码" with the evidence',
+    );
+    const english = acceptWith({ serve: true, gate: true })?.note;
+    expect(english).toBe(
+      'claude-reviewer checks the acceptance criteria one by one against the running service, without changing code; anything that fails goes back to "编码" with the evidence; then waits for your approval',
+    );
+  });
+
   it('says an agent is picked by difficulty from the candidates of a stage', () => {
     const withCandidates = TemplateSchema.parse({
       ...template,

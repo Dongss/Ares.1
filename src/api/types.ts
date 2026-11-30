@@ -269,6 +269,11 @@ export interface RunDetail {
   approvals: Approval[];
   artifacts: Artifact[];
   /**
+   * What each round of the Run's acceptance stages found, oldest first: read from the rounds'
+   * `acceptance` artifacts; one that cannot be read or parsed is left out.
+   */
+  acceptance: AcceptanceResultView[];
+  /**
    * The Run's time split into agent work, queueing and waiting for people, as the scout's digest
    * and the issue's closing comment split it. Only parts that ended count while the Run goes on.
    */
@@ -314,6 +319,28 @@ export interface RunDetail {
    * waiting for a redo.
    */
   redoAt: string | null;
+}
+
+/**
+ * One acceptance criterion as the acceptance agent checked it: passed, failed, or `skipped` when
+ * it could not check it. `evidence`: what it did and saw, or why it could not check.
+ */
+export interface AcceptanceCheckView {
+  criterion: string;
+  result: 'pass' | 'fail' | 'skipped';
+  evidence: string;
+}
+
+/** One round of an acceptance stage: its verdict, every criterion checked and the summary. */
+export interface AcceptanceResultView {
+  /** The `acceptance` artifact it was read from. */
+  artifactId: string;
+  stageRunId: string;
+  stageId: string;
+  round: number;
+  verdict: 'pass' | 'fail';
+  checks: AcceptanceCheckView[];
+  summary: string;
 }
 
 /** A Run waiting for its agent's quota: which agent hit the limit and when the Run goes on. */

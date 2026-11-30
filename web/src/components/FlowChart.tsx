@@ -80,6 +80,22 @@ function FlowStageBody({ stage, progress }: { stage: FlowStage; progress?: FlowP
       {stage.kind === 'review' && (
         <Line label={kindLabel()}>{t({ zh: '评审', en: 'Review' })}</Line>
       )}
+      {stage.kind === 'acceptance' && (
+        <Line label={kindLabel()}>
+          {t({ zh: '验收', en: 'Acceptance' })}
+          <span className="flow-sub">
+            {stage.serve
+              ? t({
+                  zh: '对着跑起来的服务逐条核对验收标准，附上证据，不改代码',
+                  en: 'Checks the acceptance criteria one by one against the running service, with evidence, without changing code',
+                })
+              : t({
+                  zh: '运行项目自己的命令逐条核对验收标准，附上证据，不改代码',
+                  en: "Checks the acceptance criteria one by one with the project's own commands, with evidence, without changing code",
+                })}
+          </span>
+        </Line>
+      )}
       {stage.kind === 'assess' && (
         <Line label={kindLabel()}>
           {t({ zh: '需求评估', en: 'Requirement assessment' })}
@@ -192,7 +208,9 @@ function FlowStageBody({ stage, progress }: { stage: FlowStage; progress?: FlowP
             ? t({ zh: '合并前人工审批', en: 'A human approves before merging' })
             : stage.kind === 'command'
               ? t({ zh: '命令通过后人工审批', en: 'A human approves once the commands pass' })
-              : t({ zh: '完成后人工审批', en: 'A human approves when done' })}
+              : stage.kind === 'acceptance'
+                ? t({ zh: '验收通过后人工审批', en: 'A human approves once it is accepted' })
+                : t({ zh: '完成后人工审批', en: 'A human approves when done' })}
         </Line>
       )}
       {stage.onReject && (

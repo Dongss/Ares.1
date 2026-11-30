@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { setLang } from '../../../src/i18n.js';
 import {
+  ACCEPTANCE_RESULT,
+  ACCEPTANCE_VERDICT,
   agentOptionLabel,
   attemptAgentLabel,
   FAIL_REASON,
@@ -440,6 +442,27 @@ describe('format helpers in English', () => {
     setLang('en');
     expect(FAIL_REASON.conflict).toBe('Conflicts with the target branch');
     expect(Object.values(FAIL_REASON).join(' ')).not.toMatch(/[\u4e00-\u9fff]/);
+  });
+
+  it('names acceptance verdicts and results in the language in use, read when shown', () => {
+    expect(ACCEPTANCE_VERDICT.fail).toMatchObject({
+      label: '\u9a8c\u6536\u6ca1\u6709\u901a\u8fc7',
+      tone: 'danger',
+    });
+    expect(ACCEPTANCE_RESULT.skipped).toMatchObject({
+      label: '\u6ca1\u6709\u6838\u5bf9',
+      tone: 'muted',
+      mark: '\u2013',
+    });
+    setLang('en');
+    expect(ACCEPTANCE_VERDICT.pass).toMatchObject({ label: 'Accepted', tone: 'success' });
+    expect(ACCEPTANCE_RESULT.fail).toMatchObject({
+      label: 'Failed',
+      tone: 'danger',
+      mark: '\u2717',
+    });
+    const labels = [...Object.values(ACCEPTANCE_VERDICT), ...Object.values(ACCEPTANCE_RESULT)];
+    expect(labels.map((l) => l.label).join(' ')).not.toMatch(/[\u4e00-\u9fff]/);
   });
 
   it('excerpts English command failures and review issues the same way', () => {
