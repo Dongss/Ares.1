@@ -3914,9 +3914,9 @@ export class Engine {
   private rollback(run: Run, sr: StageRun): void {
     const def = run.template.stages.find((s) => s.id === sr.stageId);
     const reason = sr.failReason === 'rejected' ? 'reject' : 'fail';
-    // Only review / merge / command stages fail their checks or a merge (failTarget); agent stages
-    // rework instead and reach here only after a rejected approval. The fallback keeps
-    // rollbackTarget's rule.
+    // Only review / acceptance / merge / command stages fail their checks or a merge
+    // (failTarget); agent stages rework instead and reach here only after a rejected approval.
+    // The fallback keeps rollbackTarget's rule.
     const target =
       (reason === 'fail' ? failTarget(run.template, sr.stageId) : null) ??
       rollbackTarget(run.template, sr.stageId, reason);
