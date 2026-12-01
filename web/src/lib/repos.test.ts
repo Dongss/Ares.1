@@ -15,20 +15,29 @@ import {
   type AddRepoForm,
   adoptServeSuggestion,
   adoptSuggestionLabel,
+  cardEnvNamesMissing,
+  cardEnvReminder,
   detectedBox,
   detectionNote,
   detectLabel,
   type EnvForm,
   emptyServeForm,
+  envAddNamedRow,
   envAddRow,
+  envEditLabel,
+  envEmptyValueNames,
   envFormChanged,
   envFormInit,
+  envNamesNotRegistered,
   envRemovedNames,
   envRemoveRow,
   envRequest,
   envRowProblems,
   envSetLabel,
   envSetRow,
+  envSuggestionLabel,
+  envSuggestions,
+  envSuggestionsLead,
   lacksVerify,
   missingProgramNote,
   newRepoInput,
@@ -175,6 +184,7 @@ describe('detecting commands on the edit form', () => {
     verify,
     setup,
     serve,
+    envVars: null,
     basis: ['Go：go.mod'],
   });
 
@@ -1007,6 +1017,127 @@ describe('environment variables form', () => {
     expect(texts[0]).toBe('Set');
     expect(texts[1]).toBe('The variable needs a name');
     expect(texts[4]).toBe('API_KEY is there twice: a name may have one row only');
+    expect(texts.join('\n')).not.toMatch(/[一-鿿]/);
+  });
+});
+
+describe('the variables an example env file suggests', () => {
+  const vars = (...names: string[]) => names.map((name) => ({ name, set: true as const }));
+  const suggested = { names: ['DATABASE_URL', 'API_KEY', 'REDIS_URL'], file: '.env.example' };
+
+  it('tells the names the repo has not registered, in the file order', () => {
+    expect(envNamesNotRegistered(suggested.names, [])).toEqual(suggested.names);
+    expect(envNamesNotRegistered(suggested.names, vars('API_KEY', 'OTHER'))).toEqual([
+      'DATABASE_URL',
+      'REDIS_URL',
+    ]);
+    expect(
+      envNamesNotRegistered(suggested.names, vars('DATABASE_URL', 'API_KEY', 'REDIS_URL')),
+    ).toEqual([]);
+  });
+
+  it('reminds on the card of what is not registered, never once DATABASE_URL is', () => {
+    const one = { names: ['DATABASE_URL'], file: '.env.example' };
+    expect(cardEnvNamesMissing(one, { env: [], files: [] })).toEqual(['DATABASE_URL']);
+    expect(cardEnvNamesMissing(one, { env: vars('DATABASE_URL'), files: [] })).toEqual([]);
+    // Names are case-sensitive, like the environment.
+    expect(cardEnvNamesMissing(one, { env: vars('database_url'), files: [] })).toEqual([
+      'DATABASE_URL',
+    ]);
+    // A secret file .env may give them all; one elsewhere does not.
+    expect(cardEnvNamesMissing(one, { env: [], files: [{ path: '.env' }] })).toEqual([]);
+    expect(cardEnvNamesMissing(one, { env: [], files: [{ path: 'app/.env' }] })).toEqual([
+      'DATABASE_URL',
+    ]);
+    // Nothing detected (yet, or it could not be read), or no file: nothing to remind of.
+    expect(cardEnvNamesMissing(null, { env: [], files: [] })).toEqual([]);
+    expect(cardEnvNamesMissing(undefined, { env: [], files: [] })).toEqual([]);
+    expect(
+      cardEnvNamesMissing({ names: [], file: '.env.example' }, { env: [], files: [] }),
+    ).toEqual([]);
+    expect(cardEnvReminder('.env.example', ['DATABASE_URL', 'API_KEY'], [])).toBe(
+      '项目的 .env.example 列了还没登记的变量：DATABASE_URL、API_KEY。项目跑起来要用的话，点「添加环境变量」补上。',
+    );
+    expect(cardEnvReminder('.env.sample', ['A'], vars('B'))).toContain('点「编辑环境变量」补上');
+  });
+
+  it('marks each name as the form stands: set, added, or missing', () => {
+    let form = envFormInit(vars('API_KEY'));
+    expect(envSuggestions(form, suggested.names)).toEqual([
+      { name: 'DATABASE_URL', state: 'missing' },
+      { name: 'API_KEY', state: 'set' },
+      { name: 'REDIS_URL', state: 'missing' },
+    ]);
+    form = envAddNamedRow(form, 'DATABASE_URL');
+    expect(envSuggestions(form, suggested.names).map((s) => s.state)).toEqual([
+      'added',
+      'set',
+      'missing',
+    ]);
+    // A variable whose row was removed is missing again: saving would delete it.
+    const removed = envRemoveRow(form, 0);
+    expect(envSuggestions(removed, ['API_KEY'])).toEqual([{ name: 'API_KEY', state: 'missing' }]);
+    // A row typed by hand counts, its name trimmed.
+    const typed = envSetRow(envAddRow(form), 2, { name: ' REDIS_URL ' });
+    expect(envSuggestions(typed, ['REDIS_URL'])).toEqual([{ name: 'REDIS_URL', state: 'added' }]);
+    expect(envSuggestionLabel('set')).toBe('已设置');
+    expect(envSuggestionLabel('missing')).toBe('还没登记');
+  });
+
+  it('adds a row with the name and a blank value, in the blank row first, saving nothing', () => {
+    // A repo without variables starts with one blank row, which takes the name.
+    const empty = envFormInit([]);
+    const first = envAddNamedRow(empty, 'DATABASE_URL');
+    expect(first.rows).toEqual([{ id: 0, name: 'DATABASE_URL', value: '', saved: false }]);
+    const second = envAddNamedRow(first, 'API_KEY');
+    expect(second.rows).toEqual([
+      { id: 0, name: 'DATABASE_URL', value: '', saved: false },
+      { id: 1, name: 'API_KEY', value: '', saved: false },
+    ]);
+    // Rows of the repo's are left as they are.
+    const withSaved = envAddNamedRow(envFormInit(vars('API_KEY')), 'DATABASE_URL');
+    expect(withSaved.rows).toEqual([
+      { id: 0, name: 'API_KEY', value: '', saved: true },
+      { id: 1, name: 'DATABASE_URL', value: '', saved: false },
+    ]);
+    // Saved as it is, the value would be empty, which the form points out.
+    expect(envRowProblems(second).size).toBe(0);
+    expect(envRequest(second)).toEqual({ DATABASE_URL: '', API_KEY: '' });
+    expect(envEmptyValueNames(second)).toEqual(['DATABASE_URL', 'API_KEY']);
+    const filled = envSetRow(second, 0, { value: 'postgres://x' });
+    expect(envEmptyValueNames(filled)).toEqual(['API_KEY']);
+    // A variable the repo has keeps its value when left blank: nothing to point out.
+    expect(envEmptyValueNames(envFormInit(vars('API_KEY')))).toEqual([]);
+  });
+
+  it('says where the names come from, and that a secret file .env may give them', () => {
+    expect(envSuggestionsLead('.env.example', [])).toContain(
+      '项目的 .env.example 列了下面这些变量',
+    );
+    expect(envSuggestionsLead('.env.example', [])).not.toContain('私密文件');
+    expect(envSuggestionsLead('.env.example', [{ path: '.env' }])).toContain(
+      '仓库登记了私密文件 .env',
+    );
+  });
+
+  it('is described in English without Chinese left', () => {
+    setLang('en');
+    const texts = [
+      cardEnvReminder('.env.example', ['DATABASE_URL'], []),
+      cardEnvReminder('.env.example', ['A', 'B'], vars('C')),
+      envSuggestionsLead('.env.sample', [{ path: '.env' }]),
+      envSuggestionLabel('set'),
+      envSuggestionLabel('added'),
+      envSuggestionLabel('missing'),
+      envEditLabel([]),
+      envEditLabel(vars('A')),
+    ];
+    expect(texts[0]).toBe(
+      "The project's .env.example lists a variable not registered yet: DATABASE_URL. If the project needs it to run, add it with Add environment variables.",
+    );
+    expect(texts[1]).toBe(
+      "The project's .env.example lists variables not registered yet: A, B. If the project needs them to run, add them with Edit environment variables.",
+    );
     expect(texts.join('\n')).not.toMatch(/[一-鿿]/);
   });
 });

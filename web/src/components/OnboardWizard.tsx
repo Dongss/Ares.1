@@ -59,6 +59,7 @@ import {
   SourceSettings,
   TrialResult,
   useEnvForm,
+  useSuggestedEnv,
   useTrial,
 } from './RepoForms.js';
 import { Badge, ErrorBox } from './ui.js';
@@ -273,7 +274,8 @@ function CommandsStep(props: { repo: Repo; onSaved: (repo: RepoView) => void }) 
 
 /**
  * The step of the environment variables and secret files: the repo card's forms, each saving on
- * its own. It can be skipped; leaving it saves what is typed in the variables' form first.
+ * its own, the variables' form listing those the project's example env file names. It can be
+ * skipped; leaving it saves what is typed in the variables' form first.
  */
 function SecretsStep(props: {
   repo: RepoView;
@@ -282,6 +284,7 @@ function SecretsStep(props: {
 }) {
   const { repo } = props;
   const env = useEnvForm(repo);
+  const suggested = useSuggestedEnv(repo);
   const next = secretsStepNext({
     envChanged: env.changed,
     registered: repo.env.length > 0 || repo.files.length > 0,
@@ -298,7 +301,7 @@ function SecretsStep(props: {
   return (
     <div className="onboard-secrets">
       <h4>{t({ zh: '环境变量', en: 'Environment variables' })}</h4>
-      <EnvFields env={env} />
+      <EnvFields env={env} suggested={suggested} files={repo.files} />
       <div className="form-actions">
         <button
           type="button"

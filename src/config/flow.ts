@@ -178,12 +178,17 @@ export function isReservedEnvName(name: string): boolean {
 /** What a repo's variable name looks like: what shells take as one. */
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
+/** Whether `name` looks like a variable name, reserved or not (`repoEnvNameProblem`). */
+export function isEnvName(name: string): boolean {
+  return ENV_NAME.test(name);
+}
+
 /**
  * Why `name` cannot be a repo's variable, or null when it can: the API's check, and the
  * dashboard's form's on each row. Names may show; values never.
  */
 export function repoEnvNameProblem(name: string): string | null {
-  if (!ENV_NAME.test(name)) {
+  if (!isEnvName(name)) {
     return t({
       zh: `变量名 ${JSON.stringify(name)} 不合法：只能包含字母、数字和 _，且不能以数字开头`,
       en: `${JSON.stringify(name)} is not a valid variable name: it may only contain letters, digits and _, and may not start with a digit`,

@@ -16,6 +16,7 @@ import {
   ServeView,
   SourceSettings,
   TrialPanel,
+  useSuggestedEnv,
 } from '../components/RepoForms.js';
 import { Badge, ConfirmButton, Empty, ErrorBox, TemplateProblems } from '../components/ui.js';
 import { api } from '../lib/api.js';
@@ -94,6 +95,8 @@ function RepoCard(props: {
   const [settingSource, setSettingSource] = useState(false);
   const action = useAction();
   const noVerify = lacksVerify(repo);
+  // Lazily, on the card only: the variables the project's example env file lists.
+  const suggestedEnv = useSuggestedEnv(repo);
 
   if (editing) {
     return (
@@ -159,7 +162,7 @@ function RepoCard(props: {
         <div className="wide">
           <dt>{t({ zh: '环境变量', en: 'Environment variables' })}</dt>
           <dd>
-            <EnvVars repo={repo} onChanged={onChanged} />
+            <EnvVars repo={repo} suggested={suggestedEnv} onChanged={onChanged} />
           </dd>
         </div>
         <div className="wide">

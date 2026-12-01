@@ -4,6 +4,8 @@
 // confidence: package.json's dev or else start script, or Django's manage.py, which wins over
 // package.json since such a project's package.json usually only builds the frontend assets.
 // Nothing for Go, Rust or a Makefile, whose files do not say how the service starts.
+// And the names of the environment variables the project's example env file (.env.example and
+// the like) lists, for people to register; never their values.
 // The rules follow the table of docs/examples/README.md ("在看板上登记仓库"), the one place they
 // are written for people; change both together.
 //
@@ -13,18 +15,26 @@
 // cannot bundle Node modules. The type the API returns, `DetectedCommands`, lives in
 // src/api/types.ts, which the dashboard imports.
 
-import type { DetectedCommands } from '../api/types.js';
+import type { DetectedCommands, DetectedEnvVars } from '../api/types.js';
+import { isEnvName, isReservedEnvName } from '../config/flow.js';
 import { join, t } from '../i18n.js';
 
+/**
+ * The example env files at the root whose variables are suggested, in the order looked for: one
+ * is read, the first there as a regular file.
+ */
+export const ENV_EXAMPLE_FILES = ['.env.example', '.env.sample', '.env.template', '.env.dist'];
+
 /** The files at the root whose content the rules read, when they are there. */
-export const DETECT_READ_FILES = [
+export const DETECT_READ_FILES: readonly string[] = [
   'package.json',
   'pyproject.toml',
   'requirements.txt',
   'GNUmakefile',
   'makefile',
   'Makefile',
-] as const;
+  ...ENV_EXAMPLE_FILES,
+];
 
 export interface ProjectFiles {
   /** Names of the files at the repo's root (directories left out), symlinks among them. */
@@ -76,10 +86,14 @@ const NODE_SERVE_SCRIPTS = ['dev', 'start'] as const;
  * The setup and verify commands the files at a repo's root suggest, ecosystem after ecosystem
  * (Node, Python, Go, Rust, Makefile), with no command twice, and the start command of its
  * service: Django's (Python's) before Node's, null when neither suggests one. Empty lists, no
- * start command and a basis telling so when no ecosystem is recognised.
+ * start command and a basis telling so when no ecosystem is recognised. Then the variables its
+ * example env file lists, with a last line of basis on it; null and no line without one.
  */
 export function detectProjectCommands(project: ProjectFiles): DetectedCommands {
   const has = new Set(project.files);
+  const env = detectEnvVars(has, project.contents);
+  const envVars = env?.envVars ?? null;
+  const envBasis = env ? [env.basis] : [];
   const node = detectNode(has, project.contents);
   const python = detectPython(has, project.contents);
   const found = [
@@ -94,11 +108,13 @@ export function detectProjectCommands(project: ProjectFiles): DetectedCommands {
       setup: [],
       verify: [],
       serve: null,
+      envVars,
       basis: [
         t({
           zh: '根目录下没有认得出的项目文件（package.json、pyproject.toml、requirements.txt、go.mod、Cargo.toml、带 test 目标的 Makefile），建议不出准备命令、检查命令和启动命令，请按项目实际情况填写',
           en: 'No project file recognised at the root (package.json, pyproject.toml, requirements.txt, go.mod, Cargo.toml, a Makefile with a test target), so no setup, verify or start command to suggest; fill them in by hand',
         }),
+        ...envBasis,
       ],
     };
   }
@@ -119,7 +135,8 @@ export function detectProjectCommands(project: ProjectFiles): DetectedCommands {
     setup: unique(found.flatMap((f) => f.setup)),
     verify: unique(found.flatMap((f) => f.verify)),
     serve,
-    basis,
+    envVars,
+    basis: [...basis, ...envBasis],
   };
 }
 
@@ -526,4 +543,108 @@ function makeTargets(text: string): Set<string> {
     for (const target of rule[1].split(/\s+/)) targets.add(target);
   }
   return targets;
+}
+
+// ---- Environment variables -------------------------------------------------------------------
+
+/**
+ * The variables the example env file at the root lists and the line of basis on it: the first of
+ * `ENV_EXAMPLE_FILES` there as a regular file, else the first there at all, a symlink whose
+ * content is not read (no names). Undefined when there is none.
+ */
+function detectEnvVars(
+  has: Set<string>,
+  contents: ProjectFiles['contents'],
+): { envVars: DetectedEnvVars; basis: string } | undefined {
+  const present = ENV_EXAMPLE_FILES.filter((name) => has.has(name));
+  const file = present.find((name) => contents[name] !== undefined) ?? present[0];
+  if (file === undefined) return undefined;
+  const text = contents[file];
+  if (text === undefined) {
+    return {
+      envVars: { names: [], file },
+      basis: t({
+        zh: `环境变量：${code(file)} 是符号链接，没有读它的内容，建议不出变量名`,
+        en: `Environment variables: ${code(file)} is a symlink, whose content is not read, so no names to suggest`,
+      }),
+    };
+  }
+  const { names, reserved } = envExampleNames(text);
+  const lead =
+    names.length > 0
+      ? t({
+          zh: `环境变量：${code(file)} 列了 ${join(names)}，环境变量表单里会列出它们，标出还没登记的`,
+          en: `Environment variables: ${code(file)} lists ${join(names)}, which the environment variables form lists, marking those not registered yet`,
+        })
+      : reserved.length > 0
+        ? t({
+            zh: `环境变量：${code(file)} 里没有仓库能登记的变量，建议不出变量名`,
+            en: `Environment variables: ${code(file)} has no variable a repo can register, so no names to suggest`,
+          })
+        : t({
+            zh: `环境变量：${code(file)} 里没有认得出的变量（KEY=… 这样的行），建议不出变量名`,
+            en: `Environment variables: ${code(file)} has no variable recognised (lines such as KEY=…), so no names to suggest`,
+          });
+  const skipped =
+    reserved.length === 0
+      ? ''
+      : t({
+          zh: `；${join(reserved)} 是保留名，Master 自己设置或者不让仓库设置，没有列出`,
+          en: `; ${join(reserved)} ${reserved.length === 1 ? 'is a reserved name' : 'are reserved names'}, which the Master sets itself or keeps from repos, so not listed`,
+        });
+  return { envVars: { names, file }, basis: `${lead}${skipped}` };
+}
+
+/**
+ * The names the `KEY=…` lines of an example env file give (`export KEY=…` too, spaces around the
+ * `=` allowed), each once, in the file's order: `names` a repo may register, and `reserved` the
+ * reserved ones (`isReservedEnvName`), which it may not. Blank lines, comments (`#`) and lines
+ * that are not a valid name and an `=` are skipped, and values are never kept. A value opening a
+ * quote it does not close on its line goes on to the line that closes it, as dotenv reads it, so
+ * that the lines of a multi-line value are not taken for variables.
+ */
+export function envExampleNames(text: string): { names: string[]; reserved: string[] } {
+  const names: string[] = [];
+  const reserved: string[] = [];
+  const lines = text.replace(/^﻿/, '').split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = (lines[i] as string).trimStart();
+    if (line === '' || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq < 0) continue;
+    const quote = openQuote(line.slice(eq + 1));
+    if (quote !== undefined) {
+      // Closed on a later line: the lines up to it are the value's. Never closed: dotenv takes
+      // the quote as part of a value on this line alone.
+      const end = lines.findIndex((later, j) => j > i && closesQuote(later, quote));
+      if (end > i) i = end;
+    }
+    const name = line
+      .slice(0, eq)
+      .replace(/^export\s+/, '')
+      .trimEnd();
+    if (!isEnvName(name)) continue;
+    const list = isReservedEnvName(name) ? reserved : names;
+    if (!list.includes(name)) list.push(name);
+  }
+  return { names, reserved };
+}
+
+/** The quote a value opens and does not close on its line (`"`, `'` or a backquote), if any. */
+function openQuote(value: string): string | undefined {
+  const quote = value.trimStart()[0];
+  if (quote !== '"' && quote !== "'" && quote !== '`') return undefined;
+  return closesQuote(value.trimStart().slice(1), quote) ? undefined : quote;
+}
+
+/** Whether `text` has `quote`, one a backslash does not escape when it is a double quote. */
+function closesQuote(text: string, quote: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    if (quote === '"' && text[i] === '\\') {
+      i++;
+      continue;
+    }
+    if (text[i] === quote) return true;
+  }
+  return false;
 }

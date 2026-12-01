@@ -876,7 +876,8 @@ export function createApi(deps: ApiDeps): Hono {
   });
 
   // Setup and verify commands suggested by the files at the root of the repo's target branch, as
-  // committed: a worktree's uncommitted changes play no part. Saves nothing.
+  // committed, and the variables its example env file lists: a worktree's uncommitted changes
+  // play no part. Saves nothing.
   app.get('/api/repos/:id/detect', async (c) => {
     const repo = store.getRepo(c.req.param('id'));
     let root: CommittedRoot;

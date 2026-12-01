@@ -967,6 +967,7 @@ describe('HTTP API', () => {
       setup: ['pnpm install --frozen-lockfile', 'go mod download'],
       verify: ['pnpm build', 'pnpm test', 'go build ./...', 'go vet ./...', 'go test ./...'],
       serve: null,
+      envVars: null,
       basis: [
         expect.stringContaining('Node（pnpm）'),
         'Go：go.mod',
@@ -1004,6 +1005,47 @@ describe('HTTP API', () => {
     expect(basis).toHaveLength(1);
     expect(basis[0]).toMatch(/^No project file recognised/);
     expect(basis[0]).not.toMatch(/[一-鿿]/);
+    // No example env file: no variables, and no line on them.
+    expect((res.json as RepoDetection).envVars).toBeNull();
+  });
+
+  it('lists the variables of the example env file committed on the target branch', async () => {
+    h = await harness();
+    const dir = initRepo();
+    writeFile(join(dir, 'go.mod'), 'module demo\n');
+    writeFile(join(dir, '.env.example'), '# 数据库连接串\nDATABASE_URL=\n');
+    git(dir, 'add', '-A');
+    git(dir, 'commit', '-q', '-m', 'env example');
+    const commit = git(dir, 'rev-parse', 'HEAD');
+    // Uncommitted changes and untracked files in the worktree play no part.
+    writeFile(join(dir, '.env.example'), 'DATABASE_URL=postgres://localhost/demo\nAPI_KEY=\n');
+    writeFile(join(dir, '.env.sample'), 'OTHER=1\n');
+    expect((await call('POST', '/api/repos', { name: 'mine', path: dir })).status).toBe(201);
+
+    const res = await call('GET', '/api/repos/mine/detect');
+    expect(res.status).toBe(200);
+    expect(res.json).toEqual({
+      branch: 'main',
+      commit,
+      setup: ['go mod download'],
+      verify: ['go build ./...', 'go vet ./...', 'go test ./...'],
+      serve: null,
+      envVars: { names: ['DATABASE_URL'], file: '.env.example' },
+      basis: [
+        'Go：go.mod',
+        '没有建议启动命令：从 go.mod 看不出服务怎么起；项目要起服务时请按实际情况填写',
+        '环境变量：`.env.example` 列了 DATABASE_URL，环境变量表单里会列出它们，标出还没登记的',
+      ],
+    } satisfies RepoDetection);
+
+    // Registering the variable changes nothing detected: whether it is registered is the
+    // dashboard's to tell.
+    expect(
+      (await call('PUT', '/api/repos/mine/env', { env: { DATABASE_URL: 'postgres://x' } })).status,
+    ).toBe(200);
+    const again = (await call('GET', '/api/repos/mine/detect')).json as RepoDetection;
+    expect(again.envVars).toEqual({ names: ['DATABASE_URL'], file: '.env.example' });
+    expect(JSON.stringify(again)).not.toContain('postgres://');
   });
 
   it('answers 404 for an unknown repo and 409 when the target branch cannot be read', async () => {

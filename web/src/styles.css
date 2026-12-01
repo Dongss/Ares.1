@@ -1355,10 +1355,26 @@ textarea:focus {
   gap: 4px 14px;
 }
 .env-vars code,
-.env-row-name code {
+.env-row-name code,
+.env-suggestions code {
   padding: 1px 6px;
   border-radius: 4px;
   background: var(--code-bg);
+}
+/* Over the form, the variables the project's example env file lists, each with where it stands. */
+.env-suggestions {
+  margin: 0 0 10px;
+}
+.env-suggestions p {
+  margin: 0 0 6px;
+}
+.env-suggestions ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
 }
 /* The form that edits them: a row per variable, its name, its value box and its button. */
 .env-fields {

@@ -2,7 +2,9 @@ import { type ChangeEvent, type FormEvent, type ReactNode, useId, useState } fro
 import type {
   ConfigView,
   DetectedCommands,
+  DetectedEnvVars,
   RepoDetection,
+  RepoFile,
   RepoTrial,
   RepoTrialInput,
   RepoView,
@@ -19,10 +21,15 @@ import { useAction, useReloadOn, useResource, useTick } from '../lib/hooks.js';
 import {
   adoptServeSuggestion,
   adoptSuggestionLabel,
+  cardEnvNamesMissing,
+  cardEnvReminder,
   detectionNote,
   type EnvForm,
   emptyServeForm,
+  envAddNamedRow,
   envAddRow,
+  envEditLabel,
+  envEmptyValueNames,
   envFormChanged,
   envFormInit,
   envRemovedNames,
@@ -31,6 +38,9 @@ import {
   envRowProblems,
   envSetLabel,
   envSetRow,
+  envSuggestionLabel,
+  envSuggestions,
+  envSuggestionsLead,
   missingProgramNote,
   newRepoInput,
   noServeNote,
@@ -1060,12 +1070,32 @@ export function useEnvForm(repo: RepoView) {
 }
 
 /**
- * A repo's environment variables on its card: their names, each 「set」 (the Master never gives a
- * value back), and the form that edits them. `onChanged`: after saving, to reload the repos.
+ * The variables the example env file committed on the repo's target branch lists (`envVars` of
+ * GET /api/repos/:id/detect), loaded once for the repo and its target branch, apart from the list
+ * of repos so that listing them reads no git. Null while loading, without such a file, and when
+ * the branch could not be read, which is left unsaid: it only adds suggestions.
  */
-export function EnvVars(props: { repo: RepoView; onChanged: (repo: RepoView) => void }) {
-  const { repo } = props;
+export function useSuggestedEnv(repo: Repo): DetectedEnvVars | null {
+  const detection = useResource(
+    () => api.detectRepo(repo.id),
+    `detect:${repo.id}:${repo.targetBranch}`,
+  );
+  return detection.data?.envVars ?? null;
+}
+
+/**
+ * A repo's environment variables on its card: their names, each 「set」 (the Master never gives a
+ * value back), the variables the project's example env file lists that it has not registered
+ * (`suggested`), and the form that edits them. `onChanged`: after saving, to reload the repos.
+ */
+export function EnvVars(props: {
+  repo: RepoView;
+  suggested: DetectedEnvVars | null;
+  onChanged: (repo: RepoView) => void;
+}) {
+  const { repo, suggested } = props;
   const [editing, setEditing] = useState(false);
+  const missing = cardEnvNamesMissing(suggested, repo);
   return (
     <>
       {repo.env.length === 0 ? (
@@ -1079,6 +1109,11 @@ export function EnvVars(props: { repo: RepoView; onChanged: (repo: RepoView) => 
           ))}
         </ul>
       )}
+      {suggested && missing.length > 0 && (
+        <div className="hint text-attention">
+          {cardEnvReminder(suggested.file, missing, repo.env)}
+        </div>
+      )}
       <div className="hint">
         {t({
           zh: '只列名字：值保存在 Master 的数据目录里，看板读不到。Run 里运行代码的命令、服务和 Agent，以及试运行，都拿得到这些变量。',
@@ -1088,6 +1123,7 @@ export function EnvVars(props: { repo: RepoView; onChanged: (repo: RepoView) => 
       {editing ? (
         <EnvEditor
           repo={repo}
+          suggested={suggested}
           onSaved={(saved) => {
             setEditing(false);
             props.onChanged(saved);
@@ -1096,9 +1132,7 @@ export function EnvVars(props: { repo: RepoView; onChanged: (repo: RepoView) => 
         />
       ) : (
         <button type="button" className="link" onClick={() => setEditing(true)}>
-          {repo.env.length === 0
-            ? t({ zh: '添加环境变量', en: 'Add environment variables' })
-            : t({ zh: '编辑环境变量', en: 'Edit environment variables' })}
+          {envEditLabel(repo.env)}
         </button>
       )}
     </>
@@ -1108,6 +1142,7 @@ export function EnvVars(props: { repo: RepoView; onChanged: (repo: RepoView) => 
 /** The card's form that edits the repo's variables, saved as a whole or cancelled. */
 function EnvEditor(props: {
   repo: RepoView;
+  suggested: DetectedEnvVars | null;
   onSaved: (repo: RepoView) => void;
   onCancel: () => void;
 }) {
@@ -1120,7 +1155,7 @@ function EnvEditor(props: {
   return (
     <form className="secret-file-form" onSubmit={submit}>
       <h3>{t({ zh: '编辑环境变量', en: 'Edit environment variables' })}</h3>
-      <EnvFields env={env} />
+      <EnvFields env={env} suggested={props.suggested} files={props.repo.files} />
       <div className="form-actions">
         <button
           type="submit"
@@ -1141,15 +1176,54 @@ function EnvEditor(props: {
  * The rows of the variables' form: a variable the repo has shows its name, 「set」 and a blank
  * value box (blank keeps its value); a row added takes a name and a value. Each row can be
  * removed, and says what keeps it from being saved; what the Master answers shows under them.
- * Values go in password boxes, which a switch shows as text.
+ * Values go in password boxes, which a switch shows as text. Over them, the variables the
+ * project's example env file lists (`suggested`), each marked set, in the form or not registered,
+ * which a click adds a row for; `files`: the repo's secret files, a `.env` among which may give
+ * them.
  */
-export function EnvFields({ env }: { env: EnvFormState }) {
+export function EnvFields({
+  env,
+  suggested,
+  files,
+}: {
+  env: EnvFormState;
+  suggested: DetectedEnvVars | null;
+  files: readonly RepoFile[];
+}) {
   const { form, setForm, problems } = env;
   const [shown, setShown] = useState(false);
   const removed = envRemovedNames(form);
+  const unfilled = envEmptyValueNames(form);
   const valueType = shown ? 'text' : 'password';
   return (
     <fieldset className="env-fields" disabled={env.busy}>
+      {suggested && suggested.names.length > 0 && (
+        <div className="env-suggestions">
+          <p className="hint">{envSuggestionsLead(suggested.file, files)}</p>
+          <ul>
+            {envSuggestions(form, suggested.names).map(({ name, state }) => (
+              <li key={name}>
+                <code>{name}</code>{' '}
+                <span className={state === 'missing' ? 'text-attention' : 'muted'}>
+                  {envSuggestionLabel(state)}
+                </span>
+                {state === 'missing' && (
+                  <>
+                    {' '}
+                    <button
+                      type="button"
+                      className="link"
+                      onClick={() => setForm((f) => envAddNamedRow(f, name))}
+                    >
+                      {t({ zh: '加一行', en: 'Add a row' })}
+                    </button>
+                  </>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {form.rows.length > 0 && (
         <ul className="env-rows">
           {form.rows.map((row) => {
@@ -1223,6 +1297,14 @@ export function EnvFields({ env }: { env: EnvFormState }) {
           {t({
             zh: `保存后会删掉：${join(removed)}`,
             en: `Saving deletes ${join(removed)}`,
+          })}
+        </p>
+      )}
+      {unfilled.length > 0 && (
+        <p className="hint text-attention">
+          {t({
+            zh: `${join(unfilled)} 的值还空着：这样保存，值就是空的`,
+            en: `${join(unfilled)} ${unfilled.length === 1 ? 'has' : 'have'} no value yet: saved like this, the value is empty`,
           })}
         </p>
       )}

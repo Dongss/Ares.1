@@ -105,8 +105,9 @@ src/
   workspace/git.ts    git: worktrees, commits, rollback, merge, fast-forward, committed files,
                       cloning or making the repos registered on the dashboard, writing a repo's
                       secret files into a worktree and keeping them out of commits
-  workspace/detect.ts the setup, verify and start commands a repo's root files suggest (pure; the
-                      rules follow the table of docs/examples/README.md)
+  workspace/detect.ts the setup, verify and start commands a repo's root files suggest, and the
+                      variables its example env file lists (pure; the rules follow the table of
+                      docs/examples/README.md)
   verify/commands.ts  run check and setup commands; tell a missing program from a failing command
   verify/serve.ts     a command stage's service: a free port, the repo's start command in its own
                       process group, the wait until it answers, stopping the whole group

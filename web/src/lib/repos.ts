@@ -1,4 +1,5 @@
 import type {
+  DetectedEnvVars,
   RepoDetection,
   RepoEnvInput,
   RepoEnvVar,
@@ -22,7 +23,7 @@ import {
   serveReadyPathValid,
   serveReadyTimeoutValid,
 } from '../../../src/config/flow.js';
-import { t } from '../../../src/i18n.js';
+import { join, t } from '../../../src/i18n.js';
 import type { Repo, RepoServe } from '../../../src/store/types.js';
 import {
   formatBytes,
@@ -1023,4 +1024,118 @@ export function envFormChanged(form: EnvForm): boolean {
     Object.values(envRequest(form)).some((value) => value !== null) ||
     envRemovedNames(form).length > 0
   );
+}
+
+/** The button on the card that opens the variables' form: to add some, or to edit them. */
+export function envEditLabel(env: readonly RepoEnvVar[]): string {
+  return env.length === 0
+    ? t({ zh: '添加环境变量', en: 'Add environment variables' })
+    : t({ zh: '编辑环境变量', en: 'Edit environment variables' });
+}
+
+/** The secret file whose variables a project loads by itself, as the example env file suggests. */
+const DOT_ENV = '.env';
+
+/** Of `names`, those the repo has not registered among its variables `env`, in their order. */
+export function envNamesNotRegistered(
+  names: readonly string[],
+  env: readonly Pick<RepoEnvVar, 'name'>[],
+): string[] {
+  const registered = new Set(env.map((v) => v.name));
+  return names.filter((name) => !registered.has(name));
+}
+
+/**
+ * The variables the example env file (`suggested`, detect's `envVars`) lists that the repo has not
+ * registered, for its card to remind of; none when the repo has a secret file `.env`, which may
+ * give them all, or when nothing was detected (not yet, or it could not be read).
+ */
+export function cardEnvNamesMissing(
+  suggested: DetectedEnvVars | null | undefined,
+  repo: { env: readonly Pick<RepoEnvVar, 'name'>[]; files: readonly Pick<RepoFile, 'path'>[] },
+): string[] {
+  if (!suggested || repo.files.some((f) => f.path === DOT_ENV)) return [];
+  return envNamesNotRegistered(suggested.names, repo.env);
+}
+
+/** What the card says of the variables the example env file `file` lists that are not registered. */
+export function cardEnvReminder(
+  file: string,
+  missing: readonly string[],
+  env: readonly RepoEnvVar[],
+): string {
+  const button = envEditLabel(env);
+  return t({
+    zh: `项目的 ${file} 列了还没登记的变量：${join(missing)}。项目跑起来要用的话，点「${button}」补上。`,
+    en: `The project's ${file} lists ${missing.length === 1 ? 'a variable' : 'variables'} not registered yet: ${join(missing)}. If the project needs ${missing.length === 1 ? 'it' : 'them'} to run, add ${missing.length === 1 ? 'it' : 'them'} with ${button}.`,
+  });
+}
+
+/**
+ * Where a variable the example env file lists stands in the variables' form: `set`, the repo has
+ * it and its row is still there; `added`, a row added has its name, which saving sets; `missing`,
+ * neither, so a click adds a row for it.
+ */
+export type EnvSuggestionState = 'set' | 'added' | 'missing';
+
+/** The names the example env file lists (`names`), each with where it stands in the form. */
+export function envSuggestions(
+  form: EnvForm,
+  names: readonly string[],
+): { name: string; state: EnvSuggestionState }[] {
+  const saved = new Set(form.rows.filter((row) => row.saved).map((row) => row.name));
+  const added = new Set(form.rows.filter((row) => !row.saved).map(envRowName));
+  return names.map((name) => ({
+    name,
+    state: saved.has(name) ? 'set' : added.has(name) ? 'added' : 'missing',
+  }));
+}
+
+/** What a suggested name says it is in the form, after its name. */
+export function envSuggestionLabel(state: EnvSuggestionState): string {
+  switch (state) {
+    case 'set':
+      return envSetLabel();
+    case 'added':
+      return t({ zh: '已加到表单，保存后生效', en: 'In the form, set once saved' });
+    case 'missing':
+      return t({ zh: '还没登记', en: 'Not registered' });
+  }
+}
+
+/**
+ * The form with a row for the variable `name`, its value blank to fill in: the first row added
+ * and left blank takes it, else a new row at the end. Nothing is saved.
+ */
+export function envAddNamedRow(form: EnvForm, name: string): EnvForm {
+  const blank = form.rows.find(envRowBlank);
+  if (blank) return envSetRow(form, blank.id, { name });
+  const added = envAddRow(form);
+  return envSetRow(added, form.nextId, { name });
+}
+
+/**
+ * The names of the rows added with a name and no value yet: saved like this, the variable's value
+ * is empty, which the form says so that a suggested variable is not saved unfilled by mistake.
+ */
+export function envEmptyValueNames(form: EnvForm): string[] {
+  return form.rows
+    .filter((row) => !row.saved && envRowName(row) !== '' && row.value === '')
+    .map(envRowName);
+}
+
+/**
+ * What the variables' form says over the names the example env file `file` lists; that they may
+ * come from the secret file `.env` when the repo has it (`files`).
+ */
+export function envSuggestionsLead(file: string, files: readonly Pick<RepoFile, 'path'>[]): string {
+  const lead = t({
+    zh: `项目的 ${file} 列了下面这些变量。点还没登记的那个，表单里就加一行，名字填好，值等你填；保存后才生效。`,
+    en: `The project's ${file} lists the variables below. Choose one not registered to add a row for it, its name filled in and its value for you to fill; nothing is set until you save.`,
+  });
+  if (!files.some((f) => f.path === DOT_ENV)) return lead;
+  return `${lead}${t({
+    zh: `仓库登记了私密文件 ${DOT_ENV}，项目从它读变量的话，这里不用重复登记。`,
+    en: ` The repo has a secret file ${DOT_ENV}: if the project reads its variables from it, there is no need to register them here too.`,
+  })}`;
 }

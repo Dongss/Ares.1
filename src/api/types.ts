@@ -156,16 +156,34 @@ export interface DetectedCommands {
    */
   serve: { command: string; readyPath: string; basis: string } | null;
   /**
-   * For people: which files each suggestion comes from, one line per ecosystem recognised, and
-   * one more when no start command is suggested.
+   * The environment variables the project's example env file at the root (.env.example and the
+   * like) lists, for people to register; null when there is no such file. `basis` has a line on
+   * it when there is one.
+   */
+  envVars: DetectedEnvVars | null;
+  /**
+   * For people: which files each suggestion comes from, one line per ecosystem recognised, one
+   * more when no start command is suggested, and one on the example env file when there is one.
    */
   basis: string[];
 }
 
 /**
+ * The variables an example env file lists (`KEY=…` lines; values are never read): only names a
+ * repo may register (`repoEnvNameProblem`), each once, in the file's order. Empty when the file
+ * has none, or is a symlink, whose content is not read.
+ */
+export interface DetectedEnvVars {
+  names: string[];
+  /** The file at the root they come from, such as `.env.example`. */
+  file: string;
+}
+
+/**
  * GET /api/repos/:id/detect: the setup, verify and start commands the files at the root of the
- * repo's target branch suggest (`detectProjectCommands`), read from the commit it is at. `basis`
- * and `serve.basis` are in the Master's language.
+ * repo's target branch suggest, and the variables its example env file lists
+ * (`detectProjectCommands`), read from the commit it is at. `basis` and `serve.basis` are in the
+ * Master's language.
  */
 export interface RepoDetection extends DetectedCommands {
   /** The target branch read, and the commit it was at. */

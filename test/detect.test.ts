@@ -577,3 +577,146 @@ describe('the start command detectProjectCommands suggests', () => {
     ).toBe('npm run dev');
   });
 });
+
+describe('the variables detectProjectCommands reads from an example env file', () => {
+  const env = (contents: Record<string, string>, files: string[] = []) =>
+    detectProjectCommands(project(files, contents));
+
+  it('takes the names of KEY= lines, skipping comments and blank lines', () => {
+    const found = env({ '.env.example': '# 数据库连接串\nDATABASE_URL=\n' });
+    expect(found.envVars).toEqual({ names: ['DATABASE_URL'], file: '.env.example' });
+    expect(found.basis.at(-1)).toBe(
+      '环境变量：`.env.example` 列了 DATABASE_URL，环境变量表单里会列出它们，标出还没登记的',
+    );
+  });
+
+  it('never reads the values', () => {
+    const found = env({
+      '.env.example':
+        'DATABASE_URL=postgres://user:hunter2@localhost/db\n  API_KEY = "sk-example" # 注释\nEMPTY=\n',
+    });
+    expect(found.envVars?.names).toEqual(['DATABASE_URL', 'API_KEY', 'EMPTY']);
+    const all = JSON.stringify(found);
+    expect(all).not.toContain('hunter2');
+    expect(all).not.toContain('sk-example');
+  });
+
+  it('takes export KEY= lines, Windows line ends and a BOM, each name once in order', () => {
+    const found = env({
+      '.env.example': '﻿export B_KEY=1\r\n\r\nA_KEY=2\r\n\t# C_KEY=3\r\nexport\tB_KEY=4\r\n',
+    });
+    expect(found.envVars?.names).toEqual(['B_KEY', 'A_KEY']);
+  });
+
+  it('leaves out names a repo cannot have, and says which reserved ones it left out', () => {
+    const found = env({
+      '.env.example':
+        'PORT=3000\nNODE_ENV=development\n1BAD=x\nmy-var=y\nno equals sign\nGH_TOKEN=\nARES1_X=\n=nameless\n',
+    });
+    expect(found.envVars?.names).toEqual(['NODE_ENV']);
+    expect(found.basis.at(-1)).toBe(
+      '环境变量：`.env.example` 列了 NODE_ENV，环境变量表单里会列出它们，标出还没登记的；PORT、GH_TOKEN、ARES1_X 是保留名，Master 自己设置或者不让仓库设置，没有列出',
+    );
+  });
+
+  it('does not take the lines of a multi-line quoted value for variables', () => {
+    const found = env({
+      '.env.example': [
+        'PRIVATE_KEY="-----BEGIN KEY-----',
+        'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A==',
+        'QUOTED=\\"still the value\\"',
+        '-----END KEY-----"',
+        "SINGLE='a",
+        'NOT_A_VAR=b',
+        "'",
+        'AFTER=1',
+        // Never closed: dotenv takes the quote as part of this line's value.
+        'OPEN="unclosed',
+        'LAST=1',
+      ].join('\n'),
+    });
+    expect(found.envVars?.names).toEqual(['PRIVATE_KEY', 'SINGLE', 'AFTER', 'OPEN', 'LAST']);
+  });
+
+  it('reads the first example file there, in the order .env.example, .sample, .template, .dist', () => {
+    const files = {
+      '.env.dist': 'D=\n',
+      '.env.template': 'C=\n',
+      '.env.sample': 'B=\n',
+      '.env.example': 'A=\n',
+    };
+    expect(env(files).envVars).toEqual({ names: ['A'], file: '.env.example' });
+    const { '.env.example': _a, ...noExample } = files;
+    expect(env(noExample).envVars).toEqual({ names: ['B'], file: '.env.sample' });
+    expect(env({ '.env.dist': 'D=\n' }).envVars).toEqual({ names: ['D'], file: '.env.dist' });
+    expect(env({ '.env.template': 'C=\n' }).envVars).toEqual({
+      names: ['C'],
+      file: '.env.template',
+    });
+    // Only one line of basis, on the file read.
+    expect(env(files).basis.filter((line) => line.startsWith('环境变量'))).toHaveLength(1);
+    // .env itself and other files are not example files.
+    expect(env({}, ['.env', '.env.local', '.env.production']).envVars).toBeNull();
+  });
+
+  it('skips a symlinked example file for a regular one, and does not read it otherwise', () => {
+    // A symlink is in the files but its content is not read.
+    expect(env({ '.env.sample': 'B=\n' }, ['.env.example']).envVars).toEqual({
+      names: ['B'],
+      file: '.env.sample',
+    });
+    const linked = env({}, ['.env.example']);
+    expect(linked.envVars).toEqual({ names: [], file: '.env.example' });
+    expect(linked.basis.at(-1)).toBe(
+      '环境变量：`.env.example` 是符号链接，没有读它的内容，建议不出变量名',
+    );
+  });
+
+  it('says when the file has no variable to suggest', () => {
+    const empty = env({ '.env.example': '# 什么都没有\n\n' });
+    expect(empty.envVars).toEqual({ names: [], file: '.env.example' });
+    expect(empty.basis.at(-1)).toBe(
+      '环境变量：`.env.example` 里没有认得出的变量（KEY=… 这样的行），建议不出变量名',
+    );
+    const reserved = env({ '.env.example': 'PORT=3000\n' });
+    expect(reserved.envVars).toEqual({ names: [], file: '.env.example' });
+    expect(reserved.basis.at(-1)).toBe(
+      '环境变量：`.env.example` 里没有仓库能登记的变量，建议不出变量名；PORT 是保留名，Master 自己设置或者不让仓库设置，没有列出',
+    );
+  });
+
+  it('leaves the rest of the detection as it was without an example file', () => {
+    for (const files of [...Object.values(TABLE_PROJECTS), project([]), project(['.env'])]) {
+      const found = detectProjectCommands(files);
+      expect(found.envVars).toBeNull();
+      const withExample = detectProjectCommands({
+        files: [...files.files, '.env.example'],
+        contents: { ...files.contents, '.env.example': 'DATABASE_URL=\n' },
+      });
+      // The same commands, and the basis with one more line, last.
+      expect({ ...withExample, envVars: null, basis: withExample.basis.slice(0, -1) }).toEqual(
+        found,
+      );
+      expect(withExample.basis).toHaveLength(found.basis.length + 1);
+    }
+  });
+
+  it('writes the basis in English with no Chinese left', () => {
+    setLang('en');
+    const cases = [
+      env({ '.env.example': 'DATABASE_URL=\nAPI_KEY=\nPORT=1\n' }),
+      env({ '.env.example': 'PORT=1\nCI=1\n' }),
+      env({ '.env.example': '' }),
+      env({}, ['.env.example']),
+    ];
+    for (const found of cases) {
+      for (const line of found.basis) expect(line).not.toMatch(/[一-鿿]/);
+    }
+    expect(cases[0]?.basis.at(-1)).toBe(
+      'Environment variables: `.env.example` lists DATABASE_URL, API_KEY, which the environment variables form lists, marking those not registered yet; PORT is a reserved name, which the Master sets itself or keeps from repos, so not listed',
+    );
+    expect(cases[1]?.basis.at(-1)).toBe(
+      'Environment variables: `.env.example` has no variable a repo can register, so no names to suggest; PORT, CI are reserved names, which the Master sets itself or keeps from repos, so not listed',
+    );
+  });
+});
