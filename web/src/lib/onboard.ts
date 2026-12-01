@@ -1,9 +1,14 @@
-import type { RepoSourceView, RepoTrial, RepoTrialResult } from '../../../src/api/types.js';
+import type {
+  RepoSourceView,
+  RepoTrial,
+  RepoTrialContainerProblem,
+  RepoTrialResult,
+} from '../../../src/api/types.js';
 import { t } from '../../../src/i18n.js';
 import type { Repo, RepoServe } from '../../../src/store/types.js';
 import { parseLines } from './format.js';
 import { GITHUB, hostLabel, type IssueHost, issuesUrl, newIssueUrl } from './issues.js';
-import { lacksVerify, type TrialRow, trialRows } from './repos.js';
+import { dockerName, lacksVerify, type TrialRow, trialRows } from './repos.js';
 import { href } from './router.js';
 
 // The wizard of the Repos page that brings a new project in, step by step: which step it is at,
@@ -445,11 +450,53 @@ function serviceFailure(trial: Pick<RepoTrial, 'serve' | 'serviceResult'>): Tria
 /**
  * A command, or the service's start command, that could not run for want of `program`: the
  * Master's environment is to blame, so the advice is to install it, not to change the command.
+ * For a command meant for a container of the repo's image (`container`), what kept it from
+ * running there, and what to do about that: docker missing here, an image docker cannot run, or
+ * `program` missing from the image.
  */
 function missingProgramFailure(
   at: Pick<TrialFailure, 'kind' | 'command'>,
   program: string,
+  container?: RepoTrialContainerProblem,
 ): TrialFailure {
+  switch (container?.kind) {
+    case 'docker':
+      return {
+        ...at,
+        reason: t({
+          zh: `没能运行：本机找不到 ${dockerName(program)}。`,
+          en: `could not run: ${dockerName(program)} is not found on this machine.`,
+        }),
+        advice: t({
+          zh: `这个仓库登记了镜像 ${container.image}，准备命令和检查命令要在它的容器里执行。这是 Master 运行环境的问题，不是命令写错了：装好 docker，或者在 config.yaml 的 bins.docker 写明它的路径，再试一次，不用改命令。`,
+          en: `This repo registered the image ${container.image}, and its setup and verify commands run in containers of it. That is a problem of the Master's environment, not a wrong command: install docker or set its path as bins.docker in config.yaml, then try again without changing the commands.`,
+        }),
+      };
+    case 'image':
+      return {
+        ...at,
+        reason: t({
+          zh: `没能运行：docker 没能用镜像 ${container.image} 运行容器（退出码 125）。`,
+          en: `could not run: docker could not run a container of the image ${container.image} (exit code 125).`,
+        }),
+        advice: t({
+          zh: '这是运行环境的问题，不是命令写错了：检查镜像名对不对、网络和镜像仓库的登录，以及 docker 服务有没有在运行，处理好之后再试一次，不用改命令。',
+          en: "That is a problem of the environment, not a wrong command: check the image's name, the network and the login to its registry, and whether the docker service is running, then try again without changing the commands.",
+        }),
+      };
+    case 'program':
+      return {
+        ...at,
+        reason: t({
+          zh: `没能运行：镜像 ${container.image} 里找不到 ${program}。`,
+          en: `could not run: ${program} is not found in the image ${container.image}.`,
+        }),
+        advice: t({
+          zh: `这是运行环境的问题，不是命令写错了：换一个带有 ${program} 的镜像，或者在镜像里装上它，再试一次。`,
+          en: `That is a problem of the environment, not a wrong command: use an image that has ${program}, or install it in the image, then try again.`,
+        }),
+      };
+  }
   return {
     ...at,
     reason: t({
@@ -466,7 +513,7 @@ function missingProgramFailure(
 /** Why a command of the trial did not pass: its row, and its result. */
 function commandFailure(row: TrialRow, r: RepoTrialResult): TrialFailure {
   const at = { kind: row.kind, command: row.command };
-  if (r.missingProgram) return missingProgramFailure(at, r.missingProgram);
+  if (r.missingProgram) return missingProgramFailure(at, r.missingProgram, r.container);
   const step = position('commands');
   if (r.timedOut) {
     return {

@@ -270,15 +270,59 @@ const text = (v: unknown): string | null => (typeof v === 'string' && v !== '' ?
 const FILES_SHOWN = 5;
 
 /**
+ * Why a check to run on the Master's merge (`what`) could not, for the environment: it could not
+ * find `missing` on this machine; or, meant for a container of the repo's image (`container`,
+ * `image`), what kept it from running there.
+ */
+function missingCheckText(
+  what: string,
+  missing: string,
+  container: ContainerProblemKind | undefined,
+  image: string | null,
+): string {
+  const where = image ?? '?';
+  switch (container) {
+    case 'docker': {
+      const docker = missing === 'docker' ? 'docker' : `docker（${missing}）`;
+      const dockerEn = missing === 'docker' ? 'docker' : `docker (${missing})`;
+      return t({
+        zh: `自动合并后要运行的${what} 要在镜像 ${where} 的容器里执行，本机找不到 ${docker}`,
+        en: `the ${what} to run on the Master's merge runs in a container of the image ${where}, and ${dockerEn} is not found on this machine`,
+      });
+    }
+    case 'image':
+      return t({
+        zh: `自动合并后要运行的${what} 没能运行：docker 没能用镜像 ${missing} 运行容器（退出码 125）`,
+        en: `the ${what} to run on the Master's merge did not run: docker could not run a container of the image ${missing} (exit code 125)`,
+      });
+    case 'program':
+      return t({
+        zh: `自动合并后要运行的${what} 在镜像 ${where} 里找不到 ${missing}`,
+        en: `the ${what} to run on the Master's merge cannot find ${missing} in the image ${where}`,
+      });
+    default:
+      return t({
+        zh: `自动合并后要运行的${what} 在运行环境里找不到 ${missing}`,
+        en: `the ${what} to run on the Master's merge cannot find ${missing}`,
+      });
+  }
+}
+
+/**
  * Why the Master could not merge the code host's commits into a diverged target branch by itself,
  * from the data of a github.diverged event: `conflict` (the merge conflicted in `files`), `failed`
- * (a check failed on the merge) or `environment` (a check could not find a program it starts,
- * tried again each round), with a clause that says so. null for an event without any, as
- * recorded before the Master merged by itself. Shared by the notification and the dashboard.
+ * (a check failed on the merge) or `environment` (a check could not find a program it starts, or
+ * could not run in a container of the repo's image, tried again each round), with a clause that
+ * says so, and for `environment`, `retry`: a sentence saying the next check merges once it is
+ * fixed. null for an event without any, as recorded before the Master merged by itself. Shared by
+ * the notification and the dashboard.
  */
 export function divergedCause(
   data: Record<string, unknown>,
-): { kind: 'conflict' | 'failed' | 'environment'; text: string } | null {
+):
+  | { kind: 'conflict' | 'failed'; text: string }
+  | { kind: 'environment'; text: string; retry: string }
+  | null {
   if (data.conflict === true) {
     const all = Array.isArray(data.files) ? data.files.filter((f) => typeof f === 'string') : [];
     const shown = join(all.slice(0, FILES_SHOWN));
@@ -309,10 +353,18 @@ export function divergedCause(
   if (missing) {
     return {
       kind: 'environment',
-      text: t({
-        zh: `自动合并后要运行的${what} 在运行环境里找不到 ${missing}`,
-        en: `the ${what} to run on the Master's merge cannot find ${missing}`,
-      }),
+      text: missingCheckText(what, missing, containerProblemKind(f.container), text(f.image)),
+      // An image docker cannot run is not installed but fixed: its name, the network, a login.
+      retry:
+        f.container === 'image'
+          ? t({
+              zh: '处理好后下一轮检查会自动再合并',
+              en: 'Once that is fixed, the next check merges by itself',
+            })
+          : t({
+              zh: '装好后下一轮检查会自动再合并',
+              en: 'Once it is installed, the next check merges by itself',
+            }),
     };
   }
   const why =
@@ -552,8 +604,8 @@ export function noticeFor(event: EventRow, goal: string | undefined): Notice | n
         return pullNotice(
           event,
           t({
-            zh: `${branch} 和 ${host} 上的已经分叉${at}，${cause.text}；装好后下一轮检查会自动再合并，${until}`,
-            en: `${branch} has diverged from ${host}'s${at}, and ${cause.text}. Once it is installed, the next check merges by itself; ${until}`,
+            zh: `${branch} 和 ${host} 上的已经分叉${at}，${cause.text}；${cause.retry}，${until}`,
+            en: `${branch} has diverged from ${host}'s${at}, and ${cause.text}. ${cause.retry}; ${until}`,
           }),
         );
       }

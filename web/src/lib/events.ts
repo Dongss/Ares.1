@@ -291,8 +291,8 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
       }
       if (cause?.kind === 'environment') {
         return t({
-          zh: `${branchOf(event)} 和 ${host} 上的已经分叉${at}，${cause.text}；装好后下一轮检查会自动再合并，在此之前不推送，已完成 Run 的 issue 保持打开`,
-          en: `Diverged from ${host}: ${branchOf(event)}${at} and the one on ${host} each have commits the other lacks, and ${cause.text}. Once it is installed, the next check merges by itself; until then nothing is pushed and the issues of completed Runs stay open`,
+          zh: `${branchOf(event)} 和 ${host} 上的已经分叉${at}，${cause.text}；${cause.retry}，在此之前不推送，已完成 Run 的 issue 保持打开`,
+          en: `Diverged from ${host}: ${branchOf(event)}${at} and the one on ${host} each have commits the other lacks, and ${cause.text}. ${cause.retry}; until then nothing is pushed and the issues of completed Runs stay open`,
         });
       }
       if (cause) {

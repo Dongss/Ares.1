@@ -525,6 +525,60 @@ describe('globalEventText', () => {
     expect(text('github.merged_remote', merged)).not.toMatch(/[一-鿿]/);
   });
 
+  it("says what kept the checks of a divergence's merge from running in the repo's image", () => {
+    const pair = { repo: 'demo', branch: 'main', local: 'aaaaaaaa1111', remote: 'cccc33334444' };
+    const image = 'node:24';
+    const check = { command: 'npm test', kind: 'verify' };
+    const docker = {
+      ...pair,
+      failed: { ...check, missing: 'docker', container: 'docker', image },
+    };
+    const dockerAt = {
+      ...pair,
+      failed: { ...check, missing: '/opt/bin/docker', container: 'docker', image },
+    };
+    const noImage = {
+      ...pair,
+      failed: { ...check, exitCode: 125, missing: image, container: 'image', image, output: '' },
+    };
+    const noProgram = {
+      ...pair,
+      failed: { ...check, exitCode: 127, missing: 'npm', container: 'program', image, output: '' },
+    };
+    const at = 'demo 的 main 和 GitHub 上的已经分叉（本地 aaaaaaaa，GitHub cccc3333），';
+    const until = '在此之前不推送，已完成 Run 的 issue 保持打开';
+    expect(text('github.diverged', docker)).toBe(
+      `${at}自动合并后要运行的检查命令 \`npm test\` 要在镜像 node:24 的容器里执行，本机找不到 docker；装好后下一轮检查会自动再合并，${until}`,
+    );
+    expect(text('github.diverged', dockerAt)).toContain('本机找不到 docker（/opt/bin/docker）');
+    expect(text('github.diverged', noImage)).toBe(
+      `${at}自动合并后要运行的检查命令 \`npm test\` 没能运行：docker 没能用镜像 node:24 运行容器（退出码 125）；处理好后下一轮检查会自动再合并，${until}`,
+    );
+    expect(text('github.diverged', noProgram)).toBe(
+      `${at}自动合并后要运行的检查命令 \`npm test\` 在镜像 node:24 里找不到 npm；装好后下一轮检查会自动再合并，${until}`,
+    );
+
+    setLang('en');
+    const atEn =
+      'Diverged from GitHub: main of demo (local aaaaaaaa, GitHub cccc3333) and the one on GitHub each have commits the other lacks, and ';
+    const untilEn = 'until then nothing is pushed and the issues of completed Runs stay open';
+    expect(text('github.diverged', docker)).toBe(
+      `${atEn}the verify command \`npm test\` to run on the Master's merge runs in a container of the image node:24, and docker is not found on this machine. Once it is installed, the next check merges by itself; ${untilEn}`,
+    );
+    expect(text('github.diverged', dockerAt)).toContain(
+      'docker (/opt/bin/docker) is not found on this machine',
+    );
+    expect(text('github.diverged', noImage)).toBe(
+      `${atEn}the verify command \`npm test\` to run on the Master's merge did not run: docker could not run a container of the image node:24 (exit code 125). Once that is fixed, the next check merges by itself; ${untilEn}`,
+    );
+    expect(text('github.diverged', noProgram)).toBe(
+      `${atEn}the verify command \`npm test\` to run on the Master's merge cannot find npm in the image node:24. Once it is installed, the next check merges by itself; ${untilEn}`,
+    );
+    for (const data of [docker, dockerAt, noImage, noProgram]) {
+      expect(text('github.diverged', data)).not.toMatch(/[一-鿿]/);
+    }
+  });
+
   it('says when a divergence is handed to a Run the Master created to merge it', () => {
     const pair = { repo: 'demo', branch: 'main', local: 'aaaaaaaa1111', remote: 'cccc33334444' };
     const conflict = { ...pair, conflict: true, files: ['a.ts', 'b.ts'], runId: 'run-7' };

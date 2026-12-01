@@ -629,7 +629,9 @@ function TrialRowView({ row }: { row: TrialRow }) {
     return (
       <div className="trial-row">
         {title}
-        <div className="hint text-attention">{missingProgramNote(result.missingProgram)}</div>
+        <div className="hint text-attention">
+          {missingProgramNote(result.missingProgram, result.container)}
+        </div>
       </div>
     );
   }

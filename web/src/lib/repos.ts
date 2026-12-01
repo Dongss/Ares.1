@@ -10,6 +10,7 @@ import type {
   RepoPatchInput,
   RepoServeInput,
   RepoTrial,
+  RepoTrialContainerProblem,
   RepoTrialResult,
   RepoTrialStatus,
 } from '../../../src/api/types.js';
@@ -636,9 +637,7 @@ export function trialRowNote(row: TrialRow): string {
         en: `passed (${formatDuration(r?.durationMs ?? 0)})`,
       });
     case 'failed':
-      if (r?.missingProgram) {
-        return t({ zh: `找不到 ${r.missingProgram}`, en: `${r.missingProgram} not found` });
-      }
+      if (r?.missingProgram) return missingProgramShort(r.missingProgram, r.container);
       if (r?.timedOut) return t({ zh: '超时', en: 'timed out' });
       if (r?.exitCode === null || r?.exitCode === undefined) {
         return t({ zh: '被中止', en: 'stopped' });
@@ -648,14 +647,67 @@ export function trialRowNote(row: TrialRow): string {
 }
 
 /**
- * Why a command could not find its program (`missingProgram`): the Master's environment, not
- * the repo, and what to do about it.
+ * What a command's row says when it could not run for the environment (`missingProgram`): its
+ * program not found on this machine, or what kept it from running in a container of the repo's
+ * image (`container`).
  */
-export function missingProgramNote(program: string): string {
-  return t({
-    zh: `运行环境里找不到 \`${program}\`。这是 Master 运行环境的问题，不是仓库的问题：装好 ${program}，或者让 Master 的 PATH 里能找到它（比如换 Node 版本后重启 Master），再试一次。Run 遇到这种情况会停下来等环境修好，不返工、不消耗重做次数。`,
-    en: `\`${program}\` is not found in the environment. That is a problem of the Master's environment, not of the repo: install ${program} or make the Master's PATH find it (restart the Master after switching Node versions, say), then try again. A Run that meets it waits for the environment to be fixed, without rework or using up a redo.`,
-  });
+function missingProgramShort(program: string, container?: RepoTrialContainerProblem): string {
+  switch (container?.kind) {
+    case 'docker':
+      return t({
+        zh: `本机找不到 ${dockerName(program)}`,
+        en: `${dockerName(program)} not found on this machine`,
+      });
+    case 'image':
+      return t({
+        zh: `docker 运行不了镜像 ${container.image}`,
+        en: `docker could not run the image ${container.image}`,
+      });
+    case 'program':
+      return t({ zh: `镜像里找不到 ${program}`, en: `${program} not found in the image` });
+    default:
+      return t({ zh: `找不到 ${program}`, en: `${program} not found` });
+  }
+}
+
+/**
+ * docker as a text names it, by the executable looked for (bins.docker in config.yaml): `docker`
+ * when it is just that, else with the path, 「docker（/opt/bin/docker）」.
+ */
+export function dockerName(bin: string): string {
+  if (bin === 'docker') return 'docker';
+  return t({ zh: `docker（${bin}）`, en: `docker (${bin})` });
+}
+
+/**
+ * Why a command could not find its program (`missingProgram`): the Master's environment, not
+ * the repo, and what to do about it. For a command meant for a container of the repo's image
+ * (`container`), what kept it from running there: no docker on this machine, an image docker
+ * cannot run, or a program the image lacks.
+ */
+export function missingProgramNote(program: string, container?: RepoTrialContainerProblem): string {
+  switch (container?.kind) {
+    case 'docker':
+      return t({
+        zh: `本机找不到 ${dockerName(program)}：这个仓库登记了镜像 ${container.image}，准备命令和检查命令要在它的容器里执行。这是 Master 运行环境的问题，不是仓库的问题：装好 docker，或者在 config.yaml 的 bins.docker 写明它的路径，再试一次。Run 遇到这种情况会停下来等环境修好，不返工、不消耗重做次数。`,
+        en: `${dockerName(program)} is not found on this machine: this repo registered the image ${container.image}, and its setup and verify commands run in containers of it. That is a problem of the Master's environment, not of the repo: install docker or set its path as bins.docker in config.yaml, then try again. A Run that meets it waits for the environment to be fixed, without rework or using up a redo.`,
+      });
+    case 'image':
+      return t({
+        zh: `docker 没能用镜像 ${container.image} 运行容器（退出码 125），命令没有运行。这是运行环境的问题，不是仓库的问题：检查镜像名对不对、网络和镜像仓库的登录，以及 docker 服务有没有在运行，处理好之后再试一次。Run 遇到这种情况会停下来等人处理，不返工、不消耗重做次数。`,
+        en: `docker could not run a container of the image ${container.image} (exit code 125), so the command did not run. That is a problem of the environment, not of the repo: check the image's name, the network and the login to its registry, and whether the docker service is running, then try again. A Run that meets it waits for it to be fixed, without rework or using up a redo.`,
+      });
+    case 'program':
+      return t({
+        zh: `镜像 ${container.image} 里找不到 \`${program}\`：命令在容器里的退出码是 127（找不到命令）。这是运行环境的问题，不是仓库的问题：换一个带有 ${program} 的镜像，或者在镜像里装上它，再试一次。Run 遇到这种情况会停下来等人处理，不返工、不消耗重做次数。`,
+        en: `\`${program}\` is not found in the image ${container.image}: the command exited with 127 (command not found) in its container. That is a problem of the environment, not of the repo: use an image that has ${program}, or install it in the image, then try again. A Run that meets it waits for it to be fixed, without rework or using up a redo.`,
+      });
+    default:
+      return t({
+        zh: `运行环境里找不到 \`${program}\`。这是 Master 运行环境的问题，不是仓库的问题：装好 ${program}，或者让 Master 的 PATH 里能找到它（比如换 Node 版本后重启 Master），再试一次。Run 遇到这种情况会停下来等环境修好，不返工、不消耗重做次数。`,
+        en: `\`${program}\` is not found in the environment. That is a problem of the Master's environment, not of the repo: install ${program} or make the Master's PATH find it (restart the Master after switching Node versions, say), then try again. A Run that meets it waits for the environment to be fixed, without rework or using up a redo.`,
+      });
+  }
 }
 
 /**

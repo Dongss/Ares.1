@@ -23,6 +23,7 @@ import type {
   Attempt,
   BlockKind,
   CheckResult,
+  ContainerProblemKind,
   FailedAttempt,
   HostPlatform,
   Iteration,
@@ -281,9 +282,27 @@ export interface RepoTrialResult {
   /**
    * The program (or that program's interpreter) not found in the commands' environment
    * (`environmentProblem` / `firstMissingCommand` in src/verify/commands.ts): a problem of the
-   * Master's environment, not of the repo. Such a command does not run. null otherwise.
+   * Master's environment, not of the repo. Such a command does not run. null otherwise. For a
+   * command of a repo that registered an image, what `container` says kept it from running in a
+   * container of it.
    */
   missingProgram: string | null;
+  /**
+   * Set with `missingProgram` when the command was to run in a container of the repo's image
+   * (`Repo.container`): what kept it from running there (`kind`) and the image. `docker`: this
+   * machine has no docker executable, `missingProgram` naming the one looked for (bins.docker),
+   * and nothing ran; `image`: docker could not run a container of the image (exit code 125: it
+   * could not be pulled, say), `missingProgram` naming the image; `program`: `missingProgram`
+   * is not found in the image (exit code 127). Left out: `missingProgram` is not found in this
+   * machine's environment, as for a repo without an image.
+   */
+  container?: RepoTrialContainerProblem;
+}
+
+/** What kept a trial's command from running in a container of the repo's image. */
+export interface RepoTrialContainerProblem {
+  kind: ContainerProblemKind;
+  image: string;
 }
 
 /**

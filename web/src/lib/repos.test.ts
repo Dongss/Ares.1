@@ -417,6 +417,78 @@ describe('a trial of the commands', () => {
     expect(texts.join('\n')).not.toMatch(/[一-鿿]/);
   });
 
+  it("tells what kept a command from running in the repo's image, in both languages", () => {
+    const image = 'node:24';
+    const rows = trialRows(
+      trial({
+        status: 'failed',
+        setupCommands: [],
+        verifyCommands: ['a', 'b', 'c', 'd'],
+        results: [
+          result('verify', 'a', {
+            ok: false,
+            exitCode: null,
+            missingProgram: 'docker',
+            container: { kind: 'docker', image },
+          }),
+          result('verify', 'b', {
+            ok: false,
+            exitCode: null,
+            missingProgram: '/opt/bin/docker',
+            container: { kind: 'docker', image },
+          }),
+          result('verify', 'c', {
+            ok: false,
+            exitCode: 125,
+            missingProgram: image,
+            container: { kind: 'image', image },
+          }),
+          result('verify', 'd', {
+            ok: false,
+            exitCode: 127,
+            missingProgram: 'pnpm',
+            container: { kind: 'program', image },
+          }),
+        ],
+      }),
+    );
+    const notes = () => [
+      ...rows.map(trialRowNote),
+      ...rows.map((row) =>
+        missingProgramNote(row.result?.missingProgram ?? '', row.result?.container),
+      ),
+    ];
+    expect(notes()).toEqual([
+      '本机找不到 docker',
+      '本机找不到 docker（/opt/bin/docker）',
+      'docker 运行不了镜像 node:24',
+      '镜像里找不到 pnpm',
+      expect.stringContaining('本机找不到 docker：这个仓库登记了镜像 node:24'),
+      expect.stringContaining('本机找不到 docker（/opt/bin/docker）'),
+      expect.stringContaining('docker 没能用镜像 node:24 运行容器（退出码 125）'),
+      expect.stringContaining('镜像 node:24 里找不到 `pnpm`'),
+    ]);
+    // Not this machine's PATH: that is for programs missing here.
+    expect(notes().slice(4).join('\n')).not.toContain('PATH');
+    expect(notes()[4]).toContain('bins.docker');
+    // Without a container, as before.
+    expect(missingProgramNote('pnpm', undefined)).toBe(missingProgramNote('pnpm'));
+    expect(missingProgramNote('pnpm')).toContain('PATH');
+
+    setLang('en');
+    expect(notes()).toEqual([
+      'docker not found on this machine',
+      'docker (/opt/bin/docker) not found on this machine',
+      'docker could not run the image node:24',
+      'pnpm not found in the image',
+      expect.stringContaining('docker is not found on this machine: this repo registered'),
+      expect.stringContaining('docker (/opt/bin/docker) is not found on this machine'),
+      expect.stringContaining('docker could not run a container of the image node:24'),
+      expect.stringContaining('`pnpm` is not found in the image node:24'),
+    ]);
+    expect(notes().join('\n')).not.toMatch(/[一-鿿]/);
+  });
+
   it('runs no verify command while the service is still to start or starting', () => {
     const serve = { command: 'npm run dev', readyPath: '/', readyTimeoutSeconds: 120 };
     const starting = trial({ serve, results: [result('setup', 'npm ci')] });

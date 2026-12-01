@@ -54,6 +54,7 @@ import { CodeHostFactory, type CodeHostPlatform } from '../host/factory.js';
 import { join as joinList, t } from '../i18n.js';
 import { NotFoundError, type RunIssueKey, type Store } from '../store/store.js';
 import {
+  type ContainerProblemKind,
   type DiscussionEntry,
   type EventRow,
   type FailedAttempt,
@@ -73,6 +74,7 @@ import {
 import { errorMessage, nowIso, tail } from '../util.js';
 import {
   type CommandResult,
+  commandContainer,
   environmentProblem,
   firstMissingCommand,
   runCommands,
@@ -198,8 +200,20 @@ export interface FailedCheck {
   kind: 'setup' | 'verify';
   exitCode: number | null;
   timedOut: boolean;
-  /** The program it could not find, when that is why it failed. */
+  /**
+   * The program it could not find, when that is why it failed; for a check meant for a container
+   * of the repo's image (`container` set), what kept it from running there: the docker
+   * executable, the image or the program not found in the image.
+   */
   missing?: string;
+  /**
+   * Set with `missing` when the check was to run in a container of the repo's image
+   * (`Repo.container`): what kept it from running there, as a blocked Run's `BlockInfo.container`
+   * tells it. Left out: `missing` is not found in this machine's environment.
+   */
+  container?: ContainerProblemKind;
+  /** `container`: the image the check was to run in. */
+  image?: string;
   /** End of its output. */
   output: string;
 }
@@ -313,13 +327,25 @@ interface Divergence {
   /** The Run told about when `reported` is 'run'. */
   reportedRun?: string;
   /**
+   * What was missing when `reported` is 'environment' (`environmentKey`): something else missing
+   * later is told anew.
+   */
+  reportedProblem?: string;
+  /**
    * What came of merging this pair:
    * - failed: the merge conflicted or a check failed on it, recorded; not tried again;
-   * - environment: a program the checks start is missing, recorded; tried again each round, so
-   *   that it goes on by itself once the program is installed.
+   * - environment: a program the checks start is missing, or for checks meant for a container of
+   *   the repo's image, docker or the image cannot run them, recorded; tried again each round, so
+   *   that it goes on by itself once that is fixed.
    * Undefined: not tried yet, or put off.
    */
   outcome?: 'failed' | 'environment';
+  /**
+   * `outcome` environment: what was missing (`environmentKey`), recorded for this pair. Something
+   * else missing in a later round (docker installed, and now its image cannot be run, say) is
+   * recorded too.
+   */
+  problem?: string;
   /**
    * Why the merge of this pair failed, while the Run `handedTo` goes on with it: once the Run
    * ends without merging, a human is asked to merge, for this reason.
@@ -337,6 +363,16 @@ interface Divergence {
   merge?: string;
 }
 
+/**
+ * What an environment record of github.diverged (`RemoteMerge` of kind environment) says is
+ * missing, to tell one such record from another: the program, or what kept the checks from
+ * running in a container of the repo's image and the image.
+ */
+function environmentKey(data: Record<string, unknown>): string {
+  const failed = (data.failed ?? {}) as Partial<FailedCheck>;
+  return JSON.stringify([failed.missing ?? null, failed.container ?? null, failed.image ?? null]);
+}
+
 /** What merging GitHub's commits into the target branch came to (`mergeRemote`). */
 type RemoteMerge =
   | { kind: 'merged'; merge: string }
@@ -347,18 +383,23 @@ type RemoteMerge =
   /** Not tried, or cut short, for no fault of the commits (node gone, the Master stopping). */
   | { kind: 'later' };
 
-/** A check that failed on the merge, as the github.diverged event gives it. */
+/**
+ * A check that failed on the merge, as the github.diverged event gives it; for one meant for a
+ * container, what kept it from running there and the image, when that is why (`missing`).
+ */
 function failedCheck(
   result: CommandResult,
   kind: 'setup' | 'verify',
   missing?: string,
 ): FailedCheck {
+  const container = missing && result.image !== undefined ? result.environment?.kind : undefined;
   return {
     command: result.command,
     kind,
     exitCode: result.exitCode,
     timedOut: result.timedOut,
     ...(missing ? { missing } : {}),
+    ...(container ? { container, image: result.image } : {}),
     output: result.outputTail,
   };
 }
@@ -1918,11 +1959,12 @@ export class IssueBridge {
    * failed, at the time or later) a human merges. Either way it is recorded (`github.diverged`,
    * with the conflicted files or the failed command, and `runId` while a Run has it). A check that
    * cannot start for a missing program is recorded too, with no Run, but tried again each round,
-   * to go on once it is installed. Each kind of record notifies once while the divergence lasts
+   * to go on once it is installed; so is one meant for a container of the repo's image that
+   * docker or the image cannot run. Each kind of record notifies once while the divergence lasts
    * (`repeated` on the others): handing it to a Run (once per Run), asking for a hand merge, a
-   * missing program. A merge Run going on when the Master's own merge goes through is left to the
-   * engine: once it finds the target branch has the Run's commit, it completes the Run without
-   * starting another agent (`run.merge_remote_obsolete`).
+   * missing program (once for each thing missing). A merge Run going on when the Master's own
+   * merge goes through is left to the engine: once it finds the target branch has the Run's
+   * commit, it completes the Run without starting another agent (`run.merge_remote_obsolete`).
    */
   private async mergeDiverged(
     repo: Repo,
@@ -1947,6 +1989,7 @@ export class IssueBridge {
       remote,
       reported: seen?.reported,
       reportedRun: seen?.reportedRun,
+      reportedProblem: seen?.reportedProblem,
     };
     this.diverged.set(repo.id, divergence);
     let merge = divergence.merge;
@@ -1961,7 +2004,9 @@ export class IssueBridge {
         divergence.outcome = result.kind;
         if (result.kind === 'environment') {
           // The same pair still missing the same program: recorded already.
-          if (before !== 'environment') {
+          const problem = environmentKey(result.data);
+          if (before !== 'environment' || divergence.problem !== problem) {
+            divergence.problem = problem;
             this.recordDiverged(repo, name, divergence, 'environment', result.data);
           }
           return;
@@ -2061,7 +2106,8 @@ export class IssueBridge {
    * `data`): handed to the Run `run`, also recorded as created for it (`github.diverged_run`)
    * when it is new; else for a human to merge (`failed`), or until a missing program is installed
    * (`environment`). `repeated`, not notified, when the same was told while the divergence lasts:
-   * the same Run, a hand merge, or a missing program after any of them.
+   * the same Run, a hand merge, or a missing program after a Run or a hand merge, or after the
+   * same was told missing (`environmentKey`).
    */
   private recordDiverged(
     repo: Repo,
@@ -2082,9 +2128,14 @@ export class IssueBridge {
       divergence.reported = 'failed';
       divergence.reportedRun = undefined;
     } else {
-      // Nothing to add while a hand merge was asked for, or a Run has the merge.
-      repeated = reported !== undefined;
+      // Nothing to add while a hand merge was asked for, or a Run has the merge, or for what was
+      // told missing already; something else missing is news.
+      const problem = environmentKey(data);
+      repeated =
+        reported !== undefined &&
+        (reported !== 'environment' || divergence.reportedProblem === problem);
       divergence.reported ??= 'environment';
+      if (divergence.reported === 'environment') divergence.reportedProblem = problem;
     }
     const { local, remote } = divergence;
     const branch = repo.targetBranch;
@@ -2115,10 +2166,14 @@ export class IssueBridge {
    * `mergeRemoteMessage`) in a temporary worktree in the system's temp directory, and run the
    * repo's setup and verify commands there on the result, as the Run's checks would: with the
    * environment agents get (no GitHub or GitLab credentials) with the repo's variables
-   * (`readRepoSecrets`), its secret files written into the worktree once merged (`writeRepoFiles`:
-   * a file not written is said in the log and the Master's, by its path), their output in
-   * `github-merge-<repo>.log` under the logs directory,
-   * ended when the Master stops. The values of those variables and what the repo's secret files
+   * (`readRepoSecrets`), in containers of the repo's image when it registered one, through the
+   * docker executable config.yaml names (`commandContainer`): what kept a check from running
+   * there (no docker, an image docker cannot run, a program the image lacks) is an environment
+   * problem like a program missing here, its kind and the image in github.diverged's `failed`.
+   * Its secret files are written into the worktree once merged (`writeRepoFiles`: a file not
+   * written is said in the log and the Master's, by its path). The checks' output goes to
+   * `github-merge-<repo>.log` under the logs directory; they are ended when the Master stops.
+   * The values of those variables and what the repo's secret files
    * hold are masked in that log and in the output tails that github.diverged keeps. The worktree
    * is deleted whatever comes of it; the merge commit stays in the repo, to fast-forward the
    * branch to. A merge git cannot even start is thrown, to be reported like other failures and
@@ -2126,18 +2181,32 @@ export class IssueBridge {
    */
   private async mergeRemote(repo: Repo, local: string, remote: string): Promise<RemoteMerge> {
     const commands = [...repo.setupCommands, ...repo.verifyCommands];
-    // The checks would fail for the environment: tried again once node is back.
-    if (commands.length > 0 && this.deps.nodeMissing?.()) return { kind: 'later' };
+    // The checks would fail for the environment: tried again once node is back. Not those of a
+    // container, which need no node of this machine's.
+    if (commands.length > 0 && !repo.container && this.deps.nodeMissing?.()) {
+      return { kind: 'later' };
+    }
     const kindOf = (command: string) =>
       repo.setupCommands.includes(command) ? ('setup' as const) : ('verify' as const);
     // As a Run's checks get them: the repo's variables, which cannot undo the isolation, and what
-    // to mask of them and of its secret files.
+    // to mask of them and of its secret files. With an image, the checks run in a container of
+    // it, which gets the variables, and the docker CLI goes without them, so that none of them
+    // (a DOCKER_HOST meant for the project's own tests, say) changes where or how docker runs it.
     const { vars, files, secrets } = readRepoSecrets(this.deps.paths, repo.id);
-    const env = prepareAgentEnv(this.deps.paths.agentGhConfigDir, vars);
-    const missing = firstMissingCommand(commands, env);
+    const container = commandContainer(repo.container, this.cfg.master.bins, vars);
+    const env = prepareAgentEnv(this.deps.paths.agentGhConfigDir, container ? {} : vars);
+    // With an image, only the docker executable: this machine's PATH says nothing of the image's.
+    const missing = firstMissingCommand(commands, env, container);
     if (missing) {
       const failed = { command: missing.command, kind: kindOf(missing.command) };
-      return { kind: 'environment', data: { failed: { ...failed, missing: missing.missing } } };
+      const where =
+        missing.environment && container
+          ? { container: missing.environment.kind, image: container.image }
+          : {};
+      return {
+        kind: 'environment',
+        data: { failed: { ...failed, missing: missing.missing, ...where } },
+      };
     }
     const dir = mkdtempSync(join(tmpdir(), MERGE_DIR_PREFIX));
     try {
@@ -2169,6 +2238,7 @@ export class IssueBridge {
         // goal quote.
         secrets,
         signal: this.stopped.signal,
+        ...(container ? { container } : {}),
       };
       const setup = await runCommands(repo.setupCommands, dir, opts);
       const failedSetup = setup.find((r) => !r.passed);

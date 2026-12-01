@@ -60,6 +60,7 @@ import {
   repoEnvFile,
   repoFilesFile,
   saveRepoFiles,
+  writeRepoEnv,
 } from '../src/config/repo-env.js';
 import { TemplateSchema } from '../src/config/schema.js';
 import { InvalidInputError, InvalidStateError } from '../src/engine/engine.js';
@@ -86,8 +87,11 @@ import {
   envRequest,
   envRowProblems,
   envSetRow,
+  missingProgramNote,
   secretFileFormProblems,
   secretFileRequest,
+  trialRowNote,
+  trialRows,
 } from '../web/src/lib/repos.js';
 import {
   ASSESS_AGENTS_YAML,
@@ -97,8 +101,10 @@ import {
   blockOnAgentError,
   blockOverBudget,
   done,
+  FAKE_DOCKER_MISSING_IMAGE,
   FakeGitHub,
   FakeGitLab,
+  fakeDocker,
   git,
   type Harness,
   hangingSsh,
@@ -6235,6 +6241,263 @@ describe('trying a repo’s commands', () => {
     expect(trialDirs()).toEqual([]);
     expect(h.master.trials.get(thirdId)).toBeUndefined();
     expect(worktrees(third)).toHaveLength(1);
+  });
+
+  describe('in a container of the registered image', () => {
+    const IMAGE = 'ares1-test/tools:1';
+    const SECRET = 'ares1-trial-container-secret-5f4e3d';
+    const MISSING = 'ares1-no-such-program';
+
+    /**
+     * A harness whose repo registered `image` (IMAGE by default) through PATCH and the variable
+     * TOKEN, config.yaml's bins.docker `docker` (the fake's by default). Returns the fake docker.
+     */
+    const inContainer = async (opts: {
+      image?: string;
+      docker?: string;
+      setupCommands?: string[];
+      verifyCommands?: string[];
+    }) => {
+      const fake = fakeDocker();
+      h = await harness({
+        setupCommands: opts.setupCommands ?? [],
+        verifyCommands: opts.verifyCommands ?? [],
+        config: `bins:\n  docker: ${JSON.stringify(opts.docker ?? fake.bin)}\n`,
+      });
+      const image = opts.image ?? IMAGE;
+      const res = await call('PATCH', '/api/repos/demo', { container: { image } });
+      expect(res.status).toBe(200);
+      writeRepoEnv(h.master.paths, h.repo.id, { TOKEN: SECRET });
+      return fake;
+    };
+
+    /**
+     * The Repos page's texts about a trial: each command row's note, and the note under a command
+     * that could not run for the environment.
+     */
+    const dashboardTexts = (trial: RepoTrial) => [
+      ...trialRows(trial).map(trialRowNote),
+      ...trial.results.flatMap((r) =>
+        r.missingProgram ? [missingProgramNote(r.missingProgram, r.container)] : [],
+      ),
+    ];
+
+    it('runs the setup and verify commands through docker run, the variables only in an env-file', async () => {
+      const docker = await inContainer({
+        setupCommands: ['test -n "$TOKEN"'],
+        verifyCommands: ['test "$HOME" = /tmp && test -f README.md', 'echo "token=$TOKEN"'],
+      });
+      expect((await call('POST', '/api/repos/demo/trial')).status).toBe(202);
+      const over = await trialOver();
+      expect(over).toMatchObject({ status: 'passed', error: null });
+      expect(over.results.map((r) => [r.kind, r.ok, r.missingProgram, r.container])).toEqual([
+        ['setup', true, null, undefined],
+        ['verify', true, null, undefined],
+        ['verify', true, null, undefined],
+      ]);
+      const runs = docker.runs();
+      expect(runs.map((r) => r.script)).toEqual([
+        'test -n "$TOKEN"',
+        'test "$HOME" = /tmp && test -f README.md',
+        'echo "token=$TOKEN"',
+      ]);
+      const dirs = new Set<string>();
+      for (const run of runs) {
+        const { args } = run;
+        expect(run.image).toBe(IMAGE);
+        const dir = args[args.indexOf('-w') + 1] as string;
+        dirs.add(dir);
+        expect(dir).toMatch(new RegExp(`/trial-${(h as Harness).repo.id}-[0-9a-f]+$`));
+        expect(args[args.indexOf('-v') + 1]).toBe(`${dir}:${dir}`);
+        expect(args[args.indexOf('--user') + 1]).toBe(
+          `${process.getuid?.()}:${process.getgid?.()}`,
+        );
+        expect(args).toContain('--env-file');
+        expect(JSON.stringify(args)).not.toContain(SECRET);
+        expect(run.envFile?.content).toContain(`TOKEN=${SECRET}\n`);
+        expect(run.envFile?.mode).toBe(0o600);
+        expect(existsSync(run.envFile?.path as string)).toBe(false);
+        // The docker CLI itself does not get the repo's variables.
+        expect(run.byName).toEqual({});
+      }
+      // One worktree for all of them, deleted since.
+      expect(dirs.size).toBe(1);
+      expect(trialDirs()).toEqual([]);
+      expect(worktrees((h as Harness).repoDir)).toHaveLength(1);
+      // What the container printed is masked; the log keeps the commands, not docker's arguments.
+      expect(over.results[2]?.outputTail).toBe('token=***\n');
+      const log = readFileSync(over.log as string, 'utf8');
+      expect(log).toContain('$ test -n "$TOKEN"');
+      expect(log).toContain('token=***');
+      expect(log).not.toContain('--env-file');
+      expect(log).not.toContain(SECRET);
+      // Nothing is saved: the image stays as registered.
+      expect((h as Harness).master.store.getRepo('demo').container).toEqual({ image: IMAGE });
+    });
+
+    it("looks for the commands' programs in the image, not in this machine's PATH", async () => {
+      const docker = await inContainer({ verifyCommands: [`${MISSING} --check`] });
+      await call('POST', '/api/repos/demo/trial');
+      const over = await trialOver();
+      expect(over).toMatchObject({ status: 'failed', error: null });
+      // Not found before it ran: it ran in the container, exited 127, and the image lacks it.
+      expect(over.results).toMatchObject([
+        {
+          kind: 'verify',
+          command: `${MISSING} --check`,
+          ok: false,
+          exitCode: 127,
+          missingProgram: MISSING,
+          container: { kind: 'program', image: IMAGE },
+        },
+      ]);
+      expect(docker.runs().map((r) => r.script)).toEqual([
+        `${MISSING} --check`,
+        expect.stringContaining(`command -v '${MISSING}'`),
+      ]);
+      const texts = dashboardTexts(over);
+      expect(texts).toContain(`镜像里找不到 ${MISSING}`);
+      expect(texts.join('\n')).toContain(`镜像 ${IMAGE} 里找不到`);
+      expect(texts.join('\n')).not.toContain('PATH');
+    });
+
+    it('says the image is to blame when docker cannot run it (exit code 125)', async () => {
+      const docker = await inContainer({
+        image: FAKE_DOCKER_MISSING_IMAGE,
+        setupCommands: ['true'],
+        verifyCommands: ['true'],
+      });
+      await call('POST', '/api/repos/demo/trial');
+      const over = await trialOver();
+      expect(over).toMatchObject({ status: 'failed', error: null });
+      expect(over.results).toMatchObject([
+        {
+          kind: 'setup',
+          command: 'true',
+          ok: false,
+          exitCode: 125,
+          missingProgram: FAKE_DOCKER_MISSING_IMAGE,
+          container: { kind: 'image', image: FAKE_DOCKER_MISSING_IMAGE },
+        },
+      ]);
+      expect(over.results[0]?.outputTail).toContain('pull access denied');
+      // The verify commands did not run.
+      expect(over.results).toHaveLength(1);
+      expect(docker.runs()).toHaveLength(1);
+      expect(trialDirs()).toEqual([]);
+      const texts = dashboardTexts(over).join('\n');
+      expect(texts).toContain(`docker 运行不了镜像 ${FAKE_DOCKER_MISSING_IMAGE}`);
+      expect(texts).toContain('退出码 125');
+      expect(texts).not.toContain('PATH');
+    });
+
+    it('runs nothing when docker is not found, saying so', async () => {
+      const missing = join(tmpDir('ares1-no-docker-'), 'docker');
+      const docker = await inContainer({
+        docker: missing,
+        setupCommands: ['true'],
+        verifyCommands: ['true'],
+      });
+      await call('POST', '/api/repos/demo/trial');
+      const over = await trialOver();
+      expect(over).toMatchObject({ status: 'failed', error: null, log: null });
+      expect(over.results).toEqual([
+        {
+          kind: 'setup',
+          command: 'true',
+          ok: false,
+          exitCode: null,
+          timedOut: false,
+          durationMs: 0,
+          outputTail: '',
+          missingProgram: missing,
+          container: { kind: 'docker', image: IMAGE },
+        },
+      ]);
+      expect(docker.calls()).toEqual([]);
+      expect(trialDirs()).toEqual([]);
+      expect(worktrees((h as Harness).repoDir)).toHaveLength(1);
+      const texts = dashboardTexts(over).join('\n');
+      expect(texts).toContain(`本机找不到 docker（${missing}）`);
+      expect(texts).toContain('bins.docker');
+
+      // Without setup commands, the first verify command says so.
+      await call('POST', '/api/repos/demo/trial', { setupCommands: [] });
+      expect((await trialOver()).results).toMatchObject([
+        { kind: 'verify', command: 'true', missingProgram: missing, container: { kind: 'docker' } },
+      ]);
+      expect(docker.calls()).toEqual([]);
+    });
+
+    it('starts the service on this machine, looked for in its PATH, the commands in the container', async () => {
+      const docker = await inContainer({ setupCommands: ['true'], verifyCommands: ['true'] });
+      // A start command whose program this machine lacks: found before anything runs.
+      await call('POST', '/api/repos/demo/trial', { serve: { command: `${MISSING} serve` } });
+      const missing = await trialOver();
+      expect(missing).toMatchObject({
+        status: 'failed',
+        results: [],
+        serviceResult: { ok: false, missingProgram: MISSING },
+      });
+      expect(docker.calls()).toEqual([]);
+
+      // One this machine has: it runs here, not in the container.
+      const out = tmpDir('ares1-trial-serve-');
+      const server = [
+        `require('fs').writeFileSync(${JSON.stringify(join(out, 'token'))}, process.env.TOKEN ?? '');`,
+        "require('http').createServer((req, res) => res.end('ok'))",
+        ".listen(Number(process.env.PORT), '127.0.0.1');",
+      ].join(' ');
+      const command = `exec ${JSON.stringify(process.execPath)} -e ${JSON.stringify(server)}`;
+      await call('POST', '/api/repos/demo/trial', { serve: { command } });
+      const over = await trialOver();
+      expect(over).toMatchObject({ status: 'passed', serviceResult: { ok: true } });
+      expect(readFileSync(join(out, 'token'), 'utf8')).toBe(SECRET);
+      expect(docker.runs().map((r) => r.script)).toEqual(['true', 'true']);
+    });
+
+    it('says what kept the commands from running in the container in English', async () => {
+      const fake = await inContainer({
+        image: FAKE_DOCKER_MISSING_IMAGE,
+        setupCommands: ['true'],
+        verifyCommands: [`${MISSING} --check`],
+      });
+      // After the Master opened, which takes its language from config.yaml.
+      setLang('en');
+      const texts: string[] = [];
+      /** The trial once over, its JSON, its log and the dashboard's texts about it kept. */
+      const tried = async () => {
+        await call('POST', '/api/repos/demo/trial');
+        const trial = await trialOver();
+        texts.push(JSON.stringify(trial), ...dashboardTexts(trial));
+        if (trial.log) texts.push(readFileSync(trial.log, 'utf8'));
+        return trial;
+      };
+
+      const image = await tried();
+      expect(image.results).toMatchObject([{ container: { kind: 'image' } }]);
+      expect(texts.join('\n')).toContain(
+        `docker could not run a container of the image ${FAKE_DOCKER_MISSING_IMAGE}`,
+      );
+
+      expect((await call('PATCH', '/api/repos/demo', { container: { image: IMAGE } })).status).toBe(
+        200,
+      );
+      const program = await tried();
+      expect(program.results).toMatchObject([
+        { kind: 'setup', ok: true },
+        { kind: 'verify', container: { kind: 'program', image: IMAGE } },
+      ]);
+      expect(texts.join('\n')).toContain(`\`${MISSING}\` is not found in the image ${IMAGE}`);
+
+      // docker gone from where bins.docker says.
+      rmSync(fake.bin);
+      const docker = await tried();
+      expect(docker.results).toMatchObject([{ kind: 'setup', container: { kind: 'docker' } }]);
+      expect(texts.join('\n')).toContain(`docker (${fake.bin}) is not found on this machine`);
+
+      for (const text of texts) expect(text).not.toMatch(/\p{Script=Han}/u);
+    });
   });
 });
 

@@ -418,6 +418,47 @@ describe('the trial step', () => {
     expect(trialKindLabel('serve')).toBe('启动命令');
   });
 
+  it("tells what kept a command from running in the repo's image, in both languages", () => {
+    const image = 'node:24';
+    const failure = (extra: Partial<RepoTrialResult>) =>
+      trialFailure(
+        trial({
+          status: 'failed',
+          results: [result({ kind: 'setup', command: 'npm ci', exitCode: null, ...extra })],
+        }),
+      );
+    const failures = () => [
+      failure({ missingProgram: 'docker', container: { kind: 'docker', image } }),
+      failure({ missingProgram: '/opt/bin/docker', container: { kind: 'docker', image } }),
+      failure({ exitCode: 125, missingProgram: image, container: { kind: 'image', image } }),
+      failure({ exitCode: 127, missingProgram: 'npm', container: { kind: 'program', image } }),
+    ];
+    const [docker, dockerAt, noImage, noProgram] = failures();
+    for (const f of failures()) expect(f).toMatchObject({ kind: 'setup', command: 'npm ci' });
+    expect(docker?.reason).toBe('没能运行：本机找不到 docker。');
+    expect(docker?.advice).toContain('镜像 node:24');
+    expect(docker?.advice).toContain('bins.docker');
+    expect(dockerAt?.reason).toBe('没能运行：本机找不到 docker（/opt/bin/docker）。');
+    expect(noImage?.reason).toBe('没能运行：docker 没能用镜像 node:24 运行容器（退出码 125）。');
+    expect(noImage?.advice).toContain('检查镜像名');
+    expect(noProgram?.reason).toBe('没能运行：镜像 node:24 里找不到 npm。');
+    expect(noProgram?.advice).toContain('换一个带有 npm 的镜像');
+    // Nothing of this machine's PATH, which says nothing of the image's.
+    for (const f of failures()) expect(JSON.stringify(f)).not.toContain('PATH');
+
+    setLang('en');
+    const [enDocker, enDockerAt, enImage, enProgram] = failures();
+    expect(enDocker?.reason).toBe('could not run: docker is not found on this machine.');
+    expect(enDockerAt?.reason).toBe(
+      'could not run: docker (/opt/bin/docker) is not found on this machine.',
+    );
+    expect(enImage?.reason).toBe(
+      'could not run: docker could not run a container of the image node:24 (exit code 125).',
+    );
+    expect(enProgram?.reason).toBe('could not run: npm is not found in the image node:24.');
+    expect(JSON.stringify(failures())).not.toMatch(/[一-鿿]/);
+  });
+
   it('tells a service that timed out from one that exited, with what to do', () => {
     const timedOut = trialFailure(serviceFailed({ reason: 'timeout' }));
     expect(timedOut).toMatchObject({ kind: 'serve', command: 'npm run dev' });

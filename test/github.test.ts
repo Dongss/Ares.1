@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, symlinkSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -103,9 +103,11 @@ import {
   ASSESS_WORKFLOW_YAML,
   assessment,
   done,
+  FAKE_DOCKER_MISSING_IMAGE,
   FakeGitHub,
   type FakeIssue,
   type FakeReview,
+  fakeDocker,
   git,
   type Harness,
   harness,
@@ -4344,6 +4346,160 @@ stages:
     expect(gh.pushes).toEqual([head(t)]);
     expect(events(t, 'github.diverged')).toHaveLength(1);
   });
+
+  it("checks the merge in containers of the repo's image, even with this machine's node gone", async () => {
+    const docker = fakeDocker();
+    const image = 'ares1-test/tools:1';
+    const secret = 'sk-merge-container-6b5a4c3d2e';
+    gh = new FakeGitHub();
+    // The checks run in the image, which needs no node of this machine's.
+    h = await harness({
+      agents: AGENTS,
+      config: `bins:\n  docker: ${JSON.stringify(docker.bin)}\n${config({ push: true })}`,
+      github: gh,
+      master: { nodeMissing: () => true },
+    });
+    const t = h;
+    writeRepoEnv(t.master.paths, t.repo.id, { TOKEN: secret });
+    t.master.store.updateRepo(t.repo.id, {
+      container: { image },
+      setupCommands: ['test -n "$TOKEN"'],
+      // Not in this machine's PATH: looked for in the image only, where the shell has it.
+      verifyCommands: ['test -f theirs.txt && test -f ours.txt', 'echo "token=$TOKEN"'],
+    });
+    const remote = pushedByOthers(t, head(t));
+    gh.remoteHead = remote;
+    const local = commitLocally(t);
+    await t.master.issues.poll();
+
+    const merge = head(t);
+    expect(events(t, 'github.merged_remote').map((e) => e.data)).toEqual([
+      { repo: 'demo', branch: 'main', local, remote, merge },
+    ]);
+    expect(events(t, 'github.diverged')).toHaveLength(0);
+    expect(gh.pushes).toEqual([merge]);
+    const runs = docker.runs();
+    expect(runs.map((r) => r.script)).toEqual([
+      'test -n "$TOKEN"',
+      'test -f theirs.txt && test -f ours.txt',
+      'echo "token=$TOKEN"',
+    ]);
+    for (const run of runs) {
+      const { args } = run;
+      expect(run.image).toBe(image);
+      const dir = args[args.indexOf('-w') + 1] as string;
+      expect(dir).toMatch(/ares1-merge-/);
+      expect(existsSync(dir)).toBe(false);
+      expect(args[args.indexOf('-v') + 1]).toBe(`${dir}:${dir}`);
+      expect(args[args.indexOf('--user') + 1]).toBe(`${process.getuid?.()}:${process.getgid?.()}`);
+      expect(args).toContain('--env-file');
+      expect(JSON.stringify(args)).not.toContain(secret);
+      expect(run.envFile?.content).toContain(`TOKEN=${secret}\n`);
+      expect(existsSync(run.envFile?.path as string)).toBe(false);
+    }
+    const log = readFileSync(join(t.master.paths.logsDir, 'github-merge-demo.log'), 'utf8');
+    expect(log).toContain('$ test -n "$TOKEN"');
+    expect(log).toContain('token=***');
+    expect(log).not.toContain(secret);
+    expect(log).not.toContain('--env-file');
+    expect(extraWorktrees(t)).toEqual([]);
+  });
+
+  it.each(['zh', 'en'] as const)(
+    'tries again each round while docker or the image cannot run the checks, telling each problem once (%s)',
+    async (lang) => {
+      const docker = fakeDocker();
+      // Where bins.docker points before docker is installed there.
+      const bin = join(tmpDir('ares1-no-docker-'), 'docker');
+      const t = await start(`bins:\n  docker: ${JSON.stringify(bin)}\n${config({ push: true })}`);
+      if (lang === 'en') setLang('en');
+      t.master.store.updateRepo(t.repo.id, {
+        container: { image: FAKE_DOCKER_MISSING_IMAGE },
+        setupCommands: [],
+        verifyCommands: ['test -f theirs.txt'],
+      });
+      const remote = pushedByOthers(t, head(t));
+      gh.remoteHead = remote;
+      const local = commitLocally(t);
+      await t.master.issues.poll();
+      await t.master.issues.poll();
+      const pair = { repo: 'demo', branch: 'main', local, remote };
+      // No docker: nothing ran, docker named, with the image.
+      expect(events(t, 'github.diverged').map((e) => e.data)).toEqual([
+        {
+          ...pair,
+          failed: {
+            command: 'test -f theirs.txt',
+            kind: 'verify',
+            missing: bin,
+            container: 'docker',
+            image: FAKE_DOCKER_MISSING_IMAGE,
+          },
+        },
+      ]);
+      expect(docker.calls()).toEqual([]);
+      const texts: string[] = [];
+      /** What the notification of the `i`th github.diverged says. */
+      const told = (i: number) => {
+        const event = events(t, 'github.diverged')[i];
+        const body = (event && noticeFor(event, undefined)?.body) ?? '';
+        texts.push(body);
+        return body;
+      };
+      const noDocker = told(0);
+      expect(noDocker).toContain(
+        lang === 'zh'
+          ? `本机找不到 docker（${bin}）`
+          : `docker (${bin}) is not found on this machine`,
+      );
+      expect(noDocker).toContain(
+        lang === 'zh' ? '装好后下一轮检查会自动再合并' : 'Once it is installed',
+      );
+
+      // docker installed, but the image cannot be run (exit code 125): told too, once.
+      symlinkSync(docker.bin, bin);
+      await t.master.issues.poll();
+      await t.master.issues.poll();
+      const diverged = events(t, 'github.diverged');
+      expect(diverged).toHaveLength(2);
+      expect(diverged[1]?.data).toMatchObject({
+        ...pair,
+        failed: {
+          command: 'test -f theirs.txt',
+          kind: 'verify',
+          exitCode: 125,
+          missing: FAKE_DOCKER_MISSING_IMAGE,
+          container: 'image',
+          image: FAKE_DOCKER_MISSING_IMAGE,
+        },
+      });
+      expect(diverged[1]?.data.repeated).toBeUndefined();
+      const noImage = told(1);
+      expect(noImage).toContain(
+        lang === 'zh'
+          ? `docker 没能用镜像 ${FAKE_DOCKER_MISSING_IMAGE} 运行容器（退出码 125）`
+          : `docker could not run a container of the image ${FAKE_DOCKER_MISSING_IMAGE} (exit code 125)`,
+      );
+      expect(noImage).toContain(
+        lang === 'zh' ? '处理好后下一轮检查会自动再合并' : 'Once that is fixed',
+      );
+      // Tried each round, without an agent.
+      expect(docker.runs()).toHaveLength(2);
+      expect(t.master.store.listRuns()).toHaveLength(0);
+      expect(events(t, 'github.diverged_run')).toHaveLength(0);
+      expect(head(t)).toBe(local);
+      expect(gh.calls).not.toContain('push main');
+      expect(extraWorktrees(t)).toEqual([]);
+      if (lang === 'en') for (const text of texts) expect(text).not.toMatch(/\p{Script=Han}/u);
+
+      // An image docker can run: the next round merges by itself.
+      t.master.store.updateRepo(t.repo.id, { container: { image: 'ares1-test/tools:1' } });
+      await t.master.issues.poll();
+      expect(events(t, 'github.merged_remote')).toHaveLength(1);
+      expect(gh.pushes).toEqual([head(t)]);
+      expect(events(t, 'github.diverged')).toHaveLength(2);
+    },
+  );
 
   it('waits for node before merging, without giving up the pair', async () => {
     gh = new FakeGitHub();
