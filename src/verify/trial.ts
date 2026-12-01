@@ -26,7 +26,7 @@ import {
   trialWorktreeRepo,
 } from '../config/flow.js';
 import type { HomePaths, LoadedConfig } from '../config/load.js';
-import { readRepoEnv, repoSecretValues } from '../config/repo-env.js';
+import { readRepoSecrets, repoSecretValues } from '../config/repo-env.js';
 import { maskSecrets } from '../github/redact.js';
 import { t } from '../i18n.js';
 import { ConflictError, type Store } from '../store/store.js';
@@ -91,13 +91,13 @@ export class RepoTrials {
    * could not find, as a Run's would block on it), and the Master not able to start it at all ends
    * the trial with that error. Commands and service run as a Run's do: with the
    * environment agents get (`prepareAgentEnv`: no GitHub or GitLab credentials) and the variables
-   * the repo has as the trial starts (`readRepoEnv`), the commands
+   * the repo has as the trial starts (`readRepoSecrets`), the commands
    * `defaults.command_timeout_minutes` each and each stopping at the first failure, all output in
    * `trial-<repo>.log` under the logs directory (overwritten each time), killed when the Master
-   * stops. The values of those variables are masked (`maskSecrets`) in the log as it is written,
-   * and in the output tails and the error of the trial before they are kept; `get` masks those the
-   * repo has by then as well. The worktree is deleted whatever comes of it, after the service is
-   * gone and before the trial counts as over.
+   * stops. The values of those variables and what the repo's secret files hold are masked
+   * (`maskSecrets`) in the log as it is written, and in the output tails and the error of the
+   * trial before they are kept; `get` masks those the repo has by then as well. The worktree is
+   * deleted whatever comes of it, after the service is gone and before the trial counts as over.
    */
   start(repo: Repo, input: RepoTrialInput = {}): RepoTrial {
     if (this.stopped.signal.aborted) {
@@ -143,8 +143,9 @@ export class RepoTrials {
 
   /**
    * The latest trial of the repo with id `repoId`; undefined when it has not been tried. The
-   * values of the variables the repo has now are masked in its output tails and error (masked as
-   * the trial ran with those it had then): a value set since does not show either.
+   * values of the variables and secret files the repo has now are masked in its output tails and
+   * error (masked as the trial ran with those it had then): a value set since does not show
+   * either.
    */
   get(repoId: string): RepoTrial | undefined {
     const trial = this.latest.get(repoId);
@@ -197,7 +198,8 @@ export class RepoTrials {
     const signal = this.stopped.signal;
     let dir: string | undefined;
     let service: RunningService | undefined;
-    // The values of the variables the commands and the service get, which they may print.
+    // The values of the variables the commands and the service get, and what the repo's secret
+    // files hold, which they may print.
     let secrets: string[] = [];
     try {
       try {
@@ -209,10 +211,11 @@ export class RepoTrials {
         });
         return;
       }
-      // As a Run's commands get them: the repo's variables, which cannot undo the isolation.
-      const vars = readRepoEnv(paths, repo.id);
-      secrets = Object.values(vars);
-      const env = prepareAgentEnv(paths.agentGhConfigDir, vars);
+      // As a Run's commands get them: the repo's variables, which cannot undo the isolation, and
+      // what to mask of them and of its secret files.
+      const repoSecrets = readRepoSecrets(paths, repo.id);
+      secrets = repoSecrets.secrets;
+      const env = prepareAgentEnv(paths.agentGhConfigDir, repoSecrets.vars);
       const missing = firstMissing(trial, env);
       if (missing?.kind === 'serve') {
         trial.serviceResult = {

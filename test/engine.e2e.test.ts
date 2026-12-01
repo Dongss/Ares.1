@@ -22,7 +22,7 @@ import {
   REDO_BACKOFF_MAX_HOURS,
   rateLimitDelayMs,
 } from '../src/config/flow.js';
-import { repoEnvFile, writeRepoEnv } from '../src/config/repo-env.js';
+import { repoEnvFile, saveRepoFiles, writeRepoEnv } from '../src/config/repo-env.js';
 import {
   ACCEPTANCE_REPORT_JSON_SCHEMA,
   ASSESS_REPORT_JSON_SCHEMA,
@@ -1864,6 +1864,34 @@ stages:
       }
     });
   }
+
+  it("masks what the repo's secret files hold in a failing command's output", async () => {
+    const out = tmpDir('ares1-masked-files-');
+    const fileValue = 'sk-file-9f8e7d6c5b4a';
+    const content = `# local settings\nexport API_KEY="${fileValue}"\n`;
+    // Prints the file's value and its whole content, without either in the command itself,
+    // which the check is named by: fails once, passes the next time.
+    const verify = `if [ -f ${out}/verify ]; then grep -q ok feature.txt; else touch ${out}/verify; echo "key=sk-fi""le-9f8e7d6c5b4a"; printf '# local settings\\nexport API_KEY="%s"\\n' "sk-fi""le-9f8e7d6c5b4a"; exit 1; fi`;
+    h = await harness({ verifyCommands: [verify] });
+    saveRepoFiles(h.master.paths, h.repo.id, { '.env': content });
+    const run = h.run();
+    await h.waitStatus(run.id, 'waiting_approval');
+    const [failed] = store()
+      .listChecks(run.id)
+      .filter((c) => !c.passed);
+    expect(failed?.detail).toContain('key=***');
+    expect(JSON.stringify(store().listChecks(run.id))).not.toContain(fileValue);
+    expect(JSON.stringify(store().listEvents(run.id))).not.toContain(fileValue);
+    const logs = readdirSync(join(h.master.paths.logsDir, run.id)).filter((f) =>
+      f.endsWith('.verify.log'),
+    );
+    expect(logs.length).toBeGreaterThan(0);
+    for (const f of logs) {
+      const log = readFileSync(join(h.master.paths.logsDir, run.id, f), 'utf8');
+      expect(log).not.toContain(fileValue);
+      expect(log).not.toContain(content);
+    }
+  });
 });
 
 describe("engine: what goes out about a Run of an issue masks its repo's variables", () => {

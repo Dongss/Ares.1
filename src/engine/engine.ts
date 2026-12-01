@@ -46,7 +46,7 @@ import {
   loadRepoTemplates,
   repoTemplateKey,
 } from '../config/load.js';
-import { readRepoEnv } from '../config/repo-env.js';
+import { readRepoSecrets } from '../config/repo-env.js';
 import {
   type AgentConfig,
   agentEffort,
@@ -439,7 +439,8 @@ type Served<T> =
 
 /**
  * The environment a Run's commands and service run with, its repo's variables in it, and their
- * values, masked in what is kept of their output (`Engine.runEnv`).
+ * values with what the repo's secret files hold, masked in what is kept of their output
+ * (`Engine.runEnv`).
  */
 interface RunEnv {
   env: NodeJS.ProcessEnv;
@@ -4083,7 +4084,7 @@ export class Engine {
    * `serve: true` `body` runs without a service; a repo that registers no start command also gets
    * `stage.no_service`. Stopped before `body` could start: `aborted`. The service runs with the
    * environment of the Run's commands (`Engine.runEnv`), its repo's variables in it, whose values
-   * are masked in its log and output.
+   * and the repo's secret files' contents are masked in its log and output.
    */
   private async withStageService<T>(
     run: Run,
@@ -5463,10 +5464,10 @@ export class Engine {
 
   /**
    * Environment of agents and of the commands run on their work: no GitHub or GitLab
-   * credentials. With `run`, the variables its repo has now (`readRepoEnv`, read anew each time)
-   * go in too, as `runEnv` gives them: for the agents that work on its code or check it (agent,
-   * review and acceptance stages). Without, for those that only read it (an assessment, a
-   * plan), as for the scout.
+   * credentials. With `run`, the variables its repo has now (`readRepoSecrets`, read anew each
+   * time) go in too, as `runEnv` gives them: for the agents that work on its code or check it
+   * (agent, review and acceptance stages). Without, for those that only read it (an assessment,
+   * a plan), as for the scout.
    */
   private agentEnv(run?: Pick<Run, 'repoId'>): NodeJS.ProcessEnv {
     return run ? this.runEnv(run).env : prepareAgentEnv(this.deps.paths.agentGhConfigDir);
@@ -5476,15 +5477,13 @@ export class Engine {
    * The environment of the Run's commands (setup, verify, a command stage's, a merge's checks)
    * and of its service: the agents' (`agentEnv`) with the variables the Run's repo has now, read
    * anew each time, which cannot undo the agents' isolation from the code hosts
-   * (`prepareAgentEnv`). `secrets`: the values of those variables, which a command or service
-   * given `env` may print, masked in its log and in what is stored of its output.
+   * (`prepareAgentEnv`). `secrets`: the values of those variables and what the repo's secret
+   * files hold (`readRepoSecrets`), which a command or service given `env` may print, masked in
+   * its log and in what is stored of its output.
    */
   private runEnv(run: Pick<Run, 'repoId'>): RunEnv {
-    const vars = readRepoEnv(this.deps.paths, run.repoId);
-    return {
-      env: prepareAgentEnv(this.deps.paths.agentGhConfigDir, vars),
-      secrets: Object.values(vars),
-    };
+    const { vars, secrets } = readRepoSecrets(this.deps.paths, run.repoId);
+    return { env: prepareAgentEnv(this.deps.paths.agentGhConfigDir, vars), secrets };
   }
 }
 
@@ -5531,8 +5530,8 @@ export function estimateCost(agent: AgentConfig, usage: AgentResult['usage']): n
  * repeated rounds of one stage can be told apart; the Agent line records model and effort.
  * Commits may be pushed to GitHub, so the user's home directory is left out of the goal and the
  * agent's summary, which often name files by their absolute paths in the worktree, and so are
- * `secrets` (the values of the repo's variables), which the goal of a Run taking over a failed
- * check or the agent's summary may quote.
+ * `secrets` (the values of the repo's variables and what its secret files hold), which the goal
+ * of a Run taking over a failed check or the agent's summary may quote.
  */
 export function commitMessage(input: {
   stageName: string;

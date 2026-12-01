@@ -45,7 +45,7 @@ import {
   type HomePaths,
   type LoadedConfig,
 } from '../config/load.js';
-import { readRepoEnv, repoSecretValues } from '../config/repo-env.js';
+import { readRepoSecrets, repoSecretValues } from '../config/repo-env.js';
 import type { GitHubRepoConfig, GitLabRepoConfig, WorkflowTemplate } from '../config/schema.js';
 import { type Engine, InvalidStateError } from '../engine/engine.js';
 import { storedRunTimes } from '../engine/times.js';
@@ -173,7 +173,8 @@ const MERGE_DIR_PREFIX = 'ares1-merge-';
 /**
  * Message of the commit that merges the new commits of the code host (`host`, by the name people
  * know it by: GitHub or GitLab) into the local target branch. It may be pushed: `secrets` (the
- * values of the repo's variables) are masked, as in everything the Master publishes.
+ * values of the repo's variables and what its secret files hold) are masked, as in everything the
+ * Master publishes.
  */
 export function mergeRemoteMessage(
   branch: string,
@@ -2113,11 +2114,12 @@ export class IssueBridge {
    * `mergeRemoteMessage`) in a temporary worktree in the system's temp directory, and run the
    * repo's setup and verify commands there on the result, as the Run's checks would: with the
    * environment agents get (no GitHub or GitLab credentials) with the repo's variables
-   * (`readRepoEnv`), their output in `github-merge-<repo>.log` under the logs directory, ended
-   * when the Master stops. The values of those variables are masked in that log and in the output
-   * tails that github.diverged keeps. The worktree is deleted whatever comes of it; the merge
-   * commit stays in the repo, to fast-forward the branch to. A merge git cannot even start is
-   * thrown, to be reported like other failures and tried again next round.
+   * (`readRepoSecrets`), their output in `github-merge-<repo>.log` under the logs directory,
+   * ended when the Master stops. The values of those variables and what the repo's secret files
+   * hold are masked in that log and in the output tails that github.diverged keeps. The worktree
+   * is deleted whatever comes of it; the merge commit stays in the repo, to fast-forward the
+   * branch to. A merge git cannot even start is thrown, to be reported like other failures and
+   * tried again next round.
    */
   private async mergeRemote(repo: Repo, local: string, remote: string): Promise<RemoteMerge> {
     const commands = [...repo.setupCommands, ...repo.verifyCommands];
@@ -2125,8 +2127,9 @@ export class IssueBridge {
     if (commands.length > 0 && this.deps.nodeMissing?.()) return { kind: 'later' };
     const kindOf = (command: string) =>
       repo.setupCommands.includes(command) ? ('setup' as const) : ('verify' as const);
-    // As a Run's checks get them: the repo's variables, which cannot undo the isolation.
-    const vars = readRepoEnv(this.deps.paths, repo.id);
+    // As a Run's checks get them: the repo's variables, which cannot undo the isolation, and what
+    // to mask of them and of its secret files.
+    const { vars, secrets } = readRepoSecrets(this.deps.paths, repo.id);
     const env = prepareAgentEnv(this.deps.paths.agentGhConfigDir, vars);
     const missing = firstMissingCommand(commands, env);
     if (missing) {
@@ -2136,11 +2139,7 @@ export class IssueBridge {
     const dir = mkdtempSync(join(tmpdir(), MERGE_DIR_PREFIX));
     try {
       await addDetachedWorktree(repo.path, dir, local);
-      const message = mergeRemoteMessage(
-        repo.targetBranch,
-        this.platform.name,
-        Object.values(vars),
-      );
+      const message = mergeRemoteMessage(repo.targetBranch, this.platform.name, secrets);
       const merged = await mergeOrAbort(dir, remote, message);
       if (!merged.ok) {
         if (merged.files.length === 0) throw new Error(merged.error);
@@ -2157,7 +2156,7 @@ export class IssueBridge {
         env,
         // Masked in the log and in the output tails, which github.diverged and a merge Run's
         // goal quote.
-        secrets: Object.values(vars),
+        secrets,
         signal: this.stopped.signal,
       };
       const setup = await runCommands(repo.setupCommands, dir, opts);
@@ -2384,9 +2383,10 @@ export class IssueBridge {
   }
 
   /**
-   * `run` with the values its repo's variables have now masked in the texts the comments on its
-   * issue quote: its goal, error, block and earlier failures. Before they are cut or quoted line
-   * by line, which could leave part of a value that masking the whole comment no longer finds.
+   * `run` with the values its repo's variables and secret files have now (`repoSecretValues`)
+   * masked in the texts the comments on its issue quote: its goal, error, block and earlier
+   * failures. Before they are cut or quoted line by line, which could leave part of a value that
+   * masking the whole comment no longer finds.
    */
   private maskedTexts(run: Run): Run {
     const secrets = repoSecretValues(this.deps.paths, run.repoId);
