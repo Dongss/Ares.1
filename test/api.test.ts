@@ -4999,6 +4999,31 @@ describe('trying a repo’s commands', () => {
     expect(worktrees(h.repoDir)).toHaveLength(1);
   });
 
+  it("masks the values of the repo's variables a failing command prints, set since too", async () => {
+    h = await harness({ setupCommands: [], verifyCommands: [] });
+    const secret = 'sk-trial-0a1b2c3d4e5f';
+    expect((await call('PUT', '/api/repos/demo/env', { env: { TOKEN: secret } })).status).toBe(200);
+    const print = 'echo "token=$TOKEN seen=plain-later-9z" && exit 1';
+    await call('POST', '/api/repos/demo/trial', { verifyCommands: [print] });
+    const failed = await trialOver();
+    expect(failed).toMatchObject({
+      status: 'failed',
+      error: null,
+      results: [{ kind: 'verify', command: print, ok: false, exitCode: 1 }],
+    });
+    expect(failed.results[0]?.outputTail).toBe('token=*** seen=plain-later-9z\n');
+    const log = readFileSync(failed.log as string, 'utf8');
+    expect(log).toContain('token=*** seen=plain-later-9z\n');
+    expect(log).not.toContain(secret);
+
+    // A value set after the trial ran is masked in what GET answers as well.
+    const later = { env: { TOKEN: null, LATER: 'plain-later-9z' } };
+    expect((await call('PUT', '/api/repos/demo/env', later)).status).toBe(200);
+    const got = await call('GET', '/api/repos/demo/trial');
+    expect((got.json as RepoTrial).results[0]?.outputTail).toBe('token=*** seen=***\n');
+    expect(got.text).not.toContain(secret);
+  });
+
   it('runs nothing when a program is missing, and passes with no commands at all', async () => {
     h = await harness({ setupCommands: [], verifyCommands: [] });
     await call('POST', '/api/repos/demo/trial', {
@@ -5323,6 +5348,47 @@ describe('trying a repo’s commands', () => {
       expect(alive(pidIn(pidFile))).toBe(false);
       expect(trialDirs()).toEqual([]);
       expect(worktrees(h.repoDir)).toHaveLength(1);
+    });
+
+    it("runs the commands and the service with the repo's variables, their values masked", async () => {
+      vi.stubEnv('GH_TOKEN', 'gho_master');
+      h = await harness({ setupCommands: [], verifyCommands: [] });
+      const secret = 'sk-trial-9f8e7d6c5b4a';
+      const env = { env: { FOO: 'bar', TOKEN: secret } };
+      expect((await call('PUT', '/api/repos/demo/env', env)).status).toBe(200);
+      const pidFile = join(tmpDir('ares1-trial-serve-'), 'pid');
+      const check = `sh -c 'test "$FOO" = bar'`;
+      // The variables cannot undo the isolation: still no GitHub credentials of the Master.
+      const isolated = `test "$GH_TOKEN" = ${AGENT_GH_TOKEN}`;
+      // Exits at once without FOO: it could not answer.
+      const serve = {
+        command: `echo "service token=$TOKEN"; test "$FOO" = bar || exit 3; ${server(pidFile)}`,
+      };
+      await call('POST', '/api/repos/demo/trial', {
+        setupCommands: [check],
+        verifyCommands: [check, isolated],
+        serve,
+      });
+      const over = await trialOver();
+      expect(over).toMatchObject({
+        status: 'passed',
+        error: null,
+        results: [
+          { kind: 'setup', command: check, ok: true },
+          { kind: 'verify', command: check, ok: true },
+          { kind: 'verify', command: isolated, ok: true },
+        ],
+        serviceResult: { ok: true, reason: null },
+      });
+      expect(over.serviceResult?.outputTail).toContain('service token=***\n');
+      const log = readFileSync(over.log as string, 'utf8');
+      expect(log).toContain('service token=***\n');
+      expect(log).not.toContain(secret);
+      const got = await call('GET', '/api/repos/demo/trial');
+      expect(got.text).toContain('service token=***');
+      expect(got.text).not.toContain(secret);
+      expect(alive(pidIn(pidFile))).toBe(false);
+      expect(trialDirs()).toEqual([]);
     });
 
     it('tells a service that timed out from one that exited, and still runs the verify commands', async () => {

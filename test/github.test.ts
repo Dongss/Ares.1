@@ -24,7 +24,8 @@ import {
   scoutFailureStreak,
 } from '../src/config/flow.js';
 import { findTemplate, githubConfigKey } from '../src/config/load.js';
-import { mergeRemoteGoal, mergeRemoteMessage } from '../src/github/bridge.js';
+import { writeRepoEnv } from '../src/config/repo-env.js';
+import { type FailedCheck, mergeRemoteGoal, mergeRemoteMessage } from '../src/github/bridge.js';
 import {
   COMMENT_MARKER,
   checkPlanItem,
@@ -4149,6 +4150,51 @@ stages:
     expect(extraWorktrees(t)).toEqual([]);
     expect(gh.calls).not.toContain('push main');
   });
+
+  it.each(['zh', 'en'] as const)(
+    "runs the merge's checks with the repo's variables and masks their values in what it keeps (%s)",
+    async (lang) => {
+      const t = await start(config({ push: true }));
+      setLang(lang);
+      // The Run stays in the queue: only what the merge itself kept is looked at.
+      t.master.engine.setWorking(false);
+      const secret = 'sk-merge-4d3c2b1a0f';
+      writeRepoEnv(t.master.paths, t.repo.id, { FOO: 'bar', TOKEN: secret });
+      const print = 'echo "token=$TOKEN" && exit 1';
+      t.master.store.updateRepo(t.repo.id, {
+        setupCommands: [`sh -c 'test "$FOO" = bar'`],
+        // Still without the Master's credentials; then a check prints a value and fails.
+        verifyCommands: [`test "$GH_TOKEN" = ${AGENT_GH_TOKEN}`, print],
+      });
+      const remote = pushedByOthers(t, head(t));
+      gh.remoteHead = remote;
+      const local = commitLocally(t);
+      await t.master.issues.poll();
+
+      expect(head(t)).toBe(local);
+      expect(gh.calls).not.toContain('push main');
+      const diverged = events(t, 'github.diverged');
+      expect(diverged).toHaveLength(1);
+      // The setup command and the first check read what they were given.
+      expect(diverged[0]?.data).toMatchObject({
+        failed: { command: print, kind: 'verify', exitCode: 1, timedOut: false },
+      });
+      expect((diverged[0]?.data.failed as FailedCheck | undefined)?.output).toBe('token=***\n');
+      const log = readFileSync(join(t.master.paths.logsDir, 'github-merge-demo.log'), 'utf8');
+      expect(log).toContain('token=***\n');
+      // Masked wherever the output went: the event, the notice, the goal of the merge Run.
+      const notice = diverged[0] && noticeFor(diverged[0], undefined);
+      const runs = t.master.store.listRuns();
+      expect(runs).toHaveLength(1);
+      const goal = (runs[0] as Run).goal;
+      expect(goal).toContain('token=***');
+      for (const text of [log, JSON.stringify(diverged[0]?.data), notice?.body, goal]) {
+        expect(text).not.toContain(secret);
+      }
+      if (lang === 'en') expect(goal).not.toMatch(/\p{Script=Han}/u);
+      expect(extraWorktrees(t)).toEqual([]);
+    },
+  );
 
   it('tries again each round while a program the checks start is missing', async () => {
     const t = await start(config({ push: true }));

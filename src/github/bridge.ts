@@ -45,6 +45,7 @@ import {
   type HomePaths,
   type LoadedConfig,
 } from '../config/load.js';
+import { readRepoEnv } from '../config/repo-env.js';
 import type { GitHubRepoConfig, GitLabRepoConfig, WorkflowTemplate } from '../config/schema.js';
 import { type Engine, InvalidStateError } from '../engine/engine.js';
 import { storedRunTimes } from '../engine/times.js';
@@ -2083,11 +2084,12 @@ export class IssueBridge {
    * Merge GitHub's commit `remote` into the target branch's `local` (`git merge --no-ff`, with
    * `mergeRemoteMessage`) in a temporary worktree in the system's temp directory, and run the
    * repo's setup and verify commands there on the result, as the Run's checks would: with the
-   * environment agents get (no GitHub or GitLab credentials), their output in
-   * `github-merge-<repo>.log` under the logs directory, ended when the Master stops. The worktree
-   * is deleted whatever comes of it; the merge commit stays in the repo, to fast-forward the
-   * branch to. A merge git cannot even start is thrown, to be reported like other failures and
-   * tried again next round.
+   * environment agents get (no GitHub or GitLab credentials) with the repo's variables
+   * (`readRepoEnv`), their output in `github-merge-<repo>.log` under the logs directory, ended
+   * when the Master stops. The values of those variables are masked in that log and in the output
+   * tails that github.diverged keeps. The worktree is deleted whatever comes of it; the merge
+   * commit stays in the repo, to fast-forward the branch to. A merge git cannot even start is
+   * thrown, to be reported like other failures and tried again next round.
    */
   private async mergeRemote(repo: Repo, local: string, remote: string): Promise<RemoteMerge> {
     const commands = [...repo.setupCommands, ...repo.verifyCommands];
@@ -2095,7 +2097,9 @@ export class IssueBridge {
     if (commands.length > 0 && this.deps.nodeMissing?.()) return { kind: 'later' };
     const kindOf = (command: string) =>
       repo.setupCommands.includes(command) ? ('setup' as const) : ('verify' as const);
-    const env = prepareAgentEnv(this.deps.paths.agentGhConfigDir);
+    // As a Run's checks get them: the repo's variables, which cannot undo the isolation.
+    const vars = readRepoEnv(this.deps.paths, repo.id);
+    const env = prepareAgentEnv(this.deps.paths.agentGhConfigDir, vars);
     const missing = firstMissingCommand(commands, env);
     if (missing) {
       const failed = { command: missing.command, kind: kindOf(missing.command) };
@@ -2119,6 +2123,9 @@ export class IssueBridge {
         timeoutMs: this.cfg.master.defaults.command_timeout_minutes * 60_000,
         logPath,
         env,
+        // Masked in the log and in the output tails, which github.diverged and a merge Run's
+        // goal quote.
+        secrets: Object.values(vars),
         signal: this.stopped.signal,
       };
       const setup = await runCommands(repo.setupCommands, dir, opts);
