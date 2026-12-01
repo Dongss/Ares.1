@@ -374,8 +374,11 @@ describe('CodexAdapter', () => {
   it('can be stopped, and times out', async () => {
     const { adapter, input, events } = setup();
     const exec = adapter.start(input('MODE=hang'));
-    // Stopped once the session started: what it reported on the way is kept.
-    await vi.waitFor(() => expect(events).toContainEqual({ type: 'session', sessionId: THREAD }));
+    // Stopped once the session started: what it reported on the way is kept. Starting the fake
+    // CLI's node can take over waitFor's default second when the whole suite runs at once.
+    await vi.waitFor(() => expect(events).toContainEqual({ type: 'session', sessionId: THREAD }), {
+      timeout: 10_000,
+    });
     await exec.stop();
     const stopped = await exec.result;
     expect(stopped.status).toBe('stopped');

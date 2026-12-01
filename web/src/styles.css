@@ -1345,6 +1345,10 @@ textarea:focus {
   border-radius: 4px;
   background: var(--code-bg);
 }
+/* The names of a repo's environment variables on its card; never their values. */
+.env-names {
+  font-family: var(--mono);
+}
 /* The form in a repo's card that sets where its requirements come from. */
 .source-form {
   margin: 12px 0;

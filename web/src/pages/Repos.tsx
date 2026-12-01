@@ -1,7 +1,7 @@
 import { type FormEvent, useState } from 'react';
-import type { ConfigView, RepoDetection } from '../../../src/api/types.js';
+import type { ConfigView, RepoDetection, RepoEnvVar, RepoView } from '../../../src/api/types.js';
 import { REPO_WORKFLOWS_DIR } from '../../../src/config/flow.js';
-import { t } from '../../../src/i18n.js';
+import { join, t } from '../../../src/i18n.js';
 import type { Repo } from '../../../src/store/types.js';
 import { OnboardWizard } from '../components/OnboardWizard.js';
 import {
@@ -42,7 +42,7 @@ import { href } from '../lib/router.js';
 
 /** `config`: the configuration in use (reloaded by the app), for the templates repos keep. */
 export function ReposPage(props: {
-  repos: Repo[];
+  repos: RepoView[];
   config: ConfigView | undefined;
   onChanged: () => void;
 }) {
@@ -82,7 +82,11 @@ export function ReposPage(props: {
   );
 }
 
-function RepoCard(props: { repo: Repo; config: ConfigView | undefined; onChanged: () => void }) {
+function RepoCard(props: {
+  repo: RepoView;
+  config: ConfigView | undefined;
+  onChanged: () => void;
+}) {
   const { repo, config, onChanged } = props;
   const [editing, setEditing] = useState(false);
   const [settingSource, setSettingSource] = useState(false);
@@ -150,6 +154,12 @@ function RepoCard(props: { repo: Repo; config: ConfigView | undefined; onChanged
             <ServeView serve={repo.serve} />
           </dd>
         </div>
+        <div className="wide">
+          <dt>{t({ zh: '环境变量', en: 'Environment variables' })}</dt>
+          <dd>
+            <EnvNames env={repo.env} />
+          </dd>
+        </div>
         {config && (
           <div className="wide">
             <dt>{t({ zh: '自带的流程模板', en: 'Its own workflow templates' })}</dt>
@@ -186,6 +196,22 @@ function RepoCard(props: { repo: Repo; config: ConfigView | undefined; onChanged
       </div>
       <ErrorBox>{action.error}</ErrorBox>
     </section>
+  );
+}
+
+/** The names of the repo's environment variables; the Master never gives their values. */
+function EnvNames({ env }: { env: RepoEnvVar[] }) {
+  if (env.length === 0) return <span className="muted">{t({ zh: '无', en: 'None' })}</span>;
+  return (
+    <>
+      <span className="env-names">{join(env.map((v) => v.name))}</span>
+      <div className="hint">
+        {t({
+          zh: '只列名字：值保存在 Master 的数据目录里，看板读不到。',
+          en: "Names only: the values stay in the Master's data directory, out of the dashboard's reach.",
+        })}
+      </div>
+    </>
   );
 }
 

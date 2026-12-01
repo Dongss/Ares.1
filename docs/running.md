@@ -30,6 +30,7 @@ node dist/cli.js      # 数据目录 ~/.ares1（或 $ARES1_HOME），端口 4870
 | `data/self-upgrade.sh`、`data/find-node.sh`、`data/webhook.sh` | 自动升级时从安装目录复制过来的升级脚本、找 node 的脚本和发 webhook 通知的脚本（见「稳定副本和自动升级」） |
 | `master.out`、`upgrade.log`、`keepalive.log` | 后台运行时的输出、自动升级的日志、保活脚本的日志 |
 | `webhook.curl` | 配置了 `notify.webhook` 时，Master 留给保活脚本和升级脚本的 webhook 设置，权限 0600（见「通知」的「webhook」） |
+| `secrets/` | 各仓库登记的环境变量，每个仓库一个 `<仓库 id>.json`，目录权限 0700、文件权限 0600（见「登记仓库」的「仓库的环境变量」） |
 
 配置文件改动后会自动重新加载，仓库自带的模板跟着目标分支重新加载。改端口或 CLI 路径（`bins`）需要重启 Master。
 
@@ -130,6 +131,54 @@ API：`GET /api/repos` 各项的 `serve` 是 `{ command, readyPath, readyTimeout
 ```
 
 启动命令为空（或只有空白）、就绪路径不以 `/` 开头、超时不是 1–3600 之间的整数、带了别的字段（比如 `port`：端口由 Master 分配，不能指定）时返回 400，`error` 写明原因，什么都不改。`POST /api/repos` 登记时带的 `serve` 规则相同。
+
+### 仓库的环境变量
+
+有的项目要 API key、数据库地址之类的环境变量才能跑测试或者起服务。这些变量按仓库登记，不用改 Master 自己的启动环境（那是所有仓库共用的，改了还要重启 Master）。
+
+**存在哪里**
+
+- 每个仓库一个文件：`<数据目录>/secrets/<仓库 id>.json`，内容是变量名到值的 JSON 对象。目录权限 0700，文件权限 0600，不管 umask 是多少，只有运行 Master 的系统用户读得到。Master 先写一个临时文件再改名替换，不会有人读到写了一半的文件。
+- 不写进 `config.yaml`（看板的配置页会展示它），也不写进数据库：自动升级失败回退时数据库会恢复成备份，变量不跟着回退，回退后还是最后设置的那些。
+- 移除仓库时一起删掉它的文件。仓库下还有 Run、移除不了（409）时，文件留着。删不掉文件（比如没有权限）时仓库照样移除，请求返回 500，`error` 写明删不掉的原因，要自己去删。
+- 这个文件也可以手改。Master 读的时候跳过名字不合法、是保留名、值不是字符串的项，在 Master 的输出里写一条警告；文件读不了或者不是 JSON 对象时整份不用，同样写警告。警告只写文件和变量名，从不写值。
+
+**名字的规则**
+
+- 只能包含字母、数字和 `_`，不能以数字开头（`^[A-Za-z_][A-Za-z0-9_]*$`），区分大小写。
+- 不能用保留名。它们是 Master 自己要设的，或者是用来把 Agent 和命令同代码托管平台的凭据隔开的（见「Agent 拿不到 GitHub 和 GitLab 凭据」），仓库变量要是能改它们，隔离就被绕开了：
+  - Master 给命令和服务设的：`PORT`、`ARES1_SERVICE_URL` 和其他所有以 `ARES1_` 开头的、`CI`、`FORCE_COLOR`、`NO_COLOR`；
+  - 找程序和 Agent CLI 登录信息用的：`PATH`、`HOME`；
+  - GitHub 的凭据：`GH_TOKEN`、`GITHUB_TOKEN`、`GH_ENTERPRISE_TOKEN`、`GITHUB_ENTERPRISE_TOKEN`，以及 gh 的配置目录 `GH_CONFIG_DIR`；
+  - GitLab 的凭据：`GITLAB_TOKEN`、`GITLAB_ACCESS_TOKEN`、`OAUTH_TOKEN`、`GLAB_TOKEN`、`CI_JOB_TOKEN`、`GITLAB_PRIVATE_TOKEN`、`GITLAB_OAUTH_TOKEN`；
+  - git 的：`GIT_ASKPASS`、`SSH_ASKPASS`、`GIT_TERMINAL_PROMPT`，以及所有以 `GIT_CONFIG_` 开头的（`GIT_CONFIG_COUNT`、`GIT_CONFIG_KEY_0` 等能从环境里给 git 加配置，可能把凭据助手加回来）。
+- 值是字符串，可以为空，不能包含空字符（`\0`）。
+
+**API**
+
+- `GET /api/repos` 的各项多一个 `env` 字段，按名字排序，只列名字，从不带值：
+
+  ```json
+  { "id": "repo-…", "name": "my-repo", "…": "…", "env": [{ "name": "API_KEY", "set": true }, { "name": "DATABASE_URL", "set": true }] }
+  ```
+
+  没有变量时是 `[]`。`POST /api/repos`、`PATCH /api/repos/:id` 返回的仓库也带这个字段。`GET /api/config` 里没有变量：它们不在 `config.yaml` 里。
+- `PUT /api/repos/:id/env`（`:id` 是仓库的 id 或名字）整体设置这个仓库的变量。请求体是 `{ "env": { "<名字>": <值> } }`：
+  - 值是字符串：设成这个值，原来有就替换；
+  - 值是 `null`：保留原来的值，这样改别的变量时不用再传一遍不想经手的值；
+  - 请求里没有的名字：删掉。`{ "env": {} }` 删掉全部，连文件一起删。
+
+  ```json
+  { "env": { "API_KEY": null, "DATABASE_URL": "postgres://127.0.0.1:5432/app" } }
+  ```
+
+  上面这个请求保留 `API_KEY`，设置 `DATABASE_URL`，删掉其他变量。成功时返回 200 和这个仓库（格式同 `GET /api/repos` 的各项，只有名字）。
+- 名字不合法、是保留名，值不是字符串也不是 `null`、包含 `\0`，`null` 指向这个仓库没有的变量，请求体不是 `{ "env": {…} }` 或者带了别的字段时，返回 400，`error` 写明是哪个变量、哪里不对（只提名字，不提值），文件不动，请求里合法的那些变量也不设置。仓库不存在时返回 404。
+- 没有单独改一个变量的接口：要改一个，就把其他的都传 `null`。
+
+**在看板上看**
+
+「仓库」页每张仓库卡片上有「环境变量」一项，列出已登记的变量名，没有时写「无」。看板拿不到值，也就不显示。
 
 ### 按项目文件探测检查命令和准备命令
 

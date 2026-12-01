@@ -1,8 +1,7 @@
 import { type ReactNode, useEffect, useState } from 'react';
-import type { ConfigView, RunSummary } from '../../src/api/types.js';
+import type { ConfigView, RepoView, RunSummary } from '../../src/api/types.js';
 import { brandName } from '../../src/brand.js';
 import { join, LANG_NAMES, type Lang, lang, t } from '../../src/i18n.js';
-import type { Repo } from '../../src/store/types.js';
 import { NotifyBanner, NotifyToggle } from './components/Notifications.js';
 import { Empty, ErrorBox } from './components/ui.js';
 import { useWorkSwitch, WorkOffBanner, WorkToggle } from './components/WorkSwitch.js';
@@ -223,7 +222,7 @@ function NavLink(props: { to: string; active: boolean; children: ReactNode }) {
 function Page(props: {
   route: Route;
   runs: Resource<RunSummary[]>;
-  repos: Resource<Repo[]>;
+  repos: Resource<RepoView[]>;
   config: ConfigView | undefined;
   configError: string | undefined;
   onReposChanged: () => void;

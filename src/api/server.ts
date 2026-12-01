@@ -22,7 +22,15 @@ import {
   serveReadyTimeoutValid,
   sourcePollMinutes,
 } from '../config/flow.js';
-import type { LoadedConfig } from '../config/load.js';
+import type { HomePaths, LoadedConfig } from '../config/load.js';
+import {
+  deleteRepoEnv,
+  type RepoEnv,
+  readRepoEnv,
+  repoEnvNameProblem,
+  repoEnvValueProblem,
+  writeRepoEnv,
+} from '../config/repo-env.js';
 import type { MasterConfig, ProposalSourceConfig } from '../config/schema.js';
 import type { ConfigStatus } from '../config/watch.js';
 import {
@@ -33,7 +41,7 @@ import {
 } from '../engine/engine.js';
 import { storedRunTimes } from '../engine/times.js';
 import type { IssueBridge } from '../github/bridge.js';
-import { t } from '../i18n.js';
+import { join as joinList, t } from '../i18n.js';
 import { type ExecFile, systemNoticeSupported } from '../notify/system.js';
 import { sendTestNotice } from '../notify/test-notice.js';
 import type { WebhookNotifier } from '../notify/webhook.js';
@@ -91,6 +99,7 @@ import type {
   ProposalWritten,
   RawLogMissing,
   RepoDetection,
+  RepoEnvInput,
   RepoInputSource,
   RepoPatchInput,
   RepoServeInput,
@@ -100,6 +109,7 @@ import type {
   RepoSourceView,
   RepoTrial,
   RepoTrialInput,
+  RepoView,
   RunDetail,
   RunSummary,
   StatsView,
@@ -120,6 +130,8 @@ export interface ApiDeps {
   upgrader: Upgrader;
   /** Trial runs of the repos' setup and verify commands. */
   trials: RepoTrials;
+  /** The Master's home, e.g. for the files of the repos' environment variables. */
+  paths: HomePaths;
   /** Commit of the running Master's install directory. */
   version: string | null;
   config: () => LoadedConfig;
@@ -268,6 +280,37 @@ const RepoTrialBody = z.strictObject({
   verifyCommands: z.array(z.string()).optional(),
   serve: RepoServeSchema.nullable().optional(),
 }) satisfies z.ZodType<unknown, RepoTrialInput>;
+
+/**
+ * The repo's variables as a whole: valid names that are not reserved, each a string without \0
+ * to set or null to keep. The problems name the variables, never a value.
+ */
+const RepoEnvBody = z.strictObject({
+  env: z
+    .record(z.string(), z.unknown(), {
+      error: () =>
+        t({
+          zh: '应为变量名到值的对象',
+          en: 'should be an object of variable names to values',
+        }),
+    })
+    .superRefine((env, ctx) => {
+      for (const [name, value] of Object.entries(env)) {
+        const problem =
+          repoEnvNameProblem(name) ??
+          (value === null
+            ? null
+            : typeof value === 'string'
+              ? repoEnvValueProblem(name, value)
+              : t({
+                  zh: `变量 ${name} 的值应为字符串，或者 null（保留原值）`,
+                  en: `The value of ${name} should be a string, or null to keep the one it has`,
+                }));
+        if (problem) ctx.addIssue({ code: 'custom', message: problem });
+      }
+    })
+    .transform((env) => env as Record<string, string | null>),
+}) satisfies z.ZodType<RepoEnvInput>;
 
 const CommentInput = z.strictObject({ comment: z.string().optional() });
 /** Most proposals one request returns. */
@@ -526,7 +569,15 @@ export function createApi(deps: ApiDeps): Hono {
   app.get('/api/agents', (c) => c.json(agentSummaries(store, config()) satisfies AgentSummary[]));
 
   // ---- repos ---------------------------------------------------------------
-  app.get('/api/repos', (c) => c.json(store.listRepos()));
+  /** A repo with the names of its environment variables, sorted; never their values. */
+  const repoView = (repo: Repo): RepoView => ({
+    ...repo,
+    env: Object.keys(readRepoEnv(deps.paths, repo.id))
+      .sort()
+      .map((name) => ({ name, set: true })),
+  });
+
+  app.get('/api/repos', (c) => c.json(store.listRepos().map(repoView) satisfies RepoView[]));
 
   // Names and paths of the registrations cloning or making their repo now: a second one with the
   // same name or path would clone in vain or into the same directory.
@@ -649,7 +700,7 @@ export function createApi(deps: ApiDeps): Hono {
       repo = register(targetBranch);
     }
     await deps.reposChanged?.();
-    return c.json(repo, 201);
+    return c.json(repoView(repo) satisfies RepoView, 201);
   });
 
   app.patch('/api/repos/:id', async (c) => {
@@ -660,7 +711,36 @@ export function createApi(deps: ApiDeps): Hono {
     }
     const updated = store.updateRepo(repo.id, input);
     await deps.reposChanged?.();
-    return c.json(updated);
+    return c.json(repoView(updated) satisfies RepoView);
+  });
+
+  // The repo's environment variables as a whole, kept in their own file under the home's
+  // secrets/ (`writeRepoEnv`): a string sets a value, null keeps the one the variable has, a name
+  // left out is deleted. 400 with the file untouched when a name is invalid or reserved, a value
+  // has \0 or null keeps a variable the repo does not have. Answers the repo with the names only.
+  app.put('/api/repos/:id/env', async (c) => {
+    const repo = store.getRepo(c.req.param('id'));
+    const input = await body(c, RepoEnvBody);
+    const current = readRepoEnv(deps.paths, repo.id);
+    const entries: [string, string][] = [];
+    const missing: string[] = [];
+    for (const [name, value] of Object.entries(input.env)) {
+      if (value !== null) entries.push([name, value]);
+      else if (Object.hasOwn(current, name)) entries.push([name, current[name] as string]);
+      else missing.push(name);
+    }
+    if (missing.length > 0) {
+      throw new InvalidInputError(
+        t({
+          zh: `仓库 ${repo.name} 没有变量 ${joinList(missing)}，没有原值可以保留（null 表示保留原值）；什么都没有改`,
+          en: `Repo ${repo.name} has no ${missing.length === 1 ? 'variable' : 'variables'} ${joinList(missing)}, so there is no value to keep (null keeps the value a variable has); nothing was changed`,
+        }),
+      );
+    }
+    // Built from entries: a name such as __proto__ stays a variable.
+    const env: RepoEnv = Object.fromEntries(entries);
+    writeRepoEnv(deps.paths, repo.id, env);
+    return c.json(repoView(repo) satisfies RepoView);
   });
 
   // Where the repo takes its requirements from: its entry under config.yaml's github.repos,
@@ -734,7 +814,22 @@ export function createApi(deps: ApiDeps): Hono {
     const repo = store.getRepo(c.req.param('id'));
     store.deleteRepo(repo.id);
     deps.trials.forget(repo.id);
+    // Its variables go with it: secrets of a repo nobody can see or change any more.
+    let envError: unknown;
+    try {
+      deleteRepoEnv(deps.paths, repo.id);
+    } catch (err) {
+      envError = err;
+    }
     await deps.reposChanged?.();
+    if (envError !== undefined) {
+      throw new Error(
+        t({
+          zh: `仓库 ${repo.name} 已经移除，但删不掉它的环境变量文件：${errorMessage(envError)}`,
+          en: `Repo ${repo.name} was removed, but the file of its environment variables could not be deleted: ${errorMessage(envError)}`,
+        }),
+      );
+    }
     return c.body(null, 204);
   });
 

@@ -362,6 +362,7 @@ export class Master {
       backlog,
       upgrader,
       trials,
+      paths,
       newRepos,
       version,
       config,

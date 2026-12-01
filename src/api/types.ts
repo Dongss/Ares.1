@@ -102,6 +102,28 @@ export interface RepoPatchInput {
   serve?: RepoServeInput | null;
 }
 
+/** One of a repo's environment variables as the API shows it: its name, never its value. */
+export interface RepoEnvVar {
+  name: string;
+  /** Always true: there is a value, which the API never gives. */
+  set: true;
+}
+
+/**
+ * A repo as GET /api/repos lists it, and as POST, PATCH /api/repos/:id and
+ * PUT /api/repos/:id/env answer: the registration and the names of its environment variables,
+ * sorted. Their values stay with the Master.
+ */
+export type RepoView = Repo & { env: RepoEnvVar[] };
+
+/**
+ * Body of PUT /api/repos/:id/env, the repo's variables as a whole: a string sets the value,
+ * null keeps the one the variable has, a name left out is deleted.
+ */
+export interface RepoEnvInput {
+  env: Record<string, string | null>;
+}
+
 /**
  * The setup, verify and start commands the files at a repo's root suggest
  * (`detectProjectCommands` in src/workspace/detect.ts, which returns this type).

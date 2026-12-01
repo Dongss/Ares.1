@@ -14,11 +14,13 @@ import type {
   ProposalView,
   ProposalWritten,
   RepoDetection,
+  RepoEnvInput,
   RepoInput,
   RepoPatchInput,
   RepoSourceInput,
   RepoTrial,
   RepoTrialInput,
+  RepoView,
   RunDetail,
   RunSummary,
   StatsView,
@@ -30,7 +32,6 @@ import type {
   Iteration,
   IterationStatus,
   ProposalStatus,
-  Repo,
   Run,
   Scout,
   ScoutProposal,
@@ -122,10 +123,16 @@ export const api = {
   config: () => request<ConfigView>('GET', '/api/config'),
   agents: () => request<AgentSummary[]>('GET', '/api/agents'),
 
-  repos: () => request<Repo[]>('GET', '/api/repos'),
-  createRepo: (input: RepoInput) => request<Repo>('POST', '/api/repos', input),
+  repos: () => request<RepoView[]>('GET', '/api/repos'),
+  createRepo: (input: RepoInput) => request<RepoView>('POST', '/api/repos', input),
   updateRepo: (repoId: string, patch: RepoPatchInput) =>
-    request<Repo>('PATCH', `/api/repos/${id(repoId)}`, patch),
+    request<RepoView>('PATCH', `/api/repos/${id(repoId)}`, patch),
+  /**
+   * The repo's environment variables as a whole: a string sets a value, null keeps the one it
+   * has, a name left out is deleted. Answers the repo with the names only.
+   */
+  setRepoEnv: (repoId: string, env: RepoEnvInput['env']) =>
+    request<RepoView>('PUT', `/api/repos/${id(repoId)}/env`, { env } satisfies RepoEnvInput),
   deleteRepo: (repoId: string) => request<string>('DELETE', `/api/repos/${id(repoId)}`),
   /**
    * Where the repo's requirements come from: its entry in config.yaml, rewritten by the Master

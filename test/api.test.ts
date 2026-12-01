@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync } from 'node:fs';
 import { connect } from 'node:net';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -36,7 +36,8 @@ import type {
   StatsView,
 } from '../src/api/types.js';
 import { SCOUT_FAILURE_NOTIFY_AFTER, SCOUT_GOAL_MAX } from '../src/config/flow.js';
-import { findTemplate, githubConfigKey, gitlabConfigKey } from '../src/config/load.js';
+import { findTemplate, githubConfigKey, gitlabConfigKey, homePaths } from '../src/config/load.js';
+import { readRepoEnv, repoEnvFile } from '../src/config/repo-env.js';
 import { TemplateSchema } from '../src/config/schema.js';
 import { InvalidInputError, InvalidStateError } from '../src/engine/engine.js';
 import { storedRunTimes } from '../src/engine/times.js';
@@ -464,6 +465,153 @@ describe('HTTP API', () => {
       ).status,
     ).toBe(400);
     expect(h.master.store.findRepo('bad')).toBeUndefined();
+  });
+
+  describe("a repo's environment variables", () => {
+    const SECRET = 'bar-5ecret-7f3c9e';
+    const OTHER = 'baz-0ther-a81d2b';
+    const fileMode = (path: string) => statSync(path).mode & 0o777;
+    const envFile = (hh: Harness) => repoEnvFile(homePaths(hh.home), hh.repo.id);
+
+    it('keeps them in a file of their own and answers their names only', async () => {
+      h = await harness();
+      expect((await call('GET', '/api/repos')).json[0].env).toEqual([]);
+
+      const set = await call('PUT', '/api/repos/demo/env', { env: { FOO: SECRET } });
+      expect(set.status).toBe(200);
+      expect(set.json).toMatchObject({ name: 'demo', env: [{ name: 'FOO', set: true }] });
+      expect(set.text).not.toContain(SECRET);
+      expect(readRepoEnv(homePaths(h.home), h.repo.id)).toEqual({ FOO: SECRET });
+
+      const repos = await call('GET', '/api/repos');
+      expect(repos.json[0].env).toEqual([{ name: 'FOO', set: true }]);
+      expect(repos.text).not.toContain(SECRET);
+      const config = await call('GET', '/api/config');
+      expect(config.status).toBe(200);
+      expect(config.text).not.toContain(SECRET);
+
+      // Readable by the owner only, outside config.yaml and the database.
+      expect(fileMode(envFile(h))).toBe(0o600);
+      expect(fileMode(join(h.home, 'secrets'))).toBe(0o700);
+      expect(readFileSync(join(h.home, 'config.yaml'), 'utf8')).not.toContain(SECRET);
+      for (const file of readdirSync(join(h.home, 'data'))) {
+        if (!file.startsWith('ares1.db')) continue;
+        expect(readFileSync(join(h.home, 'data', file)).includes(SECRET), file).toBe(false);
+      }
+
+      // PATCH and POST answer the names too.
+      const patched = await call('PATCH', '/api/repos/demo', { verifyCommands: ['true'] });
+      expect(patched.json.env).toEqual([{ name: 'FOO', set: true }]);
+      expect(patched.text).not.toContain(SECRET);
+      const created = await call('POST', '/api/repos', { name: 'other', path: initRepo() });
+      expect(created.status).toBe(201);
+      expect(created.json.env).toEqual([]);
+    });
+
+    it('sets them as a whole: null keeps a value, a name left out is deleted', async () => {
+      h = await harness();
+      expect((await call('PUT', '/api/repos/demo/env', { env: { FOO: SECRET } })).status).toBe(200);
+      const kept = await call('PUT', `/api/repos/${h.repo.id}/env`, {
+        env: { FOO: null, BAR: OTHER },
+      });
+      expect(kept.status).toBe(200);
+      // Sorted by name.
+      expect(kept.json.env).toEqual([
+        { name: 'BAR', set: true },
+        { name: 'FOO', set: true },
+      ]);
+      expect(kept.text).not.toContain(SECRET);
+      expect(kept.text).not.toContain(OTHER);
+      expect(readRepoEnv(homePaths(h.home), h.repo.id)).toEqual({ FOO: SECRET, BAR: OTHER });
+
+      // A new value replaces the old one; FOO left out goes.
+      const replaced = await call('PUT', '/api/repos/demo/env', { env: { BAR: 'new-value' } });
+      expect(replaced.json.env).toEqual([{ name: 'BAR', set: true }]);
+      expect(readRepoEnv(homePaths(h.home), h.repo.id)).toEqual({ BAR: 'new-value' });
+
+      // An empty value is a value; none at all deletes the file.
+      await call('PUT', '/api/repos/demo/env', { env: { BAR: null, EMPTY: '' } });
+      expect(readRepoEnv(homePaths(h.home), h.repo.id)).toEqual({ BAR: 'new-value', EMPTY: '' });
+      const none = await call('PUT', '/api/repos/demo/env', { env: {} });
+      expect(none.status).toBe(200);
+      expect(none.json.env).toEqual([]);
+      expect(existsSync(envFile(h))).toBe(false);
+
+      expect((await call('PUT', '/api/repos/nope/env', { env: {} })).status).toBe(404);
+    });
+
+    it('rejects reserved and invalid names and values, changing nothing, in Chinese and English', async () => {
+      h = await harness();
+      await call('PUT', '/api/repos/demo/env', { env: { FOO: SECRET } });
+      const file = envFile(h);
+      const before = readFileSync(file, 'utf8');
+      const rejected = async (env: unknown) => {
+        const res = await call('PUT', '/api/repos/demo/env', { env });
+        expect(res.status, JSON.stringify(env)).toBe(400);
+        expect(readFileSync(file, 'utf8')).toBe(before);
+        expect(res.text).not.toContain(SECRET);
+        return res.json.error as string;
+      };
+
+      for (const name of ['GH_TOKEN', 'GITLAB_TOKEN', 'PORT', 'GIT_CONFIG_COUNT', 'ARES1_X']) {
+        // Rejected even with valid variables beside it, which are not set either.
+        expect(await rejected({ FOO: null, NEW: 'x', [name]: 'value' })).toContain(
+          `变量名 ${name} 是保留的`,
+        );
+      }
+      for (const name of ['1BAD', 'BAD-NAME', 'A B', '']) {
+        expect(await rejected({ [name]: 'value' })).toContain('不合法');
+      }
+      expect(await rejected({ FOO: 'a\0b' })).toContain('变量 FOO 的值不能包含空字符');
+      expect(await rejected({ FOO: 1 })).toContain('变量 FOO 的值应为字符串，或者 null');
+      expect(await rejected({ FOO: null, NEW: null })).toContain(
+        '仓库 demo 没有变量 NEW，没有原值可以保留',
+      );
+      await rejected('FOO=bar');
+      await rejected(['FOO']);
+      expect(
+        (await call('PUT', '/api/repos/demo/env', { env: { FOO: 'x' }, extra: 1 })).status,
+      ).toBe(400);
+      expect((await call('PUT', '/api/repos/demo/env', {})).status).toBe(400);
+      expect(readFileSync(file, 'utf8')).toBe(before);
+
+      setLang('en');
+      const english = [
+        [{ GH_TOKEN: 'x' }, 'GH_TOKEN is reserved'],
+        [{ PORT: 'x' }, 'PORT is reserved'],
+        [{ '1BAD': 'x' }, '"1BAD" is not a valid variable name'],
+        [{ FOO: 'a\0b' }, 'The value of FOO may not contain a null character'],
+        [{ FOO: 1 }, 'The value of FOO should be a string, or null to keep the one it has'],
+        [{ NEW: null }, 'Repo demo has no variable NEW, so there is no value to keep'],
+        [{ NEW: null, OLD: null }, 'Repo demo has no variables NEW, OLD'],
+      ] as const;
+      for (const [env, message] of english) {
+        const error = await rejected(env);
+        expect(error).toContain(message);
+        expect(error).not.toMatch(/[一-鿿]/);
+      }
+    });
+
+    it('deletes them with the repo, and keeps them while it cannot be removed', async () => {
+      h = await harness();
+      await call('PUT', '/api/repos/demo/env', { env: { FOO: SECRET } });
+      const file = envFile(h);
+      expect(existsSync(file)).toBe(true);
+
+      // A repo with Runs stays, and so do its variables.
+      h.run('anything');
+      expect((await call('DELETE', '/api/repos/demo')).status).toBe(409);
+      expect(readRepoEnv(homePaths(h.home), h.repo.id)).toEqual({ FOO: SECRET });
+
+      const created = await call('POST', '/api/repos', { name: 'gone', path: initRepo() });
+      await call('PUT', '/api/repos/gone/env', { env: { BAR: OTHER } });
+      const goneFile = repoEnvFile(homePaths(h.home), created.json.id);
+      expect(existsSync(goneFile)).toBe(true);
+      expect((await call('DELETE', '/api/repos/gone')).status).toBe(204);
+      expect(existsSync(goneFile)).toBe(false);
+      // Only its own.
+      expect(existsSync(file)).toBe(true);
+    });
   });
 
   it('reads the templates a repo keeps when it is registered, changed or deleted', async () => {
