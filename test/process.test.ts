@@ -6,8 +6,12 @@ import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import {
   AGENT_GH_TOKEN,
   AGENT_GITLAB_TOKEN,
+  ASKPASS_VARS,
   agentEnv,
+  GITHUB_TOKEN_VARS,
+  GITLAB_TOKEN_VARS,
   isOurProcess,
+  isReservedEnvName,
   killProcessGroup,
   type ProcessOptions,
   prepareAgentEnv,
@@ -422,6 +426,114 @@ describe('agentEnv', () => {
       GIT_CONFIG_VALUE_2: '',
     });
   });
+
+  it("adds the repo's variables over the Master's own, but none of them undoes the isolation", () => {
+    const base = {
+      PATH: '/usr/bin:/bin',
+      HOME: '/Users/me',
+      FOO: 'master',
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'core.hooksPath',
+      GIT_CONFIG_VALUE_0: '/hooks',
+    };
+    // As if they had got past validation: written by hand, say.
+    const repoEnv = {
+      FOO: 'bar',
+      DATABASE_URL: 'postgres://db',
+      GH_TOKEN: 'gho_repo',
+      GITHUB_TOKEN: 'ghp_repo',
+      GH_ENTERPRISE_TOKEN: 'ghe_repo',
+      GITLAB_TOKEN: 'glpat-repo',
+      GLAB_TOKEN: 'glpat-glab-repo',
+      CI_JOB_TOKEN: 'glcbt-repo',
+      GH_CONFIG_DIR: '/Users/me/.config/gh',
+      GIT_ASKPASS: '/repo/askpass.sh',
+      SSH_ASKPASS: '/repo/ssh-askpass',
+      GIT_CONFIG_COUNT: '5',
+      GIT_CONFIG_KEY_0: 'credential.helper',
+      GIT_CONFIG_VALUE_0: 'osxkeychain',
+      GIT_CONFIG_KEY_1: 'credential.helper',
+      GIT_CONFIG_VALUE_1: 'osxkeychain',
+      GIT_TERMINAL_PROMPT: '1',
+      PATH: '/repo/bin',
+      HOME: '/repo',
+      PORT: '1',
+      ARES1_SERVICE_URL: 'http://evil',
+    };
+    expect(agentEnv(base, '/data/agent-gh-config', repoEnv)).toEqual({
+      PATH: '/usr/bin:/bin',
+      HOME: '/Users/me',
+      FOO: 'bar',
+      DATABASE_URL: 'postgres://db',
+      GH_TOKEN: AGENT_GH_TOKEN,
+      GH_CONFIG_DIR: '/data/agent-gh-config',
+      GITLAB_TOKEN: AGENT_GITLAB_TOKEN,
+      GIT_TERMINAL_PROMPT: '0',
+      // Counted from the Master's own git config, which stays as it is.
+      GIT_CONFIG_COUNT: '2',
+      GIT_CONFIG_KEY_0: 'core.hooksPath',
+      GIT_CONFIG_VALUE_0: '/hooks',
+      GIT_CONFIG_KEY_1: 'credential.helper',
+      GIT_CONFIG_VALUE_1: '',
+    });
+    // Without the repo's variables it is what it was.
+    expect(agentEnv(base, '/gh', {})).toEqual(agentEnv(base, '/gh'));
+    expect(base.FOO).toBe('master');
+  });
+});
+
+describe('isReservedEnvName', () => {
+  it('reserves what the Master sets, where programs are found and every credential variable', () => {
+    for (const name of [
+      // set by the Master on commands and services
+      'PORT',
+      'CI',
+      'FORCE_COLOR',
+      'NO_COLOR',
+      'ARES1_SERVICE_URL',
+      'ARES1_ANYTHING',
+      'ARES1_',
+      // where programs and logins are found
+      'PATH',
+      'HOME',
+      // the isolation from the code hosts
+      'GH_CONFIG_DIR',
+      'GIT_TERMINAL_PROMPT',
+      'GIT_CONFIG_COUNT',
+      'GIT_CONFIG_KEY_0',
+      'GIT_CONFIG_VALUE_12',
+      'GIT_CONFIG_PARAMETERS',
+      'GIT_CONFIG_GLOBAL',
+      ...GITHUB_TOKEN_VARS,
+      ...GITLAB_TOKEN_VARS,
+      ...ASKPASS_VARS,
+    ]) {
+      expect(isReservedEnvName(name), name).toBe(true);
+    }
+    expect(GITHUB_TOKEN_VARS).toContain('GH_TOKEN');
+    expect(GITLAB_TOKEN_VARS).toContain('GITLAB_TOKEN');
+    expect(ASKPASS_VARS).toContain('GIT_ASKPASS');
+  });
+
+  it("leaves a repo's own names to it, case-sensitively", () => {
+    for (const name of [
+      'FOO',
+      'DATABASE_URL',
+      'OPENAI_API_KEY',
+      'NODE_ENV',
+      '_PRIVATE',
+      'port',
+      'Path',
+      'gh_token',
+      'ares1_x',
+      'GIT_CONFIG',
+      'GIT_AUTHOR_NAME',
+      'MY_PORT',
+      'XARES1_Y',
+    ]) {
+      expect(isReservedEnvName(name), name).toBe(false);
+    }
+  });
 });
 
 describe('prepareAgentEnv', () => {
@@ -430,6 +542,15 @@ describe('prepareAgentEnv', () => {
     const env = prepareAgentEnv(dir);
     expect(env).toEqual(agentEnv(process.env, dir));
     expect(readdirSync(dir)).toEqual([]);
+  });
+
+  it("adds the repo's variables, never over the isolation", () => {
+    const dir = join(tmp(), 'agent-gh-config');
+    const env = prepareAgentEnv(dir, { FOO: 'bar', GH_TOKEN: 'gho_repo', GH_CONFIG_DIR: '/x' });
+    expect(env).toEqual(agentEnv(process.env, dir, { FOO: 'bar' }));
+    expect(env.FOO).toBe('bar');
+    expect(env.GH_TOKEN).toBe(AGENT_GH_TOKEN);
+    expect(env.GH_CONFIG_DIR).toBe(dir);
   });
 
   it('empties the gh config dir of whatever an earlier agent left there', () => {

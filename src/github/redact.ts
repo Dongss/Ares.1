@@ -10,15 +10,43 @@ const SEP = String.raw`[\\/]+`;
 /** Characters of a file or directory name. */
 const NAME = String.raw`[\p{L}\p{N}_-]`;
 
+/** Values shorter than this are left in the text: masking them would garble everything else. */
+export const MIN_SECRET_LENGTH = 4;
+
+/** What a secret value becomes in the text. */
+export const SECRET_MASK = '***';
+
+/**
+ * `text` with every occurrence of each of `values` (a repo's environment variables, say) turned
+ * into `***`. Values shorter than MIN_SECRET_LENGTH are left alone. Longer values go first, so
+ * that one containing a shorter one is masked whole; values are matched literally.
+ */
+export function maskSecrets(text: string, values: Iterable<string>): string {
+  const secrets = [...new Set(values)]
+    .filter((value) => value.length >= MIN_SECRET_LENGTH)
+    .sort((a, b) => b.length - a.length);
+  let masked = text;
+  for (const secret of secrets) {
+    if (masked.includes(secret)) masked = masked.split(secret).join(SECRET_MASK);
+  }
+  return masked;
+}
+
 /**
  * Text as the Master publishes it on GitHub (issue comments, the issues it creates, the commit
- * messages it pushes): paths under the user's home directory start with `~` instead, e.g.
+ * messages it pushes): `secrets` (the values of the repo's environment variables) are masked
+ * (`maskSecrets`), and paths under the user's home directory start with `~` instead, e.g.
  * `/Users/me/.ares1/worktrees/x` becomes `~/.ares1/worktrees/x`. Other paths stay as they are.
  * What the Master keeps for itself (the store, the dashboard, logs) keeps the full paths.
  */
-export function redactForGitHub(text: string, home: string = homedir()): string {
+export function redactForGitHub(
+  text: string,
+  home: string = homedir(),
+  secrets: readonly string[] = [],
+): string {
+  const masked = maskSecrets(text, secrets);
   const pattern = homePattern(home);
-  return pattern ? text.replace(pattern, '~') : text;
+  return pattern ? masked.replace(pattern, '~') : masked;
 }
 
 /**

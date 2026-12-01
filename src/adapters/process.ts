@@ -18,7 +18,7 @@ export const AGENT_GH_TOKEN = 'ares1-agent-no-github-access';
 export const AGENT_GITLAB_TOKEN = 'ares1-agent-no-gitlab-access';
 
 /** Variables that hand GitHub credentials to gh and other tools. */
-const GITHUB_TOKEN_VARS = [
+export const GITHUB_TOKEN_VARS = [
   'GH_TOKEN',
   'GITHUB_TOKEN',
   'GH_ENTERPRISE_TOKEN',
@@ -30,7 +30,7 @@ const GITHUB_TOKEN_VARS = [
  * its token and CI_JOB_TOKEN when it logs in by itself in CI; python-gitlab reads the
  * GITLAB_PRIVATE_TOKEN and GITLAB_OAUTH_TOKEN ones.
  */
-const GITLAB_TOKEN_VARS = [
+export const GITLAB_TOKEN_VARS = [
   'GITLAB_TOKEN',
   'GITLAB_ACCESS_TOKEN',
   'OAUTH_TOKEN',
@@ -44,14 +44,49 @@ const GITLAB_TOKEN_VARS = [
  * Programs git and ssh ask for a password when there is no terminal. Editors set them to hand
  * out their own logins (VS Code's GIT_ASKPASS answers with its GitHub session).
  */
-const ASKPASS_VARS = ['GIT_ASKPASS', 'SSH_ASKPASS'] as const;
+export const ASKPASS_VARS = ['GIT_ASKPASS', 'SSH_ASKPASS'] as const;
+
+/** Reserved names besides those of the credential lists above and the prefixes below. */
+const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set([
+  // Set by the Master on commands and services (verify/commands.ts, verify/serve.ts).
+  'PORT',
+  'CI',
+  'FORCE_COLOR',
+  'NO_COLOR',
+  // Where programs and the agent CLIs' logins are found.
+  'PATH',
+  'HOME',
+  // What keeps agents and their commands away from the code hosts (agentEnv).
+  'GH_CONFIG_DIR',
+  'GIT_TERMINAL_PROMPT',
+  ...GITHUB_TOKEN_VARS,
+  ...GITLAB_TOKEN_VARS,
+  ...ASKPASS_VARS,
+]);
+
+/**
+ * Whether a repo may not set the environment variable `name` for its commands and agents: the
+ * Master sets it itself (PORT, ARES1_SERVICE_URL and every other ARES1_ one, CI, the color
+ * switches), it finds programs and logins (PATH, HOME), or it keeps them from the code hosts'
+ * credentials (the token, askpass and gh config variables, GIT_TERMINAL_PROMPT, and git's
+ * GIT_CONFIG_* config, which could bring back a credential helper). Case-sensitive, like the
+ * environment.
+ */
+export function isReservedEnvName(name: string): boolean {
+  return (
+    RESERVED_ENV_NAMES.has(name) || name.startsWith('GIT_CONFIG_') || name.startsWith('ARES1_')
+  );
+}
 
 /**
  * The environment of agent CLIs and of the commands run on their work (setup and verify
- * commands, which execute code the agents wrote): the Master's own without its access to the
- * code hosts (GitHub, GitLab). The Master reads issues and pushes by itself, so agents need no
- * such credentials; with them they could read what people the Master does not trust wrote, and
- * act as every account logged in on this machine.
+ * commands, which execute code the agents wrote): the Master's own with the repo's variables
+ * (`repoEnv`), without access to the code hosts (GitHub, GitLab). The Master reads issues and
+ * pushes by itself, so agents need no such credentials; with them they could read what people
+ * the Master does not trust wrote, and act as every account logged in on this machine.
+ * - the repo's variables go over the Master's own, except reserved ones (`isReservedEnvName`),
+ *   which are skipped even if one got past validation; the isolation below comes after them, so
+ *   no repo variable can undo it;
  * - GitHub tokens are dropped and GH_TOKEN is an invalid one;
  * - gh's config directory is `ghConfigDir`, meant to be an empty directory: gh has no login;
  * - GitLab tokens are dropped and GITLAB_TOKEN is an invalid one, which glab takes over its
@@ -59,8 +94,15 @@ const ASKPASS_VARS = ['GIT_ASKPASS', 'SSH_ASKPASS'] as const;
  * - git has no credential helper (keychain, gh) or askpass program and never prompts.
  * Everything else stays as it is, PATH, HOME and the agent CLIs' own logins included.
  */
-export function agentEnv(base: NodeJS.ProcessEnv, ghConfigDir: string): NodeJS.ProcessEnv {
+export function agentEnv(
+  base: NodeJS.ProcessEnv,
+  ghConfigDir: string,
+  repoEnv: Readonly<Record<string, string>> = {},
+): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base };
+  for (const [name, value] of Object.entries(repoEnv)) {
+    if (!isReservedEnvName(name)) env[name] = value;
+  }
   for (const name of [...GITHUB_TOKEN_VARS, ...GITLAB_TOKEN_VARS, ...ASKPASS_VARS]) {
     delete env[name];
   }
@@ -70,7 +112,7 @@ export function agentEnv(base: NodeJS.ProcessEnv, ghConfigDir: string): NodeJS.P
   env.GIT_TERMINAL_PROMPT = '0';
   // git reads config from the environment after every config file, and an empty helper empties
   // the list of helpers set before it, URL-specific ones included. Added after any such config
-  // the environment already has.
+  // the Master's environment already has (the repo's variables never set any).
   const count = Number(base.GIT_CONFIG_COUNT ?? 0);
   const n = Number.isInteger(count) && count > 0 ? count : 0;
   env[`GIT_CONFIG_KEY_${n}`] = 'credential.helper';
@@ -80,12 +122,16 @@ export function agentEnv(base: NodeJS.ProcessEnv, ghConfigDir: string): NodeJS.P
 }
 
 /**
- * `agentEnv` of the Master's environment, with `ghConfigDir` emptied first: whatever an earlier
- * agent wrote there (a gh login, say) does not reach the next one.
+ * `agentEnv` of the Master's environment and the repo's variables (`repoEnv`, none by default),
+ * with `ghConfigDir` emptied first: whatever an earlier agent wrote there (a gh login, say) does
+ * not reach the next one.
  */
-export function prepareAgentEnv(ghConfigDir: string): NodeJS.ProcessEnv {
+export function prepareAgentEnv(
+  ghConfigDir: string,
+  repoEnv: Readonly<Record<string, string>> = {},
+): NodeJS.ProcessEnv {
   emptyDir(ghConfigDir);
-  return agentEnv(process.env, ghConfigDir);
+  return agentEnv(process.env, ghConfigDir, repoEnv);
 }
 
 /** Makes `dir` an empty directory. A symlink put in its place is removed, never followed. */

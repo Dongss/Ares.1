@@ -1,6 +1,6 @@
 import { homedir } from 'node:os';
 import { describe, expect, it } from 'vitest';
-import { redactForGitHub } from '../src/github/redact.js';
+import { maskSecrets, redactForGitHub } from '../src/github/redact.js';
 
 describe('redactForGitHub', () => {
   const home = '/Users/me';
@@ -56,5 +56,52 @@ describe('redactForGitHub', () => {
 
   it("uses this machine's home directory by default", () => {
     expect(redactForGitHub(`${homedir()}/.ares1/x`)).toBe('~/.ares1/x');
+  });
+});
+
+describe('maskSecrets', () => {
+  it('masks every occurrence of each value, leaving shorter ones than four characters', () => {
+    expect(maskSecrets('token=s3cret; again s3cret; abc and xyz', ['s3cret', 'abc', 'xy'])).toBe(
+      'token=***; again ***; abc and xyz',
+    );
+    expect(maskSecrets('abcd', ['abcd'])).toBe('***');
+    expect(maskSecrets('nothing here', [])).toBe('nothing here');
+    expect(maskSecrets('empty', [''])).toBe('empty');
+  });
+
+  it('masks a longer value whole when it contains a shorter one, and the shorter one too', () => {
+    const values = ['pass', 'my-password-1'];
+    expect(maskSecrets('a my-password-1 b pass c password', values)).toBe('a *** b *** c ***word');
+    // Each value once, whatever the order or repeats.
+    expect(maskSecrets('my-password-1', ['pass', 'pass', 'my-password-1'])).toBe('***');
+  });
+
+  it('matches values literally, not as patterns', () => {
+    expect(maskSecrets('k=a.b*c+(d)$1 akbbbc+(d)$1', ['a.b*c+(d)$1'])).toBe('k=*** akbbbc+(d)$1');
+    expect(maskSecrets('x $& y $$ z', ['$& y $$'])).toBe('x *** z');
+    expect(maskSecrets('[^a]|b \\d+', ['[^a]|b', '\\d+'])).toBe('*** \\d+');
+    expect(maskSecrets('[^a]|b \\d+\\', ['\\d+\\'])).toBe('[^a]|b ***');
+  });
+});
+
+describe('redactForGitHub with secrets', () => {
+  it('masks the values and turns the home directory into ~', () => {
+    expect(
+      redactForGitHub(
+        'FOO=s3cret-value in /Users/me/.ares1/worktrees/run-1 (s3cret-value)',
+        '/Users/me',
+        ['s3cret-value', 'abc'],
+      ),
+    ).toBe('FOO=*** in ~/.ares1/worktrees/run-1 (***)');
+  });
+
+  it('masks a value that is a path under the home directory whole', () => {
+    expect(
+      redactForGitHub('key at /Users/me/.keys/api', '/Users/me', ['/Users/me/.keys/api']),
+    ).toBe('key at ***');
+  });
+
+  it('masks nothing without secrets, as before', () => {
+    expect(redactForGitHub('s3cret /Users/me/x', '/Users/me')).toBe('s3cret ~/x');
   });
 });

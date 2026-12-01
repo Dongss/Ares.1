@@ -53,6 +53,12 @@ export interface HomePaths {
   artifactsDir: string;
   /** gh's config directory for agents and their commands: kept empty, so gh has no login. */
   agentGhConfigDir: string;
+  /**
+   * Each repo's environment variables, one file per repo (`config/repo-env.ts`). Readable by
+   * the owner only, and apart from config.yaml and the database: the dashboard shows the one
+   * and a rolled-back upgrade rolls back the other.
+   */
+  secretsDir: string;
 }
 
 export function homePaths(home: string): HomePaths {
@@ -68,6 +74,7 @@ export function homePaths(home: string): HomePaths {
     logsDir: join(dataDir, 'logs'),
     artifactsDir: join(dataDir, 'artifacts'),
     agentGhConfigDir: join(dataDir, 'agent-gh-config'),
+    secretsDir: join(home, 'secrets'),
   };
 }
 
