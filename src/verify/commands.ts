@@ -10,6 +10,7 @@ import {
   statSync,
 } from 'node:fs';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
+import { maskSecrets, secretStream } from '../github/redact.js';
 import { t } from '../i18n.js';
 import { tail } from '../util.js';
 
@@ -31,17 +32,28 @@ export interface CommandOptions {
    * `prepareAgentEnv` (see `src/adapters/process.ts`): no GitHub or GitLab credentials.
    */
   env: NodeJS.ProcessEnv;
+  /**
+   * Values masked (`maskSecrets`) in what is kept of the command, its log and `outputTail`: the
+   * values of the repo's environment variables in `env`, which the command may print.
+   */
+  secrets?: readonly string[];
   signal?: AbortSignal;
 }
 
-/** Run one shell command in `cwd`; output is appended to `logPath`. */
+/**
+ * Run one shell command in `cwd`; output is appended to `logPath`. The log and `outputTail` have
+ * `secrets` masked before they are written or returned, a value cut between two pieces of the
+ * output too (`secretStream`).
+ */
 export function runCommand(
   command: string,
   cwd: string,
   opts: CommandOptions,
 ): Promise<CommandResult> {
+  const secrets = opts.secrets ?? [];
   mkdirSync(dirname(opts.logPath), { recursive: true });
-  appendFileSync(opts.logPath, `\n$ ${command}\n`);
+  appendFileSync(opts.logPath, `\n$ ${maskSecrets(command, secrets)}\n`);
+  const log = secretStream(secrets);
   const started = Date.now();
   return new Promise((resolve) => {
     const child = spawn('/bin/sh', ['-c', command], {
@@ -56,7 +68,8 @@ export function runCommand(
     const onData = (chunk: Buffer) => {
       const text = chunk.toString('utf8');
       output = (output + text).slice(-64_000);
-      appendFileSync(opts.logPath, text);
+      const masked = log.write(text);
+      if (masked) appendFileSync(opts.logPath, masked);
     };
     child.stdout.on('data', onData);
     child.stderr.on('data', onData);
@@ -78,14 +91,18 @@ export function runCommand(
     const finish = (exitCode: number | null) => {
       clearTimeout(timer);
       opts.signal?.removeEventListener('abort', kill);
-      appendFileSync(opts.logPath, `\n[exit ${exitCode}${timedOut ? ', timeout' : ''}]\n`);
+      appendFileSync(
+        opts.logPath,
+        `${log.flush()}\n[exit ${exitCode}${timedOut ? ', timeout' : ''}]\n`,
+      );
       resolve({
         command,
         passed: exitCode === 0 && !timedOut,
         exitCode,
         timedOut,
         durationMs: Date.now() - started,
-        outputTail: tail(output, 4000),
+        // Masked before it is cut: the cut never leaves part of a value.
+        outputTail: tail(maskSecrets(output, secrets), 4000),
       });
     };
     child.on('error', (err) => {

@@ -1,4 +1,5 @@
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
+import { maskSecrets } from '../github/redact.js';
 import type { EventRow, Run, StageRun } from '../store/types.js';
 import type { StageServiceState, StageServiceView } from './types.js';
 
@@ -46,13 +47,16 @@ function readyInLog(log: string): string | null {
  * before these events named their round (they had no `stage.service_ready`), and not ready when
  * it was stopped before it answered. A round with neither event nor log has not come to its
  * service and is left out, as is a round of a stage without `serve: true`. `logPath`: where the
- * engine writes a round's service log (`Engine.serveLogPath`).
+ * engine writes a round's service log (`Engine.serveLogPath`). `secrets`: the values of the
+ * variables the Run's repo has now, masked in the log's end (`maskSecrets`) although the log was
+ * masked as it was written: a value may have been set since.
  */
 export function stageServices(
   run: Pick<Run, 'template' | 'status'>,
   stageRuns: StageRun[],
   events: Pick<EventRow, 'type' | 'data'>[],
   logPath: (stageRunId: string) => string,
+  secrets: readonly string[] = [],
 ): StageServiceView[] {
   const serving = new Set(
     run.template.stages
@@ -64,7 +68,7 @@ export function stageServices(
   for (const sr of stageRuns) {
     if (!serving.has(sr.stageId)) continue;
     const last = events.findLast((e) => OUTCOMES.has(e.type) && e.data.stageRunId === sr.id);
-    const tail = readTail(logPath(sr.id));
+    const tail = readTail(logPath(sr.id), secrets);
     let state: StageServiceState;
     let url: string | null = null;
     if (last) {
@@ -91,9 +95,13 @@ export function stageServices(
 
 /**
  * The last `LOG_LINES` lines of the file, `LOG_CHARS` characters at most, read from its end
- * without reading it all; null when it cannot be read (there is none).
+ * without reading it all, `secrets` masked before it is cut to them, so that no cut leaves part
+ * of a value; null when it cannot be read (there is none).
  */
-function readTail(path: string): { text: string; truncated: boolean } | null {
+function readTail(
+  path: string,
+  secrets: readonly string[],
+): { text: string; truncated: boolean } | null {
   let fd: number;
   try {
     fd = openSync(path, 'r');
@@ -106,9 +114,9 @@ function readTail(path: string): { text: string; truncated: boolean } | null {
     const length = Math.min(size, LOG_CHARS * 4);
     const buf = Buffer.alloc(length);
     const read = readSync(fd, buf, 0, length, size - length);
-    let text = buf.toString('utf8', 0, read);
+    let text = maskSecrets(buf.toString('utf8', 0, read), secrets);
     let truncated = length < size;
-    // Read from the middle of the file: its first line may be cut, a character too.
+    // Read from the middle of the file: its first line may be cut, a character or a value too.
     if (truncated) text = text.slice(text.indexOf('\n') + 1);
     text = text.replace(/\n+$/, '');
     const lines = text.split('\n');

@@ -46,6 +46,7 @@ import {
   loadRepoTemplates,
   repoTemplateKey,
 } from '../config/load.js';
+import { readRepoEnv } from '../config/repo-env.js';
 import {
   type AgentConfig,
   agentEffort,
@@ -435,6 +436,15 @@ type Served<T> =
   | { kind: 'ran'; value: T }
   | { kind: 'not_ready'; command: string; failure: ServiceFailure }
   | { kind: 'aborted' };
+
+/**
+ * The environment a Run's commands and service run with, its repo's variables in it, and their
+ * values, masked in what is kept of their output (`Engine.runEnv`).
+ */
+interface RunEnv {
+  env: NodeJS.ProcessEnv;
+  secrets: string[];
+}
 
 const IN_FLIGHT_TASK = new Set<Task['status']>(['running', 'verifying']);
 
@@ -2089,11 +2099,12 @@ export class Engine {
     this.store.event(run.id, 'workspace.created', { path, branch, base });
 
     if (repo.setupCommands.length > 0) {
-      const env = this.agentEnv();
+      const { env, secrets } = this.runEnv(run);
       const results = await runCommands(repo.setupCommands, path, {
         timeoutMs: this.commandTimeoutMs(),
         logPath: join(this.runLogDir(run.id), 'setup.log'),
         env,
+        secrets,
         signal,
       });
       this.checkAbort(signal);
@@ -2577,6 +2588,7 @@ export class Engine {
       resume,
       outputSchema: TASK_REPORT_JSON_SCHEMA,
       timeoutMs: this.agentTimeoutMs(eff, agent),
+      repoEnv: true,
       signal,
     });
 
@@ -2659,7 +2671,7 @@ export class Engine {
   ): Promise<boolean> {
     if (verify.length === 0) return false;
     const nodeGone = this.deps.nodeMissing?.() === true;
-    const missing = nodeGone ? null : firstMissingCommand(verify, this.agentEnv());
+    const missing = nodeGone ? null : firstMissingCommand(verify, this.runEnv(run).env);
     if (!nodeGone && !missing) return false;
     if (task.baseCommit) await resetHard(this.workdir(run), task.baseCommit);
     this.checkAbort(signal);
@@ -2705,11 +2717,12 @@ export class Engine {
     const { merge, signal } = done;
     const workdir = this.workdir(run);
     if (done.verify.length > 0 && this.blockOnMissingNode(run, sr.id)) return;
-    const env = this.agentEnv();
+    const { env, secrets } = this.runEnv(run);
     const results = await runCommands(done.verify, workdir, {
       timeoutMs: this.commandTimeoutMs(),
       logPath: attempt.logPath.replace(/\.jsonl$/, '.verify.log'),
       env,
+      secrets,
       signal,
     });
     this.checkAbort(signal);
@@ -3006,6 +3019,8 @@ export class Engine {
       prompt,
       outputSchema: REVIEW_REPORT_JSON_SCHEMA,
       timeoutMs: this.agentTimeoutMs(eff, agent),
+      // A reviewer runs the work's tests and tools as the coding agent does.
+      repoEnv: true,
       signal,
     });
 
@@ -3094,10 +3109,10 @@ export class Engine {
     this.checkAbort(signal);
     const ctx = this.promptContext(run, sr, eff, []);
     const previous = this.previousAcceptance(run, sr);
-    const env = this.agentEnv();
+    const runEnv = this.runEnv(run);
     let served: Served<{ attempt: Attempt; result: AgentResult }>;
     try {
-      served = await this.withStageService(run, sr, eff, env, signal, (service) => {
+      served = await this.withStageService(run, sr, eff, runEnv, signal, (service) => {
         let prompt = acceptancePrompt(ctx, base, stat, service, previous);
         // Not the previous round's result: what went wrong with this round's last attempt (e.g.
         // the output format), or a human's note when retrying.
@@ -3111,6 +3126,8 @@ export class Engine {
           prompt,
           outputSchema: ACCEPTANCE_REPORT_JSON_SCHEMA,
           timeoutMs: this.agentTimeoutMs(eff, agent),
+          // Uses what the work built, as its commands and service do.
+          repoEnv: true,
           // Over the agents' own environment: the service's address, and still no credentials.
           ...(service ? { env: service.env } : {}),
           signal,
@@ -3127,7 +3144,7 @@ export class Engine {
 
     if (served.kind === 'not_ready') {
       // Its agent never ran: like a command stage's, back to on_fail with the service's output.
-      return this.serviceNotReady(run, sr, served.command, served.failure, env, task);
+      return this.serviceNotReady(run, sr, served.command, served.failure, runEnv.env, task);
     }
     // Never the case: stopped before the agent started, `checkAbort` has thrown.
     if (served.kind === 'aborted') return;
@@ -3463,6 +3480,12 @@ export class Engine {
       /** Only read and search the worktree (the adapter must support it). */
       readOnly?: boolean;
       /**
+       * Whether the agent gets the variables the Run's repo has now (`agentEnv`): those that work
+       * on its code or check it do (agent, review and acceptance stages); those that only read
+       * it do not (an assessment, a plan).
+       */
+      repoEnv?: boolean;
+      /**
        * More environment for the agent (an acceptance's service: `PORT`, `ARES1_SERVICE_URL`),
        * over the agents' own (`agentEnv`), which still carries no GitHub or GitLab credentials.
        */
@@ -3472,7 +3495,7 @@ export class Engine {
   ): Promise<{ attempt: Attempt; result: AgentResult }> {
     this.checkAbort(opts.signal);
     // Before the attempt is recorded, so that a failure here leaves no attempt running.
-    const env = { ...this.agentEnv(), ...opts.env };
+    const env = { ...this.agentEnv(opts.repoEnv ? run : undefined), ...opts.env };
     const attemptId = newId('att');
     const logPath = join(this.runLogDir(run.id), `${attemptId}.jsonl`);
     const effort = agentEffort(agent) ?? null;
@@ -3993,13 +4016,15 @@ export class Engine {
     if (this.blockOnMissingNode(run, sr.id)) return;
     const before = await revParse(workdir, 'HEAD');
     this.checkAbort(signal);
-    const env = this.agentEnv();
+    const runEnv = this.runEnv(run);
+    const { env, secrets } = runEnv;
     // Stopped once the commands end, before their work is discarded below.
-    const served = await this.withStageService(run, sr, eff, env, signal, (service) =>
+    const served = await this.withStageService(run, sr, eff, runEnv, signal, (service) =>
       runCommands(commands, workdir, {
         timeoutMs: this.commandTimeoutMs(),
         logPath: join(this.runLogDir(run.id), `command-${sr.id}.log`),
         env: service ? { ...env, ...service.env } : env,
+        secrets,
         signal,
       }),
     );
@@ -4055,13 +4080,15 @@ export class Engine {
    * that this fails the stage rather than the Run. A service that answers
    * gets `stage.service_ready` with its address, which the dashboard shows with the round. Without
    * `serve: true` `body` runs without a service; a repo that registers no start command also gets
-   * `stage.no_service`. Stopped before `body` could start: `aborted`.
+   * `stage.no_service`. Stopped before `body` could start: `aborted`. The service runs with the
+   * environment of the Run's commands (`Engine.runEnv`), its repo's variables in it, whose values
+   * are masked in its log and output.
    */
   private async withStageService<T>(
     run: Run,
     sr: StageRun,
     eff: EffectiveStage,
-    env: NodeJS.ProcessEnv,
+    runEnv: RunEnv,
     signal: AbortSignal,
     body: (service: RunningService | null) => Promise<T>,
   ): Promise<Served<T>> {
@@ -4080,7 +4107,8 @@ export class Engine {
       const started = await startService({
         command: serve.command,
         cwd: this.workdir(run),
-        env,
+        env: runEnv.env,
+        secrets: runEnv.secrets,
         logPath: this.serveLogPath(run.id, sr.id),
         readyPath: serve.readyPath,
         readyTimeoutMs: serve.readyTimeoutSeconds * 1000,
@@ -4242,11 +4270,12 @@ export class Engine {
         this.checkAbort(signal);
         if (this.blockOnMissingNode(run, sr.id)) return;
       }
-      const env = this.agentEnv();
+      const { env, secrets } = this.runEnv(run);
       const results = await runCommands(commands, workdir, {
         timeoutMs: this.commandTimeoutMs(),
         logPath: join(this.runLogDir(run.id), `merge-${sr.id}.log`),
         env,
+        secrets,
         signal,
       });
       this.checkAbort(signal);
@@ -5433,10 +5462,28 @@ export class Engine {
 
   /**
    * Environment of agents and of the commands run on their work: no GitHub or GitLab
-   * credentials.
+   * credentials. With `run`, the variables its repo has now (`readRepoEnv`, read anew each time)
+   * go in too, as `runEnv` gives them: for the agents that work on its code or check it (agent,
+   * review and acceptance stages). Without, for those that only read it (an assessment, a
+   * plan), as for the scout.
    */
-  private agentEnv(): NodeJS.ProcessEnv {
-    return prepareAgentEnv(this.deps.paths.agentGhConfigDir);
+  private agentEnv(run?: Pick<Run, 'repoId'>): NodeJS.ProcessEnv {
+    return run ? this.runEnv(run).env : prepareAgentEnv(this.deps.paths.agentGhConfigDir);
+  }
+
+  /**
+   * The environment of the Run's commands (setup, verify, a command stage's, a merge's checks)
+   * and of its service: the agents' (`agentEnv`) with the variables the Run's repo has now, read
+   * anew each time, which cannot undo the agents' isolation from the code hosts
+   * (`prepareAgentEnv`). `secrets`: the values of those variables, which a command or service
+   * given `env` may print, masked in its log and in what is stored of its output.
+   */
+  private runEnv(run: Pick<Run, 'repoId'>): RunEnv {
+    const vars = readRepoEnv(this.deps.paths, run.repoId);
+    return {
+      env: prepareAgentEnv(this.deps.paths.agentGhConfigDir, vars),
+      secrets: Object.values(vars),
+    };
   }
 }
 

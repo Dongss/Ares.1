@@ -154,6 +154,26 @@ API：`GET /api/repos` 各项的 `serve` 是 `{ command, readyPath, readyTimeout
   - git 的：`GIT_ASKPASS`、`SSH_ASKPASS`、`GIT_TERMINAL_PROMPT`，以及所有以 `GIT_CONFIG_` 开头的（`GIT_CONFIG_COUNT`、`GIT_CONFIG_KEY_0` 等能从环境里给 git 加配置，可能把凭据助手加回来）。
 - 值是字符串，可以为空，不能包含空字符（`\0`）。
 
+**谁拿得到**
+
+- Run 里运行代码的命令、服务和 Agent 都拿得到：
+  - 准备命令、Agent 阶段每个任务的检查命令、command 阶段的命令，以及合并阶段在合并进目标分支的新提交后重跑的检查命令；
+  - `serve: true` 的 command 阶段和验收阶段起的服务（仓库登记的启动命令）；
+  - agent、review、acceptance 阶段的 Agent：评审和验收也要跑项目的测试和工具，和编码 Agent 一样需要这些变量。
+- 拿不到的：assess 阶段的需求评估、拆分任务时的只读规划、AI 侦察。它们只读代码不运行代码，用不着，少一处拿到就少一处可能把值写进输出。
+- 每次启动命令、服务或 Agent 时都重新读这个仓库的文件，所以改了变量不用重启 Master，正在进行的 Run 从下一条命令、下一个 Agent 起就用新值。
+- 仓库变量放在 Master 自己的环境之上，同名的以仓库变量为准；但保留名一律跳过（手改文件绕过了校验也一样），凭据隔离在仓库变量之后再设一遍：不管变量怎么写，Agent 和命令拿到的 `GH_TOKEN` 都是无效的那个，`GITHUB_TOKEN` 等仍然没有（见「Agent 拿不到 GitHub 和 GitLab 凭据」）。服务和 command 阶段的命令拿到的 `PORT`、`ARES1_SERVICE_URL` 也总是 Master 分配的。
+
+**打码**
+
+命令和服务可能把变量的值打印出来，比如测试失败时打出连接串。Master 在保存它们的输出之前，把这个仓库变量的值替换成 `***`：
+
+- 只替换长度不少于 4 个字符的值，更短的值替换了会把别的文字弄得面目全非；一个值是另一个值的一部分时先替换长的，长的那个整个变成 `***`。
+- 写进日志文件之前：准备命令和检查命令的日志（`setup.log`、`<attempt>.verify.log`、`command-<阶段轮次>.log`、`merge-<阶段轮次>.log`）、服务的日志（`serve-<阶段轮次>.log`），连同开头 `$ <命令>` 那一行。输出是一块一块到的，一个值被拆在两块之间也照样替换：每块最后不超过「最长的值的长度 - 1」个字符先留着，等下一块来了或者命令结束时一起替换再写。
+- 存进数据库之前：检查结果里的输出末尾、阶段失败的原因、退回给 Agent 的反馈（事件 `task.rework` 和下一次的提示词里都是打过码的）、服务没有就绪时的输出末尾。
+- 看板读服务日志的末尾时（Run 详情的「服务」），再按这个仓库当前的变量替换一次：日志写下之后才登记的值也看不到。
+- 替换的是命令或服务启动时拿到的那些值：命令跑着的时候改了变量，它的输出按它拿到的旧值替换。删掉一个变量后，之后启动的命令不再替换它原来的值。Agent 自己的输出（原始日志、最终回复）不经过这一步。
+
 **API**
 
 - `GET /api/repos` 的各项多一个 `env` 字段，按名字排序，只列名字，从不带值：
@@ -789,6 +809,7 @@ GitLab 仓库按作者对项目的权限判断：Developer 及以上（Developer
 - 去掉 `GITLAB_TOKEN`、`GITLAB_ACCESS_TOKEN`、`OAUTH_TOKEN`、`GLAB_TOKEN`、`CI_JOB_TOKEN`、`GITLAB_PRIVATE_TOKEN`、`GITLAB_OAUTH_TOKEN`（glab 和 python-gitlab 等工具从这些变量读 token），再把 `GITLAB_TOKEN` 设成一个无效的值 `ares1-agent-no-gitlab-access`。glab 优先用 `GITLAB_TOKEN`，GitLab 会拒绝它，glab 也就不会退回去用存在 `~/.config/glab-cli` 里的登录。`GITLAB_HOST` 这类只说明连哪个 GitLab 的变量不是凭据，照常保留。
 - git 的凭据助手（钥匙串、gh 等）全部清掉，去掉 `GIT_ASKPASS`、`SSH_ASKPASS`，并设置 `GIT_TERMINAL_PROMPT=0`：通过 https 访问需要登录的仓库（GitHub、GitLab 都一样）会直接失败，不会弹出要密码的提示。
 - 其他环境变量原样保留，包括 `PATH`、`HOME`，以及 Claude Code、cursor-agent 和 Codex CLI 自己的登录信息（比如 `CODEX_HOME`、`OPENAI_API_KEY`）。
+- 仓库登记的环境变量（哪些命令和 Agent 拿得到见「登记仓库」的「仓库的环境变量」）先加进去，上面这几条在它们之后才设，所以仓库变量改不了其中任何一条。
 - 给 Agent 的提示词也写明：需求、讨论和 issue 的内容都已经在提示词里，不要自己去 GitHub 或 GitLab 读（`gh issue view`、`glab issue view` 这类命令在这里也拿不到凭据）。
 
 副作用：准备命令和检查命令里需要 GitHub 或 GitLab 凭据的操作会失败，比如通过 https 安装 GitHub、GitLab 上的私有依赖，在测试里调用需要登录的 GitHub 或 GitLab API。

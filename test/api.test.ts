@@ -1174,6 +1174,15 @@ describe('HTTP API', () => {
     expect(log.startsWith(`$ ${startCommand}\n`)).toBe(true);
     expect(log).toContain(`listening on ${url.split(':').at(-1)}`);
     expect(log).toContain(`[ready after `);
+
+    // A value of the repo's variables set after the log was written is masked in it all the same.
+    const listening = `listening on ${url.split(':').at(-1)}`;
+    expect((await call('PUT', '/api/repos/demo/env', { env: { LINE: listening } })).status).toBe(
+      200,
+    );
+    const masked: string = (await call('GET', `/api/runs/${id}`)).json.services[0].log;
+    expect(masked).not.toContain(listening);
+    expect(masked).toBe(log.replace(listening, '***'));
   });
 
   describe('the service of a stage round (stageServices)', () => {
@@ -1193,13 +1202,18 @@ describe('HTTP API', () => {
       events: { type: string; data: Record<string, unknown> }[],
       logs: Record<string, string> = {},
       status: RunStatus = 'running',
+      secrets: string[] = [],
     ) => {
       const dir = tmpDir('ares1-api-serve-logs-');
       for (const [stageRunId, text] of Object.entries(logs)) {
         writeFile(join(dir, `${stageRunId}.log`), text);
       }
-      return stageServices({ template, status }, stageRuns, events, (stageRunId) =>
-        join(dir, `${stageRunId}.log`),
+      return stageServices(
+        { template, status },
+        stageRuns,
+        events,
+        (stageRunId) => join(dir, `${stageRunId}.log`),
+        secrets,
       );
     };
 
@@ -1328,6 +1342,29 @@ describe('HTTP API', () => {
       });
       expect(long?.logTruncated).toBe(true);
       expect(long?.log).toBe(`${'y'.repeat(3999)}z`);
+    });
+
+    it("masks the values of the repo's variables before the log is cut to its end", () => {
+      const secret = 'sk-live-0123456789';
+      const [view] = services(
+        [round('sr-1', 'e2e')],
+        [],
+        { 'sr-1': `$ npm start # ${secret}\ntoken=${secret}\n` },
+        'running',
+        [secret, 'abc'],
+      );
+      expect(view?.log).toBe('$ npm start # ***\ntoken=***');
+      // A value that the cut to the last characters would have split: masked whole first.
+      const [cut] = services(
+        [round('sr-1', 'e2e')],
+        [],
+        { 'sr-1': `start\n${secret}${'y'.repeat(3998)}` },
+        'running',
+        [secret],
+      );
+      // Cut first, its last characters would have been those of the value: "89".
+      expect(cut?.logTruncated).toBe(true);
+      expect(cut?.log).toBe(`**${'y'.repeat(3998)}`);
     });
   });
 

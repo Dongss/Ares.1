@@ -6,6 +6,7 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import { get } from 'node:http';
 import { homedir } from 'node:os';
@@ -21,6 +22,7 @@ import {
   REDO_BACKOFF_MAX_HOURS,
   rateLimitDelayMs,
 } from '../src/config/flow.js';
+import { repoEnvFile, writeRepoEnv } from '../src/config/repo-env.js';
 import {
   ACCEPTANCE_REPORT_JSON_SCHEMA,
   ASSESS_REPORT_JSON_SCHEMA,
@@ -1572,6 +1574,256 @@ describe('engine: command stages with a service (serve: true)', () => {
       setLang('zh');
     }
   });
+});
+
+describe("engine: the repo's environment variables", () => {
+  const store = () => (h as Harness).master.store;
+  const stageRun = (runId: string, stageId: string, round = 1) =>
+    store()
+      .listStageRuns(runId)
+      .find((sr) => sr.stageId === stageId && sr.round === round);
+  const setEnv = (env: Record<string, string>) =>
+    writeRepoEnv((h as Harness).master.paths, (h as Harness).repo.id, env);
+  /** A value long enough to be masked, which no text of the Master has by chance. */
+  const SECRET = 'sk-test-a1b2c3d4e5f6';
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("runs the Run's setup, verify, command stage and merge commands and its service with them", async () => {
+    vi.stubEnv('GITHUB_TOKEN', 'ghp_master');
+    const s = serviceScripts();
+    const check = `sh -c 'test "$FOO" = bar'`;
+    h = await harness({
+      setupCommands: [check],
+      verifyCommands: [check, 'grep -q ok feature.txt'],
+      workflow: withCommandStage(
+        `    serve: true\n    verify:\n      commands: [${JSON.stringify(check)}, ${JSON.stringify(s.client())}]\n`,
+      ),
+    });
+    // Exits at once without FOO: the stage could not pass.
+    setServe(`echo "service token=$TOKEN"; test "$FOO" = bar || exit 3; ${s.startCommand}`, {
+      readyPath: '/health',
+    });
+    setEnv({ FOO: 'bar', TOKEN: SECRET });
+    const run = h.run();
+    await h.waitStatus(run.id, 'waiting_approval');
+    const e2e = stageRun(run.id, 'e2e') as StageRun;
+    const commandChecks = () =>
+      store()
+        .listChecks(run.id)
+        .filter((c) => c.kind === 'command');
+    expect(commandChecks().map((c) => [c.name, c.passed])).toEqual([
+      [`准备：${check}`, true],
+      [check, true],
+      ['grep -q ok feature.txt', true],
+      [check, true],
+      [s.client(), true],
+    ]);
+    // The service got it too, and its isolation still: no GitHub credentials.
+    expect(s.services()).toMatchObject([
+      { mode: 'ok', githubToken: null, ghToken: AGENT_GH_TOKEN },
+    ]);
+    const log = readFileSync(serveLog(run.id, e2e.id), 'utf8');
+    expect(log).toContain('service token=***\n');
+    expect(log).not.toContain(SECRET);
+
+    // The merge checks main's new commit with them as well.
+    writeFile(join(h.repoDir, 'other.txt'), 'from main\n');
+    git(h.repoDir, 'add', '-A');
+    git(h.repoDir, 'commit', '-q', '-m', 'main moved');
+    h.master.engine.approve(run.id);
+    await h.waitStatus(run.id, 'completed');
+    const merge = stageRun(run.id, 'merge') as StageRun;
+    expect(
+      commandChecks()
+        .filter((c) => c.stageRunId === merge.id)
+        .map((c) => [c.name, c.passed]),
+    ).toEqual([
+      [check, true],
+      ['grep -q ok feature.txt', true],
+    ]);
+    expect(readFileSync(join(h.repoDir, 'other.txt'), 'utf8')).toBe('from main\n');
+  });
+
+  it('gives them to the agents that work on or check the code, never those that only read it', async () => {
+    vi.stubEnv('GH_TOKEN', 'gho_master');
+    // A reserved name written into the file by hand, past validation: skipped, with a warning.
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const seen: { model: string; readOnly: boolean; env: NodeJS.ProcessEnv }[] = [];
+    const record: Script = (ctx) => {
+      seen.push({
+        model: ctx.input.model,
+        readOnly: ctx.input.readOnly === true,
+        env: { ...ctx.input.env },
+      });
+      return done();
+    };
+    h = await harness({
+      agents: `${ASSESS_AGENTS_YAML}  acceptor:\n    cli: fake\n    model: acceptor\n`,
+      workflow: `
+id: dev
+name: 测试流程
+defaults:
+  max_loops: 1
+stages:
+  - id: assess
+    name: 需求评估
+    kind: assess
+    agent: assessor
+  - id: implement
+    name: 编码
+    kind: agent
+    agent: coder
+    planning: llm
+  - id: review
+    name: 评审
+    kind: review
+    agent: reviewer
+    inputs: [diff]
+  - id: accept
+    name: 验收
+    kind: acceptance
+    agent: acceptor
+  - id: merge
+    name: 合并
+    kind: merge
+`,
+      scripts: {
+        assessor: (ctx) => {
+          record(ctx);
+          return assessment('go');
+        },
+        coder: (ctx) => {
+          record(ctx);
+          if (ctx.input.readOnly) {
+            return {
+              finalMessage: `\`\`\`json\n${JSON.stringify({
+                tasks: [
+                  { title: 'a', instructions: '写 feature.txt' },
+                  { title: 'b', instructions: '再看一遍 feature.txt' },
+                ],
+              })}\n\`\`\``,
+            };
+          }
+          writeFile(join(ctx.input.workdir, 'feature.txt'), 'ok\n');
+          writeFile(join(ctx.input.workdir, `step-${seen.length}.txt`), 'ok\n');
+          return done();
+        },
+        reviewer: (ctx) => {
+          record(ctx);
+          // Read anew each time: the acceptance after this gets the new value.
+          setEnv({ FOO: 'baz', TOKEN: SECRET });
+          return review();
+        },
+        acceptor: (ctx) => {
+          record(ctx);
+          return acceptance();
+        },
+      },
+    });
+    setEnv({ FOO: 'bar' });
+    writeFileSync(
+      repoEnvFile(h.master.paths, h.repo.id),
+      JSON.stringify({ FOO: 'bar', TOKEN: SECRET, GH_TOKEN: 'gho_repo', GIT_CONFIG_COUNT: '9' }),
+    );
+    const run = h.run();
+    await h.waitStatus(run.id, 'completed');
+
+    expect(seen.map((c) => [c.model, c.readOnly, c.env.FOO ?? null])).toEqual([
+      ['assessor', true, null],
+      ['coder', true, null],
+      ['coder', false, 'bar'],
+      ['coder', false, 'bar'],
+      ['reviewer', false, 'bar'],
+      ['acceptor', false, 'baz'],
+    ]);
+    for (const call of seen) {
+      expect(call.env.GH_TOKEN).toBe(AGENT_GH_TOKEN);
+      expect(call.env.GIT_CONFIG_COUNT).not.toBe('9');
+      expect(call.env.TOKEN === SECRET).toBe(call.env.FOO !== undefined);
+    }
+    expect(warn).toHaveBeenCalled();
+    for (const [message] of warn.mock.calls) {
+      expect(String(message)).not.toContain(SECRET);
+      expect(String(message)).not.toContain('gho_repo');
+    }
+    // The Master keeps its own.
+    expect(process.env.GH_TOKEN).toBe('gho_master');
+  });
+
+  for (const lang of ['zh', 'en'] as const) {
+    it(`masks a value a failing command printed wherever its output is kept (${lang})`, async () => {
+      setLang(lang);
+      try {
+        const out = tmpDir('ares1-masked-');
+        // Each fails once, printing the value, and passes the next time.
+        const once = (name: string, then: string) =>
+          `if [ -f ${out}/${name} ]; then ${then}; else touch ${out}/${name}; echo "token=$TOKEN"; exit 1; fi`;
+        const verify = once('verify', 'grep -q ok feature.txt');
+        const e2eCommand = once('e2e', 'true');
+        h = await harness({
+          verifyCommands: [verify],
+          workflow: withCommandStage(
+            `    on_fail: implement\n    verify:\n      commands: [${JSON.stringify(e2eCommand)}]\n`,
+          ),
+        });
+        setEnv({ TOKEN: SECRET });
+        const run = h.run();
+        await h.waitStatus(run.id, 'waiting_approval');
+
+        // The checks that failed, and what went back to the coder.
+        const failed = store()
+          .listChecks(run.id)
+          .filter((c) => !c.passed);
+        expect(failed.map((c) => c.name)).toEqual([verify, e2eCommand]);
+        for (const c of failed) {
+          expect(c.detail).toContain('token=***');
+          expect(c.detail).not.toContain(SECRET);
+        }
+        const feedback = stageRun(run.id, 'e2e')?.failFeedback as string;
+        expect(feedback).toContain('token=***');
+        const rework = store()
+          .listEvents(run.id)
+          .find((e) => e.type === 'task.rework');
+        expect(rework?.data.feedback).toContain('token=***');
+        const coderPrompts = h.fake.calls.filter((c) => c.model === 'coder').map((c) => c.prompt);
+        expect(coderPrompts.filter((p) => p.includes('token=***'))).toHaveLength(2);
+        if (lang === 'en') {
+          for (const text of [feedback, rework?.data.feedback]) {
+            expect(text).not.toMatch(/[一-鿿]/);
+          }
+        }
+
+        // Nowhere in the store: events, checks, stages, attempts, the database's files as well.
+        expect(JSON.stringify(store().listEvents(run.id))).not.toContain(SECRET);
+        expect(JSON.stringify(store().listChecks(run.id))).not.toContain(SECRET);
+        expect(JSON.stringify(store().listStageRuns(run.id))).not.toContain(SECRET);
+        expect(JSON.stringify(store().listRunAttempts(run.id))).not.toContain(SECRET);
+        for (const file of [h.master.paths.dbFile, `${h.master.paths.dbFile}-wal`]) {
+          if (existsSync(file)) expect(readFileSync(file).includes(SECRET)).toBe(false);
+        }
+        // Nor in the logs of the commands.
+        const logs = readdirSync(join(h.master.paths.logsDir, run.id)).filter((f) =>
+          f.endsWith('.log'),
+        );
+        expect(logs.some((f) => f.endsWith('.verify.log'))).toBe(true);
+        expect(logs.some((f) => f.startsWith('command-'))).toBe(true);
+        for (const f of logs) {
+          expect(readFileSync(join(h.master.paths.logsDir, run.id, f), 'utf8')).not.toContain(
+            SECRET,
+          );
+        }
+        const e2eLog = readFileSync(
+          join(h.master.paths.logsDir, run.id, `command-${stageRun(run.id, 'e2e')?.id}.log`),
+          'utf8',
+        );
+        expect(e2eLog).toContain('token=***');
+      } finally {
+        setLang('zh');
+      }
+    });
+  }
 });
 
 describe("engine: the merge tries the repo's templates the Run changed", () => {

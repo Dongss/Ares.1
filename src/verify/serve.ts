@@ -12,6 +12,7 @@ import { createServer } from 'node:net';
 import { dirname } from 'node:path';
 import type { Readable } from 'node:stream';
 import { stopProcessGroup } from '../adapters/process.js';
+import { maskSecrets, secretStream } from '../github/redact.js';
 import { t } from '../i18n.js';
 import { errorMessage, tail } from '../util.js';
 import { COMMAND_NOT_FOUND, commandMissing } from './commands.js';
@@ -27,6 +28,11 @@ export interface ServiceOptions {
    * GitHub or GitLab credentials.
    */
   env: NodeJS.ProcessEnv;
+  /**
+   * Values masked (`maskSecrets`) in its log and output tails: the values of the repo's
+   * environment variables in `env`, which the service may print.
+   */
+  secrets?: readonly string[];
   /** The service's output is appended here, after a first line with the command. */
   logPath: string;
   /** Path polled until the service answers with a status below 500; starts with `/`. */
@@ -199,8 +205,13 @@ function pause(ms: number, early: Promise<unknown>, signal?: AbortSignal): Promi
  * while it started). It never rejects. A service that did not become ready is stopped, its whole
  * group, before the promise resolves. Once it answered, a write to its log that fails is left
  * out of the log: the service goes on, and its output is still kept for `outputTail`.
+ *
+ * `secrets` are masked in the log before it is written, a value cut between two pieces of the
+ * output too (`secretStream`), and in every output tail before it is cut.
  */
 export async function startService(opts: ServiceOptions): Promise<ServiceResult> {
+  const secrets = opts.secrets ?? [];
+  const outputTail = (output: string) => tail(maskSecrets(output, secrets), OUTPUT_TAIL);
   const given = (
     port: number,
     reason: ServiceFailure['reason'],
@@ -212,7 +223,7 @@ export async function startService(opts: ServiceOptions): Promise<ServiceResult>
     reason,
     exitCode,
     port,
-    outputTail: tail(output, OUTPUT_TAIL),
+    outputTail: outputTail(output),
     readyTimeoutMs: opts.readyTimeoutMs,
     error,
   });
@@ -220,7 +231,7 @@ export async function startService(opts: ServiceOptions): Promise<ServiceResult>
   let port: number;
   try {
     mkdirSync(dirname(opts.logPath), { recursive: true });
-    appendFileSync(opts.logPath, `$ ${opts.command}\n`);
+    appendFileSync(opts.logPath, `$ ${maskSecrets(opts.command, secrets)}\n`);
     port = await servicePort();
   } catch (err) {
     return given(0, 'error', null, '', errorMessage(err));
@@ -232,13 +243,18 @@ export async function startService(opts: ServiceOptions): Promise<ServiceResult>
   // The first write to the log that failed. A write may come from the service's output, where
   // throwing would take the Master down: the wait below gives the service up instead.
   let logError: string | null = null;
-  const log = (text: string) => {
+  const append = (text: string) => {
+    if (!text) return;
     try {
       appendFileSync(opts.logPath, text);
     } catch (err) {
       logError ??= errorMessage(err);
     }
   };
+  // The service's output goes to the log masked; the end of it is held back until more arrives
+  // (`secretStream`), and goes out before each line of the Master's own (`log`).
+  const masked = secretStream(secrets);
+  const log = (line: string) => append(masked.flush() + line);
   // Read through a function, as `endedNow` below: `log` sets it, which narrowing cannot see.
   const logErrorNow = () => logError;
   const fail = (
@@ -267,16 +283,17 @@ export async function startService(opts: ServiceOptions): Promise<ServiceResult>
       stdio: ['ignore', 'pipe', 'pipe'],
     });
   } catch (err) {
-    // An argument spawn refuses before starting anything, e.g. a NUL byte in the command.
+    // An argument spawn refuses before starting anything, e.g. a NUL byte in the command, which
+    // it quotes.
     const message = errorMessage(err);
-    log(`${message}\n[not started]\n`);
+    log(`${maskSecrets(message, secrets)}\n[not started]\n`);
     return fail('exited', null, message);
   }
   let output = '';
   const onData = (chunk: Buffer) => {
     const text = chunk.toString('utf8');
     output = (output + text).slice(-OUTPUT_KEEP);
-    log(text);
+    append(masked.write(text));
   };
   child.stdout.on('data', onData);
   child.stderr.on('data', onData);
@@ -349,7 +366,7 @@ export async function startService(opts: ServiceOptions): Promise<ServiceResult>
         env,
         pid: child.pid,
         stop: () => stop('stopped'),
-        outputTail: () => tail(output, OUTPUT_TAIL),
+        outputTail: () => outputTail(output),
       };
     }
     const left = deadline - Date.now();

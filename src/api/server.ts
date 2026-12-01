@@ -29,6 +29,7 @@ import {
   readRepoEnv,
   repoEnvNameProblem,
   repoEnvValueProblem,
+  repoSecretValues,
   writeRepoEnv,
 } from '../config/repo-env.js';
 import type { MasterConfig, ProposalSourceConfig } from '../config/schema.js';
@@ -865,8 +866,12 @@ export function createApi(deps: ApiDeps): Hono {
       approvals: store.listApprovals(id),
       artifacts,
       acceptance: acceptanceResults(artifacts, stageRuns),
-      services: stageServices(run, stageRuns, store.listEvents(id), (stageRunId) =>
-        engine.serveLogPath(id, stageRunId),
+      services: stageServices(
+        run,
+        stageRuns,
+        store.listEvents(id),
+        (stageRunId) => engine.serveLogPath(id, stageRunId),
+        repoSecretValues(deps.paths, run.repoId),
       ),
       times: storedRunTimes(store, run),
       ...(await engine.inspectWorkspace(run)),

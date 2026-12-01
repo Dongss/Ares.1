@@ -175,6 +175,40 @@ describe('startService', () => {
     await expect(fetch(service.url)).rejects.toThrow();
   });
 
+  it('masks the secrets in its log and output tails, a value cut between pieces of output too', async () => {
+    const dir = worktree();
+    const value = 'sk-live-0123456789';
+    const logPath = join(dir, 'logs', 'serve.log');
+    const service = ready(
+      await start(dir, {
+        // The value comes out in two pieces, the pause between them making two chunks of output.
+        command: `printf 'key=sk-live-01'; sleep 0.3; printf '23456789 ok\\n'; echo "$TOKEN"; exec ${NODE} server.mjs # ${value}`,
+        env: { ...process.env, TOKEN: value },
+        secrets: [value],
+        logPath,
+      }),
+    );
+    expect(service.outputTail()).toBe('key=*** ok\n***\nserver starting\nserver listening\n');
+    await service.stop();
+    const log = readFileSync(logPath, 'utf8');
+    expect(log).not.toContain(value);
+    expect(log).not.toContain('\nkey=sk-live-01');
+    expect(log).toContain(`server.mjs # ***\nkey=*** ok\n***\nserver starting\n`);
+    expect(log).toMatch(/\[ready after \d+ms at http:\/\/127\.0\.0\.1:\d+\]\n/);
+    expect(log).toMatch(/\[stopped, (signal SIGTERM|exit \d+)\]\n$/);
+
+    // A service that does not become ready: its failure's output tail too.
+    const failure = failed(
+      await start(dir, {
+        command: `printf 'key=sk-live-01'; sleep 0.3; echo '23456789'; exit 3`,
+        secrets: [value],
+        logPath,
+      }),
+    );
+    expect(failure.outputTail).toBe('key=***\n');
+    expect(readFileSync(logPath, 'utf8')).toContain('key=***\n\n[exited before ready, exit 3]');
+  });
+
   it('waits for a service that takes a while to listen', async () => {
     const dir = worktree();
     const started = Date.now();

@@ -1,6 +1,6 @@
 import { homedir } from 'node:os';
 import { describe, expect, it } from 'vitest';
-import { maskSecrets, redactForGitHub } from '../src/github/redact.js';
+import { maskSecrets, redactForGitHub, secretStream } from '../src/github/redact.js';
 
 describe('redactForGitHub', () => {
   const home = '/Users/me';
@@ -81,6 +81,84 @@ describe('maskSecrets', () => {
     expect(maskSecrets('x $& y $$ z', ['$& y $$'])).toBe('x *** z');
     expect(maskSecrets('[^a]|b \\d+', ['[^a]|b', '\\d+'])).toBe('*** \\d+');
     expect(maskSecrets('[^a]|b \\d+\\', ['\\d+\\'])).toBe('[^a]|b ***');
+  });
+});
+
+describe('secretStream', () => {
+  /** What the stream writes out for `pieces`, flushed at the end. */
+  const streamed = (pieces: string[], values: string[]) => {
+    const stream = secretStream(values);
+    return pieces.map((piece) => stream.write(piece)).join('') + stream.flush();
+  };
+
+  /** Every way to cut `text` into two and three pieces. */
+  const cuts = (text: string): string[][] => {
+    const all: string[][] = [];
+    for (let i = 0; i <= text.length; i++) {
+      all.push([text.slice(0, i), text.slice(i)]);
+      for (let j = i; j <= text.length; j++) {
+        all.push([text.slice(0, i), text.slice(i, j), text.slice(j)]);
+      }
+    }
+    return all;
+  };
+
+  it('masks a value cut between pieces, wherever the cuts fall', () => {
+    const text = 'start token=s3cret-value and again s3cret-value\nend';
+    const values = ['s3cret-value'];
+    for (const pieces of cuts(text)) {
+      expect(streamed(pieces, values)).toBe(maskSecrets(text, values));
+    }
+  });
+
+  it('masks a longer value whole when a shorter one is its start, wherever the cuts fall', () => {
+    const text = 'url=db.example.com:5432/app host=db.example.com.';
+    const values = ['db.example.com', 'db.example.com:5432/app'];
+    for (const pieces of cuts(text)) {
+      expect(streamed(pieces, values)).toBe('url=*** host=***.');
+    }
+  });
+
+  it('masks values that overlap, and values spread over many small pieces', () => {
+    const values = ['abcdef', 'defgh', 'line1\nline2'];
+    const text = 'x abcdefgh y defgh z line1\nline2 w';
+    expect(streamed([...text], values)).toBe(maskSecrets(text, values));
+    for (const pieces of cuts(text)) {
+      expect(streamed(pieces, values)).toBe(maskSecrets(text, values));
+    }
+  });
+
+  it('holds back no more than the end of what arrived, and writes the rest out at once', () => {
+    const stream = secretStream(['s3cret']);
+    // Five characters may be the start of the value: held back until more arrives.
+    expect(stream.write('first line\nsecond ')).toBe('first line\nse');
+    expect(stream.write('line s3c')).toBe('cond lin');
+    expect(stream.write('ret and on')).toBe('e *** a');
+    expect(stream.flush()).toBe('nd on');
+    // Writing goes on after a flush.
+    expect(stream.write('s3cret')).toBe('');
+    expect(stream.flush()).toBe('***');
+    expect(stream.flush()).toBe('');
+  });
+
+  it('never writes out half of a character outside the BMP', () => {
+    const text = 'a 😀 b 😀😀 token=s3cret 😀';
+    for (const pieces of cuts(text)) {
+      const stream = secretStream(['s3cret']);
+      const out = pieces.map((piece) => stream.write(piece));
+      out.push(stream.flush());
+      for (const part of out) expect(part.isWellFormed()).toBe(true);
+      expect(out.join('')).toBe('a 😀 b 😀😀 token=*** 😀');
+    }
+  });
+
+  it('writes pieces out as they come without values to mask, or only short ones', () => {
+    for (const values of [[], ['abc', '']]) {
+      const stream = secretStream(values);
+      expect(stream.write('abc ')).toBe('abc ');
+      expect(stream.write('def')).toBe('def');
+      expect(stream.flush()).toBe('');
+    }
   });
 });
 

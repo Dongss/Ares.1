@@ -1,4 +1,4 @@
-import { chmodSync, writeFileSync } from 'node:fs';
+import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { AGENT_GH_TOKEN, agentEnv } from '../src/adapters/process.js';
@@ -30,6 +30,33 @@ describe('runCommand', () => {
     expect(formatCommandFailure(result, 'setup')).toBe(
       '准备命令 `echo "CI=$CI NO_COLOR=$NO_COLOR"; exit 3` 失败（退出码 3）。输出末尾：\n```\nCI=1 NO_COLOR=1\n\n```',
     );
+  });
+
+  it('masks the secrets in its log and output tail, a value cut between pieces of output too', async () => {
+    const dir = tmpDir();
+    const logPath = join(dir, 'logs', 'verify.log');
+    const value = 'sk-live-0123456789';
+    // The value comes out in two pieces, the pause between them making two chunks of output.
+    const command = `printf 'key=sk-live-01'; sleep 0.3; printf '23456789 ok\\n'; echo "$TOKEN" >&2; echo 'not in the env: sk-live-0123456789'; exit 1 # sk-live-0123456789`;
+    const result = await runCommand(command, dir, {
+      timeoutMs: 10_000,
+      logPath,
+      env: { ...process.env, TOKEN: value },
+      secrets: [value, 'abc'],
+    });
+    expect(result.passed).toBe(false);
+    expect(result.outputTail).not.toContain(value);
+    expect(result.outputTail).toContain('key=*** ok\n');
+    expect(result.outputTail).toContain('not in the env: ***');
+    expect(result.outputTail.split('***')).toHaveLength(4);
+    const log = readFileSync(logPath, 'utf8');
+    expect(log).not.toContain(value);
+    // Not even the value's first piece, which the command line holds as it is.
+    expect(log).not.toContain('\nkey=sk-live-01');
+    // The command line too.
+    expect(log).toContain('exit 1 # ***\n');
+    expect(log).toContain('key=*** ok\n');
+    expect(log).toMatch(/\n\[exit 1\]\n$/);
   });
 
   it('tells of each result as its command ends, up to the first failure', async () => {
