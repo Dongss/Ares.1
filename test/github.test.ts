@@ -77,6 +77,7 @@ import {
   withStatusLabel,
 } from '../src/github/issues.js';
 import { type PrReworkKind, reworkReason } from '../src/github/pr-rework.js';
+import { MIN_SECRET_LENGTH } from '../src/github/redact.js';
 import {
   filedProposal,
   type IterationAddition,
@@ -623,6 +624,40 @@ describe('issues: scout', () => {
     // The dashboard shows the proposal as the scout wrote it.
     expect(filed?.title).toBe(`修 ${dir}/a.ts 的报错`);
   });
+
+  it.each(['zh', 'en'] as const)(
+    "masks the repo's variables in the issues it files (%s)",
+    async (lang) => {
+      const t = await start(`${lang === 'en' ? 'language: en\n' : ''}${config()}`);
+      const secret = 'sk-scout-7f6e5d4c3b';
+      writeRepoEnv(t.master.paths, t.repo.id, { TOKEN: secret });
+      t.scripts.scout = () => ({
+        structured: {
+          gaps: [],
+          proposals: [
+            {
+              ...proposal(`Fix the error with ${secret}`, 'high'),
+              evidence: [`The log printed TOKEN=${secret}`],
+            },
+          ],
+        },
+      });
+
+      try {
+        const scout = await t.master.issues.startScout('demo', 'manual');
+        const finished = await scoutDone(t, scout.id);
+        const filed = finished.proposals[0];
+        const issue = gh.get(filed?.issue?.number ?? 0);
+        expect(issue.title).toBe('Fix the error with ***');
+        expect(issue.body).toContain('The log printed TOKEN=***');
+        expect(`${issue.title}\n${issue.body}`).not.toContain(secret);
+        // The dashboard shows the proposal as the scout wrote it.
+        expect(filed?.title).toBe(`Fix the error with ${secret}`);
+      } finally {
+        setLang('zh');
+      }
+    },
+  );
 
   it("keeps issues and comments by people it does not trust out of the scout's prompt", async () => {
     const t = await start();
@@ -2146,6 +2181,33 @@ describe('issues: iterations', () => {
     await t.master.issues.poll();
     expect(t.master.store.listRuns()).toEqual([]);
     expect(writes()).toHaveLength(5);
+  });
+
+  it("masks the repo's variables in the issues of the iteration and of its steps", async () => {
+    const t = await start(config({ maxRisk: 'none' }));
+    const secret = 'sk-plan-1q2w3e4r5t';
+    writeRepoEnv(t.master.paths, t.repo.id, { TOKEN: secret });
+    const plan = planned([{ title: `甲：不再用 ${secret}`, why: `日志里有 TOKEN=${secret}` }]);
+    plan.goal = `不再需要 ${secret}`;
+    const scout = await planIteration(t, plan);
+    expect(scout.status).toBe('completed');
+
+    expect(writes()).toEqual([
+      `create ${TITLE}`,
+      'create 甲：不再用 ***',
+      'create 乙：看板上采纳',
+      'create 丙：整理评审建议',
+      'editIssue #1',
+    ]);
+    const own = gh.get(1);
+    expect(own.body).toContain('### 目标\n\n不再需要 ***');
+    expect(own.body).toContain('- [ ] #2 甲：不再用 ***');
+    expect(gh.get(2).body).toContain('日志里有 TOKEN=***');
+    for (const n of [1, 2, 3, 4]) {
+      expect(`${gh.get(n).title}\n${gh.get(n).body}`).not.toContain(secret);
+    }
+    // The dashboard shows the plan as the scout wrote it.
+    expect(iterationOf(t).goal).toBe(`不再需要 ${secret}`);
   });
 
   it('finishes writing out an iteration where GitHub failed, at the next poll', async () => {
@@ -4048,10 +4110,16 @@ stages:
     for (const text of texts) expect(text).not.toMatch(/[一-鿿]/);
   });
 
-  it('leaves the user home directory out of the merge commit message', () => {
+  it("leaves the user home directory and the repo's variables out of the merge commit message", () => {
     expect(mergeRemoteMessage(`${homedir()}/x`)).toBe('合并 GitHub 上 ~/x 的新提交');
+    expect(mergeRemoteMessage('rel-hunter22', 'GitHub', ['hunter22'])).toBe(
+      '合并 GitHub 上 rel-*** 的新提交',
+    );
     setLang('en');
     expect(mergeRemoteMessage(`${homedir()}/x`)).toBe('Merge new commits from ~/x on GitHub');
+    expect(mergeRemoteMessage('rel-hunter22', 'GitHub', ['hunter22'])).toBe(
+      'Merge new commits from rel-*** on GitHub',
+    );
   });
 
   it('names the code host the commits come from in the merge texts', () => {
@@ -4757,6 +4825,28 @@ describe('issues: delivering through pull requests (deliver: pr)', () => {
     expect(waiting.blocked?.kind).toBe('pr_open');
     return waiting;
   }
+
+  it("masks the repo's variables in the pull request, before the goal is cut to its title", async () => {
+    const t = await start(PR);
+    const secret = 'sk-pull-9i8u7y6t5r';
+    writeRepoEnv(t.master.paths, t.repo.id, { TOKEN: secret });
+    // The title is the goal's first line, cut at 200 characters: the value reaches past them.
+    const lead = 'x'.repeat(190);
+    const run = await awaitingMerge(t, `${lead} ${secret}`, `用 ${secret} 连上\n\n第二行`);
+    await approveMerge(t, run);
+    await t.master.issues.sync();
+
+    const [pull] = pulls();
+    if (!pull) throw new Error('no pull request');
+    expect(pull.title).toBe(`#1 ${lead} ***`);
+    expect(pull.body).toContain('> 用 *** 连上\n> \n> 第二行');
+    expect(`${pull.title}\n${pull.body}`).not.toContain(secret.slice(0, MIN_SECRET_LENGTH));
+    // Nor in the commits pushed with it, nor on the issue.
+    const log = git(t.repoDir, 'log', run.branch as string, '--format=%B');
+    expect(log).not.toContain(secret.slice(0, MIN_SECRET_LENGTH));
+    expect(gh.get(1).comments.length).toBeGreaterThan(1);
+    for (const comment of gh.get(1).comments) expect(comment).not.toContain(secret);
+  });
 
   it("pushes the Run's branch and opens a pull request into the target branch, once", async () => {
     const t = await start(PR);

@@ -2,7 +2,7 @@ import { chmodSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { LoadedConfig } from '../config/load.js';
 import type { WebhookConfig } from '../config/schema.js';
-import { redactForGitHub } from '../github/redact.js';
+import { maskSecrets, redactForGitHub } from '../github/redact.js';
 import { t } from '../i18n.js';
 import type { Store } from '../store/store.js';
 import type { EventRow } from '../store/types.js';
@@ -60,17 +60,20 @@ export function webhookHeaders(webhook: WebhookConfig): Headers {
 
 /**
  * The request for a notification. The texts leave the machine for a service of the user's, so
- * paths under the home directory become `~` as they do on GitHub: the system user name stays
- * private. Headers configured with the same name (in any case) replace the default ones.
+ * they go as they would on GitHub (`redactForGitHub`): `secrets` (the values of the repos'
+ * variables) masked, and paths under the home directory turned into `~`, so that the system
+ * user name stays private. Headers configured with the same name (in any case) replace the
+ * default ones.
  */
 export function webhookRequest(
   webhook: WebhookConfig,
   notice: WebhookNotice,
   event: Pick<EventRow, 'type' | 'ts'>,
   home?: string,
+  secrets: readonly string[] = [],
 ): { headers: Headers; body: string } {
-  const title = redactForGitHub(notice.title, home);
-  const body = redactForGitHub(notice.body, home);
+  const title = redactForGitHub(notice.title, home, secrets);
+  const body = redactForGitHub(notice.body, home, secrets);
   const text = `${title}\n${body}`;
   const headers = webhookHeaders(webhook);
   if (webhook.format === 'text') return { headers, body: text };
@@ -269,6 +272,7 @@ export class WebhookNotifier {
   private readonly log: (message: string) => void;
   private readonly timeoutMs: number;
   private readonly home: string | undefined;
+  private readonly secrets: (runId: string | null) => readonly string[];
 
   private readonly onEvent = (e: EventRow) => {
     const webhook = this.config().master.notify.webhook;
@@ -291,17 +295,29 @@ export class WebhookNotifier {
       timeoutMs?: number;
       /** The home directory hidden as `~` (default the user's). */
       home?: string;
+      /**
+       * The values masked in a notification about Run `runId` (`webhookRequest`), as the
+       * variables are when it is sent: its repo's; for one about no Run (null), every repo's.
+       * None if omitted.
+       */
+      secrets?: (runId: string | null) => readonly string[];
     } = {},
   ) {
     this.fetch = opts.fetch ?? ((url, init) => fetch(url, init));
     this.log = opts.log ?? ((message: string) => console.warn(message));
     this.timeoutMs = opts.timeoutMs ?? WEBHOOK_TIMEOUT_MS;
     this.home = opts.home;
+    this.secrets = opts.secrets ?? (() => []);
   }
 
+  /**
+   * The goal of Run `runId` for its notice, with its repo's values masked before the notice cuts
+   * it to its first line, which could leave part of a value that masking the notice no longer
+   * finds.
+   */
   private goal(runId: string): string | undefined {
     try {
-      return this.store.getRun(runId).goal;
+      return maskSecrets(this.store.getRun(runId).goal, this.secrets(runId));
     } catch {
       return undefined;
     }
@@ -331,7 +347,8 @@ export class WebhookNotifier {
     event: Pick<EventRow, 'type' | 'ts'>,
   ): Promise<Outcome> {
     try {
-      const { headers, body } = webhookRequest(webhook, notice, event, this.home);
+      const secrets = this.secrets(notice.runId ?? null);
+      const { headers, body } = webhookRequest(webhook, notice, event, this.home, secrets);
       const response = await this.fetch(webhook.url, {
         method: 'POST',
         headers,

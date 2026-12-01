@@ -2758,6 +2758,7 @@ export class Engine {
         agent: done.agent,
         attempt: this.store.getAttempt(attempt.id),
         ...(step ? { step: { index: step.index, total: step.total, title: task.title } } : {}),
+        secrets,
       }),
     );
     this.checkAbort(signal);
@@ -4230,7 +4231,7 @@ export class Engine {
       const merged = await mergeOrAbort(
         workdir,
         targetHead,
-        redactForGitHub(`Merge ${target} into ${run.branch}`),
+        redactForGitHub(`Merge ${target} into ${run.branch}`, undefined, this.runEnv(run).secrets),
       );
       this.checkAbort(signal);
       if (!merged.ok) {
@@ -5529,7 +5530,9 @@ export function estimateCost(agent: AgentConfig, usage: AgentResult['usage']): n
  * Commit message for an accepted task: rounds after the first are marked in the title so
  * repeated rounds of one stage can be told apart; the Agent line records model and effort.
  * Commits may be pushed to GitHub, so the user's home directory is left out of the goal and the
- * agent's summary, which often name files by their absolute paths in the worktree.
+ * agent's summary, which often name files by their absolute paths in the worktree, and so are
+ * `secrets` (the values of the repo's variables), which the goal of a Run taking over a failed
+ * check or the agent's summary may quote.
  */
 export function commitMessage(input: {
   stageName: string;
@@ -5541,9 +5544,12 @@ export function commitMessage(input: {
   attempt: Pick<Attempt, 'model' | 'actualModel' | 'effort'>;
   /** The task's step when the stage's plan split it into several (`planning: llm`). */
   step?: { index: number; total: number; title: string };
+  secrets?: readonly string[];
 }): string {
-  // Before the cut, which could otherwise leave part of the home directory.
-  const goalLine = redactForGitHub(input.goal).split('\n')[0]?.slice(0, 60) ?? '';
+  const secrets = input.secrets ?? [];
+  // Before the cut, which could otherwise leave part of the home directory or of a value.
+  const goalLine =
+    redactForGitHub(input.goal, undefined, secrets).split('\n')[0]?.slice(0, 60) ?? '';
   const stage =
     input.round > 1
       ? t({
@@ -5562,6 +5568,8 @@ export function commitMessage(input: {
     : '';
   return redactForGitHub(
     `${stage}: ${goalLine}\n\n${stepLine}${input.summary}\n\nRun: ${input.runId}\nAgent: ${agent.id} (${agent.cli}, model: ${model}, effort: ${effort})\n`,
+    undefined,
+    secrets,
   );
 }
 

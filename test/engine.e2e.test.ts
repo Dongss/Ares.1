@@ -31,6 +31,7 @@ import {
 import { AGENT_RETRY_BACKOFF, InvalidStateError } from '../src/engine/engine.js';
 import { LABELS, RETRIES_EXHAUSTED_MARKER } from '../src/github/issues.js';
 import type { PrReworkKind } from '../src/github/pr-rework.js';
+import { MIN_SECRET_LENGTH } from '../src/github/redact.js';
 import { runDigest } from '../src/github/scout.js';
 import { setLang } from '../src/i18n.js';
 import { noticeFor } from '../src/notify/notice.js';
@@ -339,6 +340,45 @@ agents:
     // The Run itself keeps the goal as it was given.
     expect(waiting.goal).toBe(`改 ${file}`);
   });
+
+  it.each(['zh', 'en'] as const)(
+    "masks the repo's variables in the commit messages, before the goal is cut (%s)",
+    async (lang) => {
+      h = await harness(lang === 'en' ? { config: 'language: en\n' } : {});
+      try {
+        const secret = 'sk-commit-5e6f7a8b9c0d';
+        writeRepoEnv(h.master.paths, h.repo.id, { TOKEN: secret });
+        h.scripts.coder = (ctx) => {
+          writeFile(join(ctx.input.workdir, 'feature.txt'), 'ok\n');
+          return done(`connected with ${secret}, wrote feature.txt`);
+        };
+        // The value reaches past the 60 characters of the goal that go in the title.
+        const lead = 'x'.repeat(55);
+        const run = h.run(`${lead} ${secret}\n${secret} again`);
+        const waiting = await h.waitStatus(run.id, 'waiting_approval');
+        const message = git(waiting.worktreePath as string, 'log', '-1', '--format=%B');
+        expect(message.split('\n')[0]).toBe(`编码: ${lead} ***`);
+        expect(message).toContain('connected with ***, wrote feature.txt');
+        expect(message).toContain(`Run: ${run.id}`);
+        expect(message).not.toContain(secret.slice(0, MIN_SECRET_LENGTH));
+        // The Run keeps the goal as it was given.
+        expect(waiting.goal).toContain(secret);
+
+        // Nor in what the merge puts on the target branch: main moved, so it is merged in first.
+        writeFile(join(h.repoDir, 'other.txt'), 'from main\n');
+        git(h.repoDir, 'add', '-A');
+        git(h.repoDir, 'commit', '-q', '-m', 'main moved');
+        h.master.engine.approve(run.id);
+        await h.waitStatus(run.id, 'completed');
+        const log = git(h.repoDir, 'log', 'main', '--format=%B');
+        expect(log).toContain(`Merge main into ${waiting.branch}`);
+        expect(log).toContain('connected with ***, wrote feature.txt');
+        expect(log).not.toContain(secret.slice(0, MIN_SECRET_LENGTH));
+      } finally {
+        setLang('zh');
+      }
+    },
+  );
 
   it('a rejected merge approval sends the comment back to implement', async () => {
     h = await harness();
@@ -1822,6 +1862,103 @@ stages:
       } finally {
         setLang('zh');
       }
+    });
+  }
+});
+
+describe("engine: what goes out about a Run of an issue masks its repo's variables", () => {
+  const WORKFLOW = `
+id: dev
+name: Dev
+defaults:
+  escalate:
+    max_retries: 0
+    on_agent_error: retry
+stages:
+  - id: implement
+    name: Coding
+    kind: agent
+    agent: coder
+  - id: merge
+    name: Merge
+    kind: merge
+`;
+  /** A value long enough to be masked, which no text of the Master has by chance. */
+  const SECRET = 'sk-issue-0a9b8c7d6e5f';
+  afterEach(() => setLang('zh'));
+
+  for (const lang of ['zh', 'en'] as const) {
+    it(`leaves the values out of the comments, the events and the webhook of failed Runs (${lang})`, async () => {
+      const gh = new FakeGitHub();
+      const sent: string[] = [];
+      h = await harness({
+        config: `${lang === 'en' ? 'language: en\n' : ''}github:\n  repos:\n    demo:\n      template: dev\nnotify:\n  webhook:\n    url: https://hooks.example.com/hook\n`,
+        github: gh,
+        workflow: WORKFLOW,
+        verifyCommands: ['echo "token=$TOKEN"; exit 1'],
+        master: {
+          fetch: async (_url, init) => {
+            sent.push(String(init.body));
+            return new Response('ok');
+          },
+        },
+      });
+      const { issues, store, webhook } = h.master;
+      writeRepoEnv(h.master.paths, h.repo.id, { TOKEN: SECRET });
+      h.scripts.coder = (ctx) => {
+        // The agent of #2 fails with an error that quotes the value.
+        if (ctx.input.prompt.includes('other.txt')) {
+          return { status: 'failed', error: `connect failed: TOKEN=${SECRET}` };
+        }
+        writeFile(join(ctx.input.workdir, 'feature.txt'), 'ok\n');
+        return done('wrote feature.txt');
+      };
+      // #1: its check prints the value and fails; its title, the first line of the Run's goal
+      // that the notifications quote, has the value too.
+      gh.add({
+        title: `Fix the login with ${SECRET}`,
+        body: 'Write feature.txt',
+        labels: [LABELS.ready],
+      });
+      gh.add({ title: 'Another one', body: 'Write other.txt', labels: [LABELS.ready] });
+      await issues.poll();
+      const runOf = (n: number) => {
+        const run = store.listRuns().find((r) => r.issue?.number === n);
+        if (!run) throw new Error(`no Run for #${n}`);
+        return run;
+      };
+      const [first, second] = [runOf(1), runOf(2)];
+      await h.waitStatus(first.id, 'failed');
+      await h.waitStatus(second.id, 'failed');
+      await issues.sync();
+      await webhook.idle();
+
+      const failedComment = (n: number) => gh.get(n).comments.at(-1) ?? '';
+      expect(failedComment(1)).toContain('token=***');
+      expect(failedComment(2)).toContain('TOKEN=***');
+      for (const n of [1, 2]) {
+        expect(gh.get(n).comments.length).toBeGreaterThan(1);
+        for (const comment of gh.get(n).comments) expect(comment).not.toContain(SECRET);
+      }
+      if (lang === 'en') {
+        for (const n of [1, 2]) expect(failedComment(n)).not.toMatch(/\p{Script=Han}/u);
+      }
+      // The check's output is masked before it is kept; the agent's error is kept as it came,
+      // for the dashboard, and masked only on its way out.
+      expect(JSON.stringify(store.listEvents(first.id))).not.toContain(SECRET);
+      expect(store.getRun(second.id).error).toContain(SECRET);
+
+      const notices = sent.map(
+        (body) => JSON.parse(body) as { kind: string; runId: string; body: string },
+      );
+      expect(
+        notices
+          .filter((n) => n.kind === 'failed')
+          .map((n) => n.runId)
+          .sort(),
+      ).toEqual([first.id, second.id].sort());
+      expect(notices.find((n) => n.runId === first.id)?.body).toBe('#1 Fix the login with ***');
+      for (const body of sent) expect(body).not.toContain(SECRET);
     });
   }
 });

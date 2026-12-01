@@ -7,7 +7,9 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SCOUT_FAILURE_NOTIFY_AFTER } from '../src/config/flow.js';
 import type { LoadedConfig } from '../src/config/load.js';
+import { writeRepoEnv } from '../src/config/repo-env.js';
 import { WebhookSchema } from '../src/config/schema.js';
+import { MIN_SECRET_LENGTH } from '../src/github/redact.js';
 import { setLang } from '../src/i18n.js';
 import { BLOCK_KIND, blockKindText, NOTICE_KINDS, noticeFor } from '../src/notify/notice.js';
 import {
@@ -27,6 +29,7 @@ import {
   saveWebhookCurlFile,
   WEBHOOK_TIMEOUT_MS,
   WebhookNotifier,
+  type WebhookPayload,
   webhookCurlConfig,
   webhookCurlFile,
   webhookRequest,
@@ -38,6 +41,7 @@ import {
   FakeGitHub,
   type Harness,
   harness,
+  initRepo,
   type Script,
   tmpDir,
   writeFile,
@@ -1281,6 +1285,61 @@ describe('webhook notifications', () => {
     for (const r of hook.received) expect(r.body).not.toContain(home);
   });
 
+  it.each(['zh', 'en'] as const)(
+    "masks the repos' variables in what it sends: a Run's own, every repo's without a Run (%s)",
+    async (lang) => {
+      const sent: string[] = [];
+      const fetch: Fetch = async (_url, init) => {
+        sent.push(String(init.body));
+        return new Response('ok');
+      };
+      h = await harness({
+        config: `${lang === 'en' ? 'language: en\n' : ''}${webhookYaml('https://hooks.example.com')}`,
+        master: { fetch },
+      });
+      const { paths, store, webhook } = h.master;
+      const secret = 'sk-notify-1a2b3c4d5e';
+      const elsewhere = 'pw-other-9z8y7x6w';
+      writeRepoEnv(paths, h.repo.id, { TOKEN: secret });
+      const other = store.createRepo({
+        name: 'other',
+        path: initRepo(),
+        targetBranch: 'main',
+        verifyCommands: [],
+        setupCommands: [],
+        mergeMode: 'direct',
+      });
+      writeRepoEnv(paths, other.id, { PASSWORD: elsewhere });
+
+      // A Run whose goal quotes the value where the notice cuts its first line (120 characters).
+      h.scripts.coder = () => ({ status: 'failed', error: 'boom' });
+      const lead = 'x'.repeat(115);
+      const run = h.run(`${lead} ${secret} again\nsecond line`, blockOnAgentError());
+      await h.waitStatus(run.id, 'blocked');
+      await webhook.idle();
+      // A notification about no Run: a scout of either repo may have quoted its output.
+      store.event(null, 'scout.failed', {
+        ...scoutFailed(SCOUT_FAILURE_NOTIFY_AFTER),
+        message: `${secret} / ${elsewhere}`,
+      });
+      await webhook.idle();
+
+      expect(sent).toHaveLength(2);
+      const [blocked, scout] = sent.map((body) => JSON.parse(body) as WebhookPayload);
+      expect(blocked?.runId).toBe(run.id);
+      expect(blocked?.body).toBe(`${lead} *** …`);
+      expect(blocked?.text).toBe(`${blocked?.title}\n${lead} *** …`);
+      expect(scout).toMatchObject({ runId: null, body: '*** / ***' });
+      for (const body of sent) {
+        expect(body).not.toContain(secret.slice(0, MIN_SECRET_LENGTH));
+        expect(body).not.toContain(elsewhere);
+      }
+      if (lang === 'en') {
+        for (const notice of [blocked, scout]) expect(notice?.title).not.toMatch(/\p{Script=Han}/u);
+      }
+    },
+  );
+
   it('sends the title and body as plain text with format: text', async () => {
     const hook = await startHook();
     h = await harness({ config: webhookYaml(hook.url, '    format: text\n') });
@@ -1320,6 +1379,19 @@ describe('webhook notifications', () => {
       '/home/someone',
     );
     expect(JSON.parse(json.body).body).toBe('~/x 和 /home/someone2/y');
+    // So are the values given, in the title, the body and the text alike.
+    const masked = webhookRequest(
+      WebhookSchema.parse({ url: 'https://example.com/hook' }),
+      { ...notice, title: '用 hunter22 失败', body: '/home/someone/x：hunter22、abc' },
+      event,
+      '/home/someone',
+      ['hunter22', 'abc'],
+    );
+    expect(JSON.parse(masked.body)).toMatchObject({
+      title: '用 *** 失败',
+      body: '~/x：***、abc',
+      text: '用 *** 失败\n~/x：***、abc',
+    });
   });
 
   it('logs and records a failing webhook once per address, without its token, and never throws', async () => {

@@ -45,7 +45,7 @@ import {
   type HomePaths,
   type LoadedConfig,
 } from '../config/load.js';
-import { readRepoEnv } from '../config/repo-env.js';
+import { readRepoEnv, repoSecretValues } from '../config/repo-env.js';
 import type { GitHubRepoConfig, GitLabRepoConfig, WorkflowTemplate } from '../config/schema.js';
 import { type Engine, InvalidStateError } from '../engine/engine.js';
 import { storedRunTimes } from '../engine/times.js';
@@ -142,7 +142,7 @@ import {
   pullRequestPushPending,
   reworksDone,
 } from './pr-rework.js';
-import { redactForGitHub } from './redact.js';
+import { maskSecrets, redactForGitHub } from './redact.js';
 import {
   filedProposal,
   type IterationUpdate,
@@ -172,14 +172,21 @@ const MERGE_DIR_PREFIX = 'ares1-merge-';
 
 /**
  * Message of the commit that merges the new commits of the code host (`host`, by the name people
- * know it by: GitHub or GitLab) into the local target branch.
+ * know it by: GitHub or GitLab) into the local target branch. It may be pushed: `secrets` (the
+ * values of the repo's variables) are masked, as in everything the Master publishes.
  */
-export function mergeRemoteMessage(branch: string, host = 'GitHub'): string {
+export function mergeRemoteMessage(
+  branch: string,
+  host = 'GitHub',
+  secrets: readonly string[] = [],
+): string {
   return redactForGitHub(
     t({
       zh: `合并 ${host} 上 ${branch} 的新提交`,
       en: `Merge new commits from ${branch} on ${host}`,
     }),
+    undefined,
+    secrets,
   );
 }
 
@@ -521,6 +528,12 @@ interface HostSection {
 
 /** `poll_minutes` while the platform has no section. */
 const DEFAULT_POLL_MINUTES = 5;
+
+/**
+ * The registered repo a text the bridge publishes is about, whose variables' values are masked
+ * in it (`IssueBridge.publishable`): by id, as a Run, a scout and an iteration name it.
+ */
+type TextAbout = { repoId: string };
 
 /**
  * The platform a bridge works with, and all the bridge reads of it: the platform's section of
@@ -908,11 +921,21 @@ export class IssueBridge {
   }
 
   /**
-   * Every comment of the Master carries the marker that tells it from a human's, and leaves out
-   * the user's home directory: it quotes error output and agents' words, which carry local paths.
+   * Every comment of the Master carries the marker that tells it from a human's, and is
+   * `publishable`: it quotes error output and agents' words, which carry local paths and may
+   * carry what the repo's commands printed of its variables. `about`: whose variables.
    */
-  private comment(repo: string, number: number, body: string): Promise<void> {
-    return this.host().comment(repo, number, markComment(redactForGitHub(body)));
+  private comment(project: string, number: number, body: string, about: TextAbout): Promise<void> {
+    return this.host().comment(project, number, markComment(this.publishable(body, about)));
+  }
+
+  /**
+   * `text` as the bridge publishes it on the platform (`redactForGitHub`): the values the
+   * variables of the repo it is about have now masked, and the user's home directory left out.
+   * Every comment, issue and pull request text goes through it.
+   */
+  private publishable(text: string, about: TextAbout): string {
+    return redactForGitHub(text, undefined, repoSecretValues(this.deps.paths, about.repoId));
   }
 
   /**
@@ -1177,6 +1200,7 @@ export class IssueBridge {
             zh: `${brandName()}开始处理：Run \`${run.id}\`（模板「${templateName}」）。\n\n看板：${runUrl}`,
             en: `${brandName()} started on it: Run \`${run.id}\` (template "${templateName}").\n\nDashboard: ${runUrl}`,
           }),
+          run,
         );
       }
       // The Run may have moved on already; the next sync reports where it is.
@@ -1258,7 +1282,7 @@ export class IssueBridge {
     if (!iteration || !child) return issue;
     const section = closeoutSuggestions(store, iteration, child);
     // The suggestions quote what reviewers wrote, with local paths in it.
-    const body = redactForGitHub(withReviewSuggestions(issue.body, section));
+    const body = this.publishable(withReviewSuggestions(issue.body, section), iteration);
     await this.host().editIssue(full, issue.number, { body });
     return { ...issue, body };
   }
@@ -1327,7 +1351,7 @@ export class IssueBridge {
           continue;
         }
         await this.acceptIteration(repo, iteration, true);
-        await this.comment(full, issue.number, iterationAutoAcceptedComment());
+        await this.comment(full, issue.number, iterationAutoAcceptedComment(), iteration);
         continue;
       }
       const filed = filedProposal(scouts, issue.number);
@@ -1340,7 +1364,7 @@ export class IssueBridge {
         ...withStatusLabel(issue.labels, LABELS.ready),
         LABELS.auto,
       ]);
-      await this.comment(full, issue.number, autoAcceptedComment());
+      await this.comment(full, issue.number, autoAcceptedComment(), scout);
       proposal.issue.auto = true;
       this.deps.store.tx(() => {
         this.deps.store.updateScout(scout.id, { proposals: scout.proposals });
@@ -1439,7 +1463,7 @@ export class IssueBridge {
       dashboardUrl: this.dashboardUrl(),
       platform: this.platform.platform,
     });
-    await gh.closeChangeRequest(full, pr.number, markComment(redactForGitHub(comment)));
+    await gh.closeChangeRequest(full, pr.number, markComment(this.publishable(comment, run)));
     this.hostEvent(run.id, 'github.pr_closed_by_master', { ...ref, reason });
   }
 
@@ -1509,16 +1533,17 @@ export class IssueBridge {
     // One a human opened from it into another branch is not how the Run delivers.
     if (open && open.baseRefName === target) pr = open;
     else {
-      const text = pullRequestText(run, {
-        repo: full,
-        dashboardUrl: this.dashboardUrl(),
-        platform: this.platform.platform,
-      });
+      // The goal masked before it is cut to the title, which could leave part of a value.
+      const goal = this.publishable(run.goal, run);
+      const text = pullRequestText(
+        { ...run, goal },
+        { repo: full, dashboardUrl: this.dashboardUrl(), platform: this.platform.platform },
+      );
       pr = await gh.createChangeRequest(full, {
         head: branch,
         base: target,
-        title: redactForGitHub(text.title),
-        body: redactForGitHub(text.body),
+        title: this.publishable(text.title, run),
+        body: this.publishable(text.body, run),
       });
     }
     const recorded = this.deps.engine.recordPullRequest(run, { number: pr.number, url: pr.url });
@@ -1536,6 +1561,7 @@ export class IssueBridge {
         dashboardUrl: this.dashboardUrl(),
         platform: this.platform.platform,
       }),
+      run,
     );
   }
 
@@ -1572,6 +1598,7 @@ export class IssueBridge {
         dashboardUrl: this.dashboardUrl(),
         platform: this.platform.platform,
       }),
+      run,
     );
   }
 
@@ -1670,6 +1697,7 @@ export class IssueBridge {
         dashboardUrl: this.dashboardUrl(),
         platform: this.platform.platform,
       }),
+      run,
     );
   }
 
@@ -2108,7 +2136,11 @@ export class IssueBridge {
     const dir = mkdtempSync(join(tmpdir(), MERGE_DIR_PREFIX));
     try {
       await addDetachedWorktree(repo.path, dir, local);
-      const message = mergeRemoteMessage(repo.targetBranch, this.platform.name);
+      const message = mergeRemoteMessage(
+        repo.targetBranch,
+        this.platform.name,
+        Object.values(vars),
+      );
       const merged = await mergeOrAbort(dir, remote, message);
       if (!merged.ok) {
         if (merged.files.length === 0) throw new Error(merged.error);
@@ -2286,6 +2318,7 @@ export class IssueBridge {
             templateName: this.templateName(repo.name, cfg),
             dashboardUrl: this.dashboardUrl(),
           }),
+          next,
         ),
       );
     } finally {
@@ -2350,6 +2383,28 @@ export class IssueBridge {
     return ok;
   }
 
+  /**
+   * `run` with the values its repo's variables have now masked in the texts the comments on its
+   * issue quote: its goal, error, block and earlier failures. Before they are cut or quoted line
+   * by line, which could leave part of a value that masking the whole comment no longer finds.
+   */
+  private maskedTexts(run: Run): Run {
+    const secrets = repoSecretValues(this.deps.paths, run.repoId);
+    if (secrets.length === 0) return run;
+    const mask = (text: string) => maskSecrets(text, secrets);
+    const { issue, blocked, error } = run;
+    return {
+      ...run,
+      goal: mask(run.goal),
+      error: error === null ? null : mask(error),
+      blocked: blocked === null ? null : { ...blocked, message: mask(blocked.message) },
+      issue:
+        issue?.earlier === undefined
+          ? issue
+          : { ...issue, earlier: issue.earlier.map((f) => ({ ...f, error: mask(f.error) })) },
+    };
+  }
+
   private async syncRun(run: Run): Promise<void> {
     const issue = run.issue;
     if (!issue) return;
@@ -2379,9 +2434,10 @@ export class IssueBridge {
         pushed = true;
       }
     }
+    const shown = this.maskedTexts(run);
     const failure =
-      run.status === 'failed' ? this.failureOutcome(run, repo, stageName ?? null) : undefined;
-    const update = issueUpdate(run, {
+      run.status === 'failed' ? this.failureOutcome(shown, repo, stageName ?? null) : undefined;
+    const update = issueUpdate(shown, {
       dashboardUrl: this.dashboardUrl(),
       targetBranch: repo.targetBranch,
       platform: this.platform.platform,
@@ -2398,7 +2454,7 @@ export class IssueBridge {
     if (wanted.length !== current.length || wanted.some((l) => !current.includes(l))) {
       await gh.setLabels(issue.repo, issue.number, wanted);
     }
-    if (update.comment) await this.comment(issue.repo, issue.number, update.comment);
+    if (update.comment) await this.comment(issue.repo, issue.number, update.comment, run);
     let close = update.close;
     // The pull request's `Closes #N` has most likely closed the issue already: not closed again.
     if (close && merged && (await gh.getIssue(issue.repo, issue.number)).state === 'closed') {
@@ -2590,6 +2646,7 @@ export class IssueBridge {
           templateName: this.templateName(name, cfg),
           dashboardUrl: this.dashboardUrl(),
         }),
+        next,
       );
       // The Run may have moved on already; the next sync reports where it is.
       await gh.setLabels(prev.repo, prev.number, withStatusLabel(issue.labels, LABELS.running));
@@ -2634,7 +2691,7 @@ export class IssueBridge {
       const body = entry
         ? discussionComment(entry, { ...ctx, replyTimeoutHours: waitOf(entry) })
         : null;
-      if (body) await this.comment(issue.repo, issue.number, body);
+      if (body) await this.comment(issue.repo, issue.number, body, run);
       this.deps.store.setIssueDiscussionSynced(run.id, i + 1);
     }
   }
@@ -2733,7 +2790,7 @@ export class IssueBridge {
         dashboardUrl: this.dashboardUrl(),
         runId: run.id,
       });
-      await this.comment(issue.repo, issue.number, reply);
+      await this.comment(issue.repo, issue.number, reply, run);
     }
   }
 
@@ -2997,8 +3054,8 @@ export class IssueBridge {
       try {
         // The scout wrote them in a worktree under the user's home directory.
         const issue = await this.host().createIssue(scout.issuesRepo, {
-          title: redactForGitHub(p.title),
-          body: redactForGitHub(proposalBody(p, scout.id, auto)),
+          title: this.publishable(p.title, scout),
+          body: this.publishable(proposalBody(p, scout.id, auto), scout),
           labels,
         });
         p.issue = { ...issue, auto };
@@ -3152,8 +3209,8 @@ export class IssueBridge {
     let own = iteration.issue;
     if (!own) {
       own = await gh.createIssue(full, {
-        title: redactForGitHub(iteration.title),
-        body: redactForGitHub(iterationBody(iterationText(iteration), scoutId, auto)),
+        title: this.publishable(iteration.title, iteration),
+        body: this.publishable(iterationBody(iterationText(iteration), scoutId, auto), iteration),
         labels: [LABELS.iteration, LABELS.proposal],
       });
       store.updateIteration(iteration.id, { issue: own });
@@ -3161,7 +3218,7 @@ export class IssueBridge {
     await this.createStepIssues(iteration.id, own);
     const written = store.getIteration(iteration.id);
     await gh.editIssue(full, own.number, {
-      body: redactForGitHub(iterationBody(iterationText(written), scoutId, auto)),
+      body: this.publishable(iterationBody(iterationText(written), scoutId, auto), written),
     });
     return written;
   }
@@ -3188,13 +3245,14 @@ export class IssueBridge {
         if (iteration.auto) labels.push(LABELS.auto);
       }
       const issue = await gh.createIssue(iteration.issuesRepo, {
-        title: redactForGitHub(child.title),
-        body: redactForGitHub(
+        title: this.publishable(child.title, iteration),
+        body: this.publishable(
           iterationChildBody(
             child,
             { iteration: own.number, dependsOn: dependencyIssues(child, children) },
             iteration.scoutId ?? '',
           ),
+          iteration,
         ),
         labels,
       });
@@ -3319,7 +3377,7 @@ export class IssueBridge {
       if (child.status === 'done' && child.issue) body = checkPlanItem(body, child.issue.number);
     }
     if (body !== issue.body) {
-      await gh.editIssue(full, own.number, { body: redactForGitHub(body) });
+      await gh.editIssue(full, own.number, { body: this.publishable(body, followed) });
     }
     if (allDone) await this.completeIteration(repo, followed, issue);
   }
@@ -3364,6 +3422,7 @@ export class IssueBridge {
         full,
         number,
         closedWithIterationComment({ iteration: own.number, runId: terminated, reason }),
+        iteration,
       );
       const labels = withStatusLabel(issue.labels, null);
       if (labels.length !== issue.labels.length) await gh.setLabels(full, number, labels);
@@ -3463,6 +3522,7 @@ export class IssueBridge {
           leftOut: adjusted.leftOut,
           max: MAX_ITERATION_CHILDREN,
         }),
+        iteration,
       );
     } catch (err) {
       this.report(err);
@@ -3493,7 +3553,7 @@ export class IssueBridge {
       const issue = await gh.getIssue(full, child.issue.number);
       if (issue.state !== 'open' || sameIssues(parseDependsOn(issue.body), deps)) continue;
       await gh.editIssue(full, issue.number, {
-        body: redactForGitHub(withDependsOn(issue.body, own.number, deps)),
+        body: this.publishable(withDependsOn(issue.body, own.number, deps), written),
       });
     }
     const issue = await gh.getIssue(full, own.number);
@@ -3501,7 +3561,9 @@ export class IssueBridge {
       written.status === 'pending'
         ? iterationBody(iterationText(written), written.scoutId ?? '', false)
         : revisedPlan(issue.body, iterationText(written));
-    if (body !== issue.body) await gh.editIssue(full, own.number, { body: redactForGitHub(body) });
+    if (body !== issue.body) {
+      await gh.editIssue(full, own.number, { body: this.publishable(body, written) });
+    }
     return written;
   }
 
@@ -3526,7 +3588,7 @@ export class IssueBridge {
       const master = await this.masterLogin();
       const comments = await gh.listComments(full, issue.number);
       if (!comments.some((c) => isIterationSummaryComment(c, master))) {
-        await this.comment(full, issue.number, iterationSummaryComment(summary));
+        await this.comment(full, issue.number, iterationSummaryComment(summary), iteration);
       }
       store.updateIteration(iteration.id, { summaryPosted: true, summary });
     }

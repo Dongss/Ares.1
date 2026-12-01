@@ -22,6 +22,7 @@ import {
   type LoadedConfig,
   loadConfig,
 } from './config/load.js';
+import { allRepoSecretValues, repoSecretValues } from './config/repo-env.js';
 import { RepoWorkflows } from './config/repo-workflows.js';
 import { ConfigWatcher } from './config/watch.js';
 import { Engine } from './engine/engine.js';
@@ -202,6 +203,27 @@ function markRunning(paths: HomePaths, store: Store): string {
   return token;
 }
 
+/**
+ * The values masked in a webhook notification about Run `runId`, as the variables are now: its
+ * repo's. One about no Run (a scout, the code host) or about a Run no longer there may quote
+ * any repo's output: every registered repo's, better too much masked than a value sent.
+ */
+function noticeSecrets(paths: HomePaths, store: Store, runId: string | null): string[] {
+  let repoId: string | undefined;
+  if (runId) {
+    try {
+      repoId = store.getRun(runId).repoId;
+    } catch {
+      // Deleted meanwhile.
+    }
+  }
+  if (repoId !== undefined) return repoSecretValues(paths, repoId);
+  return allRepoSecretValues(
+    paths,
+    store.listRepos().map((repo) => repo.id),
+  );
+}
+
 /** Removes this Master's mark: it closed. */
 function unmarkRunning(paths: HomePaths, token: string): void {
   const file = runningFile(paths);
@@ -332,7 +354,10 @@ export class Master {
     const gitlabIssues = bridge('gitlab', opts.gitlab);
     const backlog = new LocalBacklog({ store, engine, config, scouting, refreshTemplates });
     const notifier = new SystemNotifier(store, config, opts.notice);
-    const webhook = new WebhookNotifier(store, config, { fetch: opts.fetch });
+    const webhook = new WebhookNotifier(store, config, {
+      fetch: opts.fetch,
+      secrets: (runId) => noticeSecrets(paths, store, runId),
+    });
     let master: Master | undefined;
     const upgrader = new Upgrader({
       store,
