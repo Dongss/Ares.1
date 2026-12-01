@@ -27,6 +27,7 @@ import {
   repoEnvProblem,
   repoFileContentProblem,
   repoFilePathProblem,
+  repoFilePathsClash,
   repoFileSecretValues,
   repoFilesFile,
   repoFilesProblem,
@@ -378,6 +379,36 @@ describe('repo file paths', () => {
     expect(repoFilesProblem({ '.env': 'a\0secret' })).toContain('.env');
     expect(repoFilesProblem({ '.env': 'a\0secret' })).not.toContain('secret');
     for (const input of [null, 'x', ['.env'], 1]) expect(repoFilesProblem(input)).not.toBeNull();
+  });
+
+  it('refuses files that cannot be in one worktree together', () => {
+    for (const paths of [
+      ['.env', 'config/local.json', 'config/other.json', 'configs', 'a/b/c', 'a/bc'],
+      ['x'],
+      [],
+    ]) {
+      expect(repoFilePathsClash(paths), paths.join(' ')).toBeNull();
+    }
+    // One in a directory that another is.
+    expect(repoFilePathsClash(['config/local.json', 'config'])).toBe(
+      '私密文件 config/local.json 会在 config 这个目录里，而 config 自己也是私密文件',
+    );
+    expect(repoFilePathsClash(['a', 'b', 'a/b/c'])).toContain('a/b/c 会在 a 这个目录里');
+    // One file where case is not told apart, nor Unicode normalization.
+    expect(repoFilePathsClash(['.env', '.ENV'])).toContain('.env 和 .ENV 只有大小写不同');
+    expect(repoFilePathsClash(['Config', 'config/x'])).toContain('config/x 会在 Config 这个目录里');
+    expect(repoFilePathsClash(['café', 'café'])).not.toBeNull();
+    expect(repoFilesProblem({ config: 'x', 'config/local.json': 'y' })).toContain('config');
+    expect(repoFilesProblem({ '.env': 'x', '.Env': 'y' })).toContain('.Env');
+    expect(() => saveRepoFiles(paths(), 'repo-a', { a: 'x', 'a/b': 'y' })).toThrow('a/b');
+
+    setLang('en');
+    expect(repoFilePathsClash(['config', 'config/local.json'])).toBe(
+      'The secret file config/local.json would be in config, which is a secret file itself',
+    );
+    expect(repoFilePathsClash(['.env', '.ENV'])).toBe(
+      'The secret files .env and .ENV differ in case only, which makes them one file where case is not told apart (macOS, say)',
+    );
   });
 
   it('says what is wrong in Chinese', () => {

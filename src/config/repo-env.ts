@@ -255,7 +255,44 @@ export function repoFileContentProblem(path: string, content: unknown): string |
   return null;
 }
 
-/** A repo's secret files: valid paths, string contents without \0 up to the size limit. */
+/** A path as a file system that ignores case and Unicode normalization (macOS's) compares it. */
+const foldPath = (path: string) => path.replace(HFS_IGNORED, '').normalize('NFC').toLowerCase();
+
+/**
+ * Why secret files at all of `paths` (valid ones) cannot be in one worktree, or null when they
+ * can: one would be in a directory that another is, or two are one file where case is not told
+ * apart (macOS: `.env` and `.ENV`). Says which paths, nothing else.
+ */
+export function repoFilePathsClash(paths: readonly string[]): string | null {
+  const folded = paths.map((path) => [path, foldPath(path)] as const);
+  for (const [i, [a, fa]] of folded.entries()) {
+    for (const [b, fb] of folded.slice(i + 1)) {
+      if (fa === fb) {
+        return t({
+          zh: `私密文件 ${a} 和 ${b} 只有大小写不同，在不区分大小写的文件系统（比如 macOS）上是同一个文件`,
+          en: `The secret files ${a} and ${b} differ in case only, which makes them one file where case is not told apart (macOS, say)`,
+        });
+      }
+      const [outer, inner] = fb.startsWith(`${fa}/`)
+        ? [a, b]
+        : fa.startsWith(`${fb}/`)
+          ? [b, a]
+          : [];
+      if (outer !== undefined && inner !== undefined) {
+        return t({
+          zh: `私密文件 ${inner} 会在 ${outer} 这个目录里，而 ${outer} 自己也是私密文件`,
+          en: `The secret file ${inner} would be in ${outer}, which is a secret file itself`,
+        });
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * A repo's secret files: valid paths that can be in one worktree together, string contents
+ * without \0 up to the size limit.
+ */
 export const RepoFilesSchema = z
   .record(z.string(), z.unknown(), {
     error: () =>
@@ -265,10 +302,16 @@ export const RepoFilesSchema = z
       }),
   })
   .superRefine((files, ctx) => {
+    let valid = true;
     for (const [path, content] of Object.entries(files)) {
       const problem = repoFilePathProblem(path) ?? repoFileContentProblem(path, content);
-      if (problem) ctx.addIssue({ code: 'custom', message: problem, path: [path] });
+      if (problem) {
+        ctx.addIssue({ code: 'custom', message: problem, path: [path] });
+        valid = false;
+      }
     }
+    const clash = valid ? repoFilePathsClash(Object.keys(files)) : null;
+    if (clash) ctx.addIssue({ code: 'custom', message: clash });
   })
   .transform((files) => files as RepoFiles);
 

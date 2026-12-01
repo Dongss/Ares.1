@@ -1,6 +1,6 @@
-import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { AGENT_GH_TOKEN, agentEnv } from '../src/adapters/process.js';
 import {
   environmentProblem,
@@ -57,6 +57,45 @@ describe('runCommand', () => {
     expect(log).toContain('exit 1 # ***\n');
     expect(log).toContain('key=*** ok\n');
     expect(log).toMatch(/\n\[exit 1\]\n$/);
+  });
+
+  it('kills what is left of its process group once the shell is gone, after an abort', async () => {
+    const dir = tmpDir();
+    const started = join(dir, 'started');
+    // The shell forks a child in its group, which waits; `; true` keeps the shell from exec'ing it.
+    const command = `/bin/sh -c 'touch "$0"; exec sleep 60' ${JSON.stringify(started)}; true`;
+    const controller = new AbortController();
+    const kill = process.kill.bind(process);
+    let missed = false;
+    // As when the child is forked while the group is signalled: the first SIGKILL to the group
+    // reaches the shell only.
+    const spy = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (!missed && pid < 0 && signal === 'SIGKILL') {
+        missed = true;
+        return kill(-pid, signal);
+      }
+      return kill(pid, signal);
+    });
+    try {
+      const running = runCommand(command, dir, {
+        timeoutMs: 120_000,
+        logPath: join(dir, 'logs', 'verify.log'),
+        env: process.env,
+        signal: controller.signal,
+      });
+      const deadline = Date.now() + 10_000;
+      while (!existsSync(started) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(existsSync(started)).toBe(true);
+      controller.abort();
+      const result = await running;
+      expect(missed).toBe(true);
+      expect(result.passed).toBe(false);
+      expect(result.durationMs).toBeLessThan(10_000);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('tells of each result as its command ends, up to the first failure', async () => {

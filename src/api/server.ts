@@ -25,11 +25,18 @@ import {
 import type { HomePaths, LoadedConfig } from '../config/load.js';
 import {
   deleteRepoEnv,
+  deleteRepoFiles,
   type RepoEnv,
+  type RepoFiles,
   readRepoEnv,
+  readRepoFiles,
   repoEnvNameProblem,
   repoEnvValueProblem,
+  repoFileContentProblem,
+  repoFilePathProblem,
+  repoFilesProblem,
   repoSecretValues,
+  saveRepoFiles,
   writeRepoEnv,
 } from '../config/repo-env.js';
 import type { MasterConfig, ProposalSourceConfig } from '../config/schema.js';
@@ -63,9 +70,12 @@ import type { RepoTrials } from '../verify/trial.js';
 import { DETECT_READ_FILES, detectProjectCommands } from '../workspace/detect.js';
 import {
   branchExists,
+  type CommittedPathConflict,
   type CommittedRoot,
   cloneRepo,
   cloneUrlAllowed,
+  committedConflictText,
+  committedPathConflict,
   committedRootFiles,
   currentBranch,
   GitError,
@@ -101,6 +111,7 @@ import type {
   RawLogMissing,
   RepoDetection,
   RepoEnvInput,
+  RepoFilesInput,
   RepoInputSource,
   RepoPatchInput,
   RepoServeInput,
@@ -312,6 +323,38 @@ const RepoEnvBody = z.strictObject({
     })
     .transform((env) => env as Record<string, string | null>),
 }) satisfies z.ZodType<RepoEnvInput>;
+
+/**
+ * Some of the repo's secret files: valid paths (`repoFilePathProblem`), each a content to set
+ * (a string without \0 up to the size limit) or null to delete it. The problems name the paths,
+ * never a content.
+ */
+const RepoFilesBody = z.strictObject({
+  files: z
+    .record(z.string(), z.unknown(), {
+      error: () =>
+        t({
+          zh: '应为路径到文件内容的对象',
+          en: 'should be an object of paths to file contents',
+        }),
+    })
+    .superRefine((files, ctx) => {
+      for (const [path, content] of Object.entries(files)) {
+        const problem =
+          repoFilePathProblem(path) ??
+          (content === null
+            ? null
+            : typeof content === 'string'
+              ? repoFileContentProblem(path, content)
+              : t({
+                  zh: `私密文件 ${JSON.stringify(path)} 的内容应为字符串，或者 null（删除这个文件）`,
+                  en: `The content of the secret file ${JSON.stringify(path)} should be a string, or null to delete the file`,
+                }));
+        if (problem) ctx.addIssue({ code: 'custom', message: problem });
+      }
+    })
+    .transform((files) => files as Record<string, string | null>),
+}) satisfies z.ZodType<RepoFilesInput>;
 
 const CommentInput = z.strictObject({ comment: z.string().optional() });
 /** Most proposals one request returns. */
@@ -570,12 +613,18 @@ export function createApi(deps: ApiDeps): Hono {
   app.get('/api/agents', (c) => c.json(agentSummaries(store, config()) satisfies AgentSummary[]));
 
   // ---- repos ---------------------------------------------------------------
-  /** A repo with the names of its environment variables, sorted; never their values. */
+  /**
+   * A repo with the names of its environment variables and the paths of its secret files,
+   * sorted; never their values or contents.
+   */
   const repoView = (repo: Repo): RepoView => ({
     ...repo,
     env: Object.keys(readRepoEnv(deps.paths, repo.id))
       .sort()
       .map((name) => ({ name, set: true })),
+    files: Object.keys(readRepoFiles(deps.paths, repo.id))
+      .sort()
+      .map((path) => ({ path })),
   });
 
   app.get('/api/repos', (c) => c.json(store.listRepos().map(repoView) satisfies RepoView[]));
@@ -744,6 +793,60 @@ export function createApi(deps: ApiDeps): Hono {
     return c.json(repoView(repo) satisfies RepoView);
   });
 
+  // Sets or deletes some of the repo's secret files, kept in their own file under the home's
+  // secrets/ (`saveRepoFiles`): a string sets or replaces the content of the file at that path,
+  // null deletes it, a path left out stays as it is. Null for a path the repo has no file at is
+  // let be, not an error: the file is not there either way, so deleting it twice (from two
+  // tabs, a retry) changes nothing. 400 with nothing saved when a path or content is not valid,
+  // two paths cannot be in one worktree (`repoFilePathsClash`), or a path to set is taken on the
+  // repo's target branch: a committed file, a committed directory or a path under a committed
+  // file (`committedPathConflict`), whose content the secret file would overwrite in the Runs'
+  // worktrees. 409 when the target branch cannot be read. Answers the repo with the paths only.
+  app.put('/api/repos/:id/files', async (c) => {
+    const repo = store.getRepo(c.req.param('id'));
+    const input = await body(c, RepoFilesBody);
+    const conflicts: string[] = [];
+    for (const [path, content] of Object.entries(input.files)) {
+      if (content === null) continue;
+      let conflict: CommittedPathConflict | null;
+      try {
+        conflict = await committedPathConflict(repo.path, repo.targetBranch, path);
+      } catch (err) {
+        throw new InvalidStateError(
+          t({
+            zh: `读不到仓库 ${repo.name} 目标分支 ${repo.targetBranch} 上的文件，没法检查私密文件的路径；什么都没有改：${errorMessage(err)}`,
+            en: `Could not read the files on the target branch ${repo.targetBranch} of repo ${repo.name} to check the secret files' paths; nothing was changed: ${errorMessage(err)}`,
+          }),
+        );
+      }
+      if (conflict) conflicts.push(committedConflictText(path, conflict));
+    }
+    if (conflicts.length > 0) {
+      throw new InvalidInputError(
+        t({
+          zh: `仓库 ${repo.name} 的目标分支 ${repo.targetBranch} 上已经有以下路径，私密文件不能放在那里：${joinProblems(conflicts)}；什么都没有改`,
+          en: `${conflicts.length === 1 ? 'This path is' : 'These paths are'} taken on the target branch ${repo.targetBranch} of repo ${repo.name}, so no secret file can go there: ${joinProblems(conflicts)}; nothing was changed`,
+        }),
+      );
+    }
+    // Read after the checks' awaits, so that what another request saved meanwhile stays. A Map:
+    // a path such as __proto__ stays a path.
+    const files = new Map(Object.entries(readRepoFiles(deps.paths, repo.id)));
+    for (const [path, content] of Object.entries(input.files)) {
+      if (content === null) files.delete(path);
+      else files.set(path, content);
+    }
+    const next: RepoFiles = Object.fromEntries(files);
+    const problem = repoFilesProblem(next);
+    if (problem) {
+      throw new InvalidInputError(
+        t({ zh: `${problem}；什么都没有改`, en: `${problem}; nothing was changed` }),
+      );
+    }
+    saveRepoFiles(deps.paths, repo.id, next);
+    return c.json(repoView(repo) satisfies RepoView);
+  });
+
   // Where the repo takes its requirements from: its entry under config.yaml's github.repos,
   // gitlab.repos or backlog.repos, written by the Master with the rest of the file and its
   // comments left as they are, and put in use at once (`saveRepoSource`). Answers the new
@@ -815,19 +918,35 @@ export function createApi(deps: ApiDeps): Hono {
     const repo = store.getRepo(c.req.param('id'));
     store.deleteRepo(repo.id);
     deps.trials.forget(repo.id);
-    // Its variables go with it: secrets of a repo nobody can see or change any more.
-    let envError: unknown;
+    // Its variables and secret files go with it: secrets of a repo nobody can see or change any
+    // more. Each is tried even when the other cannot be deleted.
+    const failures: string[] = [];
     try {
       deleteRepoEnv(deps.paths, repo.id);
     } catch (err) {
-      envError = err;
+      failures.push(
+        t({
+          zh: `删不掉它的环境变量文件：${errorMessage(err)}`,
+          en: `the file of its environment variables could not be deleted: ${errorMessage(err)}`,
+        }),
+      );
+    }
+    try {
+      deleteRepoFiles(deps.paths, repo.id);
+    } catch (err) {
+      failures.push(
+        t({
+          zh: `删不掉它的私密文件：${errorMessage(err)}`,
+          en: `the file of its secret files could not be deleted: ${errorMessage(err)}`,
+        }),
+      );
     }
     await deps.reposChanged?.();
-    if (envError !== undefined) {
+    if (failures.length > 0) {
       throw new Error(
         t({
-          zh: `仓库 ${repo.name} 已经移除，但删不掉它的环境变量文件：${errorMessage(envError)}`,
-          en: `Repo ${repo.name} was removed, but the file of its environment variables could not be deleted: ${errorMessage(envError)}`,
+          zh: `仓库 ${repo.name} 已经移除，但${joinProblems(failures)}`,
+          en: `Repo ${repo.name} was removed, but ${joinProblems(failures)}`,
         }),
       );
     }

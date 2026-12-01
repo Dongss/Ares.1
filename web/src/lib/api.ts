@@ -15,6 +15,7 @@ import type {
   ProposalWritten,
   RepoDetection,
   RepoEnvInput,
+  RepoFilesInput,
   RepoInput,
   RepoPatchInput,
   RepoSourceInput,
@@ -133,6 +134,14 @@ export const api = {
    */
   setRepoEnv: (repoId: string, env: RepoEnvInput['env']) =>
     request<RepoView>('PUT', `/api/repos/${id(repoId)}/env`, { env } satisfies RepoEnvInput),
+  /**
+   * Some of the repo's secret files: a string sets or replaces the content at its path, null
+   * deletes the file, a path left out stays. Answers the repo with the paths only.
+   */
+  setRepoFiles: (repoId: string, files: RepoFilesInput['files']) =>
+    request<RepoView>('PUT', `/api/repos/${id(repoId)}/files`, {
+      files,
+    } satisfies RepoFilesInput),
   deleteRepo: (repoId: string) => request<string>('DELETE', `/api/repos/${id(repoId)}`),
   /**
    * Where the repo's requirements come from: its entry in config.yaml, rewritten by the Master

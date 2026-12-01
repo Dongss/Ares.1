@@ -74,14 +74,22 @@ export function runCommand(
     child.stdout.on('data', onData);
     child.stderr.on('data', onData);
 
+    let killed = false;
     const kill = () => {
       if (child.pid === undefined) return;
+      killed = true;
       try {
         process.kill(-child.pid, 'SIGKILL');
       } catch {
         // already exited
       }
     };
+    // A process the shell forks while its group is being signalled (the next command of
+    // `a && b`) can miss the signal and live on in the group, holding the output open, so that
+    // the command would not end until it does: signal the group again once the shell is gone.
+    child.on('exit', () => {
+      if (killed) kill();
+    });
     const timer = setTimeout(() => {
       timedOut = true;
       kill();

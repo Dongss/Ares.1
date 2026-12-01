@@ -109,12 +109,18 @@ export interface RepoEnvVar {
   set: true;
 }
 
+/** One of a repo's secret files as the API shows it: its path, never its content. */
+export interface RepoFile {
+  /** Relative to the repo's root, `/` between its parts. */
+  path: string;
+}
+
 /**
- * A repo as GET /api/repos lists it, and as POST, PATCH /api/repos/:id and
- * PUT /api/repos/:id/env answer: the registration and the names of its environment variables,
- * sorted. Their values stay with the Master.
+ * A repo as GET /api/repos lists it, and as POST, PATCH /api/repos/:id, PUT /api/repos/:id/env
+ * and PUT /api/repos/:id/files answer: the registration, the names of its environment variables
+ * and the paths of its secret files, each sorted. Their values and contents stay with the Master.
  */
-export type RepoView = Repo & { env: RepoEnvVar[] };
+export type RepoView = Repo & { env: RepoEnvVar[]; files: RepoFile[] };
 
 /**
  * Body of PUT /api/repos/:id/env, the repo's variables as a whole: a string sets the value,
@@ -122,6 +128,15 @@ export type RepoView = Repo & { env: RepoEnvVar[] };
  */
 export interface RepoEnvInput {
   env: Record<string, string | null>;
+}
+
+/**
+ * Body of PUT /api/repos/:id/files, some of the repo's secret files (path relative to the repo's
+ * root → content): a string sets or replaces the content of the file at that path, null deletes
+ * it, a path left out stays as it is.
+ */
+export interface RepoFilesInput {
+  files: Record<string, string | null>;
 }
 
 /**

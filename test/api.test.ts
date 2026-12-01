@@ -37,7 +37,13 @@ import type {
 } from '../src/api/types.js';
 import { SCOUT_FAILURE_NOTIFY_AFTER, SCOUT_GOAL_MAX } from '../src/config/flow.js';
 import { findTemplate, githubConfigKey, gitlabConfigKey, homePaths } from '../src/config/load.js';
-import { readRepoEnv, repoEnvFile, saveRepoFiles } from '../src/config/repo-env.js';
+import {
+  readRepoEnv,
+  readRepoFiles,
+  repoEnvFile,
+  repoFilesFile,
+  saveRepoFiles,
+} from '../src/config/repo-env.js';
 import { TemplateSchema } from '../src/config/schema.js';
 import { InvalidInputError, InvalidStateError } from '../src/engine/engine.js';
 import { storedRunTimes } from '../src/engine/times.js';
@@ -609,6 +615,235 @@ describe('HTTP API', () => {
       expect(existsSync(goneFile)).toBe(true);
       expect((await call('DELETE', '/api/repos/gone')).status).toBe(204);
       expect(existsSync(goneFile)).toBe(false);
+      // Only its own.
+      expect(existsSync(file)).toBe(true);
+    });
+  });
+
+  describe("a repo's secret files", () => {
+    const TOKEN = 'tok-5ecret-file-4e2a91';
+    const ENV = `# local\nexport TOKEN="${TOKEN}"\n`;
+    const JSON_KEY = 'json-5ecret-b37c0d';
+    const JSON_FILE = `{"key": "${JSON_KEY}"}\n`;
+    const fileMode = (path: string) => statSync(path).mode & 0o777;
+    const filesFile = (hh: Harness) => repoFilesFile(homePaths(hh.home), hh.repo.id);
+    const saved = (hh: Harness) => readRepoFiles(homePaths(hh.home), hh.repo.id);
+    const noContent = (text: string) => {
+      for (const secret of [TOKEN, JSON_KEY, 'export TOKEN', '# local']) {
+        expect(text).not.toContain(secret);
+      }
+    };
+
+    it('keeps them in a file of their own and answers their paths only', async () => {
+      h = await harness();
+      expect((await call('GET', '/api/repos')).json[0].files).toEqual([]);
+
+      const set = await call('PUT', '/api/repos/demo/files', {
+        files: { 'config/local.json': JSON_FILE, '.env': ENV },
+      });
+      expect(set.status).toBe(200);
+      // Sorted by path, the variables left as they were.
+      expect(set.json).toMatchObject({
+        name: 'demo',
+        env: [],
+        files: [{ path: '.env' }, { path: 'config/local.json' }],
+      });
+      expect(Object.keys(set.json.files[0])).toEqual(['path']);
+      noContent(set.text);
+      expect(saved(h)).toEqual({ '.env': ENV, 'config/local.json': JSON_FILE });
+
+      const repos = await call('GET', '/api/repos');
+      expect(repos.json[0].files).toEqual([{ path: '.env' }, { path: 'config/local.json' }]);
+      noContent(repos.text);
+      const config = await call('GET', '/api/config');
+      expect(config.status).toBe(200);
+      noContent(config.text);
+      const patched = await call('PATCH', '/api/repos/demo', { verifyCommands: ['true'] });
+      expect(patched.json.files).toEqual([{ path: '.env' }, { path: 'config/local.json' }]);
+      noContent(patched.text);
+      const created = await call('POST', '/api/repos', { name: 'other', path: initRepo() });
+      expect(created.status).toBe(201);
+      expect(created.json.files).toEqual([]);
+
+      // Readable by the owner only, outside config.yaml, the database and the repo.
+      expect(fileMode(filesFile(h))).toBe(0o600);
+      expect(fileMode(join(h.home, 'secrets'))).toBe(0o700);
+      expect(readFileSync(join(h.home, 'config.yaml'), 'utf8')).not.toContain(TOKEN);
+      for (const file of readdirSync(join(h.home, 'data'))) {
+        if (!file.startsWith('ares1.db')) continue;
+        expect(readFileSync(join(h.home, 'data', file)).includes(TOKEN), file).toBe(false);
+      }
+      expect(existsSync(join(h.repoDir, '.env'))).toBe(false);
+    });
+
+    it('sets and deletes the paths it is given, leaving the others as they are', async () => {
+      h = await harness();
+      await call('PUT', '/api/repos/demo/files', { files: { '.env': ENV } });
+      const added = await call('PUT', `/api/repos/${h.repo.id}/files`, {
+        files: { 'config/local.json': JSON_FILE },
+      });
+      expect(added.status).toBe(200);
+      expect(saved(h)).toEqual({ '.env': ENV, 'config/local.json': JSON_FILE });
+
+      // A new content replaces the old one; an empty one is a content.
+      await call('PUT', '/api/repos/demo/files', { files: { '.env': 'MODE=dev\n' } });
+      expect(saved(h)).toEqual({ '.env': 'MODE=dev\n', 'config/local.json': JSON_FILE });
+      await call('PUT', '/api/repos/demo/files', { files: { 'config/local.json': '' } });
+      expect(saved(h)).toEqual({ '.env': 'MODE=dev\n', 'config/local.json': '' });
+
+      // Null deletes; null for a path without a file is let be.
+      const deleted = await call('PUT', '/api/repos/demo/files', {
+        files: { '.env': null, 'never/there': null },
+      });
+      expect(deleted.status).toBe(200);
+      expect(deleted.json.files).toEqual([{ path: 'config/local.json' }]);
+      expect(saved(h)).toEqual({ 'config/local.json': '' });
+      const unchanged = await call('PUT', '/api/repos/demo/files', { files: {} });
+      expect(unchanged.status).toBe(200);
+      expect(saved(h)).toEqual({ 'config/local.json': '' });
+
+      // None left: no file either.
+      const none = await call('PUT', '/api/repos/demo/files', {
+        files: { 'config/local.json': null },
+      });
+      expect(none.json.files).toEqual([]);
+      expect(existsSync(filesFile(h))).toBe(false);
+
+      expect((await call('PUT', '/api/repos/nope/files', { files: {} })).status).toBe(404);
+    });
+
+    it('refuses paths outside the worktree, into .git or taken on the target branch, saving nothing', async () => {
+      h = await harness();
+      // On the target branch: a file, a directory and a symlink.
+      writeFile(join(h.repoDir, 'lib', 'index.js'), 'export {};\n');
+      symlinkSync('README.md', join(h.repoDir, 'linked'));
+      git(h.repoDir, 'add', '-A');
+      git(h.repoDir, 'commit', '-q', '-m', 'files');
+      // Committed on another branch only: free on the target branch.
+      git(h.repoDir, 'checkout', '-q', '-b', 'side');
+      writeFile(join(h.repoDir, 'side.env'), 'x\n');
+      git(h.repoDir, 'add', '-A');
+      git(h.repoDir, 'commit', '-q', '-m', 'side');
+      git(h.repoDir, 'checkout', '-q', 'main');
+
+      await call('PUT', '/api/repos/demo/files', { files: { '.env': ENV } });
+      const file = filesFile(h);
+      let before = readFileSync(file, 'utf8');
+      const rejected = async (files: unknown, body: unknown = { files }) => {
+        const res = await call('PUT', '/api/repos/demo/files', body);
+        expect(res.status, JSON.stringify(body)).toBe(400);
+        expect(readFileSync(file, 'utf8')).toBe(before);
+        noContent(res.text);
+        expect(res.text).not.toContain(JSON_KEY);
+        return res.json.error as string;
+      };
+
+      // Each rejected even with a valid path beside it, which is not saved either.
+      expect(await rejected({ 'new.json': JSON_FILE, '../x': 'y' })).toContain('"../x"');
+      expect(await rejected({ 'new.json': JSON_FILE, '.git/config': 'y' })).toContain(
+        '不能落进 .git',
+      );
+      expect(await rejected({ 'new.json': JSON_FILE, '.GIT/hooks/pre-commit': 'y' })).toContain(
+        '.GIT/hooks/pre-commit',
+      );
+      for (const path of ['/etc/passwd', 'a//b', 'a\\b', '']) {
+        expect(await rejected({ [path]: 'y' })).not.toBe('');
+      }
+      const committed = await rejected({ 'new.json': JSON_FILE, 'README.md': 'y' });
+      expect(committed).toContain('目标分支 main');
+      expect(committed).toContain('README.md 是已经提交的文件');
+      expect(committed).toContain('什么都没有改');
+      expect(await rejected({ lib: 'y' })).toContain('lib 是已经提交的目录');
+      expect(await rejected({ 'lib/index.js': 'y' })).toContain('lib/index.js 是已经提交的文件');
+      expect(await rejected({ linked: 'y' })).toContain('linked 是已经提交的文件');
+      expect(await rejected({ 'README.md/x': 'y', 'linked/y': 'z' })).toBe(
+        '仓库 demo 的目标分支 main 上已经有以下路径，私密文件不能放在那里：README.md/x 的上级 README.md 是已经提交的文件；linked/y 的上级 linked 是已经提交的文件；什么都没有改',
+      );
+      // Two paths that cannot be in one worktree, one of them registered already.
+      expect(await rejected({ 'config/local.json': JSON_FILE, config: 'x' })).toContain(
+        '私密文件 config/local.json 会在 config 这个目录里',
+      );
+      expect(await rejected({ '.ENV': JSON_FILE })).toContain('只有大小写不同');
+      // Contents.
+      expect(await rejected({ '.env': 1 })).toContain('的内容应为字符串，或者 null');
+      expect(await rejected({ '.env': `${JSON_KEY}\0` })).toContain('不能包含空字符');
+      // Bodies.
+      await rejected('.env');
+      await rejected(['.env']);
+      await rejected(undefined, {});
+      await rejected(undefined, { files: {}, extra: 1 });
+
+      // Deleting a path the branch has committed is no conflict; so is a path another branch has.
+      const side = await call('PUT', '/api/repos/demo/files', {
+        files: { 'side.env': JSON_FILE, 'README.md': null },
+      });
+      expect(side.status).toBe(200);
+      expect(saved(h)).toEqual({ '.env': ENV, 'side.env': JSON_FILE });
+      before = readFileSync(file, 'utf8');
+
+      setLang('en');
+      const english = [
+        [{ '../x': 'y' }, 'The secret file path "../x" may not have . or .. as a part'],
+        [{ '.git/config': 'y' }, 'may not lead into .git'],
+        [
+          { 'README.md': 'y' },
+          'This path is taken on the target branch main of repo demo, so no secret file can go there: README.md is a committed file; nothing was changed',
+        ],
+        [
+          { 'README.md/x': 'y', lib: 'y' },
+          'These paths are taken on the target branch main of repo demo',
+        ],
+        [{ 'README.md/x': 'y' }, 'README.md, which README.md/x would be in, is a committed file'],
+        [{ lib: 'y' }, 'lib is a committed directory'],
+        [
+          { '.env/x': 'y' },
+          'The secret file .env/x would be in .env, which is a secret file itself',
+        ],
+        [{ '.ENV': 'y' }, 'The secret files .env and .ENV differ in case only'],
+        [{ '.env': 1 }, 'should be a string, or null to delete the file'],
+      ] as const;
+      for (const [files, message] of english) {
+        const error = await rejected(files);
+        expect(error).toContain(message);
+        expect(error).not.toMatch(/[一-鿿]/);
+      }
+    });
+
+    it('answers 409 when the target branch cannot be read, saving nothing', async () => {
+      h = await harness();
+      git(h.repoDir, 'checkout', '-q', '-b', 'other');
+      git(h.repoDir, 'branch', '-q', '-D', 'main');
+      const res = await call('PUT', '/api/repos/demo/files', { files: { '.env': ENV } });
+      expect(res.status).toBe(409);
+      expect(res.json.error).toContain('读不到仓库 demo 目标分支 main 上的文件');
+      expect(existsSync(filesFile(h))).toBe(false);
+      // Deleting checks no branch.
+      expect((await call('PUT', '/api/repos/demo/files', { files: { '.env': null } })).status).toBe(
+        200,
+      );
+    });
+
+    it('deletes them with the repo, and keeps them while it cannot be removed', async () => {
+      h = await harness();
+      await call('PUT', '/api/repos/demo/files', { files: { '.env': ENV } });
+      const file = filesFile(h);
+      expect(existsSync(file)).toBe(true);
+
+      // A repo with Runs stays, and so do its files.
+      h.run('anything');
+      expect((await call('DELETE', '/api/repos/demo')).status).toBe(409);
+      expect(saved(h)).toEqual({ '.env': ENV });
+
+      const created = await call('POST', '/api/repos', { name: 'gone', path: initRepo() });
+      await call('PUT', '/api/repos/gone/env', { env: { FOO: 'bar' } });
+      await call('PUT', '/api/repos/gone/files', { files: { '.env': ENV } });
+      const goneFiles = repoFilesFile(homePaths(h.home), created.json.id);
+      const goneEnv = repoEnvFile(homePaths(h.home), created.json.id);
+      expect(existsSync(goneFiles)).toBe(true);
+      expect(existsSync(goneEnv)).toBe(true);
+      expect((await call('DELETE', '/api/repos/gone')).status).toBe(204);
+      expect(existsSync(goneFiles)).toBe(false);
+      expect(existsSync(goneEnv)).toBe(false);
       // Only its own.
       expect(existsSync(file)).toBe(true);
     });
