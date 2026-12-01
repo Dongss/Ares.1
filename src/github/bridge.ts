@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { prepareAgentEnv } from '../adapters/process.js';
@@ -85,6 +85,7 @@ import {
   mergeOrAbort,
   revParse,
   git as runGit,
+  writeRepoFiles,
 } from '../workspace/git.js';
 import {
   type AddedStep,
@@ -2114,7 +2115,9 @@ export class IssueBridge {
    * `mergeRemoteMessage`) in a temporary worktree in the system's temp directory, and run the
    * repo's setup and verify commands there on the result, as the Run's checks would: with the
    * environment agents get (no GitHub or GitLab credentials) with the repo's variables
-   * (`readRepoSecrets`), their output in `github-merge-<repo>.log` under the logs directory,
+   * (`readRepoSecrets`), its secret files written into the worktree once merged (`writeRepoFiles`:
+   * a file not written is said in the log and the Master's, by its path), their output in
+   * `github-merge-<repo>.log` under the logs directory,
    * ended when the Master stops. The values of those variables and what the repo's secret files
    * hold are masked in that log and in the output tails that github.diverged keeps. The worktree
    * is deleted whatever comes of it; the merge commit stays in the repo, to fast-forward the
@@ -2129,7 +2132,7 @@ export class IssueBridge {
       repo.setupCommands.includes(command) ? ('setup' as const) : ('verify' as const);
     // As a Run's checks get them: the repo's variables, which cannot undo the isolation, and what
     // to mask of them and of its secret files.
-    const { vars, secrets } = readRepoSecrets(this.deps.paths, repo.id);
+    const { vars, files, secrets } = readRepoSecrets(this.deps.paths, repo.id);
     const env = prepareAgentEnv(this.deps.paths.agentGhConfigDir, vars);
     const missing = firstMissingCommand(commands, env);
     if (missing) {
@@ -2150,6 +2153,14 @@ export class IssueBridge {
       const logPath = join(this.deps.paths.logsDir, `github-merge-${repo.name}.log`);
       mkdirSync(this.deps.paths.logsDir, { recursive: true });
       writeFileSync(logPath, `# ${local} + ${remote} -> ${merge}\n`);
+      // After the merge, which an untracked file in the way could stop, and before the checks,
+      // which may read them as a Run's do. Dropped with the worktree.
+      if (Object.keys(files).length > 0) {
+        await writeRepoFiles(dir, files, (message) => {
+          console.warn(message);
+          appendFileSync(logPath, `# ${message}\n`);
+        });
+      }
       const opts = {
         timeoutMs: this.cfg.master.defaults.command_timeout_minutes * 60_000,
         logPath,

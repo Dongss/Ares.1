@@ -2,13 +2,13 @@
 // /api/repos/:id/trial): run the way a Run's checks run them, and the service started the way a
 // command stage with `serve: true` starts it, on the commit the target branch is at, so that a
 // human registering a repo finds out whether its checks work and its service comes up before any
-// Run spends money on them. Like a Run's, they get the repo's environment variables, whose values
-// are masked in the trial's log and results. No Run is created and nothing is saved; only the
-// latest trial of each repo is kept, in memory.
+// Run spends money on them. Like a Run's, they get the repo's environment variables and its secret
+// files in their worktree, whose values are masked in the trial's log and results. No Run is
+// created and nothing is saved; only the latest trial of each repo is kept, in memory.
 
 import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { prepareAgentEnv } from '../adapters/process.js';
 import type {
@@ -26,13 +26,19 @@ import {
   trialWorktreeRepo,
 } from '../config/flow.js';
 import type { HomePaths, LoadedConfig } from '../config/load.js';
-import { readRepoSecrets, repoSecretValues } from '../config/repo-env.js';
+import { type RepoFiles, readRepoSecrets, repoSecretValues } from '../config/repo-env.js';
 import { maskSecrets } from '../github/redact.js';
 import { t } from '../i18n.js';
 import { ConflictError, type Store } from '../store/store.js';
 import type { Repo, RepoServe } from '../store/types.js';
 import { errorMessage, nowIso } from '../util.js';
-import { addDetachedWorktree, dropWorktree, pruneWorktrees, revParse } from '../workspace/git.js';
+import {
+  addDetachedWorktree,
+  dropWorktree,
+  pruneWorktrees,
+  revParse,
+  writeRepoFiles,
+} from '../workspace/git.js';
 import {
   type CommandResult,
   environmentProblem,
@@ -83,7 +89,9 @@ export class RepoTrials {
    * service's start command starts first is not found in the commands' environment
    * (`firstMissingCommand`), nothing runs and that command's result, or the service's, names it.
    * Otherwise, with commands to run or a service to try, a
-   * worktree of that commit with a detached HEAD is made under worktrees/ (`trialWorktreeName`)
+   * worktree of that commit with a detached HEAD is made under worktrees/ (`trialWorktreeName`),
+   * the secret files the repo has as the trial starts are written into it as a Run's worktree gets
+   * them (`writeRepoFiles`: a file not written is said in the log and the Master's, by its path),
    * and the setup commands run in it. When they all passed, the service is started there as a
    * command stage starts it (`startService`) and, once it answered, stopped at once, its whole
    * process group gone, before the verify commands run: they run whether it answered or not, but
@@ -259,6 +267,8 @@ export class RepoTrials {
       mkdirSync(paths.logsDir, { recursive: true });
       writeFileSync(log, `# ${repo.targetBranch} ${trial.sha}\n`);
       trial.log = log;
+      // Before the setup commands, which may read them as a Run's do.
+      await writeTrialFiles(dir, repoSecrets.files, log);
       const opts = {
         timeoutMs: this.deps.config().master.defaults.command_timeout_minutes * 60_000,
         logPath: log,
@@ -393,6 +403,19 @@ export class RepoTrials {
   private notify(trial: RepoTrial): void {
     this.live.emit('notice', { type: 'repo.trial', repoId: trial.repoId, status: trial.status });
   }
+}
+
+/**
+ * Writes the repo's secret `files` into the trial's worktree `dir` (`writeRepoFiles`). What is
+ * not written is warned about in the trial's log, which the human trying reads, and in the
+ * Master's: by its path, never its content.
+ */
+async function writeTrialFiles(dir: string, files: RepoFiles, log: string): Promise<void> {
+  if (Object.keys(files).length === 0) return;
+  await writeRepoFiles(dir, files, (message) => {
+    console.warn(message);
+    appendFileSync(log, `# ${message}\n`);
+  });
 }
 
 /**

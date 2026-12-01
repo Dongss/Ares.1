@@ -24,7 +24,7 @@ import {
   scoutFailureStreak,
 } from '../src/config/flow.js';
 import { findTemplate, githubConfigKey } from '../src/config/load.js';
-import { writeRepoEnv } from '../src/config/repo-env.js';
+import { saveRepoFiles, writeRepoEnv } from '../src/config/repo-env.js';
 import { type FailedCheck, mergeRemoteGoal, mergeRemoteMessage } from '../src/github/bridge.js';
 import {
   COMMENT_MARKER,
@@ -4263,6 +4263,47 @@ stages:
       expect(extraWorktrees(t)).toEqual([]);
     },
   );
+
+  it("writes the repo's secret files into the merge's worktree once merged, and commits none of them", async () => {
+    const t = await start(config({ push: true }));
+    const secret = 'sk-merge-file-5a4b3c2d1e';
+    saveRepoFiles(t.master.paths, t.repo.id, {
+      '.env': `# local settings\nTOKEN=${secret}\n`,
+      // GitHub's commit adds a file here: written before the merge, it would stop it.
+      'local.json': '{"ours": "registered-json-9c8b7a"}\n',
+    });
+    t.master.store.updateRepo(t.repo.id, {
+      setupCommands: ['grep -q TOKEN= .env'],
+      verifyCommands: ['grep TOKEN= .env', 'grep -q theirs local.json'],
+    });
+    const remote = pushedByOthers(t, head(t), 'local.json', '{"theirs": true}\n');
+    gh.remoteHead = remote;
+    const local = commitLocally(t);
+    await t.master.issues.poll();
+
+    // The checks passed on the merge, which is pushed, with GitHub's local.json and no .env.
+    const merge = head(t);
+    expect(events(t, 'github.merged_remote').map((e) => e.data)).toEqual([
+      { repo: 'demo', branch: 'main', local, remote, merge },
+    ]);
+    expect(events(t, 'github.diverged')).toHaveLength(0);
+    expect(gh.pushes).toEqual([merge]);
+    expect(git(t.repoDir, 'ls-tree', '-r', '--name-only', merge).split('\n')).toEqual([
+      'README.md',
+      'local.json',
+      'ours.txt',
+    ]);
+    expect(git(t.repoDir, 'show', `${merge}:local.json`)).toBe('{"theirs": true}');
+    expect(git(t.repoDir, 'status', '--porcelain')).toBe('');
+    // What the check printed of the file is masked in the log; the file not written, committed
+    // by the merge, is named there without its content.
+    const log = readFileSync(join(t.master.paths.logsDir, 'github-merge-demo.log'), 'utf8');
+    expect(log).toContain('TOKEN=***\n');
+    expect(log).toContain('没有把 local.json 写进工作目录');
+    expect(log).not.toContain(secret);
+    expect(log).not.toContain('registered-json-9c8b7a');
+    expect(extraWorktrees(t)).toEqual([]);
+  });
 
   it('tries again each round while a program the checks start is missing', async () => {
     const t = await start(config({ push: true }));

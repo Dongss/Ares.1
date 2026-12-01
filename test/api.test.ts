@@ -37,7 +37,7 @@ import type {
 } from '../src/api/types.js';
 import { SCOUT_FAILURE_NOTIFY_AFTER, SCOUT_GOAL_MAX } from '../src/config/flow.js';
 import { findTemplate, githubConfigKey, gitlabConfigKey, homePaths } from '../src/config/load.js';
-import { readRepoEnv, repoEnvFile } from '../src/config/repo-env.js';
+import { readRepoEnv, repoEnvFile, saveRepoFiles } from '../src/config/repo-env.js';
 import { TemplateSchema } from '../src/config/schema.js';
 import { InvalidInputError, InvalidStateError } from '../src/engine/engine.js';
 import { storedRunTimes } from '../src/engine/times.js';
@@ -5022,6 +5022,48 @@ describe('trying a repo’s commands', () => {
     const got = await call('GET', '/api/repos/demo/trial');
     expect((got.json as RepoTrial).results[0]?.outputTail).toBe('token=*** seen=***\n');
     expect(got.text).not.toContain(secret);
+  });
+
+  it("writes the repo's secret files into the trial's worktree, masked in what it keeps", async () => {
+    const out = tmpDir('ares1-trial-files-');
+    h = await harness({
+      setupCommands: ['grep -q TOKEN= .env', `ls -l .env > ${out}/mode`],
+      verifyCommands: [
+        'grep TOKEN= .env',
+        'test -f config/local.json',
+        'grep -q "^# test" README.md',
+      ],
+    });
+    const secret = 'sk-file-7e6d5c4b3a21';
+    saveRepoFiles(h.master.paths, h.repo.id, {
+      '.env': `# local settings\nTOKEN=${secret}\nMODE=dev\n`,
+      'config/local.json': '{"key": "json-secret-0f9e8d"}\n',
+      // Committed on the target branch since it was registered: left as the repo has it.
+      'README.md': 'not the readme\n',
+    });
+    expect((await call('POST', '/api/repos/demo/trial')).status).toBe(202);
+    const over = await trialOver();
+    expect(over).toMatchObject({ status: 'passed', error: null });
+    expect(over.results.map((r) => [r.kind, r.command, r.ok])).toEqual([
+      ['setup', 'grep -q TOKEN= .env', true],
+      ['setup', `ls -l .env > ${out}/mode`, true],
+      ['verify', 'grep TOKEN= .env', true],
+      ['verify', 'test -f config/local.json', true],
+      ['verify', 'grep -q "^# test" README.md', true],
+    ]);
+    // Only the owner may read it.
+    expect(readFileSync(join(out, 'mode'), 'utf8')).toMatch(/^-rw-------/);
+    // What the commands printed of it is masked, in the results and in the log.
+    expect(over.results[2]?.outputTail).toBe('TOKEN=***\n');
+    const log = readFileSync(over.log as string, 'utf8');
+    expect(log).toContain('TOKEN=***\n');
+    expect(log).not.toContain(secret);
+    // The file not written is named in the log, without its content.
+    expect(log).toContain('没有把 README.md 写进工作目录');
+    expect(log).not.toContain('not the readme');
+    expect(log).not.toContain('json-secret-0f9e8d');
+    expect(readFileSync(join(h.repoDir, 'README.md'), 'utf8')).toBe('# test\n');
+    expect(trialDirs()).toEqual([]);
   });
 
   it('runs nothing when a program is missing, and passes with no commands at all', async () => {
