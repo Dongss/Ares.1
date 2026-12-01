@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { secretMasker, withJsonEscaped } from '../github/redact.js';
 import {
   type AgentAdapter,
   type AgentExecution,
@@ -49,7 +50,9 @@ export class FakeAdapter implements AgentAdapter {
     const controller = new AbortController();
     const sessionId = input.resumeSessionId ?? randomUUID();
     mkdirSync(dirname(input.logPath), { recursive: true });
-    const log = (obj: unknown) => appendFileSync(input.logPath, `${JSON.stringify(obj)}\n`);
+    // Masked as runProcess masks a CLI's JSON lines.
+    const mask = secretMasker(withJsonEscaped(input.secrets ?? []));
+    const log = (obj: unknown) => appendFileSync(input.logPath, `${mask(JSON.stringify(obj))}\n`);
     log({ type: 'start', sessionId, prompt: input.prompt });
     input.onEvent?.({ type: 'session', sessionId });
 

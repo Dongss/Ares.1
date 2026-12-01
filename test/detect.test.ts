@@ -611,7 +611,7 @@ describe('the variables detectProjectCommands reads from an example env file', (
   it('leaves out names a repo cannot have, and says which reserved ones it left out', () => {
     const found = env({
       '.env.example':
-        'PORT=3000\nNODE_ENV=development\n1BAD=x\nmy-var=y\nno equals sign\nGH_TOKEN=\nARES1_X=\n=nameless\n',
+        'PORT=3000\nNODE_ENV=development\n1BAD=x\nmy-var=y\nno equals sign\nGH_TOKEN=\nARES1_X=\n=nameless\n__proto__=x\n',
     });
     expect(found.envVars?.names).toEqual(['NODE_ENV']);
     expect(found.basis.at(-1)).toBe(

@@ -3,7 +3,12 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isOurProcess, killProcessGroup, prepareAgentEnv } from '../adapters/process.js';
-import { type AgentAdapter, type AgentResult, readOnlyClis } from '../adapters/types.js';
+import {
+  type AgentAdapter,
+  type AgentEvent,
+  type AgentResult,
+  readOnlyClis,
+} from '../adapters/types.js';
 import type {
   AgentEventRecord,
   LiveAgentEvent,
@@ -71,7 +76,13 @@ import {
   reworkReason,
   reworksDone,
 } from '../github/pr-rework.js';
-import { redactForGitHub } from '../github/redact.js';
+import {
+  MIN_SECRET_LENGTH,
+  maskSecretsDeep,
+  redactForGitHub,
+  secretMasker,
+  secretStream,
+} from '../github/redact.js';
 import { join as joinList, t } from '../i18n.js';
 import { ConflictError, NotFoundError, type Store } from '../store/store.js';
 import {
@@ -142,6 +153,7 @@ import {
   AcceptanceReportSchema,
   ASSESS_REPORT_JSON_SCHEMA,
   AssessReportSchema,
+  extractStructured,
   formatAcceptanceFailures,
   formatAcceptanceReport,
   formatFeedback,
@@ -153,6 +165,7 @@ import {
   REVIEW_REPORT_JSON_SCHEMA,
   ReviewReportSchema,
   resultProblem,
+  schemaEnumValues,
   TASK_REPORT_JSON_SCHEMA,
   TaskReportSchema,
 } from './contracts.js';
@@ -3553,6 +3566,12 @@ export class Engine {
     this.checkAbort(opts.signal);
     // Before the attempt is recorded, so that a failure here leaves no attempt running.
     const env = { ...this.agentEnv(opts.repoEnv ? run : undefined), ...opts.env };
+    // What the agent may quote of its repo's variables and secret files: masked in its raw log,
+    // its events and its result before any of them is kept or used. Whatever its environment:
+    // the secret files are in the worktree, which read-only agents read too.
+    const secrets = this.runSecrets(run);
+    const mask = secretMasker(secrets);
+    const stderr = secretStream(secrets);
     const attemptId = newId('att');
     const logPath = join(this.runLogDir(run.id), `${attemptId}.jsonl`);
     const effort = agentEffort(agent) ?? null;
@@ -3583,6 +3602,15 @@ export class Engine {
     const eventsPath = attemptEventsPath(logPath);
     mkdirSync(this.runLogDir(run.id), { recursive: true });
     let seq = 0;
+    const record = (event: AgentEvent) => {
+      const row: AgentEventRecord = { seq: ++seq, ts: nowIso(), event };
+      try {
+        appendFileSync(eventsPath, `${JSON.stringify(row)}\n`);
+      } catch {
+        // the live view still gets it; the raw log has everything anyway
+      }
+      this.live.emit('agent', { runId: run.id, attemptId, ...row });
+    };
     const execution = adapter.start({
       workdir: this.workdir(run),
       prompt: opts.prompt,
@@ -3596,6 +3624,7 @@ export class Engine {
       extraArgs: agent.args,
       env,
       logPath,
+      secrets,
       onEvent: (event) => {
         if (event.type === 'session')
           this.store.updateAttempt(attemptId, { sessionId: event.sessionId });
@@ -3605,13 +3634,17 @@ export class Engine {
             this.store.event(run.id, 'attempt.model', { attemptId, model: event.model });
           });
         }
-        const record: AgentEventRecord = { seq: ++seq, ts: nowIso(), event };
-        try {
-          appendFileSync(eventsPath, `${JSON.stringify(record)}\n`);
-        } catch {
-          // the live view still gets it; the raw log has everything anyway
+        if (event.type === 'stderr') {
+          // Pieces of a stream, which may cut a value in two: held back until it is whole.
+          const text = stderr.write(event.text);
+          if (text) record({ type: 'stderr', text });
+        } else if (event.type === 'message') {
+          record({ type: 'message', text: mask(event.text) });
+        } else if (event.type === 'tool') {
+          record({ ...event, summary: mask(event.summary) });
+        } else {
+          record(event);
         }
-        this.live.emit('agent', { runId: run.id, attemptId, ...record });
       },
     });
     const onAbort = () => void execution.stop();
@@ -3620,10 +3653,12 @@ export class Engine {
 
     let result: AgentResult;
     try {
-      result = await execution.result;
+      result = maskAgentResult(await execution.result, secrets, opts.outputSchema);
     } finally {
       opts.signal.removeEventListener('abort', onAbort);
     }
+    const rest = stderr.flush();
+    if (rest) record({ type: 'stderr', text: rest });
 
     const cost = result.costUsd ?? estimateCost(agent, result.usage);
     const attempt = this.store.tx(() => {
@@ -4287,7 +4322,7 @@ export class Engine {
       const message = redactForGitHub(
         `Merge ${target} into ${run.branch}`,
         undefined,
-        this.runEnv(run).secrets,
+        this.runSecrets(run),
       );
       const merged = await this.mergeInto(run, workdir, () =>
         mergeOrAbort(workdir, targetHead, message),
@@ -5650,6 +5685,45 @@ export class Engine {
     const { vars, secrets } = readRepoSecrets(this.deps.paths, run.repoId);
     return { env: prepareAgentEnv(this.deps.paths.agentGhConfigDir, vars), secrets };
   }
+
+  /**
+   * What to mask of the Run's repo (`RunEnv.secrets`), read anew, where no environment is
+   * needed: in a commit message, in what an agent answers. Unlike `runEnv`, it leaves the
+   * agents' gh config directory alone, which an agent may be using. Silent: what is wrong with
+   * the files is warned about by `runEnv`.
+   */
+  private runSecrets(run: Pick<Run, 'repoId'>): string[] {
+    return readRepoSecrets(this.deps.paths, run.repoId, () => {}).secrets;
+  }
+}
+
+/**
+ * An agent's result with `secrets` masked (the values of its repo's variables and what its
+ * secret files hold), before it is kept or used: its final message, its error and the permission
+ * denials it reports. Its structured result too, found as the engine finds it
+ * (`extractStructured`: the CLI's own, else the JSON in the final message) and kept as such, so
+ * that the masked final message is never parsed: masking `true` or a key there would leave JSON
+ * that does not parse. Strings the output format fixes (`schemaEnumValues` of `outputSchema`:
+ * a verdict's `pass`, a status's `done`) stay as they are, or the result would mean something
+ * else. Without values to mask, the result as it is.
+ */
+export function maskAgentResult(
+  result: AgentResult,
+  secrets: readonly string[],
+  outputSchema: object,
+): AgentResult {
+  if (!secrets.some((value) => value.length >= MIN_SECRET_LENGTH)) return result;
+  const mask = secretMasker(secrets);
+  const structured = extractStructured(result.structured, result.finalMessage);
+  return {
+    ...result,
+    finalMessage: mask(result.finalMessage),
+    ...(structured !== undefined
+      ? { structured: maskSecretsDeep(structured, secrets, schemaEnumValues(outputSchema)) }
+      : {}),
+    permissionDenials: result.permissionDenials.map(mask),
+    ...(result.error !== undefined ? { error: mask(result.error) } : {}),
+  };
 }
 
 /** Wait until `promise` settles or `signal` is aborted, whichever comes first. */

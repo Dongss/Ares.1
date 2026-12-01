@@ -110,7 +110,8 @@ import type {
   ProposalWritten,
   RawLogMissing,
   RepoDetection,
-  RepoEnvInput,
+  RepoEnvRejected,
+  RepoEnvVarProblem,
   RepoFilesInput,
   RepoInputSource,
   RepoPatchInput,
@@ -294,35 +295,47 @@ const RepoTrialBody = z.strictObject({
 }) satisfies z.ZodType<unknown, RepoTrialInput>;
 
 /**
- * The repo's variables as a whole: valid names that are not reserved, each a string without \0
- * to set or null to keep. The problems name the variables, never a value.
+ * The repo's variables as a whole, as an object; what is wrong with each variable is
+ * `repoEnvBodyProblems`'s to say.
  */
 const RepoEnvBody = z.strictObject({
-  env: z
-    .record(z.string(), z.unknown(), {
-      error: () =>
-        t({
-          zh: '应为变量名到值的对象',
-          en: 'should be an object of variable names to values',
-        }),
-    })
-    .superRefine((env, ctx) => {
-      for (const [name, value] of Object.entries(env)) {
-        const problem =
-          repoEnvNameProblem(name) ??
-          (value === null
-            ? null
-            : typeof value === 'string'
-              ? repoEnvValueProblem(name, value)
-              : t({
-                  zh: `变量 ${name} 的值应为字符串，或者 null（保留原值）`,
-                  en: `The value of ${name} should be a string, or null to keep the one it has`,
-                }));
-        if (problem) ctx.addIssue({ code: 'custom', message: problem });
-      }
-    })
-    .transform((env) => env as Record<string, string | null>),
-}) satisfies z.ZodType<RepoEnvInput>;
+  env: z.record(z.string(), z.unknown(), {
+    error: () =>
+      t({
+        zh: '应为变量名到值的对象',
+        en: 'should be an object of variable names to values',
+      }),
+  }),
+});
+
+/**
+ * What is wrong with each variable of a body of PUT /api/repos/:id/env, by name: a name that is
+ * not valid or is reserved, a value that is not a string without \0 to set nor null to keep.
+ * Read from the body's own keys, since a zod record drops `__proto__`. Names the variables,
+ * never a value.
+ */
+function repoEnvBodyProblems(body: unknown): RepoEnvVarProblem[] {
+  if (!isPlainObject(body) || !isPlainObject(body.env)) return [];
+  const problems: RepoEnvVarProblem[] = [];
+  for (const [name, value] of Object.entries(body.env)) {
+    const problem =
+      repoEnvNameProblem(name) ??
+      (value === null
+        ? null
+        : typeof value === 'string'
+          ? repoEnvValueProblem(name, value)
+          : t({
+              zh: `变量 ${name} 的值应为字符串，或者 null（保留原值）`,
+              en: `The value of ${name} should be a string, or null to keep the one it has`,
+            }));
+    if (problem) problems.push({ name, problem });
+  }
+  return problems;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
 
 /**
  * Some of the repo's secret files: valid paths (`repoFilePathProblem`), each a content to set
@@ -767,24 +780,42 @@ export function createApi(deps: ApiDeps): Hono {
   // The repo's environment variables as a whole, kept in their own file under the home's
   // secrets/ (`writeRepoEnv`): a string sets a value, null keeps the one the variable has, a name
   // left out is deleted. 400 with the file untouched when a name is invalid or reserved, a value
-  // has \0 or null keeps a variable the repo does not have. Answers the repo with the names only.
+  // has \0 or null keeps a variable the repo does not have, saying which variables
+  // (`RepoEnvRejected`). Answers the repo with the names only.
   app.put('/api/repos/:id/env', async (c) => {
     const repo = store.getRepo(c.req.param('id'));
-    const input = await body(c, RepoEnvBody);
+    const raw = await rawBody(c);
+    const parsed = RepoEnvBody.safeParse(raw);
+    if (!parsed.success) {
+      throw new InvalidInputError(joinProblems(issueLines(parsed.error, '(body)')));
+    }
+    const rejected = (error: string, variables: RepoEnvVarProblem[]) =>
+      c.json({ error, variables } satisfies RepoEnvRejected, 400);
+    const problems = repoEnvBodyProblems(raw);
+    if (problems.length > 0) {
+      return rejected(joinProblems(problems.map((p) => `env: ${p.problem}`)), problems);
+    }
     const current = readRepoEnv(deps.paths, repo.id);
     const entries: [string, string][] = [];
     const missing: string[] = [];
-    for (const [name, value] of Object.entries(input.env)) {
-      if (value !== null) entries.push([name, value]);
+    for (const [name, value] of Object.entries(parsed.data.env)) {
+      if (typeof value === 'string') entries.push([name, value]);
       else if (Object.hasOwn(current, name)) entries.push([name, current[name] as string]);
       else missing.push(name);
     }
     if (missing.length > 0) {
-      throw new InvalidInputError(
+      return rejected(
         t({
           zh: `仓库 ${repo.name} 没有变量 ${joinList(missing)}，没有原值可以保留（null 表示保留原值）；什么都没有改`,
           en: `Repo ${repo.name} has no ${missing.length === 1 ? 'variable' : 'variables'} ${joinList(missing)}, so there is no value to keep (null keeps the value a variable has); nothing was changed`,
         }),
+        missing.map((name) => ({
+          name,
+          problem: t({
+            zh: `仓库 ${repo.name} 没有变量 ${name}，没有原值可以保留（null 表示保留原值）`,
+            en: `Repo ${repo.name} has no variable ${name}, so there is no value to keep (null keeps the value a variable has)`,
+          }),
+        })),
       );
     }
     // Built from entries: a name such as __proto__ stays a variable.

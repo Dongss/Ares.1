@@ -1,6 +1,13 @@
 import { homedir } from 'node:os';
 import { describe, expect, it } from 'vitest';
-import { maskSecrets, redactForGitHub, secretStream } from '../src/github/redact.js';
+import {
+  maskSecrets,
+  maskSecretsDeep,
+  redactForGitHub,
+  secretMasker,
+  secretStream,
+  withJsonEscaped,
+} from '../src/github/redact.js';
 
 describe('redactForGitHub', () => {
   const home = '/Users/me';
@@ -181,5 +188,40 @@ describe('redactForGitHub with secrets', () => {
 
   it('masks nothing without secrets, as before', () => {
     expect(redactForGitHub('s3cret /Users/me/x', '/Users/me')).toBe('s3cret ~/x');
+  });
+});
+
+describe('masking structured values and JSON text', () => {
+  const SECRET = 'sk-a1b2c3d4';
+
+  it('masks every string of a parsed value, keys and the words to keep left alone', () => {
+    const value = {
+      status: 'done',
+      summary: `used ${SECRET}`,
+      [SECRET]: 1,
+      list: [`a ${SECRET}`, 2, true, null, 'done'],
+      nested: { text: SECRET },
+    };
+    expect(maskSecretsDeep(value, [SECRET, 'done'], new Set(['done']))).toEqual({
+      status: 'done',
+      summary: 'used ***',
+      [SECRET]: 1,
+      list: ['a ***', 2, true, null, 'done'],
+      nested: { text: '***' },
+    });
+    // Nothing to mask: the very same value.
+    const plain = { summary: 'nothing here', list: ['x'] };
+    expect(maskSecretsDeep(plain, [SECRET])).toBe(plain);
+    expect(maskSecretsDeep(plain, [])).toBe(plain);
+    // A key such as __proto__ stays a key.
+    const proto = JSON.parse(`{"__proto__":"${SECRET}"}`) as Record<string, string>;
+    const masked = maskSecretsDeep(proto, [SECRET]);
+    expect(Object.getOwnPropertyDescriptor(masked, '__proto__')?.value).toBe('***');
+  });
+
+  it('adds each value as a JSON string writes it', () => {
+    expect(withJsonEscaped(['plain', 'a "q"\nb'])).toEqual(['plain', 'a "q"\nb', 'a \\"q\\"\\nb']);
+    const mask = secretMasker(withJsonEscaped(['line one\nline "two"']));
+    expect(mask(JSON.stringify({ text: 'x line one\nline "two" y' }))).toBe('{"text":"x *** y"}');
   });
 });

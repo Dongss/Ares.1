@@ -16,7 +16,7 @@
 // src/api/types.ts, which the dashboard imports.
 
 import type { DetectedCommands, DetectedEnvVars } from '../api/types.js';
-import { isEnvName, isReservedEnvName } from '../config/flow.js';
+import { isEnvName, isReservedEnvName, repoEnvNameProblem } from '../config/flow.js';
 import { join, t } from '../i18n.js';
 
 /**
@@ -625,6 +625,8 @@ export function envExampleNames(text: string): { names: string[]; reserved: stri
       .trimEnd();
     if (!isEnvName(name)) continue;
     const list = isReservedEnvName(name) ? reserved : names;
+    // Nor a name that cannot be registered for another reason (__proto__).
+    if (list === names && repoEnvNameProblem(name) !== null) continue;
     if (!list.includes(name)) list.push(name);
   }
   return { names, reserved };

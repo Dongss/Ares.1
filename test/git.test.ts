@@ -353,6 +353,53 @@ describe("a repo's secret files in a worktree", () => {
     expect(await commitAll(wt, 'nothing else', ['.env', 'secret.d'])).toBeNull();
   });
 
+  it('commits the files committed under another case where git tells case apart', async () => {
+    const repo = initRepo();
+    writeFile(join(repo, '.ENV'), 'COMMITTED=1\n');
+    writeFile(join(repo, 'Config/Local.json'), '{}\n');
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-q', '-m', 'files of the repo');
+    const { wt } = await branchWithCommit(repo);
+    // As git sets it on Linux, whatever the file system the test runs on.
+    git(wt, 'config', 'core.ignorecase', 'false');
+    const kept = ['.env', 'config/local.json', 'secret.json'];
+
+    // The repo's .ENV is another file than the secret .env there: its changes are the work.
+    writeFile(join(wt, '.ENV'), 'COMMITTED=2\n');
+    expect(await hasChanges(wt, kept)).toBe(true);
+    const changed = await commitAll(wt, 'change .ENV', kept);
+    expect(changed).not.toBeNull();
+    expect(git(wt, 'show', 'HEAD:.ENV')).toBe('COMMITTED=2');
+    expect(await hasChanges(wt, kept)).toBe(false);
+
+    // Deleting one is the work too.
+    rmSync(join(wt, 'Config/Local.json'));
+    expect(await hasChanges(wt, kept)).toBe(true);
+    expect(await commitAll(wt, 'delete Config/Local.json', kept)).not.toBeNull();
+    expect(committedFiles(wt, 'HEAD')).not.toContain('Config/Local.json');
+
+    // A variant only staged, never committed, stays out all the same.
+    writeFile(join(wt, 'SECRET.JSON'), 'secret-value\n');
+    git(wt, 'add', 'SECRET.JSON');
+    expect(await hasChanges(wt, kept)).toBe(false);
+    expect(await commitAll(wt, 'nothing', kept)).toBeNull();
+    expect(committedFiles(wt, 'HEAD')).not.toContain('SECRET.JSON');
+  });
+
+  it('keeps the files committed under another case out where git tells no case apart', async () => {
+    const repo = initRepo();
+    writeFile(join(repo, '.ENV'), 'COMMITTED=1\n');
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-q', '-m', 'files of the repo');
+    const { wt } = await branchWithCommit(repo);
+    // As on macOS: .ENV may be the secret file .env itself.
+    git(wt, 'config', 'core.ignorecase', 'true');
+    writeFile(join(wt, '.ENV'), 'TOKEN=secret-value\n');
+    expect(await hasChanges(wt, ['.env'])).toBe(false);
+    expect(await commitAll(wt, 'nothing', ['.env'])).toBeNull();
+    expect(git(wt, 'show', 'HEAD:.ENV')).toBe('COMMITTED=1');
+  });
+
   it('hasChanges leaves out the excluded paths and sees every other change', async () => {
     const repo = initRepo();
     const { wt } = await branchWithCommit(repo);

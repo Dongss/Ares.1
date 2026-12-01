@@ -28,6 +28,12 @@ export interface StartInput {
   env: Record<string, string | undefined>;
   /** Raw CLI output is appended here (one line per event for stream-json CLIs). */
   logPath: string;
+  /**
+   * Values masked (`maskSecrets`) in the raw output before it is appended to `logPath`: those of
+   * the repo's variables and secret files, which the agent may print. The events and the result
+   * keep them; the engine masks those itself.
+   */
+  secrets?: readonly string[];
   /** Called for every normalized event, for live views. */
   onEvent?: (event: AgentEvent) => void;
 }

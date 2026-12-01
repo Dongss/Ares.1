@@ -149,6 +149,32 @@ export const PLAN_REPORT_JSON_SCHEMA = toCliJsonSchema(PlanReportSchema);
 export const ACCEPTANCE_REPORT_JSON_SCHEMA = toCliJsonSchema(AcceptanceReportSchema);
 
 /**
+ * The string values a JSON Schema (an output format above) fixes anywhere in it, by `enum` or
+ * `const`: the words of the protocol, such as a verdict's `pass` and a status's `done`.
+ */
+export function schemaEnumValues(schema: unknown): Set<string> {
+  const values = new Set<string>();
+  const walk = (node: unknown): void => {
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    if (node === null || typeof node !== 'object') return;
+    for (const [key, value] of Object.entries(node)) {
+      if (key === 'enum' && Array.isArray(value)) {
+        for (const item of value) if (typeof item === 'string') values.add(item);
+      } else if (key === 'const' && typeof value === 'string') {
+        values.add(value);
+      } else {
+        walk(value);
+      }
+    }
+  };
+  walk(schema);
+  return values;
+}
+
+/**
  * Find the structured result: the CLI's own structured output if any, otherwise the last
  * ```json fenced block in the final message, otherwise the whole message as JSON.
  */

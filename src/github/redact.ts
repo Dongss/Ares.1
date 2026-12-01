@@ -25,6 +25,56 @@ export function maskSecrets(text: string, values: Iterable<string>): string {
   return maskSorted(text, maskable(values));
 }
 
+/** `maskSecrets` with `values` sorted out once, for many texts (the lines of a log, say). */
+export function secretMasker(values: Iterable<string>): (text: string) => string {
+  const secrets = maskable(values);
+  return (text) => maskSorted(text, secrets);
+}
+
+/**
+ * `values`, and each as it is written inside a JSON string (a quote as `\"`, a line break as
+ * `\n`): what to mask in JSON text, such as the lines of an agent CLI's raw output, where a value
+ * with such characters does not show as it is.
+ */
+export function withJsonEscaped(values: Iterable<string>): string[] {
+  const all = new Set<string>();
+  for (const value of values) {
+    all.add(value);
+    all.add(JSON.stringify(value).slice(1, -1));
+  }
+  return [...all];
+}
+
+/**
+ * `value`, parsed JSON (an agent's structured output, say), with every string in it masked as
+ * `maskSecrets` masks it; keys and other values are left as they are, and so are the strings of
+ * `keep` (the enum values of the format it follows, whose masking would change what the result
+ * says). The very same value when nothing in it is masked.
+ */
+export function maskSecretsDeep<T>(
+  value: T,
+  values: Iterable<string>,
+  keep: ReadonlySet<string> = new Set(),
+): T {
+  const secrets = maskable(values);
+  if (secrets.length === 0) return value;
+  const walk = (item: unknown): unknown => {
+    if (typeof item === 'string') return keep.has(item) ? item : maskSorted(item, secrets);
+    if (Array.isArray(item)) {
+      const masked = item.map(walk);
+      return masked.some((m, i) => m !== item[i]) ? masked : item;
+    }
+    if (item !== null && typeof item === 'object') {
+      const entries = Object.entries(item);
+      const masked = entries.map(([key, v]) => [key, walk(v)] as const);
+      // From entries: a key such as __proto__ stays a key.
+      return masked.some(([, m], i) => m !== entries[i]?.[1]) ? Object.fromEntries(masked) : item;
+    }
+    return item;
+  };
+  return walk(value) as T;
+}
+
 /** The values `maskSecrets` masks, each once, longest first. */
 function maskable(values: Iterable<string>): string[] {
   return [...new Set(values)]

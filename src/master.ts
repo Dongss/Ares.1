@@ -14,7 +14,7 @@ import { LocalBacklog } from './backlog/local.js';
 import { Scouting } from './backlog/scouting.js';
 import { brandName } from './brand.js';
 import { saveRepoSource, watcherDeps } from './config/edit.js';
-import type { Backoff, RateLimitWait } from './config/flow.js';
+import { type Backoff, type RateLimitWait, targetBranchMovedBy } from './config/flow.js';
 import {
   type HomePaths,
   homePaths,
@@ -43,12 +43,6 @@ import {
 import { errorMessage, newId, nowIso, parseJson, StoppableWork } from './util.js';
 import { RepoTrials } from './verify/trial.js';
 import { git, revParse } from './workspace/git.js';
-
-/**
- * Events after which a target branch is at another commit: a Run merged, the code host's (GitHub
- * or GitLab) pulled.
- */
-const TARGET_MOVED = new Set(['merge.done', 'github.pulled', 'github.merged_remote']);
 
 /** The built-in adapters, with the executables config.yaml's `bins` sets. */
 export function builtinAdapters(bins: Record<string, string> = {}): AgentAdapter[] {
@@ -239,7 +233,7 @@ export class Master {
   private runningToken: string | undefined;
   /** A target branch moved, merged into or pulled: the templates it keeps may have changed. */
   private readonly onEvent = (e: EventRow) => {
-    if (TARGET_MOVED.has(e.type)) void this.repoWorkflows.refresh();
+    if (targetBranchMovedBy(e.type)) void this.repoWorkflows.refresh();
   };
 
   private constructor(

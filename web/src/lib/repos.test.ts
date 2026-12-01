@@ -29,6 +29,7 @@ import {
   envFormChanged,
   envFormInit,
   envNamesNotRegistered,
+  envRejectionShown,
   envRemovedNames,
   envRemoveRow,
   envRequest,
@@ -45,6 +46,7 @@ import {
   noServeSuggestionNote,
   noVerifyBadge,
   noVerifyWarning,
+  outputMentionsUnset,
   pickedFilePath,
   pickedFileProblem,
   REPO_ORIGINS,
@@ -974,10 +976,37 @@ describe('environment variables form', () => {
     expect(envRequest(withRows(['EMPTY', '']))).toMatchObject({ EMPTY: '' });
   });
 
-  it('keeps a name such as __proto__ a variable of its own', () => {
-    const request = envRequest(withRows(['__proto__', 'x']));
+  it('keeps a name such as __proto__ a variable of its own, and refuses it as the API does', () => {
+    const form = withRows(['__proto__', 'x']);
+    const request = envRequest(form);
     expect(Object.keys(request)).toContain('__proto__');
     expect(JSON.stringify(request)).toContain('"__proto__":"x"');
+    expect(envRowProblems(form).get(2)).toBe(repoEnvNameProblem('__proto__'));
+    expect(repoEnvNameProblem('__proto__')).toContain('原型');
+  });
+
+  it('shows what the Master refused on the rows it names, the rest under the form', () => {
+    const sent = withRows(['NEW', 'v'], ['OTHER', 'w']);
+    const rejection = {
+      sent,
+      variables: [
+        { name: 'API_KEY', problem: 'gone from the repo' },
+        { name: 'NEW', problem: 'refused' },
+        { name: 'NOWHERE', problem: 'no row sent it' },
+      ],
+    };
+    const shown = envRejectionShown(sent, rejection);
+    // Rows 0 and 1 are the repo's, 2 is NEW.
+    expect([...shown.byRow]).toEqual([
+      [0, 'gone from the repo'],
+      [2, 'refused'],
+    ]);
+    expect(shown.rest).toEqual(['no row sent it']);
+    // A row changed since, or removed, has its problem no more: it may be fixed.
+    const edited = envRemoveRow(envSetRow(sent, 2, { value: 'fixed' }), 0);
+    const after = envRejectionShown(edited, rejection);
+    expect(after.byRow.size).toBe(0);
+    expect(after.rest).toEqual(['no row sent it']);
   });
 
   it('says which row is wrong, by the rules the API has', () => {
@@ -1163,7 +1192,13 @@ describe('a trial that speaks of something not set', () => {
     for (const output of [
       'Error: OPENAI_API_KEY is not set',
       'error: environment variable DATABASE_URL not defined',
-      "TypeError: Cannot read properties of undefined (reading 'split')",
+      [
+        '/app/config.js:3',
+        "const hosts = process.env.ALLOWED_HOSTS.split(',');",
+        '                                        ^',
+        '',
+        "TypeError: Cannot read properties of undefined (reading 'split')",
+      ].join('\n'),
       "KeyError: 'SECRET_KEY'",
       '配置项 API_KEY 未设置',
       'Missing env var STRIPE_KEY',
@@ -1172,6 +1207,29 @@ describe('a trial that speaks of something not set', () => {
       expect(trialMentionsUnset(trial([failed(output)])), output).toBe(true);
     }
     expect(trialMentionsUnset(trial([failed('AssertionError: expected 1 to be 2')]))).toBe(false);
+  });
+
+  it('takes undefined and KeyError for a missing variable only with the environment near', () => {
+    // What any failing test in JavaScript or Python may say.
+    for (const output of [
+      "AssertionError: expected undefined to be 'foo'",
+      "TypeError: Cannot read properties of undefined (reading 'split')",
+      "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal: undefined !== 'x'",
+      "KeyError: 'name'",
+      // A variable named, but far from it.
+      ['KeyError: 1', '', '', '', '', 'Using DATABASE_URL from the test settings'].join('\n'),
+    ]) {
+      expect(outputMentionsUnset(output), output).toBe(false);
+    }
+    for (const output of [
+      "KeyError: 'DATABASE_URL'",
+      'process.env.API_KEY is undefined',
+      ["  File 'app.py', line 3", "    key = os.environ['key']", "KeyError: 'key'"].join('\n'),
+    ]) {
+      expect(outputMentionsUnset(output), output).toBe(true);
+    }
+    // Clear words need no clue.
+    expect(outputMentionsUnset('the token is not set')).toBe(true);
   });
 
   it('looks at failed commands and a service that did not become ready only', () => {

@@ -42,6 +42,7 @@ export class CursorAgentAdapter implements AgentAdapter {
       stdin: input.prompt,
       timeoutMs: input.timeoutMs,
       logPath: input.logPath,
+      secrets: input.secrets,
       onStdoutLine: (line) => parser.feed(line),
       onStderr: (text) => input.onEvent?.({ type: 'stderr', text }),
     });

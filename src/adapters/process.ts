@@ -8,6 +8,7 @@ import {
   GITLAB_TOKEN_VARS,
   isReservedEnvName,
 } from '../config/flow.js';
+import { secretMasker, secretStream, withJsonEscaped } from '../github/redact.js';
 
 /**
  * The GitHub token agents and their commands get: invalid on purpose. gh takes GH_TOKEN before
@@ -46,7 +47,15 @@ export function agentEnv(
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base };
   for (const [name, value] of Object.entries(repoEnv)) {
-    if (!isReservedEnvName(name)) env[name] = value;
+    if (isReservedEnvName(name)) continue;
+    // Defined, not assigned: assigning __proto__ (refused by validation, but say one got past
+    // it) would set the object's prototype and drop the variable.
+    Object.defineProperty(env, name, {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
   }
   for (const name of [...GITHUB_TOKEN_VARS, ...GITLAB_TOKEN_VARS, ...ASKPASS_VARS]) {
     delete env[name];
@@ -107,6 +116,13 @@ export interface ProcessOptions {
   timeoutMs: number;
   /** Raw stdout is appended here; stderr goes to `<logPath>.stderr`. */
   logPath: string;
+  /**
+   * Values masked in both logs (`maskSecrets`): in each stdout line, also as written inside a
+   * JSON string (`withJsonEscaped`), since the CLIs print JSON lines; in stderr, a value cut
+   * between two pieces too (`secretStream`). `onStdoutLine`, `onStderr` and `stderrTail` get the
+   * output as it is.
+   */
+  secrets?: readonly string[];
   onStdoutLine?: (line: string) => void;
   onStderr?: (text: string) => void;
   /** Grace period between SIGTERM and SIGKILL. */
@@ -138,6 +154,8 @@ export function runProcess(opts: ProcessOptions): RunningProcess {
   mkdirSync(dirname(opts.logPath), { recursive: true });
   const stdoutLog = createWriteStream(opts.logPath, { flags: 'a' });
   const stderrLog = createWriteStream(`${opts.logPath}.stderr`, { flags: 'a' });
+  const maskLine = secretMasker(withJsonEscaped(opts.secrets ?? []));
+  const stderrMask = secretStream(opts.secrets ?? []);
   const command = [opts.bin, ...opts.args].map(shellQuote).join(' ');
 
   const child = spawn(opts.bin, opts.args, {
@@ -168,7 +186,7 @@ export function runProcess(opts: ProcessOptions): RunningProcess {
       settled = true;
       clearTimeout(timer);
       stdoutLog.end();
-      stderrLog.end();
+      stderrLog.end(stderrMask.flush());
       resolve(outcome);
     };
 
@@ -186,14 +204,15 @@ export function runProcess(opts: ProcessOptions): RunningProcess {
     // Wait for stdout to be fully consumed before resolving, so no line is lost.
     const rl = createInterface({ input: child.stdout });
     rl.on('line', (line) => {
-      stdoutLog.write(`${line}\n`);
+      stdoutLog.write(`${maskLine(line)}\n`);
       opts.onStdoutLine?.(line);
     });
     const stdoutClosed = new Promise<void>((r) => rl.on('close', () => r()));
 
     child.stderr.on('data', (chunk: Buffer) => {
       const text = chunk.toString('utf8');
-      stderrLog.write(text);
+      const masked = stderrMask.write(text);
+      if (masked) stderrLog.write(masked);
       stderrTail = (stderrTail + text).slice(-STDERR_TAIL);
       opts.onStderr?.(text);
     });
@@ -254,7 +273,7 @@ export async function isOurProcess(pid: number, expect: string): Promise<boolean
  * Whether any process is left in the group `pgid`, the leader or any other member. A group id is
  * not reused while the group has members, so signalling a group that is still there is safe.
  */
-function groupAlive(pgid: number): boolean {
+export function groupAlive(pgid: number): boolean {
   try {
     process.kill(-pgid, 0);
     return true;

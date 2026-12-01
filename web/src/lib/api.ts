@@ -15,6 +15,7 @@ import type {
   ProposalWritten,
   RepoDetection,
   RepoEnvInput,
+  RepoEnvVarProblem,
   RepoFilesInput,
   RepoInput,
   RepoPatchInput,
@@ -45,6 +46,8 @@ export class ApiError extends Error {
     readonly status: number,
     /** The problems one by one, when the answer lists them (`RepoSourceRejected`); else empty. */
     readonly problems: readonly string[] = [],
+    /** The variables with a problem, when the answer says which (`RepoEnvRejected`); else empty. */
+    readonly variables: readonly RepoEnvVarProblem[] = [],
   ) {
     super(message);
   }
@@ -55,6 +58,20 @@ function problemsOf(data: unknown): string[] {
   if (!data || typeof data !== 'object' || !('problems' in data)) return [];
   const { problems } = data as { problems: unknown };
   return Array.isArray(problems) ? problems.filter((p) => typeof p === 'string') : [];
+}
+
+/** The `variables` of an error answer: those with a name and a problem, when it has such a list. */
+function variablesOf(data: unknown): RepoEnvVarProblem[] {
+  if (!data || typeof data !== 'object' || !('variables' in data)) return [];
+  const { variables } = data as { variables: unknown };
+  if (!Array.isArray(variables)) return [];
+  return variables.filter(
+    (v): v is RepoEnvVarProblem =>
+      typeof v === 'object' &&
+      v !== null &&
+      typeof (v as { name?: unknown }).name === 'string' &&
+      typeof (v as { problem?: unknown }).problem === 'string',
+  );
 }
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -85,7 +102,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
             zh: `请求失败（HTTP ${res.status}）`,
             en: `Request failed (HTTP ${res.status})`,
           });
-    throw new ApiError(message, res.status, problemsOf(data));
+    throw new ApiError(message, res.status, problemsOf(data), variablesOf(data));
   }
   return data as T;
 }

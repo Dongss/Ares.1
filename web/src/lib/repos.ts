@@ -3,6 +3,7 @@ import type {
   RepoDetection,
   RepoEnvInput,
   RepoEnvVar,
+  RepoEnvVarProblem,
   RepoFile,
   RepoFilesInput,
   RepoInput,
@@ -714,22 +715,56 @@ export function trialHint(branch: string, form: boolean): string {
 }
 
 /**
- * What the output of a program often says when a variable or a file it needs is missing: 「未设置」,
- * "not set", "undefined", a KeyError on the environment, a .env not found, and the like.
+ * What the output of a program says when a variable or a file it needs is missing: 「未设置」,
+ * "not set", an environment variable named, a .env not found, and the like.
  */
 const UNSET_WORDS: readonly RegExp[] = [
   /未设置|没有设置|未定义|未配置|缺少环境变量/,
   /\bnot (?:set|defined|configured)\b/i,
-  /\bundefined\b/i,
   /\benv(?:ironment)? var(?:iable)?s?\b/i,
-  /\bKeyError\b/,
   /(?:ENOENT|no such file or directory)[^\n]*\.env\b/i,
 ];
 
 /**
- * Whether the trial failed with output that has such words (`UNSET_WORDS`): that of a command
- * that failed, or of a service that did not become ready. Which variable or file is missing, if
- * any, is not guessed; the dashboard only says where to fill them in.
+ * Words a missing variable often brings too ("undefined", Python's KeyError), but so does any
+ * failing test in JavaScript or Python ("expected undefined to be …", `KeyError: 'name'`).
+ */
+const WEAK_UNSET_WORDS: readonly RegExp[] = [/\bundefined\b/i, /\bKeyError\b/];
+
+/**
+ * What makes weak words (`WEAK_UNSET_WORDS`) clearer: the environment read by name (process.env,
+ * os.environ, getenv, ENV[…]) or a name such as variables have (DATABASE_URL), but not one of
+ * Node's error codes (ERR_ASSERTION).
+ */
+const ENV_CLUE =
+  /\bprocess\.env\b|\bos\.environ\b|\bgetenv\b|\bENV\[|\b(?!ERR_)[A-Z][A-Z0-9]*_[A-Z0-9_]+\b/;
+
+/**
+ * How many lines from weak words a clue (`ENV_CLUE`) may be: Node prints the line of code that
+ * threw two lines over the error.
+ */
+const CLUE_LINES = 3;
+
+/**
+ * Whether `output` says something is not set: words that say so clearly (`UNSET_WORDS`)
+ * anywhere, or weak ones (`WEAK_UNSET_WORDS`) with a line naming the environment or a variable
+ * (`ENV_CLUE`) near them.
+ */
+export function outputMentionsUnset(output: string): boolean {
+  if (UNSET_WORDS.some((words) => words.test(output))) return true;
+  const lines = output.split('\n');
+  const clues = lines.map((line) => ENV_CLUE.test(line));
+  return lines.some(
+    (line, i) =>
+      WEAK_UNSET_WORDS.some((words) => words.test(line)) &&
+      clues.slice(Math.max(0, i - CLUE_LINES), i + CLUE_LINES + 1).includes(true),
+  );
+}
+
+/**
+ * Whether the trial failed with output that says something is not set (`outputMentionsUnset`):
+ * that of a command that failed, or of a service that did not become ready. Which variable or
+ * file is missing, if any, is not guessed; the dashboard only says where to fill them in.
  */
 export function trialMentionsUnset(
   trial: Pick<RepoTrial, 'status' | 'results' | 'serviceResult'>,
@@ -737,7 +772,7 @@ export function trialMentionsUnset(
   if (trial.status !== 'failed') return false;
   const outputs = trial.results.filter((r) => !r.ok).map((r) => r.outputTail);
   if (trial.serviceResult && !trial.serviceResult.ok) outputs.push(trial.serviceResult.outputTail);
-  return outputs.some((output) => UNSET_WORDS.some((words) => words.test(output)));
+  return outputs.some(outputMentionsUnset);
 }
 
 /**
@@ -966,8 +1001,8 @@ function envRowBlank(row: EnvRow): boolean {
  * What keeps each row from being saved, by the row's id (rows without a problem are not in it):
  * a value without a name, a name the API refuses (`repoEnvNameProblem`: not a valid name, or a
  * reserved one), a name an earlier row has already, or a value the API refuses
- * (`repoEnvValueProblem`). The Master checks again when saving; what it answers shows under the
- * form.
+ * (`repoEnvValueProblem`). The Master checks again when saving; what it answers shows on the rows
+ * it names (`envRejectionShown`), the rest under the form.
  */
 export function envRowProblems(form: EnvForm): Map<number, string> {
   const problems = new Map<number, string>();
@@ -989,6 +1024,41 @@ export function envRowProblems(form: EnvForm): Map<number, string> {
     seen.add(name);
   }
   return problems;
+}
+
+/**
+ * The Master's answer refusing a save of the form (`RepoEnvRejected`), with the form as it was
+ * sent (`sent`).
+ */
+export interface EnvRejection {
+  sent: EnvForm;
+  variables: readonly RepoEnvVarProblem[];
+}
+
+/**
+ * Where the problems of a refused save (`rejection`) show in the form as it is now: each on the
+ * row that sent the variable (`byRow`, by the row's id), as long as the row is still there with
+ * what it sent, or else not at all, being out of date; under the form (`rest`) when no row sent
+ * it.
+ */
+export function envRejectionShown(
+  form: EnvForm,
+  rejection: EnvRejection,
+): { byRow: Map<number, string>; rest: string[] } {
+  const byRow = new Map<number, string>();
+  const rest: string[] = [];
+  for (const { name, problem } of rejection.variables) {
+    const sent = rejection.sent.rows.find((row) => !envRowBlank(row) && envRowName(row) === name);
+    if (!sent) {
+      rest.push(problem);
+      continue;
+    }
+    const now = form.rows.find((row) => row.id === sent.id);
+    if (now && now.name === sent.name && now.value === sent.value && !byRow.has(now.id)) {
+      byRow.set(now.id, problem);
+    }
+  }
+  return { byRow, rest };
 }
 
 /**

@@ -155,6 +155,29 @@ describe('runProcess', () => {
     expect(await readLog(`${logPath}.stderr`, 'warn')).toBe('warn');
   });
 
+  it('masks secrets in both logs, as written in JSON too and cut between pieces of stderr', async () => {
+    const secret = 'sk-"quoted"-a1b2c3';
+    const lines: string[] = [];
+    const stderr: string[] = [];
+    // stdout: the value as a JSON string has it; stderr: in two pieces, a moment apart.
+    const json = JSON.stringify({ text: `token ${secret}` }).replace(/'/g, `'\\''`);
+    const { proc, logPath } = sh(
+      `printf '%s\\n' '${json}'; printf 'warn sk-"quo' >&2; sleep 0.2; printf 'ted"-a1b2c3 end' >&2`,
+      {
+        secrets: [secret],
+        onStdoutLine: (line) => lines.push(line),
+        onStderr: (text) => stderr.push(text),
+      },
+    );
+    const outcome = await proc.done;
+    expect(await readLog(logPath, '{"text":"token ***"}\n')).toBe('{"text":"token ***"}\n');
+    expect(await readLog(`${logPath}.stderr`, 'warn *** end')).toBe('warn *** end');
+    // What the adapters parse and the engine masks itself stays as it was.
+    expect(JSON.parse(lines[0] as string).text).toBe(`token ${secret}`);
+    expect(stderr.join('')).toBe(`warn ${secret} end`);
+    expect(outcome.stderrTail).toBe(`warn ${secret} end`);
+  });
+
   it('does not lose the last line of a large output', async () => {
     const count = 20_000;
     const dir = tmp();
@@ -481,6 +504,16 @@ describe('agentEnv', () => {
     // Without the repo's variables it is what it was.
     expect(agentEnv(base, '/gh', {})).toEqual(agentEnv(base, '/gh'));
     expect(base.FOO).toBe('master');
+  });
+
+  it('keeps a variable named __proto__ that got past validation, as a variable', () => {
+    // Parsed from JSON, as a file written by hand is: an own key, not the prototype.
+    const repoEnv = JSON.parse('{"__proto__":"value","FOO":"bar"}') as Record<string, string>;
+    const env = agentEnv({ PATH: '/bin' }, '/gh', repoEnv);
+    expect(Object.hasOwn(env, '__proto__')).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(env, '__proto__')?.value).toBe('value');
+    expect(Object.getPrototypeOf(env)).toBe(Object.prototype);
+    expect(env.FOO).toBe('bar');
   });
 });
 

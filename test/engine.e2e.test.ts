@@ -29,7 +29,7 @@ import {
   ASSESS_REPORT_JSON_SCHEMA,
   PLAN_REPORT_JSON_SCHEMA,
 } from '../src/engine/contracts.js';
-import { AGENT_RETRY_BACKOFF, InvalidStateError } from '../src/engine/engine.js';
+import { AGENT_RETRY_BACKOFF, attemptEventsPath, InvalidStateError } from '../src/engine/engine.js';
 import { LABELS, RETRIES_EXHAUSTED_MARKER } from '../src/github/issues.js';
 import type { PrReworkKind } from '../src/github/pr-rework.js';
 import { MIN_SECRET_LENGTH } from '../src/github/redact.js';
@@ -1793,6 +1793,67 @@ stages:
     expect(process.env.GH_TOKEN).toBe('gho_master');
   });
 
+  it("masks them, and the secret files' values, in what is kept of the agents' work", async () => {
+    const FILE_SECRET = 'file-secret-9x8y7z';
+    const live: string[] = [];
+    h = await harness({
+      scripts: {
+        coder: (ctx) => {
+          const emit = ctx.input.onEvent;
+          emit?.({ type: 'message', text: `读到 TOKEN=${SECRET}` });
+          emit?.({ type: 'tool', name: 'Bash', summary: `echo ${FILE_SECRET}` });
+          // A value cut between two pieces of stderr.
+          emit?.({ type: 'stderr', text: `warning: ${SECRET.slice(0, 6)}` });
+          emit?.({ type: 'stderr', text: `${SECRET.slice(6)} leaked\n` });
+          writeFile(join(ctx.input.workdir, 'feature.txt'), 'ok\n');
+          return done(`用了 ${SECRET} 和 ${FILE_SECRET}`);
+        },
+        reviewer: () => review([{ severity: 'suggestion', description: `别打印 ${SECRET}` }]),
+      },
+    });
+    h.master.engine.live.on('agent', (e) => live.push(JSON.stringify(e)));
+    // MODE's value is also the status the coder reports: a word of the protocol, which stays.
+    setEnv({ TOKEN: SECRET, MODE: 'done' });
+    saveRepoFiles(h.master.paths, h.repo.id, { '.env': `KEY=${FILE_SECRET}\n` });
+    const run = h.run();
+    await h.waitStatus(run.id, 'waiting_approval');
+
+    const attempts = store().listRunAttempts(run.id);
+    const coder = attempts.find((a) => a.agentId === 'coder');
+    expect(coder?.structured).toEqual({ status: 'done', summary: '用了 *** 和 ***' });
+    expect(coder?.finalMessage).toContain('用了 *** 和 ***');
+    const artifacts = store()
+      .listArtifacts(run.id)
+      .map((a) => readFileSync(a.path, 'utf8'))
+      .join('\n');
+    const kept = [
+      JSON.stringify(attempts),
+      JSON.stringify(store().listEvents(run.id)),
+      artifacts,
+      ...attempts.flatMap((a) => [
+        readFileSync(a.logPath, 'utf8'),
+        readFileSync(attemptEventsPath(a.logPath), 'utf8'),
+      ]),
+      live.join('\n'),
+      git(h.repoDir, 'log', '--format=%B', store().getRun(run.id).branch as string),
+    ].join('\n');
+    expect(kept).not.toContain(SECRET);
+    expect(kept).not.toContain(FILE_SECRET);
+    const events = readFileSync(attemptEventsPath(coder?.logPath as string), 'utf8');
+    expect(events).toContain('读到 TOKEN=***');
+    expect(events).toContain('echo ***');
+    const stderr = events
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line).event)
+      .filter((e) => e.type === 'stderr')
+      .map((e) => e.text)
+      .join('');
+    expect(stderr).toBe('warning: *** leaked\n');
+    // The review's suggestion, kept for the iteration's closing step.
+    expect(artifacts).toContain('别打印 ***');
+  });
+
   it('names the variables and secret files in the prompts of the agents that get them, never a value', async () => {
     h = await harness({
       agents: `${ASSESS_AGENTS_YAML}  acceptor:\n    cli: fake\n    model: acceptor\n`,
@@ -2174,10 +2235,11 @@ stages:
       if (lang === 'en') {
         for (const n of [1, 2]) expect(failedComment(n)).not.toMatch(/\p{Script=Han}/u);
       }
-      // The check's output is masked before it is kept; the agent's error is kept as it came,
-      // for the dashboard, and masked only on its way out.
+      // The check's output and the agent's error are masked before they are kept.
       expect(JSON.stringify(store.listEvents(first.id))).not.toContain(SECRET);
-      expect(store.getRun(second.id).error).toContain(SECRET);
+      expect(JSON.stringify(store.listEvents(second.id))).not.toContain(SECRET);
+      expect(store.getRun(second.id).error).toContain('TOKEN=***');
+      expect(store.getRun(second.id).error).not.toContain(SECRET);
 
       const notices = sent.map(
         (body) => JSON.parse(body) as { kind: string; runId: string; body: string },

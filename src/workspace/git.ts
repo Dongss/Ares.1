@@ -405,25 +405,93 @@ function keptOutPathspec(path: string, exclude = false): string {
 }
 
 /**
+ * Whether git takes the worktree's file system to tell no case apart (`core.ignorecase`, which
+ * git sets when it makes the repo by trying the file system: on macOS and Windows, as a rule).
+ */
+async function ignoresCase(cwd: string): Promise<boolean> {
+  return (await gitOutput(cwd, ['config', '--bool', '--get', 'core.ignorecase'])).trim() === 'true';
+}
+
+/**
+ * The committed files that the paths a repo keeps out of commits (`keptOutPathspec`, in any case)
+ * would wrongly take in where git tells case apart: those whose names, or the names of their
+ * directories, differ from one of `paths` only in case, such as a tracked `.ENV` beside a secret
+ * file `.env`. There they are other files, the repo's own, which change and are committed like
+ * any other. None where git tells no case apart (`ignoresCase`): there such a file is the secret
+ * file itself, as far as the file system goes, and is kept out to be safe. Committed at HEAD or,
+ * during a merge, at the commit being merged; a file only staged (an agent's `git add .ENV`) is
+ * kept out.
+ */
+async function committedCaseVariants(cwd: string, paths: readonly string[]): Promise<string[]> {
+  if (paths.length === 0 || (await ignoresCase(cwd))) return [];
+  const commits = (await isMerging(cwd)) ? ['HEAD', 'MERGE_HEAD'] : ['HEAD'];
+  const variants = new Set<string>();
+  for (const commit of commits) {
+    // ls-tree takes no icase pathspec. ls-files does, and with --with-tree it lists the files of
+    // the commit too, those removed from the index included; none without a HEAD yet.
+    const listed = await gitRaw(cwd, [
+      'ls-files',
+      '-z',
+      '--full-name',
+      `--with-tree=${commit}`,
+      '--',
+      ...paths.map((path) => keptOutPathspec(path)),
+    ]).catch(() => '');
+    const others = listed
+      .split('\0')
+      .filter((e) => e !== '' && !paths.some((path) => e === path || e.startsWith(`${path}/`)));
+    if (others.length === 0) continue;
+    // Of those, the ones the commit has: the others are the index's only.
+    const committed = await gitRaw(cwd, [
+      'ls-tree',
+      '-z',
+      '--name-only',
+      '--full-tree',
+      commit,
+      '--',
+      ...[...new Set(others)].map((e) => `:(literal)${e}`),
+    ]).catch(() => '');
+    for (const e of committed.split('\0')) if (e !== '') variants.add(e);
+  }
+  return [...variants];
+}
+
+/**
  * Whether the worktree has uncommitted changes, staged, unstaged or untracked, leaving out the
- * paths of `exclude` (a repo's secret files, which the Master writes there and never commits).
+ * paths of `exclude` (a repo's secret files, which the Master writes there and never commits),
+ * in any case, but for the committed files that are other files than theirs
+ * (`committedCaseVariants`).
  */
 export async function hasChanges(cwd: string, exclude: readonly string[] = []): Promise<boolean> {
   // Older git wants something to exclude from: `:/`, the whole worktree.
   const pathspec =
     exclude.length > 0 ? ['--', ':/', ...exclude.map((path) => keptOutPathspec(path, true))] : [];
-  return (await git(cwd, ['status', '--porcelain', ...pathspec])).length > 0;
+  if ((await git(cwd, ['status', '--porcelain', ...pathspec])).length > 0) return true;
+  // An exclude pathspec cannot take some of what another excludes back in: asked on their own.
+  const variants = await committedCaseVariants(cwd, exclude);
+  if (variants.length === 0) return false;
+  const own = variants.map((e) => `:(top,literal)${e}`);
+  return (await git(cwd, ['status', '--porcelain', '--', ...own])).length > 0;
 }
 
 /**
- * Take the paths of a repo's secret files out of the index, staged by anyone (an agent's own
- * `git add`), leaving the files in the worktree: back to what HEAD has, which is nothing for a
- * path it lacks (and with no HEAD yet). A merge would refuse to start with them staged.
+ * Take the paths of a repo's secret files out of the index, in any case, staged by anyone (an
+ * agent's own `git add`), leaving the files in the worktree: back to what HEAD has, which is
+ * nothing for a path it lacks (and with no HEAD yet). A merge would refuse to start with them
+ * staged. The committed files that are other files than theirs (`committedCaseVariants`) stay
+ * as they are staged.
  */
 export async function unstageRepoFiles(cwd: string, paths: readonly string[]): Promise<void> {
   if (paths.length === 0) return;
+  const variants = await committedCaseVariants(cwd, paths);
   // A pathspec that matches nothing is no error for reset.
-  await git(cwd, ['reset', '-q', '--', ...paths.map((path) => keptOutPathspec(path))]);
+  await git(cwd, [
+    'reset',
+    '-q',
+    '--',
+    ...paths.map((path) => keptOutPathspec(path)),
+    ...variants.map((e) => `:(top,exclude,literal)${e}`),
+  ]);
 }
 
 /**

@@ -1,6 +1,15 @@
-import { existsSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { connect } from 'node:net';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parse as parseYaml } from 'yaml';
 import type { FakeContext } from '../src/adapters/fake.js';
@@ -28,6 +37,7 @@ import type {
   ProposalWritten,
   RawLogMissing,
   RepoDetection,
+  RepoEnvRejected,
   RepoSourceRejected,
   RepoTrial,
   RepoTrialService,
@@ -36,7 +46,12 @@ import type {
   StageServiceView,
   StatsView,
 } from '../src/api/types.js';
-import { SCOUT_FAILURE_NOTIFY_AFTER, SCOUT_GOAL_MAX } from '../src/config/flow.js';
+import {
+  repoEnvNameProblem,
+  repoEnvValueProblem,
+  SCOUT_FAILURE_NOTIFY_AFTER,
+  SCOUT_GOAL_MAX,
+} from '../src/config/flow.js';
 import { findTemplate, githubConfigKey, gitlabConfigKey, homePaths } from '../src/config/load.js';
 import {
   readRepoEnv,
@@ -607,6 +622,66 @@ describe('HTTP API', () => {
         expect(error).toContain(message);
         expect(error).not.toMatch(/[一-鿿]/);
       }
+    });
+
+    it('says which variables are wrong, each with its problem, for a form to show on its row', async () => {
+      h = await harness();
+      await call('PUT', '/api/repos/demo/env', { env: { FOO: SECRET } });
+      const file = envFile(h);
+      const before = readFileSync(file, 'utf8');
+      const rejected = async (body: unknown) => {
+        const res = await call('PUT', '/api/repos/demo/env', body);
+        expect(res.status).toBe(400);
+        expect(readFileSync(file, 'utf8')).toBe(before);
+        expect(res.text).not.toContain(SECRET);
+        return res.json as RepoEnvRejected;
+      };
+
+      const invalid = await rejected({
+        env: { FOO: null, OK: 'fine', GH_TOKEN: 'x', '1BAD': 'x', NUL: 'a\0b' },
+      });
+      // In the order of the body.
+      expect(invalid.variables).toEqual([
+        { name: 'GH_TOKEN', problem: repoEnvNameProblem('GH_TOKEN') },
+        { name: '1BAD', problem: repoEnvNameProblem('1BAD') },
+        { name: 'NUL', problem: repoEnvValueProblem('NUL', 'a\0b') },
+      ]);
+      expect(invalid.error).toContain('变量名 GH_TOKEN 是保留的');
+
+      const missing = await rejected({ env: { FOO: null, GONE: null } });
+      expect(missing.variables).toEqual([
+        { name: 'GONE', problem: expect.stringContaining('仓库 demo 没有变量 GONE') },
+      ]);
+      expect(missing.error).toContain('仓库 demo 没有变量 GONE，没有原值可以保留');
+
+      // The body as a whole is wrong: no variable to name.
+      const whole = await rejected({ env: ['FOO'] });
+      expect(whole.variables ?? []).toEqual([]);
+      expect(whole.error).toBeTruthy();
+    });
+
+    it('refuses __proto__, which JavaScript would drop silently, with a problem of its own', async () => {
+      h = await harness();
+      // Parsed from JSON text: an object literal would set the prototype instead of a key.
+      const proto = () => JSON.parse('{"env":{"__proto__":"x"}}') as unknown;
+      const res = await call('PUT', '/api/repos/demo/env', proto());
+      expect(res.status).toBe(400);
+      expect((res.json as RepoEnvRejected).variables).toEqual([
+        { name: '__proto__', problem: repoEnvNameProblem('__proto__') },
+      ]);
+      expect(existsSync(envFile(h))).toBe(false);
+      // Nor is it read from a file written by hand.
+      mkdirSync(dirname(envFile(h)), { recursive: true });
+      writeFileSync(envFile(h), '{"__proto__":"x","FOO":"bar"}');
+      const warnings: string[] = [];
+      const read = readRepoEnv(homePaths(h.home), h.repo.id, (w) => warnings.push(w));
+      expect(Object.keys(read)).toEqual(['FOO']);
+      expect(warnings.join('\n')).toContain('__proto__');
+
+      setLang('en');
+      const english = await call('PUT', '/api/repos/demo/env', proto());
+      expect(english.json.error).toContain('__proto__ cannot be used');
+      expect(english.json.error).not.toMatch(/[一-鿿]/);
     });
 
     it('deletes them with the repo, and keeps them while it cannot be removed', async () => {

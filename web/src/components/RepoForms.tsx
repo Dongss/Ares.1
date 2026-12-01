@@ -13,10 +13,11 @@ import {
   changeRequestTerms,
   REPO_SERVE_DEFAULTS,
   REPO_SERVE_TIMEOUT_SECONDS,
+  targetBranchMovedBy,
 } from '../../../src/config/flow.js';
 import { join, t } from '../../../src/i18n.js';
 import type { Repo, RepoServe } from '../../../src/store/types.js';
-import { api } from '../lib/api.js';
+import { ApiError, api } from '../lib/api.js';
 import { useAction, useReloadOn, useResource, useTick } from '../lib/hooks.js';
 import {
   adoptServeSuggestion,
@@ -25,6 +26,7 @@ import {
   cardEnvReminder,
   detectionNote,
   type EnvForm,
+  type EnvRejection,
   emptyServeForm,
   envAddNamedRow,
   envAddRow,
@@ -32,6 +34,7 @@ import {
   envEmptyValueNames,
   envFormChanged,
   envFormInit,
+  envRejectionShown,
   envRemovedNames,
   envRemoveRow,
   envRequest,
@@ -1043,18 +1046,33 @@ export type EnvFormState = ReturnType<typeof useEnvForm>;
 
 /**
  * The form that edits the repo's environment variables, from the names it has: what keeps it
- * from being saved, row by row, whether saving would change anything, and saving it as a whole
- * (PUT /api/repos/:id/env), after which it starts again from the names saved.
+ * from being saved, row by row (`problems`), whether saving would change anything, and saving it
+ * as a whole (PUT /api/repos/:id/env), after which it starts again from the names saved. What the
+ * Master answers when it refuses shows on the rows it names (`rowProblem`, along with the
+ * form's own), the rest under the form (`error`).
  */
 export function useEnvForm(repo: RepoView) {
   const [form, setForm] = useState<EnvForm>(() => envFormInit(repo.env));
+  const [rejection, setRejection] = useState<EnvRejection | null>(null);
   const action = useAction();
   const problems = envRowProblems(form);
   const changed = envFormChanged(form);
+  const shown = rejection ? envRejectionShown(form, rejection) : null;
   /** Saves the form; the repo as the Master answers, or undefined when it was not saved. */
   const save = async (): Promise<RepoView | undefined> => {
     if (problems.size > 0) return undefined;
-    const saved = await action.run(() => api.setRepoEnv(repo.id, envRequest(form)));
+    const sent = form;
+    setRejection(null);
+    const saved = await action.run(async () => {
+      try {
+        return await api.setRepoEnv(repo.id, envRequest(sent));
+      } catch (err) {
+        if (err instanceof ApiError && err.variables.length > 0) {
+          setRejection({ sent, variables: err.variables });
+        }
+        throw err;
+      }
+    });
     if (saved) setForm(envFormInit(saved.env));
     return saved;
   };
@@ -1062,23 +1080,37 @@ export function useEnvForm(repo: RepoView) {
     form,
     setForm,
     problems,
+    /** What to show on the row `id`: the form's own problem, else what the Master said of it. */
+    rowProblem: (id: number) => problems.get(id) ?? shown?.byRow.get(id),
     changed,
     save,
     busy: action.busy,
-    error: action.error,
+    error: shown
+      ? shown.rest.length > 0
+        ? shown.rest.join(t({ zh: '；', en: '; ' }))
+        : undefined
+      : action.error,
   };
 }
 
 /**
  * The variables the example env file committed on the repo's target branch lists (`envVars` of
- * GET /api/repos/:id/detect), loaded once for the repo and its target branch, apart from the list
- * of repos so that listing them reads no git. Null while loading, without such a file, and when
- * the branch could not be read, which is left unsaid: it only adds suggestions.
+ * GET /api/repos/:id/detect), loaded for the repo and its target branch apart from the list of
+ * repos, so that listing them reads no git, and again once a target branch moves
+ * (`targetBranchMovedBy`: a merge or a pull, which may have changed the file) or the
+ * configuration is reloaded. Null while first loading, without such a file, and when the branch
+ * could not be read, which is left unsaid: it only adds suggestions.
  */
 export function useSuggestedEnv(repo: Repo): DetectedEnvVars | null {
   const detection = useResource(
     () => api.detectRepo(repo.id),
     `detect:${repo.id}:${repo.targetBranch}`,
+  );
+  // Any repo's branch: the events do not all say which repo, and a detection reads little.
+  useReloadOn(
+    detection.reload,
+    (e) => targetBranchMovedBy(e.type) || e.type === 'config.reloaded',
+    1000,
   );
   return detection.data?.envVars ?? null;
 }
@@ -1175,7 +1207,8 @@ function EnvEditor(props: {
 /**
  * The rows of the variables' form: a variable the repo has shows its name, 「set」 and a blank
  * value box (blank keeps its value); a row added takes a name and a value. Each row can be
- * removed, and says what keeps it from being saved; what the Master answers shows under them.
+ * removed, and says what keeps it from being saved, or what the Master answered of it when it
+ * refused a save; the rest of what the Master answers shows under them.
  * Values go in password boxes, which a switch shows as text. Over them, the variables the
  * project's example env file lists (`suggested`), each marked set, in the form or not registered,
  * which a click adds a row for; `files`: the repo's secret files, a `.env` among which may give
@@ -1190,7 +1223,7 @@ export function EnvFields({
   suggested: DetectedEnvVars | null;
   files: readonly RepoFile[];
 }) {
-  const { form, setForm, problems } = env;
+  const { form, setForm } = env;
   const [shown, setShown] = useState(false);
   const removed = envRemovedNames(form);
   const unfilled = envEmptyValueNames(form);
@@ -1227,7 +1260,7 @@ export function EnvFields({
       {form.rows.length > 0 && (
         <ul className="env-rows">
           {form.rows.map((row) => {
-            const problem = problems.get(row.id);
+            const problem = env.rowProblem(row.id);
             return (
               <li key={row.id} className={problem ? 'env-row env-row-bad' : 'env-row'}>
                 <div className="env-row-fields">

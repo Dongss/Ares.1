@@ -184,6 +184,13 @@ export function isEnvName(name: string): boolean {
 }
 
 /**
+ * A name shells take, but that JavaScript objects do not keep as a key: assigning it sets the
+ * object's prototype instead, so the variable would be dropped on its way into an environment
+ * (and a zod record drops it too) while the dashboard listed it as registered.
+ */
+const PROTO_KEY = '__proto__';
+
+/**
  * Why `name` cannot be a repo's variable, or null when it can: the API's check, and the
  * dashboard's form's on each row. Names may show; values never.
  */
@@ -192,6 +199,12 @@ export function repoEnvNameProblem(name: string): string | null {
     return t({
       zh: `变量名 ${JSON.stringify(name)} 不合法：只能包含字母、数字和 _，且不能以数字开头`,
       en: `${JSON.stringify(name)} is not a valid variable name: it may only contain letters, digits and _, and may not start with a digit`,
+    });
+  }
+  if (name === PROTO_KEY) {
+    return t({
+      zh: `变量名 ${name} 不能用：Master 用 JavaScript 处理变量，这个名字会被当成对象的原型，变量会被悄悄丢掉`,
+      en: `${name} cannot be used: the Master handles variables in JavaScript, which takes this name for an object's prototype and would silently drop the variable`,
     });
   }
   if (isReservedEnvName(name)) {
@@ -839,6 +852,15 @@ export function chooseStageAgent(
  * committed on its target branch.
  */
 export const REPO_WORKFLOWS_DIR = '.ares1/workflows';
+
+/**
+ * Whether an event of type `type` says a target branch is at another commit now: a Run merged
+ * into it, or it was pulled from the code host (GitHub or GitLab). What is read from the branch
+ * (the repo's own templates, its example env file) may have changed.
+ */
+export function targetBranchMovedBy(type: string): boolean {
+  return type === 'merge.done' || type === 'github.pulled' || type === 'github.merged_remote';
+}
 
 /** Where a template comes from: the home directory's workflows/, or the repo's own. */
 export type TemplateSource = 'home' | 'repo';

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { type AgentResult, EMPTY_USAGE } from '../src/adapters/types.js';
 import {
   ACCEPTANCE_REPORT_JSON_SCHEMA,
   type AcceptanceReport,
@@ -17,14 +18,26 @@ import {
   parseReport,
   ReviewReportSchema,
   resultProblem,
+  schemaEnumValues,
   TASK_REPORT_JSON_SCHEMA,
   TaskReportSchema,
 } from '../src/engine/contracts.js';
+import { maskAgentResult } from '../src/engine/engine.js';
 import { setLang } from '../src/i18n.js';
 
 describe('agent output contracts', () => {
   it('prefers the CLI structured output', () => {
     expect(extractStructured({ a: 1 }, '```json\n{"a":2}\n```')).toEqual({ a: 1 });
+  });
+
+  it('lists the words the output formats fix, for masking to leave alone', () => {
+    expect([...schemaEnumValues(TASK_REPORT_JSON_SCHEMA)]).toEqual(['done', 'incomplete']);
+    expect(schemaEnumValues(ACCEPTANCE_REPORT_JSON_SCHEMA)).toEqual(
+      new Set(['pass', 'fail', 'skipped']),
+    );
+    expect(schemaEnumValues(ASSESS_REPORT_JSON_SCHEMA)).toContain('go');
+    expect(schemaEnumValues(ASSESS_REPORT_JSON_SCHEMA)).toContain('high');
+    expect(schemaEnumValues({ properties: { a: { const: 'fixed' } } })).toEqual(new Set(['fixed']));
   });
 
   it('takes the last ```json block, or the whole message', () => {
@@ -438,5 +451,47 @@ describe('agent output contracts in English', () => {
     for (const s of [text, feedback, two, mismatch.ok ? '' : mismatch.error]) {
       expect(s).not.toMatch(CJK);
     }
+  });
+});
+
+describe("masking an agent's result", () => {
+  const SECRET = 'sk-a1b2c3d4';
+  const result = (finalMessage: string, extra: Partial<AgentResult> = {}): AgentResult => ({
+    status: 'completed',
+    finalMessage,
+    usage: { ...EMPTY_USAGE },
+    permissionDenials: [],
+    exitCode: 0,
+    ...extra,
+  });
+
+  it('masks what it says and keeps what it reports parseable, with the words of the format', () => {
+    const report = { status: 'done', summary: `set API_KEY=${SECRET}` };
+    const raw = result(`ok\n\`\`\`json\n${JSON.stringify(report)}\n\`\`\``, {
+      error: `failed with ${SECRET}`,
+      permissionDenials: [`curl -H ${SECRET}`],
+    });
+    // A value that is a word of the format, and one that is a key of the JSON.
+    const masked = maskAgentResult(raw, [SECRET, 'done', 'summary'], TASK_REPORT_JSON_SCHEMA);
+    expect(masked.finalMessage).not.toContain(SECRET);
+    expect(masked.finalMessage).toContain('"***":"set API_KEY=***"');
+    expect(masked.structured).toEqual({ status: 'done', summary: 'set API_KEY=***' });
+    expect(masked.error).toBe('failed with ***');
+    expect(masked.permissionDenials).toEqual(['curl -H ***']);
+    // Read again as the engine reads a stored attempt.
+    const parsed = parseReport(TaskReportSchema, masked.structured, masked.finalMessage);
+    expect(parsed).toEqual({ ok: true, value: { status: 'done', summary: 'set API_KEY=***' } });
+    expect(raw.finalMessage).toContain(SECRET);
+  });
+
+  it('leaves a result with nothing to mask as it is', () => {
+    const raw = result('```json\n{"status":"done","summary":"x"}\n```');
+    expect(maskAgentResult(raw, [], TASK_REPORT_JSON_SCHEMA)).toBe(raw);
+    // Too short to mask.
+    expect(maskAgentResult(raw, ['x'], TASK_REPORT_JSON_SCHEMA)).toBe(raw);
+    // Nothing structured to find: the text only.
+    expect(maskAgentResult(result(`no json ${SECRET}`), [SECRET], {})).toEqual(
+      result('no json ***'),
+    );
   });
 });

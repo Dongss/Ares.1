@@ -10,6 +10,7 @@ import {
   statSync,
 } from 'node:fs';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
+import { groupAlive } from '../adapters/process.js';
 import { maskSecrets, secretStream } from '../github/redact.js';
 import { t } from '../i18n.js';
 import { tail } from '../util.js';
@@ -86,9 +87,13 @@ export function runCommand(
     };
     // A process the shell forks while its group is being signalled (the next command of
     // `a && b`) can miss the signal and live on in the group, holding the output open, so that
-    // the command would not end until it does: signal the group again once the shell is gone.
+    // the command would not end until it does: signal the group again once the shell is gone,
+    // when it was killed and the group still has a member. No id is reused while its group has
+    // members, so the signal reaches that group only. Should the last member end between the
+    // check and the signal, an unrelated group would get it only if the id were handed to a new
+    // group leader in that instant, which takes the system going through every other id first.
     child.on('exit', () => {
-      if (killed) kill();
+      if (killed && child.pid !== undefined && groupAlive(child.pid)) kill();
     });
     const timer = setTimeout(() => {
       timedOut = true;

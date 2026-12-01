@@ -130,6 +130,28 @@ export interface RepoEnvInput {
   env: Record<string, string | null>;
 }
 
+/** What is wrong with one variable of PUT /api/repos/:id/env (`RepoEnvRejected`). */
+export interface RepoEnvVarProblem {
+  /** The variable's name, as the body has it. */
+  name: string;
+  /** What is wrong with it, in the Master's language; never its value. */
+  problem: string;
+}
+
+/**
+ * The 400 of PUT /api/repos/:id/env, with the variables' file untouched: what is wrong, and with
+ * which variables, so that a form can show each problem on the variable's row.
+ */
+export interface RepoEnvRejected {
+  /** The problems in one sentence, for a client that shows only it. */
+  error: string;
+  /**
+   * The variables with a problem, each once, in the order of the body. Empty when the body as a
+   * whole is wrong (not an object of variables, say).
+   */
+  variables: RepoEnvVarProblem[];
+}
+
 /**
  * Body of PUT /api/repos/:id/files, some of the repo's secret files (path relative to the repo's
  * root → content): a string sets or replaces the content of the file at that path, null deletes
