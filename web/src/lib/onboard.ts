@@ -11,7 +11,7 @@ import { href } from './router.js';
 // cards use (registering, detecting, trying the commands, setting the requirements' source).
 
 /** The wizard's steps, in order. */
-export const ONBOARD_STEPS = ['register', 'commands', 'trial', 'source'] as const;
+export const ONBOARD_STEPS = ['register', 'commands', 'secrets', 'trial', 'source'] as const;
 export type OnboardStep = (typeof ONBOARD_STEPS)[number];
 /** Where the wizard is: a step, or the page after the last one. */
 export type OnboardAt = OnboardStep | 'done';
@@ -36,6 +36,11 @@ export function onboardStart(): OnboardState {
 /** The step's 1-based number; the page after the last step counts as one more. */
 function position(at: OnboardAt): number {
   return at === 'done' ? ONBOARD_STEPS.length + 1 : ONBOARD_STEPS.indexOf(at) + 1;
+}
+
+/** The step's number, as its texts and the ones sending back to it say it. */
+export function onboardStepNumber(step: OnboardStep): number {
+  return position(step);
 }
 
 /** Ends the step the wizard is at, done or skipped, and moves to the next; the last page stays. */
@@ -63,6 +68,8 @@ export function onboardStepTitle(step: OnboardStep): string {
       return t({ zh: '登记仓库', en: 'Register the repo' });
     case 'commands':
       return t({ zh: '检查命令', en: 'Commands' });
+    case 'secrets':
+      return t({ zh: '环境变量和私密文件', en: 'Variables and secret files' });
     case 'trial':
       return t({ zh: '试运行', en: 'Trial run' });
     case 'source':
@@ -92,10 +99,15 @@ export function onboardStepSummary(step: OnboardStep): string {
         zh: 'Master 按目标分支上提交了的项目文件（package.json、pyproject.toml、manage.py、go.mod 等）建议准备命令和检查命令，填进输入框；也建议服务启动命令，点「采用建议」才填进「服务」一栏。检查、修改后保存到仓库。检查命令在每个 Task 完成后运行，全部通过才算验收通过；启动命令可空，要在流程里对跑起来的服务做检查（冒烟测试、E2E）时才填，写了 serve: true 的命令阶段用它为 Run 起服务。',
         en: 'The Master suggests the setup and verify commands from the project files committed on the target branch (package.json, pyproject.toml, manage.py, go.mod and the like) and fills them in; it suggests a service start command too, put in the Service boxes once you choose Use the suggestion. Check or change them, then save them to the repo. The verify commands run after each Task, which passes only when all of them pass. The start command is optional: fill it in to check a running service (smoke tests, E2E), which a command stage with serve: true then starts for each Run.',
       });
+    case 'secrets':
+      return t({
+        zh: '项目跑测试或者起服务要 API key、数据库地址之类的环境变量，或者要不提交的文件（.env、config/local.json、服务账号的 JSON 凭据）时，在这里填：变量一行一个名字和值，私密文件填路径和内容。值和内容保存在 Master 的数据目录里，看板之后只看得到名字和路径；Run 和试运行都用得上它们，私密文件永远不进 Master 的提交。不需要的话跳过。',
+        en: "If the project needs environment variables such as API keys or database addresses, or files kept out of its commits (.env, config/local.json, a service account's JSON key), to run its tests or start its service, fill them in here: a name and a value per variable, a path and a content per secret file. The values and contents are kept in the Master's data directory, and the dashboard shows only the names and paths afterwards; Runs and trials get them, and secret files never go into the Master's commits. Skip this if the project needs none.",
+      });
     case 'trial':
       return t({
-        zh: '在目标分支当前的提交上，用 Run 的环境依次跑一遍准备命令、起服务（填了启动命令的话，就绪后马上停掉）、跑检查命令，不建 Run。没通过时写明是哪条命令或者服务、为什么，可以回到上一步改了再试；也可以跳过。',
-        en: 'Runs the setup commands, starts the service if there is a start command (stopping it once it is ready) and runs the verify commands, once, on the commit the target branch is at, in the environment Runs use, without creating a Run. When something fails, it says which command, or the service, and why; go back a step to change them and try again, or skip it.',
+        zh: '在目标分支当前的提交上，用 Run 的环境（带着上一步填的环境变量和私密文件）依次跑一遍准备命令、起服务（填了启动命令的话，就绪后马上停掉）、跑检查命令，不建 Run。没通过时写明是哪条命令或者服务、为什么，可以回到前面的步骤改了再试；也可以跳过。',
+        en: 'Runs the setup commands, starts the service if there is a start command (stopping it once it is ready) and runs the verify commands, once, on the commit the target branch is at, in the environment Runs use (with the variables and secret files of the step before), without creating a Run. When something fails, it says which command, or the service, and why; go back to change things and try again, or skip it.',
       });
     case 'source':
       return t({
@@ -153,8 +165,8 @@ export function onboardMarkLabel(mark: OnboardMark): string {
 /** What the Repos page says by its button that opens the wizard. */
 export function onboardEntryHint(): string {
   return t({
-    zh: '第一次接入一个项目？「接入新项目」按顺序带你登记仓库、填好检查命令和（要的话）服务启动命令、试运行一遍、设置需求从哪来，最后告诉你怎么开始。',
-    en: 'Bringing a project in for the first time? "Bring in a new project" takes you through registering the repo, filling in its verify commands and, if it needs one, its service start command, trying them and setting where requirements come from, then tells you how to start.',
+    zh: '第一次接入一个项目？「接入新项目」按顺序带你登记仓库、填好检查命令和（要的话）服务启动命令、填项目要的环境变量和私密文件（要的话）、试运行一遍、设置需求从哪来，最后告诉你怎么开始。',
+    en: 'Bringing a project in for the first time? "Bring in a new project" takes you through registering the repo, filling in its verify commands and, if it needs one, its service start command, the environment variables and secret files it needs if any, trying them and setting where requirements come from, then tells you how to start.',
   });
 }
 
@@ -165,8 +177,8 @@ export function onboardEntryHint(): string {
 export function onboardCloseNote(at: OnboardAt): string | null {
   if (at === 'register' || at === 'done') return null;
   return t({
-    zh: '仓库已经登记好了：现在关掉向导不会撤销，之后可以在仓库卡片上接着设置（「修改」「试运行」和需求来源后面的「设置」）。',
-    en: 'The repo is registered: closing the wizard now does not undo that, and the rest can be set on its card later (Edit, Try the commands, and Set by its requirements).',
+    zh: '仓库已经登记好了：现在关掉向导不会撤销，之后可以在仓库卡片上接着设置（「修改」、环境变量和私密文件、「试运行」和需求来源后面的「设置」）。',
+    en: 'The repo is registered: closing the wizard now does not undo that, and the rest can be set on its card later (Edit, its environment variables and secret files, Try the commands, and Set by its requirements).',
   });
 }
 
@@ -191,6 +203,41 @@ export function commandsWarning(verify: string): string | null {
     zh: '还没有检查命令：可以先这样保存，但之后 Run 的改动不经检查就会进入评审和合并。新建的空项目还没有代码时，可以等有了代码再到仓库卡片上补。',
     en: "No verify commands yet: you can save like this, but then a Run's changes go to review and merge without any check. A new empty project without code yet can have them added on its card later.",
   });
+}
+
+/** What the button that leaves the variables and secret files step does. */
+export interface SecretsStepNext {
+  /** It saves the variables' form first: something was typed, added or removed there. */
+  saves: boolean;
+  /** How the step ends: done once the repo has variables or secret files, else skipped. */
+  end: OnboardEnd;
+  label: string;
+}
+
+/**
+ * The button that leaves the variables and secret files step, by whether the variables' form has
+ * changes to save (`envChanged`) and whether the repo has any variable or secret file
+ * (`registered`): it saves the changes and goes on, goes on, or skips the step.
+ */
+export function secretsStepNext(input: {
+  envChanged: boolean;
+  registered: boolean;
+}): SecretsStepNext {
+  if (input.envChanged) {
+    return {
+      saves: true,
+      end: 'done',
+      label: t({ zh: '保存变量，下一步', en: 'Save the variables and go on' }),
+    };
+  }
+  if (input.registered) {
+    return { saves: false, end: 'done', label: t({ zh: '下一步', en: 'Next' }) };
+  }
+  return {
+    saves: false,
+    end: 'skipped',
+    label: t({ zh: '不需要，跳过', en: 'None needed, skip' }),
+  };
 }
 
 /**
@@ -275,11 +322,14 @@ function trialStepNote(outcome: TrialOutcome): string {
         zh: '全部通过，接下来设置需求从哪来。',
         en: 'All passed. Next, set where requirements come from.',
       });
-    case 'failed':
+    case 'failed': {
+      const commands = position('commands');
+      const secrets = position('secrets');
       return t({
-        zh: '改好再试：命令或者服务设置写错了就回到第 2 步改；是环境或目标分支的问题，修好后直接再试一次。',
-        en: 'Fix it and try again: go back to step 2 if a command or the service settings are wrong; if it is the environment or the target branch, fix that and just try again.',
+        zh: `改好再试：命令或者服务设置写错了就回到第 ${commands} 步改；缺环境变量或者私密文件就回到第 ${secrets} 步补；是 Master 运行环境或目标分支的问题，修好后直接再试一次。`,
+        en: `Fix it and try again: go back to step ${commands} if a command or the service settings are wrong, or to step ${secrets} if an environment variable or a secret file is missing; if it is the Master's environment or the target branch, fix that and just try again.`,
       });
+    }
   }
 }
 
@@ -346,6 +396,7 @@ function serviceFailure(trial: Pick<RepoTrial, 'serve' | 'serviceResult'>): Tria
   if (!serve || !r || r.ok) return null;
   const at = { kind: 'serve' as const, command: serve.command };
   if (r.missingProgram) return missingProgramFailure(at, r.missingProgram);
+  const step = position('commands');
   switch (r.reason) {
     case 'timeout': {
       const n = serve.readyTimeoutSeconds;
@@ -356,8 +407,8 @@ function serviceFailure(trial: Pick<RepoTrial, 'serve' | 'serviceResult'>): Tria
           en: `timed out: the service was not ready within ${n} ${n === 1 ? 'second' : 'seconds'}.`,
         }),
         advice: t({
-          zh: `展开上面服务那一行看日志末尾。服务要监听环境变量 PORT 给的端口（比如 vite 要加 --port $PORT），只听自己默认端口的话 Master 等不到它；对就绪路径 ${serve.readyPath} 的请求要收到状态码小于 500 的响应。启动确实慢就回到第 2 步调大就绪超时；启动命令或就绪路径不对，也回到第 2 步改。`,
-          en: `Open the service row above to see the end of its log. The service must listen on the port in the PORT environment variable (vite needs --port $PORT, say): the Master never sees one listening on its own default port. And a request to the ready path ${serve.readyPath} must get an answer with a status below 500. If it really starts that slowly, go back to step 2 and raise the ready timeout; go back there too if the start command or the ready path is wrong.`,
+          zh: `展开上面服务那一行看日志末尾。服务要监听环境变量 PORT 给的端口（比如 vite 要加 --port $PORT），只听自己默认端口的话 Master 等不到它；对就绪路径 ${serve.readyPath} 的请求要收到状态码小于 500 的响应。启动确实慢就回到第 ${step} 步调大就绪超时；启动命令或就绪路径不对，也回到第 ${step} 步改。`,
+          en: `Open the service row above to see the end of its log. The service must listen on the port in the PORT environment variable (vite needs --port $PORT, say): the Master never sees one listening on its own default port. And a request to the ready path ${serve.readyPath} must get an answer with a status below 500. If it really starts that slowly, go back to step ${step} and raise the ready timeout; go back there too if the start command or the ready path is wrong.`,
         }),
       };
     }
@@ -384,8 +435,8 @@ function serviceFailure(trial: Pick<RepoTrial, 'serve' | 'serviceResult'>): Tria
                 en: `exited before the service was ready (exit code ${r.exitCode}).`,
               }),
         advice: t({
-          zh: '展开上面服务那一行看日志末尾。启动命令要一直在前台运行到被停掉，不能把服务放到后台就退出（不要加 &，也不要用守护进程模式）；服务要监听环境变量 PORT 给的端口，写死的端口被占用也会让它退出。启动命令写错了就回到第 2 步改；是项目在目标分支上本身起不来，先修好再试一次。',
-          en: 'Open the service row above to see the end of its log. The start command must keep running in the foreground until it is stopped, not put the service in the background and exit (no trailing &, no daemon mode); and the service must listen on the port in the PORT environment variable, as a fixed port already taken makes it exit too. If the start command is wrong, go back to step 2 and change it; if the project does not start on the target branch as it is, fix that first and try again.',
+          zh: `展开上面服务那一行看日志末尾。启动命令要一直在前台运行到被停掉，不能把服务放到后台就退出（不要加 &，也不要用守护进程模式）；服务要监听环境变量 PORT 给的端口，写死的端口被占用也会让它退出。启动命令写错了就回到第 ${step} 步改；是项目在目标分支上本身起不来，先修好再试一次。`,
+          en: `Open the service row above to see the end of its log. The start command must keep running in the foreground until it is stopped, not put the service in the background and exit (no trailing &, no daemon mode); and the service must listen on the port in the PORT environment variable, as a fixed port already taken makes it exit too. If the start command is wrong, go back to step ${step} and change it; if the project does not start on the target branch as it is, fix that first and try again.`,
         }),
       };
   }
@@ -416,13 +467,14 @@ function missingProgramFailure(
 function commandFailure(row: TrialRow, r: RepoTrialResult): TrialFailure {
   const at = { kind: row.kind, command: row.command };
   if (r.missingProgram) return missingProgramFailure(at, r.missingProgram);
+  const step = position('commands');
   if (r.timedOut) {
     return {
       ...at,
       reason: t({ zh: '超时了。', en: 'timed out.' }),
       advice: t({
-        zh: '展开上面这条命令看输出末尾卡在哪里。命令在等输入或者不会自己结束（比如进了 watch 模式）的话，回到第 2 步换一条；确实要跑这么久，就调大 config.yaml 的 defaults.command_timeout_minutes。',
-        en: 'Open the command above to see where its output stops. If it waits for input or never ends by itself (a watch mode, say), go back to step 2 and change it; if it really takes that long, raise defaults.command_timeout_minutes in config.yaml.',
+        zh: `展开上面这条命令看输出末尾卡在哪里。命令在等输入或者不会自己结束（比如进了 watch 模式）的话，回到第 ${step} 步换一条；确实要跑这么久，就调大 config.yaml 的 defaults.command_timeout_minutes。`,
+        en: `Open the command above to see where its output stops. If it waits for input or never ends by itself (a watch mode, say), go back to step ${step} and change it; if it really takes that long, raise defaults.command_timeout_minutes in config.yaml.`,
       }),
     };
   }
@@ -443,8 +495,8 @@ function commandFailure(row: TrialRow, r: RepoTrialResult): TrialFailure {
       en: `failed with exit code ${r.exitCode}.`,
     }),
     advice: t({
-      zh: '展开上面这条命令看输出末尾。命令写错了（比如脚本名不对）就回到第 2 步改；是项目在目标分支上本身就过不了，先修好再试一次。',
-      en: 'Open the command above to see the end of its output. If the command is wrong (a script name, say), go back to step 2 and change it; if the project fails on the target branch as it is, fix that first and try again.',
+      zh: `展开上面这条命令看输出末尾。命令写错了（比如脚本名不对）就回到第 ${step} 步改；是项目在目标分支上本身就过不了，先修好再试一次。`,
+      en: `Open the command above to see the end of its output. If the command is wrong (a script name, say), go back to step ${step} and change it; if the project fails on the target branch as it is, fix that first and try again.`,
     }),
   };
 }
@@ -589,10 +641,11 @@ export function onboardNextSteps(repo: string, source: RepoSourceView | null): O
       link: issuesPageLink(),
     });
   } else {
+    const step = position('source');
     steps.push({
       text: t({
-        zh: '想让 AI 读代码自己找活，回到第 4 步给它选一个侦察 Agent（scout.agent）。',
-        en: 'To have the AI read the code and find work itself, go back to step 4 and choose a scout agent (scout.agent).',
+        zh: `想让 AI 读代码自己找活，回到第 ${step} 步给它选一个侦察 Agent（scout.agent）。`,
+        en: `To have the AI read the code and find work itself, go back to step ${step} and choose a scout agent (scout.agent).`,
       }),
       link: null,
       back: 'source',

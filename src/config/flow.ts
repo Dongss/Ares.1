@@ -13,8 +13,9 @@
 // GitLab or the local backlog) and how often that source is polled, whether a repo delivers
 // through pull requests (GitHub's) or merge requests (GitLab's) and what each is called, which
 // code host a Run goes with, what a repo's entry in a source of requirements takes for the fields
-// it leaves out, the defaults and limits of a repo's service settings, how many Runs may execute
-// across every repo
+// it leaves out, the defaults and limits of a repo's service settings, which names a repo's
+// environment variables may have (the reserved ones too) and where its secret files may go, how
+// many Runs may execute across every repo
 // (`concurrency.max_runs`), and the rules of iterations: how many
 // children one plans at most, the kind auto-accept judges one by as a whole, which children a
 // child waits for, its progress and where it stands.
@@ -112,6 +113,201 @@ export function serveReadyTimeoutValid(seconds: number): boolean {
  * more, and the dashboard's form says so before sending it.
  */
 export const MAX_REPO_FILE_BYTES = 1024 * 1024;
+
+/** Variables that hand GitHub credentials to gh and other tools. */
+export const GITHUB_TOKEN_VARS = [
+  'GH_TOKEN',
+  'GITHUB_TOKEN',
+  'GH_ENTERPRISE_TOKEN',
+  'GITHUB_ENTERPRISE_TOKEN',
+] as const;
+
+/**
+ * Variables that hand GitLab credentials to glab and other tools: glab reads the first three as
+ * its token and CI_JOB_TOKEN when it logs in by itself in CI; python-gitlab reads the
+ * GITLAB_PRIVATE_TOKEN and GITLAB_OAUTH_TOKEN ones.
+ */
+export const GITLAB_TOKEN_VARS = [
+  'GITLAB_TOKEN',
+  'GITLAB_ACCESS_TOKEN',
+  'OAUTH_TOKEN',
+  'GLAB_TOKEN',
+  'CI_JOB_TOKEN',
+  'GITLAB_PRIVATE_TOKEN',
+  'GITLAB_OAUTH_TOKEN',
+] as const;
+
+/**
+ * Programs git and ssh ask for a password when there is no terminal. Editors set them to hand
+ * out their own logins (VS Code's GIT_ASKPASS answers with its GitHub session).
+ */
+export const ASKPASS_VARS = ['GIT_ASKPASS', 'SSH_ASKPASS'] as const;
+
+/** Reserved names besides those of the credential lists above and the prefixes below. */
+const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set([
+  // Set by the Master on commands and services (verify/commands.ts, verify/serve.ts).
+  'PORT',
+  'CI',
+  'FORCE_COLOR',
+  'NO_COLOR',
+  // Where programs and the agent CLIs' logins are found.
+  'PATH',
+  'HOME',
+  // What keeps agents and their commands away from the code hosts (agentEnv).
+  'GH_CONFIG_DIR',
+  'GIT_TERMINAL_PROMPT',
+  ...GITHUB_TOKEN_VARS,
+  ...GITLAB_TOKEN_VARS,
+  ...ASKPASS_VARS,
+]);
+
+/**
+ * Whether a repo may not set the environment variable `name` for its commands and agents: the
+ * Master sets it itself (PORT, ARES1_SERVICE_URL and every other ARES1_ one, CI, the color
+ * switches), it finds programs and logins (PATH, HOME), or it keeps them from the code hosts'
+ * credentials (the token, askpass and gh config variables, GIT_TERMINAL_PROMPT, and git's
+ * GIT_CONFIG_* config, which could bring back a credential helper). Case-sensitive, like the
+ * environment.
+ */
+export function isReservedEnvName(name: string): boolean {
+  return (
+    RESERVED_ENV_NAMES.has(name) || name.startsWith('GIT_CONFIG_') || name.startsWith('ARES1_')
+  );
+}
+
+/** What a repo's variable name looks like: what shells take as one. */
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * Why `name` cannot be a repo's variable, or null when it can: the API's check, and the
+ * dashboard's form's on each row. Names may show; values never.
+ */
+export function repoEnvNameProblem(name: string): string | null {
+  if (!ENV_NAME.test(name)) {
+    return t({
+      zh: `变量名 ${JSON.stringify(name)} 不合法：只能包含字母、数字和 _，且不能以数字开头`,
+      en: `${JSON.stringify(name)} is not a valid variable name: it may only contain letters, digits and _, and may not start with a digit`,
+    });
+  }
+  if (isReservedEnvName(name)) {
+    return t({
+      zh: `变量名 ${name} 是保留的：Master 自己设置它，或用它把 Agent 和命令同代码托管平台的凭据隔开，仓库不能设置`,
+      en: `${name} is reserved: the Master sets it itself or uses it to keep agents and commands away from the code hosts' credentials, so a repo cannot set it`,
+    });
+  }
+  return null;
+}
+
+/** Why `value` cannot be the value of the variable `name`, or null when it can. */
+export function repoEnvValueProblem(name: string, value: unknown): string | null {
+  if (typeof value !== 'string') {
+    return t({ zh: `变量 ${name} 的值应为字符串`, en: `The value of ${name} should be a string` });
+  }
+  if (value.includes('\0')) {
+    return t({
+      zh: `变量 ${name} 的值不能包含空字符（\\0）`,
+      en: `The value of ${name} may not contain a null character (\\0)`,
+    });
+  }
+  return null;
+}
+
+/** Characters below the space and DEL: a \0 or a line break has no place in a path. */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: they are what it looks for.
+const CONTROL = /[\u0000-\u001f\u007f]/;
+
+/**
+ * Code points macOS's file systems leave out of a name when they compare it, so that `.git` with
+ * a zero-width non-joiner (U+200C) in it is `.git` there; git refuses them in `.git` for the
+ * same reason.
+ */
+const HFS_IGNORED = /[\u{200c}-\u{200f}\u{202a}-\u{202e}\u{206a}-\u{206f}\u{feff}]/gu;
+
+/**
+ * Why `path` cannot be where a repo's secret file goes, or null when it can: a path relative to
+ * the repo's root with `/` between its parts, none of them empty, `.` or `..` (nothing outside
+ * the worktree) nor `.git` in any case (macOS tells no case apart: git's own files). Whether the
+ * target branch has committed a file there is for git to say. The API's check, and the
+ * dashboard's form's by the path. Says which path, nothing else.
+ */
+export function repoFilePathProblem(path: string): string | null {
+  const shown = JSON.stringify(path);
+  if (path === '') {
+    return t({ zh: '私密文件的路径不能为空', en: "A secret file's path may not be empty" });
+  }
+  if (CONTROL.test(path)) {
+    return t({
+      zh: `私密文件的路径 ${shown} 不能包含控制字符（比如 \\0 或换行）`,
+      en: `The secret file path ${shown} may not contain control characters (such as \\0 or a line break)`,
+    });
+  }
+  if (path.includes('\\')) {
+    return t({
+      zh: `私密文件的路径 ${shown} 不能包含反斜杠：各级目录之间用 / 分隔`,
+      en: `The secret file path ${shown} may not contain a backslash: use / between directories`,
+    });
+  }
+  if (path.startsWith('/')) {
+    return t({
+      zh: `私密文件的路径 ${shown} 应为相对仓库根目录的路径，不能以 / 开头`,
+      en: `The secret file path ${shown} should be relative to the repo's root, not start with /`,
+    });
+  }
+  const parts = path.split('/');
+  if (parts.includes('')) {
+    return t({
+      zh: `私密文件的路径 ${shown} 不能有空的一级（结尾的 / 或连续的 //）`,
+      en: `The secret file path ${shown} may not have an empty part (a / at the end, or //)`,
+    });
+  }
+  if (parts.some((part) => part === '.' || part === '..')) {
+    return t({
+      zh: `私密文件的路径 ${shown} 不能包含 . 或 .. 这样的一级：文件只能写在仓库的工作目录里`,
+      en: `The secret file path ${shown} may not have . or .. as a part: the file goes inside the repo's worktree`,
+    });
+  }
+  if (parts.some((part) => part.replace(HFS_IGNORED, '').toLowerCase() === '.git')) {
+    return t({
+      zh: `私密文件的路径 ${shown} 不能落进 .git：那是 git 自己的目录`,
+      en: `The secret file path ${shown} may not lead into .git, which is git's own directory`,
+    });
+  }
+  return null;
+}
+
+/** A path as a file system that ignores case and Unicode normalization (macOS's) compares it. */
+const foldPath = (path: string) => path.replace(HFS_IGNORED, '').normalize('NFC').toLowerCase();
+
+/**
+ * Why secret files at all of `paths` (valid ones) cannot be in one worktree, or null when they
+ * can: one would be in a directory that another is, or two are one file where case is not told
+ * apart (macOS: `.env` and `.ENV`). Says which paths, nothing else.
+ */
+export function repoFilePathsClash(paths: readonly string[]): string | null {
+  const folded = paths.map((path) => [path, foldPath(path)] as const);
+  for (const [i, [a, fa]] of folded.entries()) {
+    for (const [b, fb] of folded.slice(i + 1)) {
+      if (fa === fb) {
+        return t({
+          zh: `私密文件 ${a} 和 ${b} 只有大小写不同，在不区分大小写的文件系统（比如 macOS）上是同一个文件`,
+          en: `The secret files ${a} and ${b} differ in case only, which makes them one file where case is not told apart (macOS, say)`,
+        });
+      }
+      const [outer, inner] = fb.startsWith(`${fa}/`)
+        ? [a, b]
+        : fa.startsWith(`${fb}/`)
+          ? [b, a]
+          : [];
+      if (outer !== undefined && inner !== undefined) {
+        return t({
+          zh: `私密文件 ${inner} 会在 ${outer} 这个目录里，而 ${outer} 自己也是私密文件`,
+          en: `The secret file ${inner} would be in ${outer}, which is a secret file itself`,
+        });
+      }
+    }
+  }
+  return null;
+}
 
 /**
  * What each size means, by scope. The one definition the scout's output format, the requirement

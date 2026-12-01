@@ -1,5 +1,5 @@
 import { type FormEvent, useCallback, useEffect, useState } from 'react';
-import type { ConfigView, RepoDetection } from '../../../src/api/types.js';
+import type { ConfigView, RepoDetection, RepoView } from '../../../src/api/types.js';
 import { t } from '../../../src/i18n.js';
 import type { Repo } from '../../../src/store/types.js';
 import { api } from '../lib/api.js';
@@ -22,8 +22,10 @@ import {
   onboardReminders,
   onboardStart,
   onboardStepHeading,
+  onboardStepNumber,
   onboardStepSummary,
   onboardSteps,
+  secretsStepNext,
   sourceStepNote,
   trialFailure,
   trialKindLabel,
@@ -33,12 +35,14 @@ import {
 import {
   detectedBox,
   detectLabel,
+  envSetLabel,
   serveFormInit,
   serveFormProblems,
   serveInput,
   serveLabel,
   setupLabel,
   trialHint,
+  trialUnsetHint,
   verifyLabel,
 } from '../lib/repos.js';
 import { href } from '../lib/router.js';
@@ -47,20 +51,23 @@ import {
   CommandsFields,
   DetectionNote,
   detectHint,
+  EnvFields,
   RegisterForm,
+  SecretFiles,
   ServeFields,
   ServeView,
   SourceSettings,
   TrialResult,
+  useEnvForm,
   useTrial,
 } from './RepoForms.js';
 import { Badge, ErrorBox } from './ui.js';
 
 /**
  * The Repos page's wizard that brings a new project in: register the repo, fill in and save its
- * commands and service, try them, set where its requirements come from, then what to do next.
- * Each step saves as it goes, through the same APIs as the repo cards; closing it halfway undoes
- * nothing.
+ * commands and service, the environment variables and secret files it needs, try them, set where
+ * its requirements come from, then what to do next. Each step saves as it goes, through the same
+ * APIs as the repo cards; closing it halfway undoes nothing.
  * `config`: the configuration in use (reloaded by the app after `onChanged`).
  */
 export function OnboardWizard(props: {
@@ -69,7 +76,7 @@ export function OnboardWizard(props: {
   onClose: () => void;
 }) {
   const [state, setState] = useState<OnboardState>(onboardStart);
-  const [repo, setRepo] = useState<Repo>();
+  const [repo, setRepo] = useState<RepoView>();
   // The configuration the Master answered the source step with, until the app has reloaded its
   // own (`over`: the app's then), so the last page shows the source just saved at once.
   const [saved, setSaved] = useState<{ view: ConfigView; over: ConfigView | undefined }>();
@@ -145,9 +152,17 @@ export function OnboardWizard(props: {
           }}
         />
       )}
-      {repo && state.at === 'trial' && (
-        <TrialStep repo={repo} onBack={() => back('commands')} onNext={next} />
+      {repo && state.at === 'secrets' && (
+        <SecretsStep
+          repo={repo}
+          onChanged={(updated) => {
+            setRepo(updated);
+            props.onChanged();
+          }}
+          onNext={next}
+        />
       )}
+      {repo && state.at === 'trial' && <TrialStep repo={repo} onBack={back} onNext={next} />}
       {repo && state.at === 'source' && (
         <SourceStep
           repo={repo}
@@ -179,11 +194,11 @@ export function OnboardWizard(props: {
 }
 
 /**
- * Step 2: the commands and the service, detected from the project files as the step opens while
+ * The commands step: the commands and the service, detected from the project files as it opens while
  * the repo has none saved, then checked, changed and saved by the human. The suggested start
  * command waits by the service boxes until the human adopts it.
  */
-function CommandsStep(props: { repo: Repo; onSaved: (repo: Repo) => void }) {
+function CommandsStep(props: { repo: Repo; onSaved: (repo: RepoView) => void }) {
   const { repo } = props;
   const [verify, setVerify] = useState(repo.verifyCommands.join('\n'));
   const [setup, setSetup] = useState(repo.setupCommands.join('\n'));
@@ -257,17 +272,78 @@ function CommandsStep(props: { repo: Repo; onSaved: (repo: Repo) => void }) {
 }
 
 /**
- * Step 3: tries the commands and the service saved in step 2. On it goes once they pass; when
- * they fail it says which command (or the service) and why, and goes back to step 2 to change
- * them; it can be skipped, with what that risks.
+ * The step of the environment variables and secret files: the repo card's forms, each saving on
+ * its own. It can be skipped; leaving it saves what is typed in the variables' form first.
  */
-function TrialStep(props: { repo: Repo; onBack: () => void; onNext: (how?: OnboardEnd) => void }) {
+function SecretsStep(props: {
+  repo: RepoView;
+  onChanged: (repo: RepoView) => void;
+  onNext: (how?: OnboardEnd) => void;
+}) {
+  const { repo } = props;
+  const env = useEnvForm(repo);
+  const next = secretsStepNext({
+    envChanged: env.changed,
+    registered: repo.env.length > 0 || repo.files.length > 0,
+  });
+  const save = async () => {
+    const saved = await env.save();
+    if (saved) props.onChanged(saved);
+    return saved;
+  };
+  const leave = async () => {
+    if (next.saves && !(await save())) return;
+    props.onNext(next.end);
+  };
+  return (
+    <div className="onboard-secrets">
+      <h4>{t({ zh: '环境变量', en: 'Environment variables' })}</h4>
+      <EnvFields env={env} />
+      <div className="form-actions">
+        <button
+          type="button"
+          onClick={() => void save()}
+          disabled={env.busy || env.problems.size > 0 || !env.changed}
+        >
+          {env.busy
+            ? t({ zh: '保存中…', en: 'Saving…' })
+            : t({ zh: '保存变量', en: 'Save the variables' })}
+        </button>
+      </div>
+      <h4>{t({ zh: '私密文件', en: 'Secret files' })}</h4>
+      <SecretFiles repo={repo} onChanged={props.onChanged} />
+      <div className="form-actions onboard-secrets-next">
+        <button
+          type="button"
+          className="btn-primary"
+          onClick={() => void leave()}
+          disabled={env.busy || (next.saves && env.problems.size > 0)}
+        >
+          {next.label}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * The trial step: tries the commands and the service saved in the commands step, with the
+ * variables and secret files of the step before it. On it goes once they pass; when they fail it
+ * says which command (or the service) and why, and goes back to change them; it can be skipped,
+ * with what that risks.
+ */
+function TrialStep(props: {
+  repo: RepoView;
+  onBack: (step: OnboardStep) => void;
+  onNext: (how?: OnboardEnd) => void;
+}) {
   const { repo } = props;
   const trial = useTrial(repo.id);
   const outcome = trialOutcome(trial.trial, repo);
   const view = trialStepView(outcome, trial.busy);
   const shown = outcome === 'none' ? null : trial.trial;
   const failure = shown && outcome === 'failed' ? trialFailure(shown) : null;
+  const none = <span className="muted">{t({ zh: '无', en: 'None' })}</span>;
   return (
     <div className="onboard-trial">
       <dl className="meta">
@@ -289,6 +365,36 @@ function TrialStep(props: { repo: Repo; onBack: () => void; onNext: (how?: Onboa
             <ServeView serve={repo.serve} />
           </dd>
         </div>
+        <div className="wide">
+          <dt>{t({ zh: '环境变量', en: 'Environment variables' })}</dt>
+          <dd>
+            {repo.env.length === 0 ? (
+              none
+            ) : (
+              <span className="commands">
+                {repo.env.map((v) => (
+                  <code key={v.name} title={envSetLabel()}>
+                    {v.name}
+                  </code>
+                ))}
+              </span>
+            )}
+          </dd>
+        </div>
+        <div className="wide">
+          <dt>{t({ zh: '私密文件', en: 'Secret files' })}</dt>
+          <dd>
+            {repo.files.length === 0 ? (
+              none
+            ) : (
+              <span className="commands">
+                {repo.files.map((f) => (
+                  <code key={f.path}>{f.path}</code>
+                ))}
+              </span>
+            )}
+          </dd>
+        </div>
       </dl>
       <div className="detect-row">
         <button
@@ -296,7 +402,7 @@ function TrialStep(props: { repo: Repo; onBack: () => void; onNext: (how?: Onboa
           className={view.canContinue ? undefined : 'btn-primary'}
           disabled={!view.canStart}
           onClick={() =>
-            // What was saved in step 2, the service included: none when it has no start command.
+            // What the commands step saved, the service included: none without a start command.
             trial.start({
               setupCommands: repo.setupCommands,
               verifyCommands: repo.verifyCommands,
@@ -309,7 +415,18 @@ function TrialStep(props: { repo: Repo; onBack: () => void; onNext: (how?: Onboa
         <span className="hint">{trialHint(repo.targetBranch, false)}</span>
       </div>
       <ErrorBox>{trial.error}</ErrorBox>
-      {shown && <TrialResult trial={shown} now={trial.now} />}
+      {shown && (
+        <TrialResult
+          trial={shown}
+          now={trial.now}
+          unsetHint={
+            <>
+              {trialUnsetHint({ wizardStep: onboardStepNumber('secrets') })}{' '}
+              <BackButton step="secrets" onBack={props.onBack} />
+            </>
+          }
+        />
+      )}
       {failure && (
         <div className="onboard-failure" role="alert">
           <p>
@@ -334,10 +451,16 @@ function TrialStep(props: { repo: Repo; onBack: () => void; onNext: (how?: Onboa
         >
           {t({ zh: '下一步', en: 'Next' })}
         </button>
-        <button type="button" onClick={props.onBack}>
+        <button type="button" onClick={() => props.onBack('commands')}>
           {t({
-            zh: '回到第 2 步改命令和服务',
-            en: 'Back to step 2 to change the commands or service',
+            zh: `回到第 ${onboardStepNumber('commands')} 步改命令和服务`,
+            en: `Back to step ${onboardStepNumber('commands')} to change the commands or service`,
+          })}
+        </button>
+        <button type="button" onClick={() => props.onBack('secrets')}>
+          {t({
+            zh: `回到第 ${onboardStepNumber('secrets')} 步补环境变量和私密文件`,
+            en: `Back to step ${onboardStepNumber('secrets')} for variables and secret files`,
           })}
         </button>
         {view.skipWarning && (
@@ -351,7 +474,7 @@ function TrialStep(props: { repo: Repo; onBack: () => void; onNext: (how?: Onboa
   );
 }
 
-/** Step 4: where the requirements come from, the repo card's form; it can be skipped. */
+/** The source step: where the requirements come from, the repo card's form; it can be skipped. */
 function SourceStep(props: {
   repo: Repo;
   config: ConfigView | undefined;

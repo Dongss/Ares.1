@@ -31,6 +31,7 @@ import type {
   RepoSourceRejected,
   RepoTrial,
   RepoTrialService,
+  RepoView,
   RunSummary,
   StageServiceView,
   StatsView,
@@ -62,6 +63,16 @@ import type {
   Scout,
   StageRun,
 } from '../src/store/types.js';
+import {
+  envAddRow,
+  envFormChanged,
+  envFormInit,
+  envRequest,
+  envRowProblems,
+  envSetRow,
+  secretFileFormProblems,
+  secretFileRequest,
+} from '../web/src/lib/repos.js';
 import {
   ASSESS_AGENTS_YAML,
   ASSESS_WORKFLOW_YAML,
@@ -5295,6 +5306,50 @@ describe('trying a repo’s commands', () => {
     const got = await call('GET', '/api/repos/demo/trial');
     expect((got.json as RepoTrial).results[0]?.outputTail).toBe('token=*** seen=***\n');
     expect(got.text).not.toContain(secret);
+  });
+
+  it("takes the variables and secret files the dashboard's forms send, and the trial uses them", async () => {
+    h = await harness({ setupCommands: [], verifyCommands: [] });
+    const secret = 'sk-form-9c8b7a6d5e4f';
+    // A variable filled in on the form's blank row, and a secret file added.
+    const filled = envSetRow(envFormInit([]), 0, { name: 'API_KEY', value: secret });
+    expect(envRowProblems(filled).size).toBe(0);
+    const saved = await call('PUT', '/api/repos/demo/env', { env: envRequest(filled) });
+    expect(saved.status).toBe(200);
+    const file = { path: '.env', content: `DB_PASSWORD=${secret}-db\n` };
+    expect(secretFileFormProblems(file, (saved.json as RepoView).files)).toEqual([]);
+    const withFile = await call('PUT', '/api/repos/demo/files', {
+      files: secretFileRequest(file),
+    });
+    expect(withFile.status).toBe(200);
+
+    // Reloaded, the repo shows the name, set, and the path; never the value or the content.
+    const reloaded = await call('GET', '/api/repos');
+    const view = (reloaded.json as RepoView[])[0] as RepoView;
+    expect(view.env).toEqual([{ name: 'API_KEY', set: true }]);
+    expect(view.files).toEqual([{ path: '.env' }]);
+    expect(reloaded.text).not.toContain(secret);
+
+    // The form opened again and saved unchanged keeps the value.
+    const again = envFormInit(view.env);
+    expect(again.rows).toEqual([{ id: 0, name: 'API_KEY', value: '', saved: true }]);
+    expect(envFormChanged(again)).toBe(false);
+    expect((await call('PUT', '/api/repos/demo/env', { env: envRequest(again) })).status).toBe(200);
+    expect(readRepoEnv(h.master.paths, h.repo.id)).toEqual({ API_KEY: secret });
+
+    // The trial after it gets both.
+    const check = 'test "$API_KEY" = "sk-form-9c8b7a6d5e4f" && grep -q DB_PASSWORD= .env';
+    await call('POST', '/api/repos/demo/trial', { verifyCommands: [check] });
+    const over = await trialOver();
+    expect(over).toMatchObject({ status: 'passed', error: null });
+    expect(over.results.map((r) => [r.command, r.ok])).toEqual([[check, true]]);
+
+    // A reserved name or a path into .git is pointed out on its row and not sent.
+    const reserved = envSetRow(envAddRow(again), 1, { name: 'GH_TOKEN', value: 'x' });
+    expect(envRowProblems(reserved).get(1)).toContain('GH_TOKEN');
+    expect(secretFileFormProblems({ path: '.git/config', content: 'x' }, view.files)[0]).toContain(
+      '.git',
+    );
   });
 
   it("writes the repo's secret files into the trial's worktree, masked in what it keeps", async () => {

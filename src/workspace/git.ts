@@ -15,7 +15,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { killProcessGroup } from '../adapters/process.js';
-import { repoFilePathProblem } from '../config/repo-env.js';
+import { repoFilePathProblem } from '../config/flow.js';
 import { t } from '../i18n.js';
 import { errorMessage } from '../util.js';
 

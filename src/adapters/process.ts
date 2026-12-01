@@ -2,6 +2,12 @@ import { execFile, spawn } from 'node:child_process';
 import { createWriteStream, lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
+import {
+  ASKPASS_VARS,
+  GITHUB_TOKEN_VARS,
+  GITLAB_TOKEN_VARS,
+  isReservedEnvName,
+} from '../config/flow.js';
 
 /**
  * The GitHub token agents and their commands get: invalid on purpose. gh takes GH_TOKEN before
@@ -16,67 +22,6 @@ export const AGENT_GH_TOKEN = 'ares1-agent-no-github-access';
  * falling back to that one.
  */
 export const AGENT_GITLAB_TOKEN = 'ares1-agent-no-gitlab-access';
-
-/** Variables that hand GitHub credentials to gh and other tools. */
-export const GITHUB_TOKEN_VARS = [
-  'GH_TOKEN',
-  'GITHUB_TOKEN',
-  'GH_ENTERPRISE_TOKEN',
-  'GITHUB_ENTERPRISE_TOKEN',
-] as const;
-
-/**
- * Variables that hand GitLab credentials to glab and other tools: glab reads the first three as
- * its token and CI_JOB_TOKEN when it logs in by itself in CI; python-gitlab reads the
- * GITLAB_PRIVATE_TOKEN and GITLAB_OAUTH_TOKEN ones.
- */
-export const GITLAB_TOKEN_VARS = [
-  'GITLAB_TOKEN',
-  'GITLAB_ACCESS_TOKEN',
-  'OAUTH_TOKEN',
-  'GLAB_TOKEN',
-  'CI_JOB_TOKEN',
-  'GITLAB_PRIVATE_TOKEN',
-  'GITLAB_OAUTH_TOKEN',
-] as const;
-
-/**
- * Programs git and ssh ask for a password when there is no terminal. Editors set them to hand
- * out their own logins (VS Code's GIT_ASKPASS answers with its GitHub session).
- */
-export const ASKPASS_VARS = ['GIT_ASKPASS', 'SSH_ASKPASS'] as const;
-
-/** Reserved names besides those of the credential lists above and the prefixes below. */
-const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set([
-  // Set by the Master on commands and services (verify/commands.ts, verify/serve.ts).
-  'PORT',
-  'CI',
-  'FORCE_COLOR',
-  'NO_COLOR',
-  // Where programs and the agent CLIs' logins are found.
-  'PATH',
-  'HOME',
-  // What keeps agents and their commands away from the code hosts (agentEnv).
-  'GH_CONFIG_DIR',
-  'GIT_TERMINAL_PROMPT',
-  ...GITHUB_TOKEN_VARS,
-  ...GITLAB_TOKEN_VARS,
-  ...ASKPASS_VARS,
-]);
-
-/**
- * Whether a repo may not set the environment variable `name` for its commands and agents: the
- * Master sets it itself (PORT, ARES1_SERVICE_URL and every other ARES1_ one, CI, the color
- * switches), it finds programs and logins (PATH, HOME), or it keeps them from the code hosts'
- * credentials (the token, askpass and gh config variables, GIT_TERMINAL_PROMPT, and git's
- * GIT_CONFIG_* config, which could bring back a credential helper). Case-sensitive, like the
- * environment.
- */
-export function isReservedEnvName(name: string): boolean {
-  return (
-    RESERVED_ENV_NAMES.has(name) || name.startsWith('GIT_CONFIG_') || name.startsWith('ARES1_')
-  );
-}
 
 /**
  * The environment of agent CLIs and of the commands run on their work (setup and verify

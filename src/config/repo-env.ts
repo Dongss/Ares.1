@@ -11,53 +11,24 @@
 import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { isReservedEnvName } from '../adapters/process.js';
 import { t } from '../i18n.js';
 import { errorMessage } from '../util.js';
-import { MAX_REPO_FILE_BYTES } from './flow.js';
+import {
+  MAX_REPO_FILE_BYTES,
+  repoEnvNameProblem,
+  repoEnvValueProblem,
+  repoFilePathProblem,
+  repoFilePathsClash,
+} from './flow.js';
 import type { HomePaths } from './load.js';
 
 /** A repo's environment variables: name → value. */
 export type RepoEnv = Record<string, string>;
 
-/** What a variable name looks like: what shells take as one. */
-const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
-
 /** What a repo id looks like (the store's ids), so that it never names a path outside the dir. */
 const REPO_ID = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
-/** Why `name` cannot be a repo's variable, or null when it can. Names may show; values never. */
-export function repoEnvNameProblem(name: string): string | null {
-  if (!ENV_NAME.test(name)) {
-    return t({
-      zh: `变量名 ${JSON.stringify(name)} 不合法：只能包含字母、数字和 _，且不能以数字开头`,
-      en: `${JSON.stringify(name)} is not a valid variable name: it may only contain letters, digits and _, and may not start with a digit`,
-    });
-  }
-  if (isReservedEnvName(name)) {
-    return t({
-      zh: `变量名 ${name} 是保留的：Master 自己设置它，或用它把 Agent 和命令同代码托管平台的凭据隔开，仓库不能设置`,
-      en: `${name} is reserved: the Master sets it itself or uses it to keep agents and commands away from the code hosts' credentials, so a repo cannot set it`,
-    });
-  }
-  return null;
-}
-
-/** Why `value` cannot be the value of the variable `name`, or null when it can. */
-export function repoEnvValueProblem(name: string, value: unknown): string | null {
-  if (typeof value !== 'string') {
-    return t({ zh: `变量 ${name} 的值应为字符串`, en: `The value of ${name} should be a string` });
-  }
-  if (value.includes('\0')) {
-    return t({
-      zh: `变量 ${name} 的值不能包含空字符（\\0）`,
-      en: `The value of ${name} may not contain a null character (\\0)`,
-    });
-  }
-  return null;
-}
-
-/** A variable name a repo may set. */
+/** A variable name a repo may set (`repoEnvNameProblem`). */
 export const RepoEnvNameSchema = z.string().superRefine((name, ctx) => {
   const problem = repoEnvNameProblem(name);
   if (problem) ctx.addIssue({ code: 'custom', message: problem });
@@ -168,67 +139,6 @@ export function deleteRepoEnv(paths: HomePaths, repoId: string): void {
 /** A repo's secret files: path relative to the repo's root, `/` between its parts → content. */
 export type RepoFiles = Record<string, string>;
 
-/** Characters below the space and DEL: a \0 or a line break has no place in a path. */
-// biome-ignore lint/suspicious/noControlCharactersInRegex: they are what it looks for.
-const CONTROL = /[\u0000-\u001f\u007f]/;
-
-/**
- * Code points macOS's file systems leave out of a name when they compare it, so that `.g\u200cit`
- * is `.git` there; git refuses them in `.git` for the same reason.
- */
-const HFS_IGNORED = /[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g;
-
-/**
- * Why `path` cannot be where a repo's secret file goes, or null when it can: a path relative to
- * the repo's root with `/` between its parts, none of them empty, `.` or `..` (nothing outside
- * the worktree) nor `.git` in any case (macOS tells no case apart: git's own files). Whether the
- * target branch has committed a file there is for git to say. Says which path, nothing else.
- */
-export function repoFilePathProblem(path: string): string | null {
-  const shown = JSON.stringify(path);
-  if (path === '') {
-    return t({ zh: '私密文件的路径不能为空', en: "A secret file's path may not be empty" });
-  }
-  if (CONTROL.test(path)) {
-    return t({
-      zh: `私密文件的路径 ${shown} 不能包含控制字符（比如 \\0 或换行）`,
-      en: `The secret file path ${shown} may not contain control characters (such as \\0 or a line break)`,
-    });
-  }
-  if (path.includes('\\')) {
-    return t({
-      zh: `私密文件的路径 ${shown} 不能包含反斜杠：各级目录之间用 / 分隔`,
-      en: `The secret file path ${shown} may not contain a backslash: use / between directories`,
-    });
-  }
-  if (path.startsWith('/')) {
-    return t({
-      zh: `私密文件的路径 ${shown} 应为相对仓库根目录的路径，不能以 / 开头`,
-      en: `The secret file path ${shown} should be relative to the repo's root, not start with /`,
-    });
-  }
-  const parts = path.split('/');
-  if (parts.includes('')) {
-    return t({
-      zh: `私密文件的路径 ${shown} 不能有空的一级（结尾的 / 或连续的 //）`,
-      en: `The secret file path ${shown} may not have an empty part (a / at the end, or //)`,
-    });
-  }
-  if (parts.some((part) => part === '.' || part === '..')) {
-    return t({
-      zh: `私密文件的路径 ${shown} 不能包含 . 或 .. 这样的一级：文件只能写在仓库的工作目录里`,
-      en: `The secret file path ${shown} may not have . or .. as a part: the file goes inside the repo's worktree`,
-    });
-  }
-  if (parts.some((part) => part.replace(HFS_IGNORED, '').toLowerCase() === '.git')) {
-    return t({
-      zh: `私密文件的路径 ${shown} 不能落进 .git：那是 git 自己的目录`,
-      en: `The secret file path ${shown} may not lead into .git, which is git's own directory`,
-    });
-  }
-  return null;
-}
-
 /** Why `content` cannot be that of the secret file at `path`, or null when it can. */
 export function repoFileContentProblem(path: string, content: unknown): string | null {
   const shown = JSON.stringify(path);
@@ -249,40 +159,6 @@ export function repoFileContentProblem(path: string, content: unknown): string |
       zh: `私密文件 ${shown} 超过了 1 MiB 的上限`,
       en: `The secret file ${shown} is larger than the limit of 1 MiB`,
     });
-  }
-  return null;
-}
-
-/** A path as a file system that ignores case and Unicode normalization (macOS's) compares it. */
-const foldPath = (path: string) => path.replace(HFS_IGNORED, '').normalize('NFC').toLowerCase();
-
-/**
- * Why secret files at all of `paths` (valid ones) cannot be in one worktree, or null when they
- * can: one would be in a directory that another is, or two are one file where case is not told
- * apart (macOS: `.env` and `.ENV`). Says which paths, nothing else.
- */
-export function repoFilePathsClash(paths: readonly string[]): string | null {
-  const folded = paths.map((path) => [path, foldPath(path)] as const);
-  for (const [i, [a, fa]] of folded.entries()) {
-    for (const [b, fb] of folded.slice(i + 1)) {
-      if (fa === fb) {
-        return t({
-          zh: `私密文件 ${a} 和 ${b} 只有大小写不同，在不区分大小写的文件系统（比如 macOS）上是同一个文件`,
-          en: `The secret files ${a} and ${b} differ in case only, which makes them one file where case is not told apart (macOS, say)`,
-        });
-      }
-      const [outer, inner] = fb.startsWith(`${fa}/`)
-        ? [a, b]
-        : fa.startsWith(`${fb}/`)
-          ? [b, a]
-          : [];
-      if (outer !== undefined && inner !== undefined) {
-        return t({
-          zh: `私密文件 ${inner} 会在 ${outer} 这个目录里，而 ${outer} 自己也是私密文件`,
-          en: `The secret file ${inner} would be in ${outer}, which is a secret file itself`,
-        });
-      }
-    }
   }
   return null;
 }

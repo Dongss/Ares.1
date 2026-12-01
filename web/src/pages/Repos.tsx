@@ -1,7 +1,7 @@
 import { type FormEvent, useState } from 'react';
-import type { ConfigView, RepoDetection, RepoEnvVar, RepoView } from '../../../src/api/types.js';
+import type { ConfigView, RepoDetection, RepoView } from '../../../src/api/types.js';
 import { REPO_WORKFLOWS_DIR } from '../../../src/config/flow.js';
-import { join, t } from '../../../src/i18n.js';
+import { t } from '../../../src/i18n.js';
 import type { Repo } from '../../../src/store/types.js';
 import { OnboardWizard } from '../components/OnboardWizard.js';
 import {
@@ -9,6 +9,7 @@ import {
   CommandsFields,
   DetectionNote,
   detectHint,
+  EnvVars,
   RegisterForm,
   SecretFiles,
   ServeFields,
@@ -158,7 +159,7 @@ function RepoCard(props: {
         <div className="wide">
           <dt>{t({ zh: '环境变量', en: 'Environment variables' })}</dt>
           <dd>
-            <EnvNames env={repo.env} />
+            <EnvVars repo={repo} onChanged={onChanged} />
           </dd>
         </div>
         <div className="wide">
@@ -203,22 +204,6 @@ function RepoCard(props: {
       </div>
       <ErrorBox>{action.error}</ErrorBox>
     </section>
-  );
-}
-
-/** The names of the repo's environment variables; the Master never gives their values. */
-function EnvNames({ env }: { env: RepoEnvVar[] }) {
-  if (env.length === 0) return <span className="muted">{t({ zh: '无', en: 'None' })}</span>;
-  return (
-    <>
-      <span className="env-names">{join(env.map((v) => v.name))}</span>
-      <div className="hint">
-        {t({
-          zh: '只列名字：值保存在 Master 的数据目录里，看板读不到。',
-          en: "Names only: the values stay in the Master's data directory, out of the dashboard's reach.",
-        })}
-      </div>
-    </>
   );
 }
 

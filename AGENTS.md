@@ -185,7 +185,11 @@ test/
     often that source is polled (`sourcePollMinutes`), the defaults of a repo's entry there, which
     the schema fills in and the dashboard's form starts from (`REPO_SOURCE_DEFAULTS`), the
     defaults and limits of a repo's service settings, which the API and the dashboard's form both
-    go by (`REPO_SERVE_DEFAULTS` / `serveReadyPathValid` / `serveReadyTimeoutValid`), whether a
+    go by (`REPO_SERVE_DEFAULTS` / `serveReadyPathValid` / `serveReadyTimeoutValid`), which names
+    and values a repo's environment variables may have, the reserved names among them
+    (`repoEnvNameProblem` / `repoEnvValueProblem` / `isReservedEnvName`), and where its secret
+    files may go (`repoFilePathProblem` / `repoFilePathsClash`), which the API, the agents'
+    environment and the dashboard's forms all go by, whether a
     repo delivers through pull
     requests (`deliversByPr` / `repoDeliversByPr`: GitHub repos with `deliver: pr`, GitLab repos
     with `deliver: mr`, their merge requests) and what the texts call them (`changeRequestTerms`:

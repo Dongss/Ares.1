@@ -25,9 +25,11 @@ import {
   onboardReminders,
   onboardStart,
   onboardStepHeading,
+  onboardStepNumber,
   onboardStepSummary,
   onboardSteps,
   onboardStepTitle,
+  secretsStepNext,
   skipTrialWarning,
   sourceStepNote,
   trialFailure,
@@ -160,50 +162,55 @@ function walk(...ends: ('done' | 'skipped')[]): OnboardState {
 }
 
 describe('the steps', () => {
-  it('go register, commands, trial, source, then the last page', () => {
-    expect(ONBOARD_STEPS).toEqual(['register', 'commands', 'trial', 'source']);
+  it('go register, commands, secrets, trial, source, then the last page', () => {
+    expect(ONBOARD_STEPS).toEqual(['register', 'commands', 'secrets', 'trial', 'source']);
     let state = onboardStart();
     const visited = [state.at];
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 5; i++) {
       state = onboardNext(state);
       visited.push(state.at);
     }
-    expect(visited).toEqual(['register', 'commands', 'trial', 'source', 'done']);
+    expect(visited).toEqual(['register', 'commands', 'secrets', 'trial', 'source', 'done']);
     expect(onboardNext(state)).toBe(state);
   });
 
   it('remember how each step ended', () => {
-    const state = walk('done', 'done', 'skipped', 'skipped');
+    const state = walk('done', 'done', 'skipped', 'skipped', 'skipped');
     expect(state.at).toBe('done');
     expect(state.ended).toEqual({
       register: 'done',
       commands: 'done',
+      secrets: 'skipped',
       trial: 'skipped',
       source: 'skipped',
     });
   });
 
   it('go back to a step passed, never to registering', () => {
-    const atTrial = walk('done', 'done');
+    const atTrial = walk('done', 'done', 'done');
     expect(atTrial.at).toBe('trial');
     expect(onboardCanGoBack(atTrial, 'register')).toBe(false);
     expect(onboardCanGoBack(atTrial, 'commands')).toBe(true);
+    expect(onboardCanGoBack(atTrial, 'secrets')).toBe(true);
     expect(onboardCanGoBack(atTrial, 'trial')).toBe(false);
     expect(onboardCanGoBack(atTrial, 'source')).toBe(false);
     expect(onboardBack(atTrial, 'register')).toBe(atTrial);
     expect(onboardBack(atTrial, 'source')).toBe(atTrial);
     expect(onboardBack(atTrial, 'commands').at).toBe('commands');
+    expect(onboardBack(atTrial, 'secrets').at).toBe('secrets');
 
-    const done = walk('done', 'done', 'done', 'done');
+    const done = walk('done', 'done', 'done', 'done', 'done');
     expect(onboardCanGoBack(done, 'source')).toBe(true);
     expect(onboardCanGoBack(done, 'trial')).toBe(true);
     expect(onboardCanGoBack(onboardStart(), 'commands')).toBe(false);
   });
 
   it('go forward again one by one after going back, ending each step again', () => {
-    const done = walk('done', 'done', 'done', 'done');
+    const done = walk('done', 'done', 'done', 'done', 'done');
     let state = onboardBack(done, 'commands');
     expect(state.at).toBe('commands');
+    state = onboardNext(state);
+    expect(state.at).toBe('secrets');
     state = onboardNext(state);
     expect(state.at).toBe('trial');
     state = onboardNext(state, 'skipped');
@@ -213,30 +220,50 @@ describe('the steps', () => {
 
   it('mark the steps passed, the current one and those ahead', () => {
     const marks = (s: OnboardState) => onboardSteps(s).map((i) => i.mark);
-    expect(marks(onboardStart())).toEqual(['current', 'todo', 'todo', 'todo']);
-    expect(marks(walk('done', 'done', 'skipped'))).toEqual(['done', 'done', 'skipped', 'current']);
-    expect(marks(walk('done', 'done', 'skipped', 'done'))).toEqual([
+    expect(marks(onboardStart())).toEqual(['current', 'todo', 'todo', 'todo', 'todo']);
+    expect(marks(walk('done', 'done', 'skipped', 'skipped'))).toEqual([
+      'done',
+      'done',
+      'skipped',
+      'skipped',
+      'current',
+    ]);
+    expect(marks(walk('done', 'done', 'done', 'skipped', 'done'))).toEqual([
+      'done',
       'done',
       'done',
       'skipped',
       'done',
     ]);
     // Steps passed before going back are ahead again.
-    const back = onboardBack(walk('done', 'done', 'done', 'done'), 'commands');
-    expect(marks(back)).toEqual(['done', 'current', 'todo', 'todo']);
-    const items = onboardSteps(walk('done', 'done', 'done'));
-    expect(items.map((i) => i.n)).toEqual([1, 2, 3, 4]);
-    expect(items.map((i) => i.canGoBack)).toEqual([false, true, true, false]);
-    expect(items.map((i) => i.title)).toEqual(['登记仓库', '检查命令', '试运行', '需求来源']);
+    const back = onboardBack(walk('done', 'done', 'done', 'done', 'done'), 'commands');
+    expect(marks(back)).toEqual(['done', 'current', 'todo', 'todo', 'todo']);
+    const items = onboardSteps(walk('done', 'done', 'done', 'done'));
+    expect(items.map((i) => i.n)).toEqual([1, 2, 3, 4, 5]);
+    expect(items.map((i) => i.canGoBack)).toEqual([false, true, true, true, false]);
+    expect(items.map((i) => i.title)).toEqual([
+      '登记仓库',
+      '检查命令',
+      '环境变量和私密文件',
+      '试运行',
+      '需求来源',
+    ]);
   });
 
   it('say what each step is', () => {
     expect(onboardStepHeading('register')).toBe('第 1 步：登记仓库');
-    expect(onboardStepHeading('source')).toBe('第 4 步：需求来源');
+    expect(onboardStepHeading('secrets')).toBe('第 3 步：环境变量和私密文件');
+    expect(onboardStepHeading('source')).toBe('第 5 步：需求来源');
     expect(backToStepLabel('commands')).toBe('回到第 2 步');
+    expect(backToStepLabel('secrets')).toBe('回到第 3 步');
+    expect(ONBOARD_STEPS.map(onboardStepNumber)).toEqual([1, 2, 3, 4, 5]);
     for (const step of ONBOARD_STEPS) expect(onboardStepSummary(step)).not.toBe('');
+    expect(onboardStepSummary('secrets')).toContain('跳过');
+    expect(onboardStepSummary('secrets')).toContain('只看得到名字和路径');
     expect(onboardStepSummary('trial')).toContain('不建 Run');
+    expect(onboardStepSummary('trial')).toContain('环境变量和私密文件');
     expect(onboardStepSummary('source')).toContain('ares1:ready');
+    expect(onboardEntryHint()).toContain('环境变量和私密文件');
   });
 
   it('speak of the start command where the commands are filled in and tried', () => {
@@ -250,9 +277,34 @@ describe('the steps', () => {
   it('say that closing keeps the repo once it is registered', () => {
     expect(onboardCloseNote('register')).toBeNull();
     expect(onboardCloseNote('done')).toBeNull();
-    for (const at of ['commands', 'trial', 'source'] as const) {
+    for (const at of ['commands', 'secrets', 'trial', 'source'] as const) {
       expect(onboardCloseNote(at)).toContain('不会撤销');
     }
+  });
+});
+
+describe('the variables and secret files step', () => {
+  it('saves what the variables form has first, then goes on', () => {
+    for (const registered of [true, false]) {
+      expect(secretsStepNext({ envChanged: true, registered })).toEqual({
+        saves: true,
+        end: 'done',
+        label: '保存变量，下一步',
+      });
+    }
+  });
+
+  it('goes on once the repo has variables or secret files, and is skipped while it has none', () => {
+    expect(secretsStepNext({ envChanged: false, registered: true })).toEqual({
+      saves: false,
+      end: 'done',
+      label: '下一步',
+    });
+    expect(secretsStepNext({ envChanged: false, registered: false })).toEqual({
+      saves: false,
+      end: 'skipped',
+      label: '不需要，跳过',
+    });
   });
 });
 
@@ -322,6 +374,7 @@ describe('the trial step', () => {
     const failed = trialStepView('failed', false);
     expect(failed).toMatchObject({ startLabel: '再试一次', canStart: true, canContinue: false });
     expect(failed.note).toContain('回到第 2 步');
+    expect(failed.note).toContain('回到第 3 步补');
     expect(failed.skipWarning).not.toBeNull();
 
     const passed = trialStepView('passed', false);
@@ -480,6 +533,7 @@ describe('the last page', () => {
     // No scout: going back to choose one.
     expect(steps[2]).toMatchObject({ link: null, back: 'source' });
     expect(steps[2]?.text).toContain('侦察 Agent');
+    expect(steps[2]?.text).toContain('回到第 5 步');
   });
 
   it('sends GitHub repos without issues_repo to the Issues page', () => {
@@ -552,6 +606,11 @@ describe('in English', () => {
     }
     texts.push(...onboardSteps(walk('done', 'skipped')).map((i) => i.title));
     texts.push(commandsWarning('') ?? '');
+    for (const envChanged of [true, false]) {
+      for (const registered of [true, false]) {
+        texts.push(secretsStepNext({ envChanged, registered }).label);
+      }
+    }
     for (const outcome of ['none', 'running', 'passed', 'failed'] as const) {
       const view = trialStepView(outcome, false);
       texts.push(view.startLabel, view.note, view.skipWarning ?? '');
@@ -590,7 +649,8 @@ describe('in English', () => {
     }
     for (const text of texts) expect(text).not.toMatch(CJK);
 
-    expect(onboardStepHeading('trial')).toBe('Step 3: Trial run');
+    expect(onboardStepHeading('secrets')).toBe('Step 3: Variables and secret files');
+    expect(onboardStepHeading('trial')).toBe('Step 4: Trial run');
     expect(trialFailure(failedAt({ exitCode: 2 }))?.reason).toBe('failed with exit code 2.');
     expect(trialFailure(serviceFailed({ reason: 'timeout' }))?.reason).toBe(
       'timed out: the service was not ready within 30 seconds.',

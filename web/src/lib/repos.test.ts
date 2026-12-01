@@ -5,7 +5,11 @@ import type {
   RepoTrialResult,
   RepoTrialService,
 } from '../../../src/api/types.js';
-import { MAX_REPO_FILE_BYTES } from '../../../src/config/flow.js';
+import {
+  MAX_REPO_FILE_BYTES,
+  repoEnvNameProblem,
+  repoFilePathProblem,
+} from '../../../src/config/flow.js';
 import { setLang } from '../../../src/i18n.js';
 import {
   type AddRepoForm,
@@ -14,7 +18,17 @@ import {
   detectedBox,
   detectionNote,
   detectLabel,
+  type EnvForm,
   emptyServeForm,
+  envAddRow,
+  envFormChanged,
+  envFormInit,
+  envRemovedNames,
+  envRemoveRow,
+  envRequest,
+  envRowProblems,
+  envSetLabel,
+  envSetRow,
   lacksVerify,
   missingProgramNote,
   newRepoInput,
@@ -32,9 +46,11 @@ import {
   repoPathLabel,
   type SecretFileForm,
   type ServeForm,
+  secretFileContentProblem,
   secretFileDeletion,
   secretFileFormProblems,
   secretFilePath,
+  secretFilePathProblem,
   secretFileRegistered,
   secretFileRequest,
   serveFormBlank,
@@ -50,6 +66,7 @@ import {
   targetBranchPlaceholder,
   trialHint,
   trialLabel,
+  trialMentionsUnset,
   trialNothingNote,
   trialRowNote,
   trialRows,
@@ -57,6 +74,7 @@ import {
   trialServiceView,
   trialStatusBadge,
   trialSummary,
+  trialUnsetHint,
 } from './repos.js';
 
 afterEach(() => setLang('zh'));
@@ -789,25 +807,51 @@ describe('secret file form', () => {
   });
 
   it('needs a path, and a content within the limit counted in UTF-8 bytes', () => {
-    expect(secretFileFormProblems(file('.env', 'A=1'))).toEqual([]);
+    expect(secretFileFormProblems(file('.env', 'A=1'), [])).toEqual([]);
     // An empty file is a file too.
-    expect(secretFileFormProblems(file('.env'))).toEqual([]);
-    expect(secretFileFormProblems(file('  ', 'A=1'))).toEqual(['要填文件的路径']);
-    expect(secretFileFormProblems(file('.env', 'x'.repeat(MAX_REPO_FILE_BYTES)))).toEqual([]);
-    expect(secretFileFormProblems(file('.env', 'x'.repeat(MAX_REPO_FILE_BYTES + 1)))).toEqual([
+    expect(secretFileFormProblems(file('.env'), [])).toEqual([]);
+    expect(secretFileFormProblems(file('  ', 'A=1'), [])).toEqual(['要填文件的路径']);
+    expect(secretFileFormProblems(file('.env', 'x'.repeat(MAX_REPO_FILE_BYTES)), [])).toEqual([]);
+    expect(secretFileFormProblems(file('.env', 'x'.repeat(MAX_REPO_FILE_BYTES + 1)), [])).toEqual([
       '内容超过了 1.0 MB 的上限',
     ]);
+    expect(secretFileContentProblem(file('.env', 'x'.repeat(MAX_REPO_FILE_BYTES + 1)))).toBe(
+      '内容超过了 1.0 MB 的上限',
+    );
     // Three bytes each: fewer characters than the limit, more bytes.
     const wide = '密'.repeat(Math.floor(MAX_REPO_FILE_BYTES / 3) + 1);
     expect(wide.length).toBeLessThan(MAX_REPO_FILE_BYTES);
-    expect(secretFileFormProblems(file('.env', wide))).toHaveLength(1);
+    expect(secretFileFormProblems(file('.env', wide), [])).toHaveLength(1);
   });
 
-  it('leaves the path rules to the Master', () => {
-    // The Master's answer says what is wrong with these; the form sends them as typed.
-    for (const path of ['../x', '.git/config', '/etc/hosts']) {
-      expect(secretFileFormProblems(file(path, 'x'))).toEqual([]);
+  it('checks the path by the rules the API has, saying which path is wrong', () => {
+    for (const path of ['.env', 'config/local.json', ' .env.local ', '.github/key.json']) {
+      expect(secretFilePathProblem(file(path), []), path).toBeNull();
     }
+    expect(secretFilePathProblem(file('../x'), [])).toContain('"../x"');
+    expect(secretFilePathProblem(file('.git/config'), [])).toContain('.git');
+    expect(secretFilePathProblem(file('/etc/hosts'), [])).toContain('不能以 / 开头');
+    expect(secretFilePathProblem(file('a\\b'), [])).toContain('反斜杠');
+    expect(secretFilePathProblem(file('config/'), [])).toContain('空的一级');
+    // The same check as the Master's, word for word.
+    for (const path of ['../x', '.git/config', '/etc/hosts', 'a//b', '.GIT/x']) {
+      expect(secretFilePathProblem(file(path), [])).toBe(repoFilePathProblem(path));
+      expect(secretFileFormProblems(file(path, 'x'), [])).toEqual([repoFilePathProblem(path)]);
+    }
+  });
+
+  it("checks the path against the repo's other secret files", () => {
+    const files = [{ path: '.env' }, { path: 'config/local.json' }];
+    // A path registered already is replaced, not a clash.
+    expect(secretFilePathProblem(file('.env'), files)).toBeNull();
+    expect(secretFilePathProblem(file('config/other.json'), files)).toBeNull();
+    expect(secretFilePathProblem(file('.ENV'), files)).toBe(
+      '私密文件 .env 和 .ENV 只有大小写不同，在不区分大小写的文件系统（比如 macOS）上是同一个文件',
+    );
+    expect(secretFilePathProblem(file('config'), files)).toBe(
+      '私密文件 config/local.json 会在 config 这个目录里，而 config 自己也是私密文件',
+    );
+    expect(secretFilePathProblem(file('.env/x'), files)).toContain('会在 .env 这个目录里');
   });
 
   it('reads a picked file within the limit only', () => {
@@ -834,7 +878,7 @@ describe('secret file form', () => {
   it('is described in English without Chinese left', () => {
     setLang('en');
     const texts = [
-      ...secretFileFormProblems(file('', 'x'.repeat(MAX_REPO_FILE_BYTES + 1))),
+      ...secretFileFormProblems(file('', 'x'.repeat(MAX_REPO_FILE_BYTES + 1)), []),
       pickedFileProblem('key.json', 2 * MAX_REPO_FILE_BYTES) ?? '',
     ];
     expect(texts).toEqual([
@@ -842,6 +886,191 @@ describe('secret file form', () => {
       'The content is larger than the limit of 1.0 MB',
       'key.json is 2.0 MB, over the limit of 1.0 MB for a secret file, so it was not read',
     ]);
+    for (const path of ['../x', '.git/config', '/etc/hosts', 'a\\b', 'a//b', '.ENV', 'config']) {
+      texts.push(secretFilePathProblem(file(path), [{ path: '.env' }, { path: 'config/a' }]) ?? '');
+    }
+    expect(texts.every((text) => text !== '')).toBe(true);
+    expect(texts.join('\n')).not.toMatch(/[一-鿿]/);
+  });
+});
+
+describe('environment variables form', () => {
+  const saved = [
+    { name: 'API_KEY', set: true as const },
+    { name: 'DATABASE_URL', set: true as const },
+  ];
+  /** The form for `saved` with the rows added after them. */
+  const withRows = (...rows: [string, string][]): EnvForm =>
+    rows.reduce((form, [name, value]) => {
+      const added = envAddRow(form);
+      const id = added.rows[added.rows.length - 1]?.id ?? -1;
+      return envSetRow(added, id, { name, value });
+    }, envFormInit(saved));
+
+  it('starts from the names the repo has, each with a blank value', () => {
+    const form = envFormInit(saved);
+    expect(form.rows).toEqual([
+      { id: 0, name: 'API_KEY', value: '', saved: true },
+      { id: 1, name: 'DATABASE_URL', value: '', saved: true },
+    ]);
+    expect(form.savedNames).toEqual(['API_KEY', 'DATABASE_URL']);
+    // A repo without variables starts with one blank row to fill in.
+    expect(envFormInit([]).rows).toEqual([{ id: 0, name: '', value: '', saved: false }]);
+    expect(envSetLabel()).toBe('已设置');
+  });
+
+  it('keeps every value left blank when saved unchanged', () => {
+    const form = envFormInit(saved);
+    expect(envRequest(form)).toEqual({ API_KEY: null, DATABASE_URL: null });
+    expect(envFormChanged(form)).toBe(false);
+    expect(envRowProblems(form).size).toBe(0);
+  });
+
+  it('replaces a value typed, keeps the others, and adds the rows added', () => {
+    let form = envSetRow(envFormInit(saved), 0, { value: 'sk-new' });
+    form = envAddRow(form);
+    form = envSetRow(form, 2, { name: ' REDIS_URL ', value: ' redis://127.0.0.1 ' });
+    expect(envRequest(form)).toEqual({
+      API_KEY: 'sk-new',
+      DATABASE_URL: null,
+      // The name trimmed, the value as typed.
+      REDIS_URL: ' redis://127.0.0.1 ',
+    });
+    expect(envFormChanged(form)).toBe(true);
+    // The name of a variable the repo has stays as it is.
+    expect(envSetRow(form, 0, { name: 'OTHER' }).rows[0]?.name).toBe('API_KEY');
+  });
+
+  it('deletes the variables whose rows were removed', () => {
+    const form = envRemoveRow(envFormInit(saved), 1);
+    expect(envRequest(form)).toEqual({ API_KEY: null });
+    expect(envRemovedNames(form)).toEqual(['DATABASE_URL']);
+    expect(envFormChanged(form)).toBe(true);
+    // Removing every row deletes all of them.
+    expect(envRequest(envRemoveRow(form, 0))).toEqual({});
+    // A row added with the name again sets it anew.
+    let again = envAddRow(form);
+    again = envSetRow(again, 2, { name: 'DATABASE_URL', value: 'postgres://x' });
+    expect(envRequest(again)).toEqual({ API_KEY: null, DATABASE_URL: 'postgres://x' });
+    expect(envRemovedNames(again)).toEqual(['DATABASE_URL']);
+    expect(envRowProblems(again).size).toBe(0);
+  });
+
+  it('leaves out the rows left blank, and sets an empty value a name was given', () => {
+    const blank = envAddRow(envFormInit(saved));
+    expect(envRequest(blank)).toEqual({ API_KEY: null, DATABASE_URL: null });
+    expect(envFormChanged(blank)).toBe(false);
+    expect(envRowProblems(blank).size).toBe(0);
+    expect(envRequest(withRows(['EMPTY', '']))).toMatchObject({ EMPTY: '' });
+  });
+
+  it('keeps a name such as __proto__ a variable of its own', () => {
+    const request = envRequest(withRows(['__proto__', 'x']));
+    expect(Object.keys(request)).toContain('__proto__');
+    expect(JSON.stringify(request)).toContain('"__proto__":"x"');
+  });
+
+  it('says which row is wrong, by the rules the API has', () => {
+    const form = withRows(
+      ['GOOD', 'v'],
+      ['', 'value without a name'],
+      ['1BAD', 'v'],
+      ['GH_TOKEN', 'v'],
+      ['ARES1_X', 'v'],
+      ['API_KEY', 'twice'],
+      ['GOOD', 'again'],
+      ['NUL', 'a\0b'],
+    );
+    const problems = envRowProblems(form);
+    const byName = (id: number) => problems.get(id);
+    // Rows 0 and 1 are the repo's, 2 is GOOD.
+    expect([...problems.keys()]).toEqual([3, 4, 5, 6, 7, 8, 9]);
+    expect(byName(2)).toBeUndefined();
+    expect(byName(3)).toBe('要填变量名');
+    expect(byName(4)).toBe(repoEnvNameProblem('1BAD'));
+    expect(byName(4)).toContain('"1BAD"');
+    expect(byName(5)).toBe(repoEnvNameProblem('GH_TOKEN'));
+    expect(byName(5)).toContain('保留');
+    expect(byName(6)).toContain('保留');
+    expect(byName(7)).toBe('变量名 API_KEY 重复了：一个名字只能有一行');
+    expect(byName(8)).toBe('变量名 GOOD 重复了：一个名字只能有一行');
+    expect(byName(9)).toContain('空字符');
+  });
+
+  it('is described in English without Chinese left', () => {
+    setLang('en');
+    const problems = envRowProblems(
+      withRows(['', 'v'], ['1BAD', 'v'], ['PATH', 'v'], ['API_KEY', 'v'], ['NUL', '\0']),
+    );
+    const texts = [envSetLabel(), ...problems.values()];
+    expect(texts).toHaveLength(6);
+    expect(texts[0]).toBe('Set');
+    expect(texts[1]).toBe('The variable needs a name');
+    expect(texts[4]).toBe('API_KEY is there twice: a name may have one row only');
+    expect(texts.join('\n')).not.toMatch(/[一-鿿]/);
+  });
+});
+
+describe('a trial that speaks of something not set', () => {
+  const failed = (outputTail: string, extra: Partial<RepoTrialResult> = {}): RepoTrialResult => ({
+    kind: 'verify',
+    command: 'npm test',
+    ok: false,
+    exitCode: 1,
+    timedOut: false,
+    durationMs: 10,
+    outputTail,
+    missingProgram: null,
+    ...extra,
+  });
+  const trial = (
+    results: RepoTrialResult[],
+    extra: Partial<Pick<RepoTrial, 'status' | 'serviceResult'>> = {},
+  ) => ({ status: 'failed' as const, results, serviceResult: null, ...extra });
+
+  it('is told by the output of what failed', () => {
+    for (const output of [
+      'Error: OPENAI_API_KEY is not set',
+      'error: environment variable DATABASE_URL not defined',
+      "TypeError: Cannot read properties of undefined (reading 'split')",
+      "KeyError: 'SECRET_KEY'",
+      '配置项 API_KEY 未设置',
+      'Missing env var STRIPE_KEY',
+      "Error: ENOENT: no such file or directory, open '/w/.env'",
+    ]) {
+      expect(trialMentionsUnset(trial([failed(output)])), output).toBe(true);
+    }
+    expect(trialMentionsUnset(trial([failed('AssertionError: expected 1 to be 2')]))).toBe(false);
+  });
+
+  it('looks at failed commands and a service that did not become ready only', () => {
+    const passed = failed('API_KEY not set, using a default', { ok: true, exitCode: 0 });
+    expect(trialMentionsUnset(trial([passed, failed('1 test failed')]))).toBe(false);
+    const service: RepoTrialService = {
+      ok: false,
+      reason: 'exited',
+      exitCode: 1,
+      url: null,
+      port: 4000,
+      durationMs: 200,
+      outputTail: 'Error: SESSION_SECRET is not set',
+      missingProgram: null,
+    };
+    expect(trialMentionsUnset(trial([], { serviceResult: service }))).toBe(true);
+    expect(
+      trialMentionsUnset(trial([], { serviceResult: { ...service, ok: true, reason: null } })),
+    ).toBe(false);
+    // Only once it failed.
+    expect(trialMentionsUnset(trial([failed('x is not set')], { status: 'running' }))).toBe(false);
+    expect(trialMentionsUnset(trial([failed('x is not set')], { status: 'passed' }))).toBe(false);
+  });
+
+  it('says where to fill them in, without guessing which', () => {
+    expect(trialUnsetHint('card')).toContain('「环境变量」「私密文件」');
+    expect(trialUnsetHint({ wizardStep: 3 })).toContain('回到第 3 步');
+    setLang('en');
+    const texts = [trialUnsetHint('card'), trialUnsetHint({ wizardStep: 3 })];
+    expect(texts[1]).toContain('go back to step 3');
     expect(texts.join('\n')).not.toMatch(/[一-鿿]/);
   });
 });

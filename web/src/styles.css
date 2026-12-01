@@ -1345,9 +1345,77 @@ textarea:focus {
   border-radius: 4px;
   background: var(--code-bg);
 }
-/* The names of a repo's environment variables on its card; never their values. */
-.env-names {
-  font-family: var(--mono);
+/* The names of a repo's environment variables on its card, each 「set」; never their values. */
+.env-vars {
+  list-style: none;
+  margin: 0 0 4px;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+}
+.env-vars code,
+.env-row-name code {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--code-bg);
+}
+/* The form that edits them: a row per variable, its name, its value box and its button. */
+.env-fields {
+  border: none;
+  margin: 0 0 8px;
+  padding: 0;
+  min-width: 0;
+}
+.env-rows {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.env-row-fields {
+  display: grid;
+  grid-template-columns: minmax(140px, 1fr) minmax(180px, 2fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+.env-row-name {
+  overflow-wrap: anywhere;
+}
+.env-row-bad input[aria-invalid] {
+  border-color: var(--danger);
+}
+.env-row-problem,
+.field > .field-problem {
+  display: block;
+  margin-top: 4px;
+  font-size: 12.5px;
+  font-weight: normal;
+  color: var(--danger);
+}
+.env-fields .form-actions {
+  flex-wrap: wrap;
+  margin-top: 0;
+}
+.field > input[aria-invalid],
+.field > textarea[aria-invalid] {
+  border-color: var(--danger);
+}
+/* Where a trial whose output speaks of something not set says to fill in variables and files. */
+.trial-unset {
+  margin: 8px 0;
+}
+/* The wizard's step of variables and secret files: the card's two forms, one after the other. */
+.onboard-secrets h4 {
+  margin: 16px 0 8px;
+}
+.onboard-secrets h4:first-child {
+  margin-top: 0;
+}
+.onboard-secrets-next {
+  margin-top: 16px;
 }
 /* The paths of a repo's secret files on its card, each with its buttons; never a content. */
 .secret-files {
@@ -1475,8 +1543,7 @@ textarea:focus {
   align-items: end;
 }
 .source-problems,
-.serve-problems,
-.secret-file-problems {
+.serve-problems {
   margin: 8px 0;
   padding: 8px 12px 8px 28px;
   border-radius: 6px;
@@ -1633,6 +1700,12 @@ button.flow-stage-body:hover:not(:disabled) {
   }
   .form-row {
     grid-template-columns: 1fr;
+  }
+  .env-row-fields {
+    grid-template-columns: 1fr auto;
+  }
+  .env-row-fields > :first-child {
+    grid-column: 1 / -1;
   }
   .flow {
     flex-direction: column;

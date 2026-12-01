@@ -9,7 +9,12 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
-import { MAX_REPO_FILE_BYTES } from '../src/config/flow.js';
+import {
+  MAX_REPO_FILE_BYTES,
+  repoEnvNameProblem,
+  repoFilePathProblem,
+  repoFilePathsClash,
+} from '../src/config/flow.js';
 import { homePaths } from '../src/config/load.js';
 import {
   allRepoSecretValues,
@@ -23,11 +28,8 @@ import {
   readRepoFiles,
   readRepoSecrets,
   repoEnvFile,
-  repoEnvNameProblem,
   repoEnvProblem,
   repoFileContentProblem,
-  repoFilePathProblem,
-  repoFilePathsClash,
   repoFileSecretValues,
   repoFilesFile,
   repoFilesProblem,

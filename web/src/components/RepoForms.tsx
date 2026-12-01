@@ -1,4 +1,4 @@
-import { type ChangeEvent, type FormEvent, useId, useState } from 'react';
+import { type ChangeEvent, type FormEvent, type ReactNode, useId, useState } from 'react';
 import type {
   ConfigView,
   DetectedCommands,
@@ -12,7 +12,7 @@ import {
   REPO_SERVE_DEFAULTS,
   REPO_SERVE_TIMEOUT_SECONDS,
 } from '../../../src/config/flow.js';
-import { t } from '../../../src/i18n.js';
+import { join, t } from '../../../src/i18n.js';
 import type { Repo, RepoServe } from '../../../src/store/types.js';
 import { api } from '../lib/api.js';
 import { useAction, useReloadOn, useResource, useTick } from '../lib/hooks.js';
@@ -20,7 +20,17 @@ import {
   adoptServeSuggestion,
   adoptSuggestionLabel,
   detectionNote,
+  type EnvForm,
   emptyServeForm,
+  envAddRow,
+  envFormChanged,
+  envFormInit,
+  envRemovedNames,
+  envRemoveRow,
+  envRequest,
+  envRowProblems,
+  envSetLabel,
+  envSetRow,
   missingProgramNote,
   newRepoInput,
   noServeNote,
@@ -36,8 +46,9 @@ import {
   type SecretFileForm,
   type ServeForm,
   type ServeSuggestion,
+  secretFileContentProblem,
   secretFileDeletion,
-  secretFileFormProblems,
+  secretFilePathProblem,
   secretFileRegistered,
   secretFileRequest,
   serveFormBlank,
@@ -56,6 +67,7 @@ import {
   targetBranchPlaceholder,
   trialHint,
   trialLabel,
+  trialMentionsUnset,
   trialNothingNote,
   trialRowNote,
   trialRows,
@@ -63,6 +75,7 @@ import {
   trialServiceView,
   trialStatusBadge,
   trialSummary,
+  trialUnsetHint,
   verifyHint,
   verifyLabel,
 } from '../lib/repos.js';
@@ -90,7 +103,7 @@ import { Badge, Collapsible, ConfirmButton, ErrorBox, Pre } from './ui.js';
 
 // The pieces of the Repos page that its cards and the wizard bringing a new project in share:
 // registering a repo, its commands, its service, trying the commands, where its requirements
-// come from, and its secret files.
+// come from, and its environment variables and secret files.
 
 /** A repo's commands, one `code` each; 「None」 without any. */
 export function CommandList({ commands }: { commands: string[] }) {
@@ -301,7 +314,7 @@ export function RegisterForm(props: {
   className: string;
   title?: string;
   commands: boolean;
-  onAdded: (repo: Repo) => void;
+  onAdded: (repo: RepoView) => void;
 }) {
   const [origin, setOrigin] = useState<RepoOrigin>('local');
   const [name, setName] = useState('');
@@ -483,9 +496,19 @@ export function TrialPanel(props: {
 /**
  * A trial as it goes or went: the setup commands, the service (started once they all passed and
  * stopped once it answered), then the verify commands. Without a start command there is no
- * service row: most repos need no service, and a row saying so on every trial is noise.
+ * service row: most repos need no service, and a row saying so on every trial is noise. When it
+ * failed with output that speaks of something not set (`trialMentionsUnset`), a hint under it
+ * says where the repo's variables and secret files are filled in: `unsetHint`, else the card.
  */
-export function TrialResult({ trial, now }: { trial: RepoTrial; now: number }) {
+export function TrialResult({
+  trial,
+  now,
+  unsetHint,
+}: {
+  trial: RepoTrial;
+  now: number;
+  unsetHint?: ReactNode;
+}) {
   const badge = trialStatusBadge(trial.status);
   const rows = trialRows(trial);
   const service = trialServiceView(trial);
@@ -520,6 +543,9 @@ export function TrialResult({ trial, now }: { trial: RepoTrial; now: number }) {
           )}
           {commandRows('verify')}
         </ul>
+      )}
+      {trialMentionsUnset(trial) && (
+        <p className="hint text-attention trial-unset">{unsetHint ?? trialUnsetHint('card')}</p>
       )}
       {trial.log && (
         <p className="hint">
@@ -1002,12 +1028,222 @@ export function SourceSettings(props: {
   );
 }
 
+/** The state of the form that edits a repo's environment variables (`useEnvForm`). */
+export type EnvFormState = ReturnType<typeof useEnvForm>;
+
+/**
+ * The form that edits the repo's environment variables, from the names it has: what keeps it
+ * from being saved, row by row, whether saving would change anything, and saving it as a whole
+ * (PUT /api/repos/:id/env), after which it starts again from the names saved.
+ */
+export function useEnvForm(repo: RepoView) {
+  const [form, setForm] = useState<EnvForm>(() => envFormInit(repo.env));
+  const action = useAction();
+  const problems = envRowProblems(form);
+  const changed = envFormChanged(form);
+  /** Saves the form; the repo as the Master answers, or undefined when it was not saved. */
+  const save = async (): Promise<RepoView | undefined> => {
+    if (problems.size > 0) return undefined;
+    const saved = await action.run(() => api.setRepoEnv(repo.id, envRequest(form)));
+    if (saved) setForm(envFormInit(saved.env));
+    return saved;
+  };
+  return {
+    form,
+    setForm,
+    problems,
+    changed,
+    save,
+    busy: action.busy,
+    error: action.error,
+  };
+}
+
+/**
+ * A repo's environment variables on its card: their names, each 「set」 (the Master never gives a
+ * value back), and the form that edits them. `onChanged`: after saving, to reload the repos.
+ */
+export function EnvVars(props: { repo: RepoView; onChanged: (repo: RepoView) => void }) {
+  const { repo } = props;
+  const [editing, setEditing] = useState(false);
+  return (
+    <>
+      {repo.env.length === 0 ? (
+        <span className="muted">{t({ zh: '无', en: 'None' })}</span>
+      ) : (
+        <ul className="env-vars">
+          {repo.env.map((v) => (
+            <li key={v.name}>
+              <code>{v.name}</code> <span className="muted">{envSetLabel()}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="hint">
+        {t({
+          zh: '只列名字：值保存在 Master 的数据目录里，看板读不到。Run 里运行代码的命令、服务和 Agent，以及试运行，都拿得到这些变量。',
+          en: "Names only: the values stay in the Master's data directory, out of the dashboard's reach. The commands, services and agents that run code in Runs, and trials, get these variables.",
+        })}
+      </div>
+      {editing ? (
+        <EnvEditor
+          repo={repo}
+          onSaved={(saved) => {
+            setEditing(false);
+            props.onChanged(saved);
+          }}
+          onCancel={() => setEditing(false)}
+        />
+      ) : (
+        <button type="button" className="link" onClick={() => setEditing(true)}>
+          {repo.env.length === 0
+            ? t({ zh: '添加环境变量', en: 'Add environment variables' })
+            : t({ zh: '编辑环境变量', en: 'Edit environment variables' })}
+        </button>
+      )}
+    </>
+  );
+}
+
+/** The card's form that edits the repo's variables, saved as a whole or cancelled. */
+function EnvEditor(props: {
+  repo: RepoView;
+  onSaved: (repo: RepoView) => void;
+  onCancel: () => void;
+}) {
+  const env = useEnvForm(props.repo);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    const saved = await env.save();
+    if (saved) props.onSaved(saved);
+  };
+  return (
+    <form className="secret-file-form" onSubmit={submit}>
+      <h3>{t({ zh: '编辑环境变量', en: 'Edit environment variables' })}</h3>
+      <EnvFields env={env} />
+      <div className="form-actions">
+        <button
+          type="submit"
+          className="btn-primary"
+          disabled={env.busy || env.problems.size > 0 || !env.changed}
+        >
+          {env.busy ? t({ zh: '保存中…', en: 'Saving…' }) : t({ zh: '保存', en: 'Save' })}
+        </button>
+        <button type="button" onClick={props.onCancel} disabled={env.busy}>
+          {t({ zh: '取消', en: 'Cancel' })}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+/**
+ * The rows of the variables' form: a variable the repo has shows its name, 「set」 and a blank
+ * value box (blank keeps its value); a row added takes a name and a value. Each row can be
+ * removed, and says what keeps it from being saved; what the Master answers shows under them.
+ * Values go in password boxes, which a switch shows as text.
+ */
+export function EnvFields({ env }: { env: EnvFormState }) {
+  const { form, setForm, problems } = env;
+  const [shown, setShown] = useState(false);
+  const removed = envRemovedNames(form);
+  const valueType = shown ? 'text' : 'password';
+  return (
+    <fieldset className="env-fields" disabled={env.busy}>
+      {form.rows.length > 0 && (
+        <ul className="env-rows">
+          {form.rows.map((row) => {
+            const problem = problems.get(row.id);
+            return (
+              <li key={row.id} className={problem ? 'env-row env-row-bad' : 'env-row'}>
+                <div className="env-row-fields">
+                  {row.saved ? (
+                    <span className="env-row-name">
+                      <code>{row.name}</code> <span className="muted">{envSetLabel()}</span>
+                    </span>
+                  ) : (
+                    <input
+                      className="mono"
+                      value={row.name}
+                      onChange={(e) => {
+                        const name = e.target.value;
+                        setForm((f) => envSetRow(f, row.id, { name }));
+                      }}
+                      placeholder="API_KEY"
+                      aria-label={t({ zh: '变量名', en: 'Variable name' })}
+                      aria-invalid={problem ? true : undefined}
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                  )}
+                  <input
+                    className="mono"
+                    type={valueType}
+                    value={row.value}
+                    onChange={(e) => {
+                      const value = e.target.value;
+                      setForm((f) => envSetRow(f, row.id, { value }));
+                    }}
+                    placeholder={
+                      row.saved
+                        ? t({
+                            zh: '留空保留原值，填了就换成新值',
+                            en: 'Blank keeps the value; type to replace it',
+                          })
+                        : t({ zh: '值', en: 'Value' })
+                    }
+                    aria-label={t({
+                      zh: `${row.name || '变量'} 的值`,
+                      en: `Value of ${row.name || 'the variable'}`,
+                    })}
+                    autoComplete="new-password"
+                    spellCheck={false}
+                  />
+                  <button type="button" onClick={() => setForm((f) => envRemoveRow(f, row.id))}>
+                    {t({ zh: '删除', en: 'Remove' })}
+                  </button>
+                </div>
+                {problem && <div className="env-row-problem">{problem}</div>}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      <div className="form-actions">
+        <button type="button" onClick={() => setForm(envAddRow)}>
+          {t({ zh: '添加一行', en: 'Add a row' })}
+        </button>
+        <label className="choice">
+          <input type="checkbox" checked={shown} onChange={(e) => setShown(e.target.checked)} />
+          {t({ zh: '显示输入的值', en: 'Show the values typed' })}
+        </label>
+      </div>
+      {removed.length > 0 && (
+        <p className="hint text-attention">
+          {t({
+            zh: `保存后会删掉：${join(removed)}`,
+            en: `Saving deletes ${join(removed)}`,
+          })}
+        </p>
+      )}
+      <p className="hint">
+        {t({
+          zh: '名字只能有字母、数字和 _，不能以数字开头；PATH、HOME、PORT、CI，代码托管平台的凭据（GH_TOKEN、GITLAB_TOKEN 等），以及以 ARES1_、GIT_CONFIG_ 开头的是保留名，不能用。保存后看板只看得到名字，值保存在 Master 的数据目录里；输出和发出去的文字里出现的值会换成 ***。',
+          en: "A name may have letters, digits and _ only, and may not start with a digit; PATH, HOME, PORT, CI, the code hosts' credentials (GH_TOKEN, GITLAB_TOKEN and the like) and names starting with ARES1_ or GIT_CONFIG_ are reserved. Once saved, the dashboard sees the names only, the values staying in the Master's data directory; a value showing in output or in what is published becomes ***.",
+        })}
+      </p>
+      <ErrorBox>{env.error}</ErrorBox>
+    </fieldset>
+  );
+}
+
 /**
  * A repo's secret files on its card: their paths, replacing one's content, deleting one (asked
  * twice) and adding one, each saved at once (PUT /api/repos/:id/files). The Master never gives a
- * content back, so the dashboard shows none. `onChanged`: after each save, to reload the repos.
+ * content back, so the dashboard shows none. `onChanged`: after each save, with the repo as the
+ * Master answers, to reload the repos.
  */
-export function SecretFiles(props: { repo: RepoView; onChanged: () => void }) {
+export function SecretFiles(props: { repo: RepoView; onChanged: (repo: RepoView) => void }) {
   const { repo, onChanged } = props;
   // The path whose content the form replaces; null: the form adds a file; undefined: no form.
   const [editing, setEditing] = useState<string | null>();
@@ -1018,7 +1254,7 @@ export function SecretFiles(props: { repo: RepoView; onChanged: () => void }) {
   };
   const remove = async (path: string) => {
     const saved = await action.run(() => api.setRepoFiles(repo.id, secretFileDeletion(path)));
-    if (saved) onChanged();
+    if (saved) onChanged(saved);
   };
   return (
     <>
@@ -1064,9 +1300,9 @@ export function SecretFiles(props: { repo: RepoView; onChanged: () => void }) {
         <SecretFileEditor
           repo={repo}
           replacing={editing}
-          onSaved={() => {
+          onSaved={(saved) => {
             setEditing(undefined);
-            onChanged();
+            onChanged(saved);
           }}
           onCancel={() => setEditing(undefined)}
         />
@@ -1083,15 +1319,22 @@ export function SecretFiles(props: { repo: RepoView; onChanged: () => void }) {
 function SecretFileEditor(props: {
   repo: RepoView;
   replacing: string | null;
-  onSaved: () => void;
+  onSaved: (repo: RepoView) => void;
   onCancel: () => void;
 }) {
   const { repo, replacing } = props;
   const [form, setForm] = useState<SecretFileForm>({ path: replacing ?? '', content: '' });
+  // The path box stays quiet until something is typed in it or saving is tried.
+  const [pathTouched, setPathTouched] = useState(false);
   const [pickError, setPickError] = useState<string>();
   const action = useAction();
-  const problems = secretFileFormProblems(form);
+  const pathProblem = replacing === null ? secretFilePathProblem(form, repo.files) : null;
+  const contentProblem = secretFileContentProblem(form);
+  const invalid = pathProblem !== null || contentProblem !== null;
   const replaces = replacing === null && secretFileRegistered(form, repo.files);
+  // What the Master answers is about the path (taken on the target branch, say) when the form
+  // adds a file: it shows by the path box, as the form's own check does.
+  const pathError = replacing === null ? action.error : undefined;
 
   const pick = async (e: ChangeEvent<HTMLInputElement>) => {
     const input = e.currentTarget;
@@ -1105,6 +1348,7 @@ function SecretFileEditor(props: {
     try {
       const content = await file.text();
       setForm((f) => ({ path: replacing ?? pickedFilePath(f.path, file.name), content }));
+      setPathTouched(true);
     } catch (err) {
       setPickError(
         t({
@@ -1117,9 +1361,10 @@ function SecretFileEditor(props: {
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (problems.length > 0) return;
+    setPathTouched(true);
+    if (invalid) return;
     const saved = await action.run(() => api.setRepoFiles(repo.id, secretFileRequest(form)));
-    if (saved) props.onSaved();
+    if (saved) props.onSaved(saved);
   };
 
   return (
@@ -1145,12 +1390,21 @@ function SecretFileEditor(props: {
             <input
               className="mono"
               value={form.path}
-              onChange={(e) => setForm((f) => ({ ...f, path: e.target.value }))}
+              onChange={(e) => {
+                const path = e.target.value;
+                setForm((f) => ({ ...f, path }));
+                setPathTouched(true);
+                // What the Master said was about the path as it was.
+                action.clearError();
+              }}
               placeholder=".env"
+              aria-invalid={pathTouched && pathProblem ? true : undefined}
               autoComplete="off"
               spellCheck={false}
               required
             />
+            {pathTouched && pathProblem && <span className="field-problem">{pathProblem}</span>}
+            {!pathProblem && pathError && <span className="field-problem">{pathError}</span>}
           </label>
         )}
         {replaces && (
@@ -1182,9 +1436,11 @@ function SecretFileEditor(props: {
             value={form.content}
             onChange={(e) => setForm((f) => ({ ...f, content: e.target.value }))}
             rows={8}
+            aria-invalid={contentProblem ? true : undefined}
             autoComplete="off"
             spellCheck={false}
           />
+          {contentProblem && <span className="field-problem">{contentProblem}</span>}
         </label>
         <label className="field">
           <span>
@@ -1207,16 +1463,10 @@ function SecretFileEditor(props: {
           en: "The content is kept in the Master's data directory (readable by the Master's system user only) and is out of the dashboard's reach once saved. It is written into the worktree when a Run starts executing, after each reset or rollback of its worktree, and in trials; it never goes into the Master's commits, even when an agent git-adds it.",
         })}
       </p>
-      {problems.length > 0 && (
-        <ul className="secret-file-problems">
-          {problems.map((p) => (
-            <li key={p}>{p}</li>
-          ))}
-        </ul>
-      )}
-      <ErrorBox>{action.error}</ErrorBox>
+      {/* Adding a file, the Master's answer shows by the path box instead. */}
+      {replacing !== null && <ErrorBox>{action.error}</ErrorBox>}
       <div className="form-actions">
-        <button type="submit" className="btn-primary" disabled={action.busy || problems.length > 0}>
+        <button type="submit" className="btn-primary" disabled={action.busy || invalid}>
           {action.busy ? t({ zh: '保存中…', en: 'Saving…' }) : t({ zh: '保存', en: 'Save' })}
         </button>
         <button type="button" onClick={props.onCancel} disabled={action.busy}>

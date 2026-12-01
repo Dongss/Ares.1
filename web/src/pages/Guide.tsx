@@ -50,7 +50,12 @@ import {
   newIssueUrl,
   platformName,
 } from '../lib/issues.js';
-import { ONBOARD_STEPS, onboardStepSummary, onboardStepTitle } from '../lib/onboard.js';
+import {
+  ONBOARD_STEPS,
+  onboardStepNumber,
+  onboardStepSummary,
+  onboardStepTitle,
+} from '../lib/onboard.js';
 import { href } from '../lib/router.js';
 import { attentionCount } from '../lib/runs.js';
 
@@ -342,6 +347,8 @@ function Intro(props: {
 
 /** How a project is brought in from scratch on the dashboard: the Repos page's wizard, in order. */
 function OnboardSection() {
+  const commandsStep = onboardStepNumber('commands');
+  const secretsStep = onboardStepNumber('secrets');
   return (
     <>
       <p>
@@ -393,8 +400,14 @@ function OnboardSection() {
       </p>
       <p className="muted">
         {t({
-          zh: '登记好的仓库在中途关掉向导后照样留着，之后在仓库卡片上接着设置：「修改」里探测和改命令、服务，「试运行」，需求来源后面的「设置」。要对跑起来的服务做检查（验收、冒烟测试、E2E）的，在向导第 2 步或者「修改」里登记服务启动命令，试运行时会起一次服务确认它能就绪。默认的 self-dev 模板在合并前有一个写了 serve: true 的验收阶段：登记了启动命令，Master 就为每个 Run 起服务、分配端口，验收 Agent 对着它逐条核对验收标准，用完停掉；没登记时 Agent 用项目自己的命令核对，照常能合并。想用项目自己的端到端测试，把这一阶段改成写了 serve: true 的命令阶段。每一步对应的 API 见 docs/running.md 的「接入新项目」，默认模板的验收见那里的「验收阶段」。',
-          en: "A registered repo stays when the wizard is closed halfway; the rest can be set on its card later: Edit to detect and change the commands and the service, Try the commands, and Set by its requirements. To check a running service (acceptance, smoke tests, E2E), register its start command in the wizard's step 2 or under Edit, and the trial starts the service once to make sure it becomes ready. The default self-dev template has an acceptance stage with serve: true before the merge: with a start command registered, the Master starts the service for each Run on a port of its own, the acceptance agent checks the acceptance criteria against it one by one, and the service is stopped afterwards; without one, the agent checks with the project's own commands and the Run still merges. To use the project's own end-to-end tests instead, make that stage a command stage with serve: true. The API behind each step is in the section on bringing in a new project of docs/running.md, and the default template's acceptance in its section on acceptance stages.",
+          zh: `项目要 API key、数据库地址之类的环境变量，或者 .env 这类不提交的文件才能跑测试、起服务时，在向导第 ${secretsStep} 步或者仓库卡片的「环境变量」「私密文件」里填。变量一行一个名字和值；已经设置的变量只显示名字和「已设置」，值框留空保存就保留原值，填了就换成新值，删掉一行保存就删掉这个变量。名字不合法、是保留名，或者私密文件的路径不合法时，表单在那一行写明哪里不对，改好之前不能保存。值和内容只保存在 Master 的数据目录里，看板读不到；Run 和试运行都用得上，输出里出现的值会换成 ***。试运行没通过、输出里提到没有设置或者未定义的东西时，结果下面会提示可以去那里补，但不猜是哪一个。`,
+          en: `If the project needs environment variables such as API keys or database addresses, or files kept out of its commits such as .env, to run its tests or start its service, fill them in at step ${secretsStep} of the wizard or under Environment variables and Secret files on the repo's card. A variable takes a row with its name and value; one set already shows its name and "Set" only, and saving with its value box blank keeps its value, a value typed replaces it, and removing its row deletes it. A name that is not valid or is reserved, or a secret file path that is not valid, is pointed out on its row, and the form cannot be saved until it is fixed. The values and contents are kept in the Master's data directory only, out of the dashboard's reach; Runs and trials get them, and a value showing in output becomes ***. When a trial fails with output that mentions something not set or undefined, a hint under its result says where to fill them in, without guessing which.`,
+        })}
+      </p>
+      <p className="muted">
+        {t({
+          zh: `登记好的仓库在中途关掉向导后照样留着，之后在仓库卡片上接着设置：「修改」里探测和改命令、服务，环境变量和私密文件，「试运行」，需求来源后面的「设置」。要对跑起来的服务做检查（验收、冒烟测试、E2E）的，在向导第 ${commandsStep} 步或者「修改」里登记服务启动命令，试运行时会起一次服务确认它能就绪。默认的 self-dev 模板在合并前有一个写了 serve: true 的验收阶段：登记了启动命令，Master 就为每个 Run 起服务、分配端口，验收 Agent 对着它逐条核对验收标准，用完停掉；没登记时 Agent 用项目自己的命令核对，照常能合并。想用项目自己的端到端测试，把这一阶段改成写了 serve: true 的命令阶段。每一步对应的 API 见 docs/running.md 的「接入新项目」，默认模板的验收见那里的「验收阶段」。`,
+          en: `A registered repo stays when the wizard is closed halfway; the rest can be set on its card later: Edit to detect and change the commands and the service, its environment variables and secret files, Try the commands, and Set by its requirements. To check a running service (acceptance, smoke tests, E2E), register its start command at step ${commandsStep} of the wizard or under Edit, and the trial starts the service once to make sure it becomes ready. The default self-dev template has an acceptance stage with serve: true before the merge: with a start command registered, the Master starts the service for each Run on a port of its own, the acceptance agent checks the acceptance criteria against it one by one, and the service is stopped afterwards; without one, the agent checks with the project's own commands and the Run still merges. To use the project's own end-to-end tests instead, make that stage a command stage with serve: true. The API behind each step is in the section on bringing in a new project of docs/running.md, and the default template's acceptance in its section on acceptance stages.`,
         })}
       </p>
     </>

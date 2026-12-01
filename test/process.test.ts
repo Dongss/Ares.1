@@ -6,17 +6,19 @@ import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import {
   AGENT_GH_TOKEN,
   AGENT_GITLAB_TOKEN,
-  ASKPASS_VARS,
   agentEnv,
-  GITHUB_TOKEN_VARS,
-  GITLAB_TOKEN_VARS,
   isOurProcess,
-  isReservedEnvName,
   killProcessGroup,
   type ProcessOptions,
   prepareAgentEnv,
   runProcess,
 } from '../src/adapters/process.js';
+import {
+  ASKPASS_VARS,
+  GITHUB_TOKEN_VARS,
+  GITLAB_TOKEN_VARS,
+  isReservedEnvName,
+} from '../src/config/flow.js';
 import { tmpDir, writeFile } from './helpers.js';
 
 // These tests start real processes through /bin/sh and rely on POSIX process groups

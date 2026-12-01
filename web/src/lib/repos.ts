@@ -1,5 +1,7 @@
 import type {
   RepoDetection,
+  RepoEnvInput,
+  RepoEnvVar,
   RepoFile,
   RepoFilesInput,
   RepoInput,
@@ -13,6 +15,10 @@ import {
   MAX_REPO_FILE_BYTES,
   REPO_SERVE_DEFAULTS,
   REPO_SERVE_TIMEOUT_SECONDS,
+  repoEnvNameProblem,
+  repoEnvValueProblem,
+  repoFilePathProblem,
+  repoFilePathsClash,
   serveReadyPathValid,
   serveReadyTimeoutValid,
 } from '../../../src/config/flow.js';
@@ -706,6 +712,56 @@ export function trialHint(branch: string, form: boolean): string {
       });
 }
 
+/**
+ * What the output of a program often says when a variable or a file it needs is missing: 「未设置」,
+ * "not set", "undefined", a KeyError on the environment, a .env not found, and the like.
+ */
+const UNSET_WORDS: readonly RegExp[] = [
+  /未设置|没有设置|未定义|未配置|缺少环境变量/,
+  /\bnot (?:set|defined|configured)\b/i,
+  /\bundefined\b/i,
+  /\benv(?:ironment)? var(?:iable)?s?\b/i,
+  /\bKeyError\b/,
+  /(?:ENOENT|no such file or directory)[^\n]*\.env\b/i,
+];
+
+/**
+ * Whether the trial failed with output that has such words (`UNSET_WORDS`): that of a command
+ * that failed, or of a service that did not become ready. Which variable or file is missing, if
+ * any, is not guessed; the dashboard only says where to fill them in.
+ */
+export function trialMentionsUnset(
+  trial: Pick<RepoTrial, 'status' | 'results' | 'serviceResult'>,
+): boolean {
+  if (trial.status !== 'failed') return false;
+  const outputs = trial.results.filter((r) => !r.ok).map((r) => r.outputTail);
+  if (trial.serviceResult && !trial.serviceResult.ok) outputs.push(trial.serviceResult.outputTail);
+  return outputs.some((output) => UNSET_WORDS.some((words) => words.test(output)));
+}
+
+/**
+ * What a failed trial says under its result when its output has words of something not set
+ * (`trialMentionsUnset`): where the repo's variables and secret files are filled in, on its card
+ * (`card`) or in the wizard's step `wizardStep` (its number), without guessing which.
+ */
+export function trialUnsetHint(where: { wizardStep: number } | 'card'): string {
+  const lead = t({
+    zh: '没通过的输出里提到了没有设置或者未定义的东西。',
+    en: 'The output of what failed mentions something not set or undefined.',
+  });
+  if (where === 'card') {
+    return `${lead}${t({
+      zh: '如果项目要的环境变量或者不提交的文件（比如 .env）还没登记，可以在这个仓库卡片的「环境变量」「私密文件」里补上，再试一次。',
+      en: " If the project needs environment variables or files kept out of its commits (.env, say) that are not registered yet, add them under Environment variables and Secret files on the repo's card, then try again.",
+    })}`;
+  }
+  const n = where.wizardStep;
+  return `${lead}${t({
+    zh: `如果项目要的环境变量或者不提交的文件（比如 .env）还没登记，可以回到第 ${n} 步补上，再试一次。`,
+    en: ` If the project needs environment variables or files kept out of its commits (.env, say) that are not registered yet, go back to step ${n} to add them, then try again.`,
+  })}`;
+}
+
 /** What a trial says when it has nothing to try. */
 export function trialNothingNote(): string {
   return t({
@@ -740,24 +796,41 @@ function secretFileLimit(): string {
 }
 
 /**
- * What keeps the form from being saved, one line each: no path, or a content over the size
- * limit. The path's other rules (relative, no `..`, not in `.git`, not a file committed on the
- * target branch) are the Master's to check; its answer says which one a path breaks.
+ * What is wrong with the path the form saves at, said by the path's box, or null: none typed, a
+ * path the API refuses (`repoFilePathProblem`: not relative, `..`, in `.git`, …), or one that
+ * cannot be in a worktree with the repo's other secret files (`files`; `repoFilePathsClash`).
+ * The path of a registered file is fine, saving replaces its content. Whether the target branch
+ * has committed a file there is the Master's to say: its answer shows by the box too.
  */
-export function secretFileFormProblems(form: SecretFileForm): string[] {
-  const problems: string[] = [];
-  if (secretFilePath(form) === '') {
-    problems.push(t({ zh: '要填文件的路径', en: "The file's path is needed" }));
-  }
-  if (utf8Bytes(form.content) > MAX_REPO_FILE_BYTES) {
-    problems.push(
-      t({
-        zh: `内容超过了 ${secretFileLimit()} 的上限`,
-        en: `The content is larger than the limit of ${secretFileLimit()}`,
-      }),
-    );
-  }
-  return problems;
+export function secretFilePathProblem(
+  form: Pick<SecretFileForm, 'path'>,
+  files: readonly RepoFile[],
+): string | null {
+  const path = secretFilePath(form);
+  if (path === '') return t({ zh: '要填文件的路径', en: "The file's path is needed" });
+  const problem = repoFilePathProblem(path);
+  if (problem) return problem;
+  const others = files.map((f) => f.path).filter((p) => p !== path);
+  return repoFilePathsClash([...others, path]);
+}
+
+/** What is wrong with the content the form saves, said by its box, or null: over the limit. */
+export function secretFileContentProblem(form: Pick<SecretFileForm, 'content'>): string | null {
+  if (utf8Bytes(form.content) <= MAX_REPO_FILE_BYTES) return null;
+  return t({
+    zh: `内容超过了 ${secretFileLimit()} 的上限`,
+    en: `The content is larger than the limit of ${secretFileLimit()}`,
+  });
+}
+
+/**
+ * What keeps the form from being saved, one line each: its path's problem
+ * (`secretFilePathProblem`, against the repo's other secret files `files`), then its content's.
+ */
+export function secretFileFormProblems(form: SecretFileForm, files: readonly RepoFile[]): string[] {
+  return [secretFilePathProblem(form, files), secretFileContentProblem(form)].filter(
+    (p): p is string => p !== null,
+  );
 }
 
 /**
@@ -804,4 +877,150 @@ export function secretFileRequest(form: SecretFileForm): RepoFilesInput['files']
 /** `files` of PUT /api/repos/:id/files that deletes the secret file at `path`, and only it. */
 export function secretFileDeletion(path: string): RepoFilesInput['files'] {
   return Object.fromEntries([[path, null]]);
+}
+
+/** What a variable the repo has shows instead of its value, which the Master never gives. */
+export function envSetLabel(): string {
+  return t({ zh: '已设置', en: 'Set' });
+}
+
+/**
+ * One row of the form that edits a repo's environment variables, as typed. The Master never gives
+ * a value back, so a variable the repo has (`saved`) starts with a blank value box.
+ */
+export interface EnvRow {
+  /** Tells the rows apart while the form is open, whatever their names. */
+  id: number;
+  /** Fixed on a variable the repo has; typed on a row added. */
+  name: string;
+  /** A new value; on a variable the repo has, blank keeps the value it has. */
+  value: string;
+  /** The repo has the variable: its name is fixed and a blank value keeps its value. */
+  saved: boolean;
+}
+
+/** The form that edits a repo's environment variables: its rows, the repo's variables first. */
+export interface EnvForm {
+  rows: EnvRow[];
+  /** The names of the variables the repo had when the form opened. */
+  savedNames: readonly string[];
+  /** The id of the next row added. */
+  nextId: number;
+}
+
+/**
+ * The form for the repo's variables `env` (names only): a row each, its value blank; one blank
+ * row to fill in when the repo has none.
+ */
+export function envFormInit(env: readonly RepoEnvVar[]): EnvForm {
+  const rows = env.map((v, i) => ({ id: i, name: v.name, value: '', saved: true }));
+  const form = { rows, savedNames: env.map((v) => v.name), nextId: rows.length };
+  return rows.length === 0 ? envAddRow(form) : form;
+}
+
+/** The form with a blank row added at the end. */
+export function envAddRow(form: EnvForm): EnvForm {
+  const row: EnvRow = { id: form.nextId, name: '', value: '', saved: false };
+  return { ...form, rows: [...form.rows, row], nextId: form.nextId + 1 };
+}
+
+/**
+ * The form without the row `id`: saved like this, a variable the repo has is deleted, and a row
+ * added is not saved.
+ */
+export function envRemoveRow(form: EnvForm, id: number): EnvForm {
+  return { ...form, rows: form.rows.filter((row) => row.id !== id) };
+}
+
+/** The form with what was typed in the row `id`; a saved row's name stays as it is. */
+export function envSetRow(
+  form: EnvForm,
+  id: number,
+  typed: Partial<Pick<EnvRow, 'name' | 'value'>>,
+): EnvForm {
+  return {
+    ...form,
+    rows: form.rows.map((row) => {
+      if (row.id !== id) return row;
+      return {
+        ...row,
+        name: row.saved ? row.name : (typed.name ?? row.name),
+        value: typed.value ?? row.value,
+      };
+    }),
+  };
+}
+
+/** The name a row saves under: as typed, without the blanks around it. */
+function envRowName(row: EnvRow): string {
+  return row.saved ? row.name : row.name.trim();
+}
+
+/** A row added and left blank, neither name nor value typed: saving leaves it out. */
+function envRowBlank(row: EnvRow): boolean {
+  return !row.saved && envRowName(row) === '' && row.value === '';
+}
+
+/**
+ * What keeps each row from being saved, by the row's id (rows without a problem are not in it):
+ * a value without a name, a name the API refuses (`repoEnvNameProblem`: not a valid name, or a
+ * reserved one), a name an earlier row has already, or a value the API refuses
+ * (`repoEnvValueProblem`). The Master checks again when saving; what it answers shows under the
+ * form.
+ */
+export function envRowProblems(form: EnvForm): Map<number, string> {
+  const problems = new Map<number, string>();
+  const seen = new Set<string>();
+  for (const row of form.rows) {
+    if (envRowBlank(row)) continue;
+    const name = envRowName(row);
+    const problem =
+      name === ''
+        ? t({ zh: '要填变量名', en: 'The variable needs a name' })
+        : (repoEnvNameProblem(name) ??
+          (seen.has(name)
+            ? t({
+                zh: `变量名 ${name} 重复了：一个名字只能有一行`,
+                en: `${name} is there twice: a name may have one row only`,
+              })
+            : repoEnvValueProblem(name, row.value)));
+    if (problem) problems.set(row.id, problem);
+    seen.add(name);
+  }
+  return problems;
+}
+
+/**
+ * `env` of PUT /api/repos/:id/env for the form, the repo's variables as a whole: each row by its
+ * name, with its value, or null on a variable the repo has whose value box is blank (the value it
+ * has is kept); blank rows are left out, and so are the variables whose rows were removed, which
+ * deletes them. For a form without problems (`envRowProblems`).
+ */
+export function envRequest(form: EnvForm): RepoEnvInput['env'] {
+  // From entries: a name such as __proto__ stays a variable.
+  return Object.fromEntries(
+    form.rows
+      .filter((row) => !envRowBlank(row))
+      .map((row) => [envRowName(row), row.saved && row.value === '' ? null : row.value]),
+  );
+}
+
+/**
+ * The variables of the repo whose rows were removed, which saving deletes (unless a row added has
+ * the name again, which sets it anew).
+ */
+export function envRemovedNames(form: EnvForm): string[] {
+  const kept = new Set(form.rows.filter((row) => row.saved).map((row) => row.name));
+  return form.savedNames.filter((name) => !kept.has(name));
+}
+
+/**
+ * Whether saving the form would change the repo's variables: a value typed, a row added, or a
+ * variable's row removed.
+ */
+export function envFormChanged(form: EnvForm): boolean {
+  return (
+    Object.values(envRequest(form)).some((value) => value !== null) ||
+    envRemovedNames(form).length > 0
+  );
 }
