@@ -1,5 +1,15 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { setLang } from '../src/i18n.js';
@@ -11,6 +21,7 @@ import {
   cloneUrlAllowed,
   commitAll,
   commitTime,
+  committedPathConflict,
   committedYamlFiles,
   conflictedFiles,
   currentBranch,
@@ -23,6 +34,7 @@ import {
   isMerging,
   mergeOrAbort,
   pathDiffers,
+  removeUntrackedRepoFiles,
   removeWorktree,
   resetHard,
   revParse,
@@ -30,6 +42,7 @@ import {
   targetCheckoutDirty,
   validBranchName,
   withoutUrlCredentials,
+  writeRepoFiles,
 } from '../src/workspace/git.js';
 import { git, hangingSsh, initRepo, tmpDir, writeFile } from './helpers.js';
 
@@ -261,6 +274,267 @@ describe('git merges', () => {
     writeFile(join(wt, 'b.txt'), 'in the way\n');
     await expect(startMerge(wt, main)).rejects.toThrow();
     expect(await isMerging(wt)).toBe(false);
+  });
+
+  it('a merge commit leaves out the paths kept out of commits', async () => {
+    const repo = initRepo();
+    const { wt } = await branchWithCommit(repo);
+    const head = await revParse(wt, 'HEAD');
+    writeFile(join(repo, 'b.txt'), 'b\n');
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-q', '-m', 'main');
+    const main = await revParse(repo, 'main');
+    expect(await startMerge(wt, main)).toEqual([]);
+    writeFile(join(wt, '.env'), 'TOKEN=secret-value\n');
+    git(wt, 'add', '.env');
+    const sha = await commitAll(wt, 'merge main', ['.env']);
+    expect(git(wt, 'rev-parse', `${sha}^1`, `${sha}^2`).split('\n')).toEqual([head, main]);
+    expect(git(wt, 'ls-tree', '-r', '--name-only', 'HEAD').split('\n')).toEqual([
+      'README.md',
+      'a.txt',
+      'b.txt',
+    ]);
+    expect(readFileSync(join(wt, '.env'), 'utf8')).toBe('TOKEN=secret-value\n');
+  });
+});
+
+describe("a repo's secret files in a worktree", () => {
+  /** Names of the files a commit has. */
+  function committedFiles(cwd: string, ref: string): string[] {
+    return git(cwd, 'ls-tree', '-r', '--name-only', ref).split('\n').filter(Boolean);
+  }
+
+  it('commitAll leaves out the excluded paths, even ones an agent staged itself', async () => {
+    const repo = initRepo();
+    const { wt, sha: before } = await branchWithCommit(repo);
+    writeFile(join(wt, '.env'), 'TOKEN=secret-value\n');
+    writeFile(join(wt, 'config/local.json'), '{"key":"secret-value"}\n');
+    // What an agent may do: stage them by hand, before the Master's own `git add -A`.
+    git(wt, 'add', '.env', 'config/local.json');
+    const exclude = ['.env', 'config/local.json', 'not/there.txt'];
+    expect(await commitAll(wt, 'nothing else', exclude)).toBeNull();
+    expect(await revParse(wt, 'HEAD')).toBe(before);
+    expect(git(wt, 'ls-files', '--', '.env', 'config')).toBe('');
+    expect(readFileSync(join(wt, '.env'), 'utf8')).toBe('TOKEN=secret-value\n');
+
+    writeFile(join(wt, 'b.txt'), 'b\n');
+    git(wt, 'add', '-A');
+    const sha = await commitAll(wt, 'b', exclude);
+    expect(sha).not.toBeNull();
+    expect(committedFiles(wt, 'HEAD')).toEqual(['README.md', 'a.txt', 'b.txt']);
+    expect(git(wt, 'show', '--name-only', '--format=', 'HEAD')).toBe('b.txt');
+    // The files stay in the worktree, untracked, and count as no change.
+    expect(existsSync(join(wt, 'config/local.json'))).toBe(true);
+    expect(await hasChanges(wt, exclude)).toBe(false);
+    expect(await hasChanges(wt)).toBe(true);
+  });
+
+  it('commitAll leaves them out of a first commit too, with no HEAD yet', async () => {
+    const dir = tmpDir('ares1-repo-');
+    git(dir, 'init', '-q', '-b', 'main');
+    git(dir, 'config', 'user.email', 'test@example.com');
+    git(dir, 'config', 'user.name', 'Test');
+    writeFile(join(dir, 'a.txt'), 'a\n');
+    writeFile(join(dir, '.env'), 'TOKEN=secret-value\n');
+    git(dir, 'add', '-A');
+    const sha = await commitAll(dir, 'first', ['.env', 'nothing/here']);
+    expect(sha).not.toBeNull();
+    expect(committedFiles(dir, 'HEAD')).toEqual(['a.txt']);
+  });
+
+  it('commitAll leaves out a file under a path kept out, and the path in another case', async () => {
+    const repo = initRepo();
+    const { wt } = await branchWithCommit(repo);
+    // git adds what it finds under the name it is given, whatever the file system.
+    writeFile(join(wt, '.ENV'), 'TOKEN=secret-value\n');
+    writeFile(join(wt, 'secret.d/key'), 'secret-value\n');
+    git(wt, 'add', '-A');
+    expect(await commitAll(wt, 'nothing else', ['.env', 'secret.d'])).toBeNull();
+  });
+
+  it('hasChanges leaves out the excluded paths and sees every other change', async () => {
+    const repo = initRepo();
+    const { wt } = await branchWithCommit(repo);
+    const exclude = ['.env', 'config/local.json'];
+    writeFile(join(wt, '.env'), 'TOKEN=secret-value\n');
+    // Alone in a directory git does not track: git would show the directory.
+    writeFile(join(wt, 'config/local.json'), '{}\n');
+    expect(await hasChanges(wt, exclude)).toBe(false);
+    git(wt, 'add', '.env');
+    expect(await hasChanges(wt, exclude)).toBe(false);
+    expect(await hasChanges(wt)).toBe(true);
+
+    writeFile(join(wt, 'config/other.json'), '{}\n');
+    expect(await hasChanges(wt, exclude)).toBe(true);
+    rmSync(join(wt, 'config/other.json'));
+    writeFile(join(wt, 'a.txt'), 'changed\n');
+    expect(await hasChanges(wt, exclude)).toBe(true);
+    git(wt, 'checkout', '--', 'a.txt');
+    rmSync(join(wt, 'README.md'));
+    expect(await hasChanges(wt, exclude)).toBe(true);
+  });
+
+  it('writeRepoFiles makes the directories and writes each file with mode 0600 over the old one', async () => {
+    const repo = initRepo();
+    const { wt } = await branchWithCommit(repo);
+    writeFile(join(wt, '.env'), 'OLD=old-value-here\n');
+    chmodSync(join(wt, '.env'), 0o644);
+    const warnings: string[] = [];
+    const written = await writeRepoFiles(
+      wt,
+      { '.env': 'TOKEN=secret-value\n', 'config/deep/er/local.json': '{"key":"secret-value"}' },
+      (message) => warnings.push(message),
+    );
+    expect(warnings).toEqual([]);
+    expect(written).toEqual(['.env', 'config/deep/er/local.json']);
+    expect(readFileSync(join(wt, '.env'), 'utf8')).toBe('TOKEN=secret-value\n');
+    expect(readFileSync(join(wt, 'config/deep/er/local.json'), 'utf8')).toBe(
+      '{"key":"secret-value"}',
+    );
+    expect(statSync(join(wt, '.env')).mode & 0o777).toBe(0o600);
+    expect(statSync(join(wt, 'config/deep/er/local.json')).mode & 0o777).toBe(0o600);
+    expect(await writeRepoFiles(wt, {}, (message) => warnings.push(message))).toEqual([]);
+  });
+
+  it('writeRepoFiles never overwrites what HEAD has, and warns with the path only', async () => {
+    const repo = initRepo();
+    writeFile(join(repo, 'dir/kept.txt'), 'kept\n');
+    writeFile(join(repo, '.ENV'), 'COMMITTED=1\n');
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-q', '-m', 'more');
+    const { wt } = await branchWithCommit(repo);
+    const warnings: string[] = [];
+    const secret = 'secret-value-never-shown';
+    const written = await writeRepoFiles(
+      wt,
+      {
+        'README.md': secret,
+        dir: secret,
+        'a.txt/inside': secret,
+        // The same file as .ENV where case is ignored (macOS): left alone either way.
+        '.env': secret,
+        'dir/new.json': secret,
+      },
+      (message) => warnings.push(message),
+    );
+    expect(written).toContain('dir/new.json');
+    expect(readFileSync(join(wt, 'README.md'), 'utf8')).toBe('# test\n');
+    expect(readFileSync(join(wt, 'a.txt'), 'utf8')).toBe('a\n');
+    expect(readFileSync(join(wt, '.ENV'), 'utf8')).toBe('COMMITTED=1\n');
+    expect(readFileSync(join(wt, 'dir/kept.txt'), 'utf8')).toBe('kept\n');
+    expect(lstatSync(join(wt, 'dir')).isDirectory()).toBe(true);
+    for (const path of ['README.md', 'dir', 'a.txt/inside']) {
+      expect(written).not.toContain(path);
+      expect(warnings.some((w) => w.includes(path))).toBe(true);
+    }
+    expect(warnings.join('\n')).not.toContain(secret);
+    // Written where the file system tells .env from .ENV, skipped where it does not.
+    expect(warnings.length).toBe(written.includes('.env') ? 3 : 4);
+  });
+
+  it('writeRepoFiles follows no symlink out of the worktree', async () => {
+    const repo = initRepo();
+    const { wt } = await branchWithCommit(repo);
+    const outside = tmpDir('ares1-outside-');
+    writeFile(join(outside, 'target.txt'), 'outside\n');
+    symlinkSync(join(outside, 'target.txt'), join(wt, '.env'));
+    symlinkSync(outside, join(wt, 'linked'));
+    mkdirSync(join(wt, 'taken/local.json'), { recursive: true });
+    writeFile(join(wt, 'plain'), 'a file\n');
+    const warnings: string[] = [];
+    const written = await writeRepoFiles(
+      wt,
+      {
+        '.env': 'TOKEN=secret-value\n',
+        'linked/x.json': 'secret-value',
+        'taken/local.json': 'secret-value',
+        'plain/x.json': 'secret-value',
+        '../escape.txt': 'secret-value',
+      },
+      (message) => warnings.push(message),
+    );
+    expect(written).toEqual(['.env']);
+    // The symlink is replaced by the file; what it pointed to is untouched.
+    expect(lstatSync(join(wt, '.env')).isSymbolicLink()).toBe(false);
+    expect(readFileSync(join(wt, '.env'), 'utf8')).toBe('TOKEN=secret-value\n');
+    expect(readFileSync(join(outside, 'target.txt'), 'utf8')).toBe('outside\n');
+    expect(existsSync(join(outside, 'x.json'))).toBe(false);
+    expect(existsSync(join(wt, '..', 'escape.txt'))).toBe(false);
+    expect(lstatSync(join(wt, 'taken/local.json')).isDirectory()).toBe(true);
+    expect(warnings).toHaveLength(4);
+    for (const path of ['linked/x.json', 'taken/local.json', 'plain/x.json', '../escape.txt']) {
+      expect(warnings.some((w) => w.includes(path))).toBe(true);
+    }
+    expect(warnings.join('\n')).not.toContain('secret-value');
+  });
+
+  it('removeUntrackedRepoFiles removes only untracked files, through no symlink', async () => {
+    const repo = initRepo();
+    const { wt } = await branchWithCommit(repo);
+    const outside = tmpDir('ares1-outside-');
+    writeFile(join(outside, 'x.json'), 'outside\n');
+    symlinkSync(outside, join(wt, 'linked'));
+    await writeRepoFiles(wt, { '.env': 'A=1', 'config/local.json': '{}' }, () => {});
+    mkdirSync(join(wt, 'adir'));
+    const removed = await removeUntrackedRepoFiles(wt, [
+      '.env',
+      'config/local.json',
+      'README.md',
+      'linked/x.json',
+      'adir',
+      'missing/file',
+      '../README.md',
+    ]);
+    expect(removed).toEqual(['.env', 'config/local.json']);
+    expect(existsSync(join(wt, '.env'))).toBe(false);
+    expect(existsSync(join(wt, 'config/local.json'))).toBe(false);
+    expect(existsSync(join(wt, 'README.md'))).toBe(true);
+    expect(existsSync(join(outside, 'x.json'))).toBe(true);
+    expect(existsSync(join(wt, 'adir'))).toBe(true);
+    expect(await removeUntrackedRepoFiles(wt, [])).toEqual([]);
+  });
+
+  it('committedPathConflict tells a committed file, a directory and a file for a parent', async () => {
+    const repo = initRepo();
+    writeFile(join(repo, 'dir/sub/file.txt'), 'f\n');
+    symlinkSync('README.md', join(repo, 'link'));
+    git(repo, 'add', '-A');
+    // A submodule: a commit in the tree, which this repo does not have.
+    git(repo, 'update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},module`);
+    git(repo, 'commit', '-q', '-m', 'more');
+
+    expect(await committedPathConflict(repo, 'main', 'README.md')).toEqual({ kind: 'file' });
+    expect(await committedPathConflict(repo, 'main', 'link')).toEqual({ kind: 'file' });
+    expect(await committedPathConflict(repo, 'main', 'module')).toEqual({ kind: 'file' });
+    expect(await committedPathConflict(repo, 'main', 'dir')).toEqual({ kind: 'directory' });
+    expect(await committedPathConflict(repo, 'main', 'dir/sub')).toEqual({ kind: 'directory' });
+    expect(await committedPathConflict(repo, 'main', 'README.md/x')).toEqual({
+      kind: 'parent',
+      parent: 'README.md',
+    });
+    expect(await committedPathConflict(repo, 'main', 'dir/sub/file.txt/a/b')).toEqual({
+      kind: 'parent',
+      parent: 'dir/sub/file.txt',
+    });
+    expect(await committedPathConflict(repo, 'main', 'link/x')).toEqual({
+      kind: 'parent',
+      parent: 'link',
+    });
+    expect(await committedPathConflict(repo, 'main', 'module/x')).toEqual({
+      kind: 'parent',
+      parent: 'module',
+    });
+    expect(await committedPathConflict(repo, 'main', '.env')).toBeNull();
+    expect(await committedPathConflict(repo, 'main', 'dir/sub/new.json')).toBeNull();
+    expect(await committedPathConflict(repo, 'main', 'new/deep/file')).toBeNull();
+    // Paths are taken as they are: no wildcards, no pathspec magic.
+    expect(await committedPathConflict(repo, 'main', 'READ*')).toBeNull();
+    expect(await committedPathConflict(repo, 'main', ':(glob)*')).toBeNull();
+    // The commit's, not the worktree's: an untracked file is no conflict, nor a later commit.
+    writeFile(join(repo, '.env'), 'A=1\n');
+    expect(await committedPathConflict(repo, 'main', '.env')).toBeNull();
+    expect(await committedPathConflict(repo, 'main~1', 'dir')).toBeNull();
+    await expect(committedPathConflict(repo, 'nope', 'README.md')).rejects.toThrow();
   });
 });
 

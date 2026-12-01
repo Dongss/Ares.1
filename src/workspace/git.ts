@@ -1,8 +1,23 @@
 import { execFile, spawn } from 'node:child_process';
-import { rmSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  fchmodSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  realpathSync,
+  rmSync,
+  type Stats,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
+import { join, sep } from 'node:path';
 import { killProcessGroup } from '../adapters/process.js';
+import { repoFilePathProblem } from '../config/repo-env.js';
 import { t } from '../i18n.js';
+import { errorMessage } from '../util.js';
 
 export class GitError extends Error {
   constructor(
@@ -379,19 +394,47 @@ export async function removeWorktree(repo: string, path: string, branch: string)
   await gitOk(repo, ['branch', '-D', branch]);
 }
 
-export async function hasChanges(cwd: string): Promise<boolean> {
-  return (await git(cwd, ['status', '--porcelain'])).length > 0;
+/**
+ * A path the Master keeps out of commits (a repo's secret file, relative to the root) as a
+ * pathspec: read as is, whatever characters it has, from the root, and in any case, since
+ * macOS's file systems take `.ENV` for `.env`. It also covers what is under it, were it a
+ * directory.
+ */
+function keptOutPathspec(path: string, exclude = false): string {
+  return `:(top,${exclude ? 'exclude,' : ''}literal,icase)${path}`;
 }
 
 /**
- * Commit everything in the worktree. Uses the repo's identity when configured,
- * otherwise falls back to an ares1 identity. Returns null when there is nothing to commit.
- * During a merge (`startMerge`) it always commits, the merge commit, even when the result is the
- * same as HEAD (every conflict resolved our way): without it the other branch would not count as
- * merged and the next merge would conflict again.
+ * Whether the worktree has uncommitted changes, staged, unstaged or untracked, leaving out the
+ * paths of `exclude` (a repo's secret files, which the Master writes there and never commits).
  */
-export async function commitAll(cwd: string, message: string): Promise<string | null> {
+export async function hasChanges(cwd: string, exclude: readonly string[] = []): Promise<boolean> {
+  // Older git wants something to exclude from: `:/`, the whole worktree.
+  const pathspec =
+    exclude.length > 0 ? ['--', ':/', ...exclude.map((path) => keptOutPathspec(path, true))] : [];
+  return (await git(cwd, ['status', '--porcelain', ...pathspec])).length > 0;
+}
+
+/**
+ * Commit everything in the worktree but the paths of `exclude` (a repo's secret files): they are
+ * taken out of the index after `git add -A`, staged by it or by anyone before (an agent's own
+ * `git add`), so that no commit the Master makes has them. Uses the repo's identity when
+ * configured, otherwise falls back to an ares1 identity. Returns null when there is nothing to
+ * commit. During a merge (`startMerge`) it always commits, the merge commit, even when the result
+ * is the same as HEAD (every conflict resolved our way): without it the other branch would not
+ * count as merged and the next merge would conflict again.
+ */
+export async function commitAll(
+  cwd: string,
+  message: string,
+  exclude: readonly string[] = [],
+): Promise<string | null> {
   await git(cwd, ['add', '-A']);
+  if (exclude.length > 0) {
+    // Back to what HEAD has, which is nothing for a path it lacks (and with no HEAD yet). A
+    // pathspec that matches nothing is no error for reset.
+    await git(cwd, ['reset', '-q', '--', ...exclude.map((path) => keptOutPathspec(path))]);
+  }
   if (!(await isMerging(cwd)) && (await gitOk(cwd, ['diff', '--cached', '--quiet']))) return null;
   const identity = await identityArgs(cwd);
   await git(cwd, [...identity, 'commit', '--no-verify', '-q', '-m', message]);
@@ -417,6 +460,274 @@ export async function restoreTo(cwd: string, branch: string, commit: string): Pr
     await git(cwd, ['checkout', '-f', '-q', '-B', branch, commit]);
   }
   await resetHard(cwd, commit);
+}
+
+/** How a path is already taken at a commit (`committedPathConflict`). */
+export type CommittedPathConflict =
+  /** The path is committed as a file (a symlink or a submodule too). */
+  | { kind: 'file' }
+  /** The path is a directory there. */
+  | { kind: 'directory' }
+  /** `parent`, a directory the path would be in, is committed as a file (or symlink, submodule). */
+  | { kind: 'parent'; parent: string };
+
+/**
+ * How the commit `ref` already has `path` (relative to the repo's root, `/` between its parts):
+ * a file there, a directory there, or a file where one of its parent directories would be; null
+ * when the path is free, its file is no commit's to overwrite. Read from the commit only. Exact
+ * names, as git compares them. Throws when `ref` is unknown.
+ */
+export async function committedPathConflict(
+  repo: string,
+  ref: string,
+  path: string,
+): Promise<CommittedPathConflict | null> {
+  const commit = await revParse(repo, ref);
+  const parts = path.split('/');
+  const chain = parts.map((_, i) => parts.slice(0, i + 1).join('/'));
+  // ls-tree takes paths as they are (no wildcards) and shows the entry of each it finds, going
+  // down the directories on the way: a parent that is a file shows up as itself, the path as a
+  // file or a directory. Parents that are directories show their own entries too.
+  const out = await gitRaw(repo, [
+    'ls-tree',
+    '-z',
+    '--full-tree',
+    commit,
+    '--',
+    ...chain.map((p) => `:(literal)${p}`),
+  ]);
+  const types = new Map<string, string>();
+  for (const record of out.split('\0')) {
+    // "<mode> <type> <object>\t<path>"
+    const tab = record.indexOf('\t');
+    if (tab < 0) continue;
+    const type = record.slice(0, tab).split(' ')[1];
+    if (type !== undefined) types.set(record.slice(tab + 1), type);
+  }
+  for (const parent of chain.slice(0, -1)) {
+    const type = types.get(parent);
+    if (type !== undefined && type !== 'tree') return { kind: 'parent', parent };
+  }
+  const type = types.get(path);
+  if (type === undefined) return null;
+  return type === 'tree' ? { kind: 'directory' } : { kind: 'file' };
+}
+
+/** Index entries that are `paths` or under them, in any case (macOS's file systems tell none). */
+async function trackedInAnyCase(cwd: string, paths: readonly string[]): Promise<string[]> {
+  if (paths.length === 0) return [];
+  const out = await gitRaw(cwd, [
+    'ls-files',
+    '-z',
+    '--full-name',
+    '--',
+    ...paths.map((path) => keptOutPathspec(path)),
+  ]);
+  return out.split('\0').filter(Boolean);
+}
+
+/** `a` and `b` name the same file on a file system that tells no case apart. */
+function sameIgnoringCase(a: string, b: string): boolean {
+  return a.toLowerCase() === b.toLowerCase();
+}
+
+/**
+ * Where in `workdir` a repo's secret file at `path` goes, its parent directories made, or why it
+ * cannot go there: its path is not valid, or something on the way is a symlink, a file or
+ * outside the worktree. Nothing is followed out of the worktree.
+ */
+function secretFileTarget(
+  workdir: string,
+  path: string,
+  makeParents: boolean,
+): { target: string } | { problem: string } | { missing: true } {
+  const pathProblem = repoFilePathProblem(path);
+  if (pathProblem) return { problem: pathProblem };
+  const parts = path.split('/');
+  let dir = workdir;
+  for (let i = 0; i < parts.length - 1; i++) {
+    dir = join(dir, parts[i] as string);
+    const parent = parts.slice(0, i + 1).join('/');
+    const stat = lstatOrNull(dir);
+    if (stat === null) {
+      if (!makeParents) return { missing: true };
+      mkdirSync(dir);
+      continue;
+    }
+    if (stat.isSymbolicLink()) {
+      return {
+        problem: t({
+          zh: `${path} 的上级目录 ${parent} 是符号链接，不顺着它写`,
+          en: `${parent}, a parent directory of ${path}, is a symlink, which is not followed`,
+        }),
+      };
+    }
+    if (!stat.isDirectory()) {
+      return {
+        problem: t({
+          zh: `${path} 的上级 ${parent} 是一个文件`,
+          en: `${parent}, which ${path} would be in, is a file`,
+        }),
+      };
+    }
+  }
+  // No symlink on the way, but the worktree's own path may have some: compare resolved paths.
+  const root = realpathSync(workdir);
+  const parent = realpathSync(dir);
+  if (parent !== root && !parent.startsWith(root + sep)) {
+    return {
+      problem: t({
+        zh: `${path} 会落在工作目录之外`,
+        en: `${path} would be outside the worktree`,
+      }),
+    };
+  }
+  return { target: join(parent, parts[parts.length - 1] as string) };
+}
+
+/**
+ * Write a repo's secret files (path relative to the root → content) into a worktree, the one
+ * place that does: parent directories are made, each file is written over whatever it had, with
+ * mode 0600. A file goes nowhere when that could overwrite what the repo has or leave the
+ * worktree, which is warned about, with its path only: its path is committed at HEAD (as a file,
+ * a directory, or with a file for a parent), the index has it in another case (the same file on
+ * macOS), a symlink or file is in the way of its directories, a directory is where it goes, or
+ * its path is not valid. A symlink where the file goes is removed, not followed. A file that
+ * cannot be written is warned about too; the others are written all the same. Returns the paths
+ * written.
+ */
+export async function writeRepoFiles(
+  workdir: string,
+  files: Readonly<Record<string, string>>,
+  warn: (message: string) => void,
+): Promise<string[]> {
+  const skip = (path: string, why: string) =>
+    warn(
+      t({
+        zh: `[仓库私密文件] 没有把 ${path} 写进工作目录 ${workdir}：${why}`,
+        en: `[repo files] ${path} was not written into the worktree ${workdir}: ${why}`,
+      }),
+    );
+  const valid: [string, string][] = [];
+  for (const [path, content] of Object.entries(files)) {
+    // Before any git call: git refuses a path out of the worktree for them all.
+    const problem = repoFilePathProblem(path);
+    if (problem) skip(path, problem);
+    else valid.push([path, content]);
+  }
+  if (valid.length === 0) return [];
+  let tracked: string[];
+  try {
+    tracked = await trackedInAnyCase(
+      workdir,
+      valid.map(([path]) => path),
+    );
+  } catch (err) {
+    for (const [path] of valid) skip(path, errorMessage(err));
+    return [];
+  }
+  const written: string[] = [];
+  for (const [path, content] of valid) {
+    try {
+      const conflict = await committedPathConflict(workdir, 'HEAD', path);
+      if (conflict) {
+        skip(path, committedConflictText(path, conflict));
+        continue;
+      }
+      const place = secretFileTarget(workdir, path, true);
+      if ('problem' in place) {
+        skip(path, place.problem);
+        continue;
+      }
+      if ('missing' in place) continue;
+      const { target } = place;
+      const stat = lstatOrNull(target);
+      if (stat?.isDirectory()) {
+        skip(path, t({ zh: '那里是一个目录', en: 'a directory is there' }));
+        continue;
+      }
+      // What is there may be a tracked file by another name, which a file system that ignores
+      // case takes for this one.
+      if (stat && tracked.some((e) => e !== path && sameIgnoringCase(e, path))) {
+        skip(
+          path,
+          t({
+            zh: '仓库跟踪着一个只有大小写不同的文件，在不分大小写的文件系统上就是它',
+            en: 'the repo tracks a file whose name differs only in case, the same file on a file system that ignores case',
+          }),
+        );
+        continue;
+      }
+      if (stat?.isSymbolicLink()) unlinkSync(target);
+      // O_NOFOLLOW: a symlink put there meanwhile is not followed either.
+      const fd = openSync(
+        target,
+        constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0),
+        0o600,
+      );
+      try {
+        // The mode of open only applies to a new file.
+        fchmodSync(fd, 0o600);
+        writeFileSync(fd, content);
+      } finally {
+        closeSync(fd);
+      }
+      written.push(path);
+    } catch (err) {
+      skip(path, errorMessage(err));
+    }
+  }
+  return written;
+}
+
+/** Why a secret file at `path` would overwrite what a commit has (`committedPathConflict`). */
+export function committedConflictText(path: string, conflict: CommittedPathConflict): string {
+  switch (conflict.kind) {
+    case 'file':
+      return t({ zh: `${path} 是已经提交的文件`, en: `${path} is a committed file` });
+    case 'directory':
+      return t({ zh: `${path} 是已经提交的目录`, en: `${path} is a committed directory` });
+    case 'parent':
+      return t({
+        zh: `${path} 的上级 ${conflict.parent} 是已经提交的文件`,
+        en: `${conflict.parent}, which ${path} would be in, is a committed file`,
+      });
+  }
+}
+
+/**
+ * Remove from a worktree the files at `paths` (a repo's secret files) that git does not track,
+ * e.g. before merging a branch that may have committed a file there, which git would refuse to
+ * overwrite. A path the index has, in any case, stays; directories stay, and nothing is removed
+ * through a symlink on the way. Returns the paths removed.
+ */
+export async function removeUntrackedRepoFiles(
+  workdir: string,
+  paths: readonly string[],
+): Promise<string[]> {
+  const valid = paths.filter((path) => repoFilePathProblem(path) === null);
+  if (valid.length === 0) return [];
+  const tracked = await trackedInAnyCase(workdir, valid);
+  const removed: string[] = [];
+  for (const path of valid) {
+    if (tracked.some((e) => sameIgnoringCase(e, path))) continue;
+    const place = secretFileTarget(workdir, path, false);
+    if (!('target' in place)) continue;
+    const stat = lstatOrNull(place.target);
+    if (!stat || stat.isDirectory()) continue;
+    // A symlink is removed itself, never what it points to.
+    unlinkSync(place.target);
+    removed.push(path);
+  }
+  return removed;
+}
+
+function lstatOrNull(path: string): Stats | null {
+  try {
+    return lstatSync(path);
+  } catch {
+    return null;
+  }
 }
 
 /** Commits reachable from `to` but not from `from` (`git rev-list from..to`), newest first. */
