@@ -108,7 +108,8 @@ src/
   workspace/detect.ts the setup, verify and start commands a repo's root files suggest, and the
                       variables its example env file lists (pure; the rules follow the table of
                       docs/examples/README.md)
-  verify/commands.ts  run check and setup commands; tell a missing program from a failing command
+  verify/commands.ts  run check and setup commands, in this machine's shell or a container of the
+                      repo's image; tell a missing program, docker or image from a failing command
   verify/serve.ts     a command stage's service: a free port, the repo's start command in its own
                       process group, the wait until it answers, stopping the whole group
   verify/trial.ts     trial runs of a repo's setup and verify commands and of its service from the
@@ -188,10 +189,11 @@ test/
     defaults and limits of a repo's service settings, which the API and the dashboard's form both
     go by (`REPO_SERVE_DEFAULTS` / `serveReadyPathValid` / `serveReadyTimeoutValid`), which
     container image names a repo may register (`containerImageProblem` /
-    `MAX_CONTAINER_IMAGE_LENGTH`), which names and values a repo's environment variables may have, the reserved names among them
-    (`repoEnvNameProblem` / `repoEnvValueProblem` / `isReservedEnvName`), and where its secret
-    files may go (`repoFilePathProblem` / `repoFilePathsClash`), which the API, the agents'
-    environment and the dashboard's forms all go by, whether a
+    `MAX_CONTAINER_IMAGE_LENGTH`), which names and values a repo's environment variables may
+    have, the reserved names among them (`repoEnvNameProblem` / `repoEnvValueProblem` /
+    `isReservedEnvName`), and where its secret files may go (`repoFilePathProblem` /
+    `repoFilePathsClash`), which the API, the agents' environment and the dashboard's forms all
+    go by, whether a
     repo delivers through pull
     requests (`deliversByPr` / `repoDeliversByPr`: GitHub repos with `deliver: pr`, GitLab repos
     with `deliver: mr`, their merge requests) and what the texts call them (`changeRequestTerms`:
