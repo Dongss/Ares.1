@@ -109,7 +109,8 @@ export type BlockKind =
    * also when an agent reported its task incomplete while a verify command's program was not in
    * PATH (the task then starts over). No fault of the code, so no rework, retry or redo is used
    * up. Goes on by itself once the program is found again or the Master restarts; `missing` names
-   * the program.
+   * the program. For a repo whose commands run in a container (`Repo.container`), what kept them
+   * from running there (`BlockInfo.container`).
    */
   | 'environment'
   /**
@@ -128,9 +129,29 @@ export interface BlockInfo {
   message: string;
   taskId?: string;
   stageRunId?: string;
-  /** `environment`: the program that could not be found, e.g. `npm`, or the Master's node. */
+  /**
+   * `environment`: the program that could not be found, e.g. `npm`, or the Master's node; with
+   * `container`, what it says.
+   */
   missing?: string;
+  /**
+   * `environment` of commands that were to run in a container of the repo's image (`image`),
+   * what kept them from running there; absent when they run in this machine's shell:
+   * - `docker`: this machine has no docker executable (`missing`: config.yaml's `bins.docker`, or
+   *   `docker`), so nothing ran. Goes on by itself once the executable config.yaml names is found;
+   * - `image`: docker could not run a container of the image (exit code 125: it cannot be pulled,
+   *   the docker service is down); `missing` is the image;
+   * - `program`: the image has no `missing`, the program the command starts first (exit code 127).
+   * Nothing on this machine tells when the last two are fixed: those go on when the Master
+   * restarts, on a retry, or once the repo's image changes (registered anew, or cleared).
+   */
+  container?: ContainerProblemKind;
+  /** `container`: the image the commands were to run in. */
+  image?: string;
 }
+
+/** What kept a command from running in a container of the repo's image (`BlockInfo.container`). */
+export type ContainerProblemKind = 'docker' | 'image' | 'program';
 
 export interface Run {
   id: string;

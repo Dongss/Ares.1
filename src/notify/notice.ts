@@ -3,7 +3,7 @@
 
 import { changeRequestTerms, SCOUT_FAILURE_NOTIFY_AFTER } from '../config/flow.js';
 import { join, type Lang, t } from '../i18n.js';
-import type { BlockKind, EventRow, HostPlatform } from '../store/types.js';
+import type { BlockKind, ContainerProblemKind, EventRow, HostPlatform } from '../store/types.js';
 
 /**
  * A record whose values are picked in the language in use each time they are read, so that a
@@ -52,10 +52,44 @@ export function blockKindText(kind: BlockKind, platform?: HostPlatform): string 
 
 /**
  * Why a Run is blocked on the environment, naming the program that could not be found (the
- * block's `missing`): 「运行环境里找不到 npm」.
+ * block's `missing`): 「运行环境里找不到 npm」. For commands meant for a container of the repo's
+ * image (`container`, the block's, read with `containerProblemKind` from an event), what kept
+ * them from running there: 「本机找不到 docker」, 「镜像 node:24 用不了」, 「镜像 node:24 里找不到
+ * npm」 (`image`, when known).
  */
-export function missingCommandText(missing: string): string {
-  return t({ zh: `运行环境里找不到 ${missing}`, en: `${missing} not found in the environment` });
+export function missingCommandText(
+  missing: string,
+  container?: ContainerProblemKind,
+  image?: string,
+): string {
+  switch (container) {
+    case 'docker':
+      return missing === 'docker'
+        ? t({ zh: '本机找不到 docker', en: 'docker not found on this machine' })
+        : t({
+            zh: `本机找不到 docker（${missing}）`,
+            en: `docker (${missing}) not found on this machine`,
+          });
+    case 'image':
+      return t({ zh: `镜像 ${missing} 用不了`, en: `The image ${missing} cannot be run` });
+    case 'program':
+      return image
+        ? t({
+            zh: `镜像 ${image} 里找不到 ${missing}`,
+            en: `${missing} not found in the image ${image}`,
+          })
+        : t({ zh: `镜像里找不到 ${missing}`, en: `${missing} not found in the image` });
+    default:
+      return t({
+        zh: `运行环境里找不到 ${missing}`,
+        en: `${missing} not found in the environment`,
+      });
+  }
+}
+
+/** The block's `container` read from an event's data (`missingCommandText`); else undefined. */
+export function containerProblemKind(value: unknown): ContainerProblemKind | undefined {
+  return value === 'docker' || value === 'image' || value === 'program' ? value : undefined;
 }
 
 /** The kinds of things a human is notified about. */
@@ -410,7 +444,15 @@ export function noticeFor(event: EventRow, goal: string | undefined): Notice | n
       // a breakdown; the code host tells its reviewers.
       if (event.data.kind === 'pr_open') return null;
       if (event.data.kind === 'environment' && typeof event.data.missing === 'string') {
-        return run('blocked', missingCommandText(event.data.missing));
+        const { container, image } = event.data;
+        return run(
+          'blocked',
+          missingCommandText(
+            event.data.missing,
+            containerProblemKind(container),
+            typeof image === 'string' ? image : undefined,
+          ),
+        );
       }
       return run('blocked', BLOCK_KIND[event.data.kind as BlockKind]);
     case 'run.status':

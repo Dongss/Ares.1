@@ -2,7 +2,12 @@ import { EventEmitter } from 'node:events';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { isOurProcess, killProcessGroup, prepareAgentEnv } from '../adapters/process.js';
+import {
+  agentEnv as agentEnvOf,
+  isOurProcess,
+  killProcessGroup,
+  prepareAgentEnv,
+} from '../adapters/process.js';
 import {
   type AgentAdapter,
   type AgentEvent,
@@ -89,6 +94,7 @@ import {
   type Artifact,
   type Attempt,
   type BlockInfo,
+  type ContainerProblemKind,
   type DiscussionEntry,
   FINISHED_RUN_STATUSES,
   type HostPlatform,
@@ -103,7 +109,11 @@ import {
 } from '../store/types.js';
 import { errorMessage, executionSlot, newId, nowIso } from '../util.js';
 import {
+  type CommandContainer,
+  type CommandOptions,
   type CommandResult,
+  commandContainer,
+  dockerBin,
   environmentProblem,
   firstMissingCommand,
   formatCommandFailure,
@@ -463,6 +473,127 @@ type Served<T> =
 interface RunEnv {
   env: NodeJS.ProcessEnv;
   secrets: string[];
+  /**
+   * The container the Run's commands (setup, verify, a command stage's, a merge's checks) run in
+   * when its repo registered an image (`Repo.container`), with the repo's variables
+   * (`commandContainer`); undefined for this machine's /bin/sh with `env`. The service and the
+   * agents run on this machine either way, with `env`.
+   */
+  container?: CommandContainer;
+}
+
+/**
+ * What a Run blocked on the environment lacked, as its block records it (`BlockInfo`): the
+ * program, or for commands meant for a container, what kept them from running there and the
+ * image.
+ */
+type EnvironmentBlock = Required<Pick<BlockInfo, 'missing'>> &
+  Pick<BlockInfo, 'container' | 'image'>;
+
+/**
+ * What a failed command lacked, when it failed for the environment rather than for the code
+ * (`environmentProblem`, which goes by what was found as it ran for a command meant for a
+ * container); null when it did not, or nothing failed.
+ */
+function environmentBlock(
+  failed: CommandResult | undefined,
+  env: NodeJS.ProcessEnv,
+): EnvironmentBlock | null {
+  if (!failed) return null;
+  const missing = environmentProblem(failed, env);
+  if (!missing) return null;
+  if (failed.environment && failed.image !== undefined) {
+    return { missing, container: failed.environment.kind, image: failed.image };
+  }
+  return { missing };
+}
+
+/**
+ * Why a Run is blocked on a program missing from this machine's environment
+ * (`Engine.blockOnEnvironment`): `command` (`which`, as the message names it) could not find
+ * `missing`; `incomplete`, the agent reported its task incomplete and `command` was not run.
+ */
+function environmentMessage(
+  missing: string,
+  command: string,
+  which: string,
+  incomplete: boolean,
+): string {
+  const goOn = t({
+    zh: `装好 ${missing}，或者让 Master 的 PATH 里能找到它（比如换 Node 版本后重启 Master）之后，Run 会自己接着做：Master 大约每分钟查一次，重启后也会接着做；也可以在看板上重试。`,
+    en: `Once ${missing} is installed or the Master's PATH finds it (restart the Master after switching Node versions, say), the Run goes on by itself: the Master looks about every minute, and after a restart; you can also retry it on the dashboard.`,
+  });
+  if (incomplete) {
+    return t({
+      zh: `运行环境里找不到 \`${missing}\`：Agent 报告没有完成，而检查命令 \`${command}\` 要用到的 \`${missing}\` 在 PATH 里找不到，Agent 多半也是因此没做完。这是 Master 运行环境的问题，不是代码的问题：这次执行不算返工，也不消耗返工和重做次数；它的改动已撤销，接着做时这个 Task 从开始前的提交重新执行。${goOn}`,
+      en: `\`${missing}\` is not found in the environment: the agent reported its task incomplete, and \`${missing}\`, which the verify command \`${command}\` needs, is not in PATH, which is most likely why. That is a problem of the Master's environment, not of the code, so this execution does not count as rework and no rework or redo is used up; its changes were undone, and the task starts over from the commit before it when the Run goes on. ${goOn}`,
+    });
+  }
+  return t({
+    zh: `运行环境里找不到 \`${missing}\`：${which}的退出码是 127（找不到命令）。这是 Master 运行环境的问题，不是代码的问题：不返工，也不消耗返工和重做次数。${goOn}`,
+    en: `\`${missing}\` is not found in the environment: ${which} exited with 127 (command not found). That is a problem of the Master's environment, not of the code, so there is no rework and no rework or redo is used up. ${goOn}`,
+  });
+}
+
+/**
+ * Why a Run whose commands were to run in a container of its repo's image is blocked
+ * (`Engine.blockOnEnvironment`), and what to do: what kept `command` (`which`, as the message
+ * names it) from running there (`block.container`). `incomplete`: the agent reported its task
+ * incomplete and `command` was not run, which only the docker executable missing does
+ * (`firstMissingCommand`).
+ */
+function containerBlockMessage(
+  block: EnvironmentBlock & { container: ContainerProblemKind },
+  command: string,
+  which: string,
+  incomplete: boolean,
+): string {
+  const { missing } = block;
+  const image = block.image ?? '';
+  const notCode = incomplete
+    ? t({
+        zh: '这是运行环境的问题，不是代码的问题：这次执行不算返工，也不消耗返工和重做次数；它的改动已撤销，接着做时这个 Task 从开始前的提交重新执行。',
+        en: 'That is a problem of the environment, not of the code, so this execution does not count as rework and no rework or redo is used up; its changes were undone, and the task starts over from the commit before it when the Run goes on.',
+      })
+    : t({
+        zh: '这是运行环境的问题，不是代码的问题：不返工，也不消耗返工和重做次数。',
+        en: 'That is a problem of the environment, not of the code, so there is no rework and no rework or redo is used up.',
+      });
+  // Only a human tells when an image or what it holds is fixed: nothing on this machine shows it.
+  const retry = t({
+    zh: '处理好之后在看板上重试，或者重启 Master，Run 就会接着做；仓库登记的镜像改了也会接着做。',
+    en: "Once that is fixed, retry the Run on the dashboard or restart the Master and it goes on; it also goes on once the repo's registered image changes.",
+  });
+  switch (block.container) {
+    case 'docker': {
+      const docker = missing === 'docker' ? 'docker' : `docker（${missing}）`;
+      const dockerEn = missing === 'docker' ? 'docker' : `docker (${missing})`;
+      const goOn = t({
+        zh: '装好 docker，或者在 config.yaml 的 bins.docker 写明它的路径之后，Run 会自己接着做：Master 大约每分钟查一次，重启后也会接着做；也可以在看板上重试。',
+        en: 'Once docker is installed, or its path set as bins.docker in config.yaml, the Run goes on by itself: the Master looks about every minute, and after a restart; you can also retry it on the dashboard.',
+      });
+      if (incomplete) {
+        return t({
+          zh: `本机找不到 ${docker}：Agent 报告没有完成，而这个仓库登记了镜像 ${image}，检查命令 \`${command}\` 要在它的容器里执行，没有 docker 就没法运行，Agent 多半也是因此没做完。${notCode}${goOn}`,
+          en: `${dockerEn} is not found on this machine: the agent reported its task incomplete, and the verify command \`${command}\` runs in a container of the image ${image} this repo registered, which takes docker, so that is most likely why. ${notCode} ${goOn}`,
+        });
+      }
+      return t({
+        zh: `本机找不到 ${docker}：这个仓库登记了镜像 ${image}，${which}要在它的容器里执行，没有 docker 就没法运行。${notCode}${goOn}`,
+        en: `${dockerEn} is not found on this machine: this repo registered the image ${image}, and ${which} runs in a container of it, which takes docker. ${notCode} ${goOn}`,
+      });
+    }
+    case 'image':
+      return t({
+        zh: `docker 没能用镜像 ${image} 运行容器（退出码 125），${which}没有运行：检查镜像名对不对、网络和镜像仓库的登录，以及 docker 服务有没有在运行。${notCode}${retry}`,
+        en: `docker could not run a container of the image ${image} (exit code 125), so ${which} did not run: check the image's name, the network and the login to its registry, and whether the docker service is running. ${notCode} ${retry}`,
+      });
+    case 'program':
+      return t({
+        zh: `镜像 ${image} 里找不到 \`${missing}\`：${which}在容器里的退出码是 127（找不到命令）。换一个带有 \`${missing}\` 的镜像，或者在镜像里装上它。${notCode}${retry}`,
+        en: `\`${missing}\` is not found in the image ${image}: ${which} exited with 127 (command not found) in its container. Use an image that has it, or install it in the image. ${notCode} ${retry}`,
+      });
+  }
 }
 
 const IN_FLIGHT_TASK = new Set<Task['status']>(['running', 'verifying']);
@@ -2140,7 +2271,8 @@ export class Engine {
     // No worktree or setup for a merge of GitHub's commit the target branch has by now.
     if (await this.skipMergedRemote(run, null, signal)) return;
     const repo = this.store.getRepo(run.repoId);
-    if (repo.setupCommands.length > 0 && this.blockOnMissingNode(run)) return;
+    // A container's commands need no node of this machine's.
+    if (repo.setupCommands.length > 0 && !repo.container && this.blockOnMissingNode(run)) return;
     const { path, branch } = this.newWorkspace(run.id);
     const base = await this.withMergeLock(run, signal, async () => {
       await removeWorktree(repo.path, path, branch); // leftovers of an interrupted attempt
@@ -2155,12 +2287,11 @@ export class Engine {
     this.checkAbort(signal);
 
     if (repo.setupCommands.length > 0) {
-      const { env, secrets } = this.runEnv(run);
+      const runEnv = this.runEnv(run);
       const results = await runCommands(repo.setupCommands, path, {
         timeoutMs: this.commandTimeoutMs(),
         logPath: join(this.runLogDir(run.id), 'setup.log'),
-        env,
-        secrets,
+        ...this.commandEnv(runEnv),
         signal,
       });
       this.checkAbort(signal);
@@ -2176,7 +2307,7 @@ export class Engine {
         });
       }
       const failed = results.find((r) => !r.passed);
-      const missing = failed && environmentProblem(failed, env);
+      const missing = environmentBlock(failed, runEnv.env);
       if (failed && missing) return this.blockOnEnvironment(run, failed.command, missing, 'setup');
       if (failed) {
         // Mostly passing or due to the environment (a registry down, a flaky install): end the
@@ -2720,7 +2851,9 @@ export class Engine {
    * `pending`, so that once the Run goes on its agent starts over from the task's base commit; left
    * `verifying`, only the checks would run again (`resumeVerify`) and could pass unfinished work.
    * What the agent wrote is not read: it can say anything, in any language. Returns whether the Run
-   * was blocked.
+   * was blocked. For a repo whose commands run in a container (`RunEnv.container`), neither this
+   * machine's node nor its PATH has anything to do with them: only the docker executable is
+   * looked for.
    */
   private async blockIncompleteOnEnvironment(
     run: Run,
@@ -2730,8 +2863,9 @@ export class Engine {
     signal: AbortSignal,
   ): Promise<boolean> {
     if (verify.length === 0) return false;
-    const nodeGone = this.deps.nodeMissing?.() === true;
-    const missing = nodeGone ? null : firstMissingCommand(verify, this.runEnv(run).env);
+    const { env, container } = this.runEnv(run);
+    const nodeGone = !container && this.deps.nodeMissing?.() === true;
+    const missing = nodeGone ? null : firstMissingCommand(verify, env, container);
     if (!nodeGone && !missing) return false;
     if (task.baseCommit) await this.resetWorkdir(run, this.workdir(run), task.baseCommit);
     this.checkAbort(signal);
@@ -2744,7 +2878,15 @@ export class Engine {
       });
       this.store.event(run.id, 'task.discarded', { taskId: task.id });
       if (missing) {
-        this.blockOnEnvironment(run, missing.command, missing.missing, 'incomplete', sr.id);
+        const block: EnvironmentBlock =
+          missing.environment && container
+            ? {
+                missing: missing.missing,
+                container: missing.environment.kind,
+                image: container.image,
+              }
+            : { missing: missing.missing };
+        this.blockOnEnvironment(run, missing.command, block, 'incomplete', sr.id);
       } else {
         this.blockOnMissingNode(run, sr.id, 'incomplete');
       }
@@ -2776,13 +2918,14 @@ export class Engine {
   ): Promise<void> {
     const { merge, signal } = done;
     const workdir = this.workdir(run);
-    if (done.verify.length > 0 && this.blockOnMissingNode(run, sr.id)) return;
-    const { env, secrets } = this.runEnv(run);
+    const runEnv = this.runEnv(run);
+    const { env, secrets } = runEnv;
+    // A container's commands need no node of this machine's.
+    if (done.verify.length > 0 && !runEnv.container && this.blockOnMissingNode(run, sr.id)) return;
     const results = await runCommands(done.verify, workdir, {
       timeoutMs: this.commandTimeoutMs(),
       logPath: attempt.logPath.replace(/\.jsonl$/, '.verify.log'),
-      env,
-      secrets,
+      ...this.commandEnv(runEnv),
       signal,
     });
     this.checkAbort(signal);
@@ -2799,7 +2942,7 @@ export class Engine {
     }
     const failed = results.find((r) => !r.passed);
     if (failed) {
-      const missing = environmentProblem(failed, env);
+      const missing = environmentBlock(failed, env);
       if (missing) return this.blockOnEnvironment(run, failed.command, missing, 'verify', sr.id);
       return this.rework(run, eff, task, attempt, formatCommandFailure(failed));
     }
@@ -4105,18 +4248,19 @@ export class Engine {
       else this.passStage(run, sr);
       return;
     }
-    if (this.blockOnMissingNode(run, sr.id)) return;
+    // A container's commands need no node of this machine's; a service, which runs here, may.
+    const servesHere = eff.def.serve === true && repo.serve !== null;
+    if ((!repo.container || servesHere) && this.blockOnMissingNode(run, sr.id)) return;
     const before = await revParse(workdir, 'HEAD');
     this.checkAbort(signal);
     const runEnv = this.runEnv(run);
-    const { env, secrets } = runEnv;
+    const { env } = runEnv;
     // Stopped once the commands end, before their work is discarded below.
     const served = await this.withStageService(run, sr, eff, runEnv, signal, (service) =>
       runCommands(commands, workdir, {
         timeoutMs: this.commandTimeoutMs(),
         logPath: join(this.runLogDir(run.id), `command-${sr.id}.log`),
-        env: service ? { ...env, ...service.env } : env,
-        secrets,
+        ...this.commandEnv(runEnv, service?.env),
         signal,
       }),
     );
@@ -4137,7 +4281,7 @@ export class Engine {
     const results: CommandResult[] = served.kind === 'ran' ? served.value : [];
     const failed = results.find((r) => !r.passed);
     // Not the code's failure: the stage stays executing and runs its commands again later.
-    const missing = failed && environmentProblem(failed, env);
+    const missing = environmentBlock(failed, env);
     if (failed && missing) {
       this.recordStageChecks(run, sr, results);
       return this.blockOnEnvironment(run, failed.command, missing, 'verify', sr.id);
@@ -4262,7 +4406,8 @@ export class Engine {
         detail: feedback,
       });
       if (missing) {
-        this.blockOnEnvironment(run, command, missing, 'serve', sr.id);
+        // The service runs on this machine, whatever image the repo's commands run in.
+        this.blockOnEnvironment(run, command, { missing }, 'serve', sr.id);
         return;
       }
       if (task) this.store.updateTask(task.id, { status: 'cancelled' });
@@ -4360,22 +4505,22 @@ export class Engine {
       const giveUpSync = async () => {
         if (synced && run.headCommit) await this.resetWorkdir(run, workdir, run.headCommit);
       };
-      if (commands.length > 0 && this.deps.nodeMissing?.()) {
+      // A container's commands need no node of this machine's.
+      if (commands.length > 0 && !repo.container && this.deps.nodeMissing?.()) {
         await giveUpSync();
         this.checkAbort(signal);
         if (this.blockOnMissingNode(run, sr.id)) return;
       }
-      const { env, secrets } = this.runEnv(run);
+      const runEnv = this.runEnv(run);
       const results = await runCommands(commands, workdir, {
         timeoutMs: this.commandTimeoutMs(),
         logPath: join(this.runLogDir(run.id), `merge-${sr.id}.log`),
-        env,
-        secrets,
+        ...this.commandEnv(runEnv),
         signal,
       });
       this.checkAbort(signal);
       const failed = results.find((r) => !r.passed);
-      const missing = failed && environmentProblem(failed, env);
+      const missing = environmentBlock(failed, runEnv.env);
       if (failed && missing) {
         await giveUpSync();
         this.checkAbort(signal);
@@ -5481,44 +5626,40 @@ export class Engine {
    * the work back or failing the Run: the agents cannot change the Master's environment, and a
    * redo would fail the same way. Whatever stage or task it was in stays where it is, to run the
    * commands (or the task's agent) again once the Run goes on (`checkEnvironment`, `start`, or a
-   * retry by hand).
+   * retry by hand). Commands meant for a container of the repo's image (`block.container`) say
+   * what kept them from running there instead (`containerBlockMessage`).
    */
   private blockOnEnvironment(
     run: Run,
     command: string,
-    missing: string,
+    block: EnvironmentBlock,
     what: 'setup' | 'verify' | 'serve' | 'incomplete',
     stageRunId?: string,
   ): void {
-    const goOn = t({
-      zh: `装好 ${missing}，或者让 Master 的 PATH 里能找到它（比如换 Node 版本后重启 Master）之后，Run 会自己接着做：Master 大约每分钟查一次，重启后也会接着做；也可以在看板上重试。`,
-      en: `Once ${missing} is installed or the Master's PATH finds it (restart the Master after switching Node versions, say), the Run goes on by itself: the Master looks about every minute, and after a restart; you can also retry it on the dashboard.`,
-    });
-    let message: string;
-    if (what === 'incomplete') {
-      message = t({
-        zh: `运行环境里找不到 \`${missing}\`：Agent 报告没有完成，而检查命令 \`${command}\` 要用到的 \`${missing}\` 在 PATH 里找不到，Agent 多半也是因此没做完。这是 Master 运行环境的问题，不是代码的问题：这次执行不算返工，也不消耗返工和重做次数；它的改动已撤销，接着做时这个 Task 从开始前的提交重新执行。${goOn}`,
-        en: `\`${missing}\` is not found in the environment: the agent reported its task incomplete, and \`${missing}\`, which the verify command \`${command}\` needs, is not in PATH, which is most likely why. That is a problem of the Master's environment, not of the code, so this execution does not count as rework and no rework or redo is used up; its changes were undone, and the task starts over from the commit before it when the Run goes on. ${goOn}`,
-      });
-    } else {
-      const which =
-        what === 'setup'
-          ? t({ zh: `准备命令 \`${command}\``, en: `the setup command \`${command}\`` })
-          : what === 'serve'
-            ? t({
-                zh: `服务启动命令 \`${command}\``,
-                en: `the service's start command \`${command}\``,
-              })
-            : t({ zh: `检查命令 \`${command}\``, en: `the verify command \`${command}\`` });
-      message = t({
-        zh: `运行环境里找不到 \`${missing}\`：${which}的退出码是 127（找不到命令）。这是 Master 运行环境的问题，不是代码的问题：不返工，也不消耗返工和重做次数。${goOn}`,
-        en: `\`${missing}\` is not found in the environment: ${which} exited with 127 (command not found). That is a problem of the Master's environment, not of the code, so there is no rework and no rework or redo is used up. ${goOn}`,
-      });
-    }
+    const { missing } = block;
+    const which =
+      what === 'setup'
+        ? t({ zh: `准备命令 \`${command}\``, en: `the setup command \`${command}\`` })
+        : what === 'serve'
+          ? t({
+              zh: `服务启动命令 \`${command}\``,
+              en: `the service's start command \`${command}\``,
+            })
+          : t({ zh: `检查命令 \`${command}\``, en: `the verify command \`${command}\`` });
+    const message = block.container
+      ? containerBlockMessage(
+          { ...block, container: block.container },
+          command,
+          which,
+          what === 'incomplete',
+        )
+      : environmentMessage(missing, command, which, what === 'incomplete');
     this.block(run.id, {
       kind: 'environment',
       message,
       missing,
+      ...(block.container ? { container: block.container } : {}),
+      ...(block.image !== undefined ? { image: block.image } : {}),
       ...(stageRunId ? { stageRunId } : {}),
     });
     this.scheduleEnvironmentCheck();
@@ -5538,7 +5679,8 @@ export class Engine {
    * environment may differ in ways the program alone does not show). Not while the node the
    * Master runs on is gone (it restarts soon), nor while the work switch is off; switching it on
    * checks again. While such Runs are left, it checks again every `ENVIRONMENT_CHECK_MS`. Returns
-   * the Runs that went on.
+   * the Runs that went on. Runs whose commands were to run in a container go by what kept them
+   * from running there (`environmentFixed`).
    */
   checkEnvironment(opts: { all?: boolean } = {}): string[] {
     clearTimeout(this.envTimer);
@@ -5550,10 +5692,8 @@ export class Engine {
     if (this.store.working && !this.deps.nodeMissing?.()) {
       this.envAllPending = false;
       for (const run of this.environmentRuns()) {
-        const missing = run.blocked?.missing;
-        // The commands' environment (`agentEnv`) has the Master's PATH.
-        if (!all && missing && missingProgram(missing, process.env) !== null) continue;
-        if (this.resumeEnvironment(run, all ? 'restart' : 'found')) resumed.push(run.id);
+        const reason = all ? 'restart' : this.environmentFixed(run);
+        if (reason && this.resumeEnvironment(run, reason)) resumed.push(run.id);
       }
     } else if (all) {
       this.envAllPending = true;
@@ -5572,10 +5712,34 @@ export class Engine {
   }
 
   /**
+   * Why a Run blocked on the environment may go on now, short of a Master restart; null when
+   * nothing shows that it may yet:
+   * - `found`: what it missed is found in this machine's PATH (the commands' environment,
+   *   `agentEnv`, has the Master's); for commands meant for a container, the docker executable
+   *   config.yaml names now (`dockerBin`), which may have changed since;
+   * - `image`: commands meant for a container, and the repo's image is no longer the one they
+   *   were to run in (another one, or none: this machine's shell).
+   * An image docker could not run, or a program it lacks, is never looked for: this machine's
+   * PATH says nothing about the image's, and the image may be fixed under the same name.
+   */
+  private environmentFixed(run: Run): 'found' | 'image' | null {
+    const blocked = run.blocked;
+    if (!blocked) return null;
+    if (blocked.container) {
+      if (this.store.getRepo(run.repoId).container?.image !== blocked.image) return 'image';
+      if (blocked.container !== 'docker') return null;
+      const docker = dockerBin(this.cfg.master.bins);
+      return missingProgram(docker, process.env) === null ? 'found' : null;
+    }
+    const { missing } = blocked;
+    return missing && missingProgram(missing, process.env) !== null ? null : 'found';
+  }
+
+  /**
    * Put a Run blocked on the environment back at the head of the queue, in one transaction;
    * nothing changes when it was retried, cancelled or blocked on something else meanwhile.
    */
-  private resumeEnvironment(run: Run, reason: 'restart' | 'found'): boolean {
+  private resumeEnvironment(run: Run, reason: 'restart' | 'found' | 'image'): boolean {
     const before = run.blocked;
     if (!before) return false;
     return this.store.tx(() => {
@@ -5584,6 +5748,8 @@ export class Engine {
       this.store.event(run.id, 'environment.resumed', {
         reason,
         ...(before.missing ? { missing: before.missing } : {}),
+        ...(before.container ? { container: before.container } : {}),
+        ...(before.image !== undefined ? { image: before.image } : {}),
       });
       this.requeueHead(run.id, 'run.resumed');
       return true;
@@ -5679,11 +5845,37 @@ export class Engine {
    * anew each time, which cannot undo the agents' isolation from the code hosts
    * (`prepareAgentEnv`). `secrets`: the values of those variables and what the repo's secret
    * files hold (`readRepoSecrets`), which a command or service given `env` may print, masked in
-   * its log and in what is stored of its output.
+   * its log and in what is stored of its output. When the repo registered an image, `container`:
+   * its commands run in a container of it with those variables, through the docker executable
+   * config.yaml names now (`commandContainer`); run them with `commandEnv`.
    */
   private runEnv(run: Pick<Run, 'repoId'>): RunEnv {
     const { vars, secrets } = readRepoSecrets(this.deps.paths, run.repoId);
-    return { env: prepareAgentEnv(this.deps.paths.agentGhConfigDir, vars), secrets };
+    const env = prepareAgentEnv(this.deps.paths.agentGhConfigDir, vars);
+    const repo = this.store.getRepo(run.repoId);
+    const container = commandContainer(repo.container, this.cfg.master.bins, vars);
+    return { env, secrets, ...(container ? { container } : {}) };
+  }
+
+  /**
+   * The environment, values to mask and container of the Run's commands for `runCommands`, from
+   * `runEnv`, with a stage's service's `PORT` and `ARES1_SERVICE_URL` (`service`) over them. On
+   * this machine, `runEnv.env`. In a container, the container gets the repo's variables and the
+   * service's, and the docker CLI the agents' environment without the repo's variables, so
+   * that none of them (a DOCKER_HOST meant for the project's own tests, say) changes where or
+   * how docker runs the container.
+   */
+  private commandEnv(
+    runEnv: RunEnv,
+    service?: ServiceEnv,
+  ): Pick<CommandOptions, 'env' | 'secrets' | 'container'> {
+    const { env, secrets, container } = runEnv;
+    if (!container) return { env: service ? { ...env, ...service } : env, secrets };
+    return {
+      env: agentEnvOf(process.env, this.deps.paths.agentGhConfigDir),
+      secrets,
+      container: service ? { ...container, env: { ...container.env, ...service } } : container,
+    };
   }
 
   /**

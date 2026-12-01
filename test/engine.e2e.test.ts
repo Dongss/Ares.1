@@ -45,7 +45,10 @@ import {
   assessment,
   blockOnAgentError,
   done,
+  FAKE_DOCKER_MISSING_IMAGE,
+  type FakeDocker,
   FakeGitHub,
+  fakeDocker,
   git,
   type Harness,
   type HarnessOptions,
@@ -3924,6 +3927,372 @@ describe('engine: a program missing from the environment', () => {
         setLang('zh');
       }
     });
+  });
+});
+
+describe("engine: commands in a container of the repo's image", () => {
+  const IMAGE = 'ares1-test/node:24';
+  const SECRET = 'ares1-container-secret-0123456789';
+  const MISSING = 'ares1-no-such-tool';
+  const store = () => (h as Harness).master.store;
+  const types = (runId: string) =>
+    store()
+      .listEvents(runId)
+      .map((e) => e.type);
+  const resumedData = (runId: string) =>
+    store()
+      .listEvents(runId)
+      .filter((e) => e.type === 'environment.resumed')
+      .map((e) => e.data);
+
+  /**
+   * A harness whose repo registered `image` (IMAGE by default) and the variable TOKEN, with
+   * config.yaml's bins.docker `docker` (the fake's by default) before the rest of `config`.
+   * Returns the fake docker.
+   */
+  const inContainer = async (
+    opts: HarnessOptions & { image?: string; docker?: string; fake?: FakeDocker } = {},
+  ): Promise<FakeDocker> => {
+    const { image = IMAGE, docker, fake = fakeDocker(), config = '', ...rest } = opts;
+    h = await harness({
+      ...rest,
+      config: `bins:\n  docker: ${JSON.stringify(docker ?? fake.bin)}\n${config}`,
+    });
+    h.master.store.updateRepo(h.repo.id, { container: { image } });
+    writeRepoEnv(h.master.paths, h.repo.id, { TOKEN: SECRET });
+    return fake;
+  };
+
+  /** Where bins.docker points before docker is installed there (`installDocker`). */
+  const notYet = () => join(tmpDir('ares1-no-docker-'), 'docker');
+  const installDocker = (fake: FakeDocker, at: string) => symlinkSync(fake.bin, at);
+
+  /** A coder that reports its task incomplete the first time and finishes afterwards. */
+  const givesUpOnce = (): Script => {
+    let calls = 0;
+    return (ctx) => {
+      if (++calls === 1) {
+        writeFile(join(ctx.input.workdir, 'half.txt'), 'half\n');
+        return {
+          finalMessage: `\`\`\`json\n${JSON.stringify({ status: 'incomplete', summary: '检查跑不了' })}\n\`\`\``,
+        };
+      }
+      writeFile(join(ctx.input.workdir, 'feature.txt'), 'ok\n');
+      return done();
+    };
+  };
+
+  it('runs the setup and verify commands through docker run, the variables only in an env-file', async () => {
+    const docker = await inContainer({
+      setupCommands: ['test -n "$TOKEN"'],
+      verifyCommands: ['test "$HOME" = /tmp && grep -q ok feature.txt'],
+    });
+    const run = (h as Harness).run();
+    const waiting = await (h as Harness).waitStatus(run.id, 'waiting_approval');
+    const worktree = waiting.worktreePath as string;
+    const runs = docker.runs();
+    expect(runs.map((r) => r.script)).toEqual([
+      'test -n "$TOKEN"',
+      'test "$HOME" = /tmp && grep -q ok feature.txt',
+    ]);
+    for (const call of runs) {
+      const { args } = call;
+      expect(call.image).toBe(IMAGE);
+      expect(args[args.indexOf('-v') + 1]).toBe(`${worktree}:${worktree}`);
+      expect(args[args.indexOf('-w') + 1]).toBe(worktree);
+      expect(args[args.indexOf('--user') + 1]).toBe(`${process.getuid?.()}:${process.getgid?.()}`);
+      expect(args).toContain('--env-file');
+      expect(JSON.stringify(args)).not.toContain(SECRET);
+      expect(call.envFile?.content).toContain(`TOKEN=${SECRET}\n`);
+      expect(call.envFile?.mode).toBe(0o600);
+      expect(existsSync(call.envFile?.path as string)).toBe(false);
+    }
+    // Both passed in the container, the agent ran on this machine as ever.
+    const checks = store()
+      .listChecks(run.id)
+      .filter((c) => c.kind === 'command');
+    expect(checks.map((c) => c.passed)).toEqual([true, true]);
+    expect(store().listRunTasks(run.id)[0]).toMatchObject({ status: 'passed', retries: 0 });
+    // The log keeps the command, not docker's arguments.
+    const setupLog = readFileSync(
+      join((h as Harness).master.paths.logsDir, run.id, 'setup.log'),
+      'utf8',
+    );
+    expect(setupLog).toContain('$ test -n "$TOKEN"');
+    expect(setupLog).not.toContain('--env-file');
+  });
+
+  it("runs a command stage's commands in the container with the service's address, the service on this machine", async () => {
+    const service = serviceScripts();
+    const docker = await inContainer({
+      workflow: withCommandStage(
+        `    serve: true\n    verify:\n      commands: ['test -n "$ARES1_SERVICE_URL" && test -n "$PORT"']\n`,
+      ),
+    });
+    setServe(service.startCommand);
+    const run = (h as Harness).run();
+    await (h as Harness).waitStatus(run.id, 'waiting_approval');
+    const [started] = service.services();
+    expect(started?.port).toBeGreaterThan(0);
+    const e2e = docker.runs().find((r) => r.script.includes('ARES1_SERVICE_URL'));
+    expect(e2e?.image).toBe(IMAGE);
+    expect(e2e?.envFile?.content).toContain(`PORT=${started?.port}\n`);
+    expect(e2e?.envFile?.content).toContain(`ARES1_SERVICE_URL=${started?.url}\n`);
+    expect(e2e?.envFile?.content).toContain(`TOKEN=${SECRET}\n`);
+    // The coding stage's checks ran in the container too, without a service.
+    const verify = docker.runs().find((r) => r.script === 'grep -q ok feature.txt');
+    expect(verify?.envFile?.content).not.toContain('PORT=');
+    const e2eStage = store()
+      .listStageRuns(run.id)
+      .find((sr) => sr.stageId === 'e2e');
+    expect(e2eStage?.status).toBe('passed');
+  });
+
+  it('blocks on the environment without a rework when docker cannot run the image, and goes on once the image changes', async () => {
+    const sent: string[] = [];
+    await inContainer({
+      image: FAKE_DOCKER_MISSING_IMAGE,
+      master: { notice: (title) => sent.push(title) },
+    });
+    const { engine } = (h as Harness).master;
+    const run = (h as Harness).run();
+    const blocked = await (h as Harness).waitStatus(run.id, 'blocked');
+    expect(blocked.blocked).toMatchObject({
+      kind: 'environment',
+      container: 'image',
+      missing: FAKE_DOCKER_MISSING_IMAGE,
+      image: FAKE_DOCKER_MISSING_IMAGE,
+    });
+    expect(blocked.blocked?.message).toContain(
+      `docker 没能用镜像 ${FAKE_DOCKER_MISSING_IMAGE} 运行容器（退出码 125），检查命令 \`grep -q ok feature.txt\`没有运行`,
+    );
+    const event = store()
+      .listEvents(run.id)
+      .find((e) => e.type === 'run.blocked');
+    expect(noticeFor(event as never, run.goal)?.title).toBe(
+      `Run 卡住了：镜像 ${FAKE_DOCKER_MISSING_IMAGE} 用不了`,
+    );
+    // No rework: the agent's work waits in the worktree for its checks.
+    const [task] = store().listRunTasks(run.id) as [Task];
+    expect(task).toMatchObject({ status: 'verifying', retries: 0 });
+    expect(
+      store()
+        .listAttempts(task.id)
+        .map((a) => a.outcome),
+    ).toEqual([null]);
+    expect(types(run.id)).not.toContain('task.rework');
+
+    // Nothing on this machine tells when the image is fixed.
+    expect(engine.checkEnvironment()).toEqual([]);
+    store().updateRepo((h as Harness).repo.id, { container: { image: IMAGE } });
+    expect(engine.checkEnvironment()).toEqual([run.id]);
+    await (h as Harness).waitStatus(run.id, 'waiting_approval');
+    expect(store().getTask(task.id)).toMatchObject({ status: 'passed', retries: 0 });
+    expect((h as Harness).fake.calls.filter((c) => c.model === 'coder')).toHaveLength(1);
+    expect(resumedData(run.id)).toEqual([
+      {
+        reason: 'image',
+        missing: FAKE_DOCKER_MISSING_IMAGE,
+        container: 'image',
+        image: FAKE_DOCKER_MISSING_IMAGE,
+      },
+    ]);
+    expect(types(run.id)).toContain('task.verify_resumed');
+  });
+
+  it('blocks on the environment when the image lacks the program, whether or not this machine has it', async () => {
+    const imageTools = tmpDir('ares1-image-tools-');
+    const docker = fakeDocker({ path: `${imageTools}:/usr/bin:/bin` });
+    await inContainer({ fake: docker, verifyCommands: [`${MISSING} --check`] });
+    const { engine } = (h as Harness).master;
+    const run = (h as Harness).run();
+    const blocked = await (h as Harness).waitStatus(run.id, 'blocked');
+    expect(blocked.blocked).toMatchObject({
+      kind: 'environment',
+      container: 'program',
+      missing: MISSING,
+      image: IMAGE,
+    });
+    expect(blocked.blocked?.message).toContain(
+      `镜像 ${IMAGE} 里找不到 \`${MISSING}\`：检查命令 \`${MISSING} --check\`在容器里的退出码是 127`,
+    );
+    const [task] = store().listRunTasks(run.id) as [Task];
+    expect(task).toMatchObject({ status: 'verifying', retries: 0 });
+
+    // On this machine's PATH, which says nothing about the image's.
+    const local = tmpDir('ares1-tool-');
+    writeFile(join(local, MISSING), '#!/bin/sh\nexit 0\n');
+    chmodSync(join(local, MISSING), 0o755);
+    vi.stubEnv('PATH', `${local}:${process.env.PATH}`);
+    expect(engine.checkEnvironment()).toEqual([]);
+
+    // Installed in the image, and retried by hand.
+    writeFile(join(imageTools, MISSING), '#!/bin/sh\nexit 0\n');
+    chmodSync(join(imageTools, MISSING), 0o755);
+    await engine.retry(run.id);
+    await (h as Harness).waitStatus(run.id, 'waiting_approval');
+    expect(store().getTask(task.id)).toMatchObject({ status: 'passed', retries: 0 });
+    expect(types(run.id)).not.toContain('task.rework');
+  });
+
+  it('still reworks when the program is in the image and the 127 comes from inside it', async () => {
+    await inContainer({ verifyCommands: [`sh -c 'grep -q ok feature.txt || ${MISSING}'`] });
+    let calls = 0;
+    (h as Harness).scripts.coder = (ctx) => {
+      writeFile(join(ctx.input.workdir, 'feature.txt'), ++calls === 1 ? 'wrong\n' : 'ok\n');
+      return done();
+    };
+    const run = (h as Harness).run();
+    await (h as Harness).waitStatus(run.id, 'waiting_approval');
+    expect(calls).toBe(2);
+    expect(store().listRunTasks(run.id)[0]?.retries).toBe(1);
+    expect(types(run.id)).not.toContain('run.blocked');
+  });
+
+  it('blocks before running anything when docker is not found, and goes on once it is', async () => {
+    const docker = fakeDocker();
+    const at = notYet();
+    await inContainer({ fake: docker, docker: at, setupCommands: ['test -n "$TOKEN"'] });
+    const { engine } = (h as Harness).master;
+    const run = (h as Harness).run();
+    const blocked = await (h as Harness).waitStatus(run.id, 'blocked');
+    expect(blocked).toMatchObject({
+      worktreePath: null,
+      error: null,
+      blocked: { kind: 'environment', container: 'docker', missing: at, image: IMAGE },
+    });
+    expect(blocked.blocked?.message).toContain(
+      `本机找不到 docker（${at}）：这个仓库登记了镜像 ${IMAGE}，准备命令 \`test -n "$TOKEN"\`要在它的容器里执行`,
+    );
+    expect(blocked.blocked?.message).toContain('bins.docker');
+    expect((h as Harness).fake.calls).toEqual([]);
+
+    // Still not there: nothing changes.
+    expect(engine.checkEnvironment()).toEqual([]);
+    installDocker(docker, at);
+    expect(engine.checkEnvironment()).toEqual([run.id]);
+    await (h as Harness).waitStatus(run.id, 'waiting_approval');
+    expect(docker.runs().map((r) => r.script)).toEqual([
+      'test -n "$TOKEN"',
+      'grep -q ok feature.txt',
+    ]);
+    expect(resumedData(run.id)).toEqual([
+      { reason: 'found', missing: at, container: 'docker', image: IMAGE },
+    ]);
+  });
+
+  it('blocks rather than reworks when the agent reports its task incomplete without docker, and starts it over once docker is found', async () => {
+    const docker = fakeDocker();
+    const at = notYet();
+    await inContainer({ fake: docker, docker: at });
+    (h as Harness).scripts.coder = givesUpOnce();
+    const { engine } = (h as Harness).master;
+    const run = (h as Harness).run();
+    const blocked = await (h as Harness).waitStatus(run.id, 'blocked');
+    expect(blocked.blocked).toMatchObject({
+      kind: 'environment',
+      container: 'docker',
+      missing: at,
+      image: IMAGE,
+    });
+    expect(blocked.blocked?.message).toContain(
+      `本机找不到 docker（${at}）：Agent 报告没有完成，而这个仓库登记了镜像 ${IMAGE}`,
+    );
+    const [task] = store().listRunTasks(run.id) as [Task];
+    expect(task).toMatchObject({ status: 'pending', retries: 0 });
+    expect(existsSync(join(blocked.worktreePath as string, 'half.txt'))).toBe(false);
+    expect(types(run.id)).not.toContain('task.rework');
+
+    installDocker(docker, at);
+    expect(engine.checkEnvironment()).toEqual([run.id]);
+    await (h as Harness).waitStatus(run.id, 'waiting_approval');
+    expect((h as Harness).fake.calls.filter((c) => c.model === 'coder')).toHaveLength(2);
+    expect(store().getTask(task.id)).toMatchObject({ status: 'passed', retries: 0 });
+  });
+
+  it("does not hold a container's commands back when the Master's node is gone, the merge's checks included", async () => {
+    const docker = await inContainer({
+      setupCommands: ['true'],
+      master: { nodeMissing: () => true },
+    });
+    const run = (h as Harness).run();
+    await (h as Harness).waitStatus(run.id, 'waiting_approval');
+    expect(docker.runs().map((r) => r.script)).toEqual(['true', 'grep -q ok feature.txt']);
+
+    // The target branch moved: the merge checks what it brought in, in the container as well.
+    const { repoDir } = h as Harness;
+    writeFile(join(repoDir, 'other.txt'), 'from main\n');
+    git(repoDir, 'add', '-A');
+    git(repoDir, 'commit', '-q', '-m', 'main moved');
+    (h as Harness).master.engine.approve(run.id);
+    await (h as Harness).waitStatus(run.id, 'completed');
+    expect(docker.runs().map((r) => r.script)).toEqual([
+      'true',
+      'grep -q ok feature.txt',
+      'grep -q ok feature.txt',
+    ]);
+    expect(types(run.id)).toContain('merge.synced');
+    expect(types(run.id)).not.toContain('run.blocked');
+  });
+
+  it('says so in English', async () => {
+    setLang('en');
+    try {
+      // No docker at first, then one whose image lacks the verify command's program.
+      const docker = fakeDocker();
+      const at = notYet();
+      await inContainer({
+        fake: docker,
+        docker: at,
+        verifyCommands: [`${MISSING} --check`],
+        config: 'language: en\n',
+      });
+      const { engine } = (h as Harness).master;
+      const run = (h as Harness).run();
+      const noDocker = await (h as Harness).waitStatus(run.id, 'blocked');
+      expect(noDocker.blocked?.message).toContain(
+        `docker (${at}) is not found on this machine: this repo registered the image ${IMAGE}, and the verify command \`${MISSING} --check\` runs in a container of it`,
+      );
+      expect(noDocker.blocked?.message).not.toMatch(/[一-鿿]/);
+
+      installDocker(docker, at);
+      expect(engine.checkEnvironment()).toEqual([run.id]);
+      await waitFor(
+        () => store().getRun(run.id).blocked?.container === 'program',
+        'the block on the program',
+      );
+      const noProgram = store().getRun(run.id).blocked?.message ?? '';
+      expect(noProgram).toContain(
+        `\`${MISSING}\` is not found in the image ${IMAGE}: the verify command \`${MISSING} --check\` exited with 127`,
+      );
+      expect(noProgram).not.toMatch(/[一-鿿]/);
+
+      // An image docker cannot run.
+      store().updateRepo((h as Harness).repo.id, {
+        container: { image: FAKE_DOCKER_MISSING_IMAGE },
+      });
+      expect(engine.checkEnvironment()).toEqual([run.id]);
+      await waitFor(
+        () => store().getRun(run.id).blocked?.container === 'image',
+        'the block on the image',
+      );
+      const noImage = store().getRun(run.id).blocked?.message ?? '';
+      expect(noImage).toContain(
+        `docker could not run a container of the image ${FAKE_DOCKER_MISSING_IMAGE} (exit code 125)`,
+      );
+      expect(noImage).not.toMatch(/[一-鿿]/);
+      const titles = store()
+        .listEvents(run.id)
+        .filter((e) => e.type === 'run.blocked')
+        .map((e) => noticeFor(e, run.goal)?.title);
+      expect(titles).toEqual([
+        `Run is stuck: docker (${at}) not found on this machine`,
+        `Run is stuck: ${MISSING} not found in the image ${IMAGE}`,
+        `Run is stuck: The image ${FAKE_DOCKER_MISSING_IMAGE} cannot be run`,
+      ]);
+    } finally {
+      setLang('zh');
+    }
   });
 });
 

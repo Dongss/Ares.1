@@ -682,6 +682,69 @@ describe('a program missing from the environment', () => {
   });
 });
 
+describe("commands that could not run in a container of the repo's image", () => {
+  afterEach(() => setLang('zh'));
+  const blocked = (data: Record<string, unknown>) => ({
+    type: 'run.blocked',
+    data: { kind: 'environment', image: 'node:24', ...data },
+  });
+  const resumed = (data: Record<string, unknown>) => ({
+    type: 'environment.resumed',
+    data: { image: 'node:24', ...data },
+  });
+
+  it('words what kept them from running there, and how the Run goes on', () => {
+    expect(eventText(blocked({ container: 'docker', missing: 'docker' }))).toBe(
+      '本机找不到 docker：命令要在镜像的容器里运行，没能运行，这不是代码的问题，不返工，也不消耗返工和重做次数；找到 docker 或 Master 重启后自动接着做',
+    );
+    expect(eventText(blocked({ container: 'docker', missing: '/opt/docker' }))).toContain(
+      '本机找不到 docker（/opt/docker）：',
+    );
+    expect(eventText(blocked({ container: 'image', missing: 'node:24' }))).toBe(
+      '镜像 node:24 用不了：命令没能在容器里运行，这不是代码的问题，不返工，也不消耗返工和重做次数；处理好后在看板上重试，或者 Master 重启、仓库登记的镜像改了之后接着做',
+    );
+    expect(eventText(blocked({ container: 'program', missing: 'npm' }))).toContain(
+      '镜像 node:24 里找不到 npm：',
+    );
+    expect(eventText(resumed({ reason: 'image', container: 'image', missing: 'node:24' }))).toBe(
+      '仓库登记的镜像改了，重新运行之前没能在容器里运行的命令',
+    );
+    expect(eventText(resumed({ reason: 'found', container: 'docker', missing: 'docker' }))).toBe(
+      '本机又能找到 docker 了，自动接着做',
+    );
+    expect(eventText(resumed({ reason: 'restart', container: 'program', missing: 'npm' }))).toBe(
+      'Master 重启了，重新运行之前没能在容器里运行的命令（镜像 node:24 里找不到 npm）',
+    );
+    // An unknown kind reads as a program missing from this machine.
+    expect(eventText(blocked({ container: 'vm', missing: 'npm' }))).toContain(
+      '运行环境里找不到 npm：',
+    );
+  });
+
+  it('in English', () => {
+    setLang('en');
+    const texts = [
+      eventText(blocked({ container: 'docker', missing: 'docker' })),
+      eventText(blocked({ container: 'image', missing: 'node:24' })),
+      eventText(blocked({ container: 'program', missing: 'npm' })),
+      eventText(resumed({ reason: 'image', container: 'image', missing: 'node:24' })),
+      eventText(resumed({ reason: 'found', container: 'docker', missing: 'docker' })),
+      eventText(resumed({ reason: 'restart', container: 'program', missing: 'npm' })),
+    ];
+    expect(texts[1]).toBe(
+      "The image node:24 cannot be run: the commands could not run in a container, which is no fault of the code, so there is no rework and no rework or redo is used up; once it is fixed, the Run goes on when retried on the dashboard, when the Master restarts or when the repo's registered image changes",
+    );
+    expect(texts[2]).toContain('npm not found in the image node:24: ');
+    expect(texts[5]).toBe(
+      'The Master restarted, so the commands that could not run in a container (npm not found in the image node:24) run again',
+    );
+    for (const text of texts) {
+      expect(text).toBeTruthy();
+      expect(text).not.toMatch(/[一-鿿]/);
+    }
+  });
+});
+
 describe('superseded workspaces', () => {
   afterEach(() => setLang('zh'));
   const superseded = { reason: 'superseded', supersededBy: 'run_ok' };

@@ -18,7 +18,7 @@ import { groupAlive } from '../adapters/process.js';
 import { isEnvName, isReservedEnvName } from '../config/flow.js';
 import { maskSecrets, secretStream } from '../github/redact.js';
 import { t } from '../i18n.js';
-import type { RepoContainer } from '../store/types.js';
+import type { ContainerProblemKind, RepoContainer } from '../store/types.js';
 import { newId, tail } from '../util.js';
 
 export interface CommandResult {
@@ -55,7 +55,7 @@ export interface CommandResult {
  *   image has no /bin/sh (`missing`: `/bin/sh`), which docker answers with 127 too.
  */
 export interface ContainerProblem {
-  kind: 'docker' | 'image' | 'program';
+  kind: ContainerProblemKind;
   missing: string;
 }
 

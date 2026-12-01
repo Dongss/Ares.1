@@ -46,6 +46,7 @@ import {
 } from '../../../src/store/types.js';
 import {
   blockKindText,
+  containerProblemKind,
   formatTime,
   missingCommandText,
   RUN_STATUS,
@@ -1302,7 +1303,25 @@ export function eventText(
     }
   }
   if (event.type === 'run.blocked' && event.data.kind === 'environment') {
-    const { missing } = event.data;
+    const { missing, image } = event.data;
+    const container = containerProblemKind(event.data.container);
+    if (typeof missing === 'string' && container) {
+      const text = missingCommandText(
+        missing,
+        container,
+        typeof image === 'string' ? image : undefined,
+      );
+      // Nothing on this machine tells when an image, or what it holds, is fixed.
+      return container === 'docker'
+        ? t({
+            zh: `${text}：命令要在镜像的容器里运行，没能运行，这不是代码的问题，不返工，也不消耗返工和重做次数；找到 docker 或 Master 重启后自动接着做`,
+            en: `${text}: the commands run in containers of the image and could not run, which is no fault of the code, so there is no rework and no rework or redo is used up; the Run goes on by itself once docker is found or the Master restarts`,
+          })
+        : t({
+            zh: `${text}：命令没能在容器里运行，这不是代码的问题，不返工，也不消耗返工和重做次数；处理好后在看板上重试，或者 Master 重启、仓库登记的镜像改了之后接着做`,
+            en: `${text}: the commands could not run in a container, which is no fault of the code, so there is no rework and no rework or redo is used up; once it is fixed, the Run goes on when retried on the dashboard, when the Master restarts or when the repo's registered image changes`,
+          });
+    }
     if (typeof missing === 'string') {
       return t({
         zh: `${missingCommandText(missing)}：命令没能运行，这不是代码的问题，不返工，也不消耗返工和重做次数；找到它或 Master 重启后自动接着做`,
@@ -1311,7 +1330,30 @@ export function eventText(
     }
   }
   if (event.type === 'environment.resumed') {
-    const { missing, reason } = event.data;
+    const { missing, reason, image } = event.data;
+    const container = containerProblemKind(event.data.container);
+    if (reason === 'image') {
+      return t({
+        zh: '仓库登记的镜像改了，重新运行之前没能在容器里运行的命令',
+        en: "The repo's registered image changed, so the commands that could not run in a container run again",
+      });
+    }
+    if (container && typeof missing === 'string') {
+      const text = missingCommandText(
+        missing,
+        container,
+        typeof image === 'string' ? image : undefined,
+      );
+      return reason === 'restart'
+        ? t({
+            zh: `Master 重启了，重新运行之前没能在容器里运行的命令（${text}）`,
+            en: `The Master restarted, so the commands that could not run in a container (${text}) run again`,
+          })
+        : t({
+            zh: '本机又能找到 docker 了，自动接着做',
+            en: 'docker is found on this machine again, so the Run goes on by itself',
+          });
+    }
     const what =
       typeof missing === 'string' ? missing : t({ zh: '缺的命令', en: 'the missing program' });
     return reason === 'restart'

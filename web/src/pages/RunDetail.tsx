@@ -20,6 +20,7 @@ import type {
   Attempt,
   BlockKind,
   CheckResult,
+  ContainerProblemKind,
   HostPlatform,
   StageRun,
   Task,
@@ -642,8 +643,25 @@ function ApprovalPanel({ detail, onChanged }: { detail: RunDetail; onChanged: ()
  * What a retry does for each kind of block, in the language in use; of a pull request in the
  * words of the code host the Run goes with (`platform`).
  */
-function retryHint(kind: BlockKind, platform: HostPlatform): string {
+function retryHint(
+  kind: BlockKind,
+  platform: HostPlatform,
+  container?: ContainerProblemKind,
+): string {
   if (kind === 'pr_open') return prRetryHint(platform);
+  // Commands that could not run in a container of the repo's image: only docker is looked for.
+  if (kind === 'environment' && container === 'docker') {
+    return t({
+      zh: '装好 docker，或者在 config.yaml 的 bins.docker 写明它的路径之后，Run 会在约一分钟内自动接着做，Master 重启后也会，不用重试；也可以手动重试，立刻再跑一次被卡住的命令。这不消耗返工和重做次数。',
+      en: 'Once docker is installed, or its path set as bins.docker in config.yaml, the Run goes on by itself within about a minute, and after a restart; no retry needed. You can also retry by hand to run the blocked commands again at once. No rework or redo is used up.',
+    });
+  }
+  if (kind === 'environment' && container) {
+    return t({
+      zh: '本机看不出镜像什么时候好了：换好镜像名、修好网络或登录、启动 docker 服务，或者在镜像里装上缺的程序之后，手动重试，立刻再跑一次被卡住的命令；Master 重启或仓库登记的镜像改了之后也会自动接着做。这不消耗返工和重做次数。',
+      en: 'Nothing on this machine shows when the image is fixed: once the image name, the network or the login is fixed, the docker service started, or the missing program installed in the image, retry by hand to run the blocked commands again at once; the Run also goes on by itself after a Master restart or once the repo’s registered image changes. No rework or redo is used up.',
+    });
+  }
   const hints: Record<Exclude<BlockKind, 'pr_open'>, Record<'zh' | 'en', string>> = {
     task_failed: {
       zh: '重试会从这个 Task 开始前的提交重做，返工次数清零。可以换一个 Agent，或补充说明。',
@@ -954,11 +972,11 @@ function BlockedPanel(props: {
       <h2>
         {t({ zh: '卡住了：', en: 'Blocked: ' })}
         {info.kind === 'environment' && info.missing
-          ? missingCommandText(info.missing)
+          ? missingCommandText(info.missing, info.container, info.image)
           : blockKindText(info.kind, props.platform)}
       </h2>
       <Pre>{info.message}</Pre>
-      <p className="hint">{retryHint(info.kind, props.platform)}</p>
+      <p className="hint">{retryHint(info.kind, props.platform, info.container)}</p>
       {task && (
         <div className="form-row">
           <label className="field">
