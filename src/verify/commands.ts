@@ -5,15 +5,21 @@ import {
   closeSync,
   constants,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readSync,
+  rmSync,
   statSync,
+  writeFileSync,
 } from 'node:fs';
-import { delimiter, dirname, isAbsolute, join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, isAbsolute, join, resolve as resolvePath } from 'node:path';
 import { groupAlive } from '../adapters/process.js';
+import { isEnvName, isReservedEnvName } from '../config/flow.js';
 import { maskSecrets, secretStream } from '../github/redact.js';
 import { t } from '../i18n.js';
-import { tail } from '../util.js';
+import type { RepoContainer } from '../store/types.js';
+import { newId, tail } from '../util.js';
 
 export interface CommandResult {
   command: string;
@@ -23,6 +29,49 @@ export interface CommandResult {
   durationMs: number;
   /** End of the combined output, used as rework feedback. */
   outputTail: string;
+  /**
+   * The image of the container the command ran in, or was to run in (`CommandOptions.container`);
+   * undefined when it ran in this machine's /bin/sh.
+   */
+  image?: string;
+  /**
+   * Why the command failed for the environment rather than for the code, found only for a
+   * command meant for a container (`image` set); this machine's shell goes by
+   * `environmentProblem`.
+   */
+  environment?: ContainerProblem;
+}
+
+/**
+ * Why a command meant for a container failed for the environment, so that no agent is asked to
+ * fix the code for it:
+ * - `docker`: this machine has no docker executable, the configured one (`missing`) not found
+ *   (`missingProgram`), so nothing ran;
+ * - `image`: docker could not run a container of the image (`missing`): it exited 125, as when
+ *   the image cannot be pulled or docker itself fails. A command of the container exiting 125 by
+ *   itself cannot be told from that;
+ * - `program`: the program the command starts first (`firstProgram`; `missing`) is not in the
+ *   image: the command exited 127 and a look in the image (`command -v`) did not find it. Or the
+ *   image has no /bin/sh (`missing`: `/bin/sh`), which docker answers with 127 too.
+ */
+export interface ContainerProblem {
+  kind: 'docker' | 'image' | 'program';
+  missing: string;
+}
+
+/** A container of a docker image a command runs in instead of this machine's /bin/sh. */
+export interface CommandContainer {
+  /** The image, as docker takes it (`RepoContainer.image`). */
+  image: string;
+  /** The docker executable: a name looked up in PATH of the command's `env`, or a path. */
+  bin: string;
+  /**
+   * The variables the command gets in the container, and only these besides the color switches,
+   * CI and a HOME it can write to: the repo's variables, and a service's when the command has
+   * one. None of this machine's environment goes in, its PATH and HOME least of all: the image
+   * has its own.
+   */
+  env: Record<string, string>;
 }
 
 export interface CommandOptions {
@@ -30,7 +79,9 @@ export interface CommandOptions {
   logPath: string;
   /**
    * Environment of the command. These commands run code the agents wrote, so the engine passes
-   * `prepareAgentEnv` (see `src/adapters/process.ts`): no GitHub or GitLab credentials.
+   * `prepareAgentEnv` (see `src/adapters/process.ts`): no GitHub or GitLab credentials. With
+   * `container`, the environment of the docker CLI, which needs this machine's PATH, HOME and
+   * DOCKER_* variables; the command itself gets `container.env`.
    */
   env: NodeJS.ProcessEnv;
   /**
@@ -39,51 +90,112 @@ export interface CommandOptions {
    */
   secrets?: readonly string[];
   signal?: AbortSignal;
+  /** Run the command in a container of this image instead of this machine's /bin/sh. */
+  container?: CommandContainer;
+}
+
+/** The docker executable config.yaml's `bins` sets (`bins.docker`), else `docker` in PATH. */
+export function dockerBin(bins: Readonly<Record<string, string>>): string {
+  return bins.docker ?? 'docker';
 }
 
 /**
- * Run one shell command in `cwd`; output is appended to `logPath`. The log and `outputTail` have
- * `secrets` masked before they are written or returned, a value cut between two pieces of the
- * output too (`secretStream`).
+ * The container a repo's commands run in: its registered image (`Repo.container`) with the
+ * docker executable of `bins` (`dockerBin`) and the repo's variables `vars`, reserved names left
+ * out as they are of the agents' environment (`isReservedEnvName`). undefined for a repo without
+ * an image, whose commands run in this machine's /bin/sh.
  */
-export function runCommand(
-  command: string,
+export function commandContainer(
+  container: RepoContainer | null | undefined,
+  bins: Readonly<Record<string, string>>,
+  vars: Readonly<Record<string, string>> = {},
+): CommandContainer | undefined {
+  if (!container) return undefined;
+  // fromEntries defines each key, so a `__proto__` that got past validation stays a variable.
+  const env = Object.fromEntries(Object.entries(vars).filter(([name]) => !isReservedEnvName(name)));
+  return { image: container.image, bin: dockerBin(bins), env };
+}
+
+/**
+ * The variables every command gets besides its environment. NO_COLOR as well: tools using
+ * tinyrainbow (vitest) treat any FORCE_COLOR, even "0", as "on".
+ */
+const COMMAND_ENV = { CI: '1', FORCE_COLOR: '0', NO_COLOR: '1' } as const;
+
+/**
+ * HOME of a command in a container: one any user can write to, since the command runs as this
+ * machine's user (`--user`), whom the image does not know.
+ */
+const CONTAINER_HOME = '/tmp';
+
+/**
+ * The longest line of an env-file written, in bytes: docker reads the file a line at a time and
+ * fails on a line over 64 KiB. A longer variable is passed by name (`--env NAME`) instead.
+ */
+const ENV_FILE_LINE_MAX = 60_000;
+
+/** How long `docker rm -f` has to remove the container of a command killed, in ms. */
+const CONTAINER_REMOVE_TIMEOUT_MS = 30_000;
+
+/** How long the look for a program in an image (`programInImage`) may take, in ms. */
+const PROBE_TIMEOUT_MS = 60_000;
+
+/** The exit code of a probe that did not find the program it looked for (`programInImage`). */
+const PROBE_NOT_FOUND = 3;
+
+/** The exit code of `docker run` when docker itself failed: it ran no container. */
+const DOCKER_FAILED = 125;
+
+/** How a process run in a group of its own (`runGroup`) ended. */
+interface GroupEnd {
+  exitCode: number | null;
+  timedOut: boolean;
+  /** Killed for the timeout or `signal`. */
+  killed: boolean;
+  /** Why it could not be started, e.g. ENOENT. */
+  error?: NodeJS.ErrnoException;
+}
+
+/**
+ * Run `bin args` in `cwd` with `env`, in a process group of its own, each piece of its combined
+ * output given to `onOutput`. On the timeout or `signal`, the whole group is killed, then
+ * `onKilled` is called, once.
+ */
+function runGroup(
+  bin: string,
+  args: readonly string[],
   cwd: string,
-  opts: CommandOptions,
-): Promise<CommandResult> {
-  const secrets = opts.secrets ?? [];
-  mkdirSync(dirname(opts.logPath), { recursive: true });
-  appendFileSync(opts.logPath, `\n$ ${maskSecrets(command, secrets)}\n`);
-  const log = secretStream(secrets);
-  const started = Date.now();
+  env: NodeJS.ProcessEnv,
+  opts: {
+    timeoutMs: number;
+    signal?: AbortSignal;
+    onOutput: (text: string) => void;
+    onKilled?: () => void;
+  },
+): Promise<GroupEnd> {
   return new Promise((resolve) => {
-    const child = spawn('/bin/sh', ['-c', command], {
+    const child = spawn(bin, args, {
       cwd,
-      // NO_COLOR as well: tools using tinyrainbow (vitest) treat any FORCE_COLOR, even "0", as "on".
-      env: { ...opts.env, CI: '1', FORCE_COLOR: '0', NO_COLOR: '1' },
+      env,
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    let output = '';
     let timedOut = false;
-    const onData = (chunk: Buffer) => {
-      const text = chunk.toString('utf8');
-      output = (output + text).slice(-64_000);
-      const masked = log.write(text);
-      if (masked) appendFileSync(opts.logPath, masked);
-    };
+    const onData = (chunk: Buffer) => opts.onOutput(chunk.toString('utf8'));
     child.stdout.on('data', onData);
     child.stderr.on('data', onData);
 
     let killed = false;
     const kill = () => {
       if (child.pid === undefined) return;
+      const first = !killed;
       killed = true;
       try {
         process.kill(-child.pid, 'SIGKILL');
       } catch {
         // already exited
       }
+      if (first) opts.onKilled?.();
     };
     // A process the shell forks while its group is being signalled (the next command of
     // `a && b`) can miss the signal and live on in the group, holding the output open, so that
@@ -101,14 +213,41 @@ export function runCommand(
     }, opts.timeoutMs);
     opts.signal?.addEventListener('abort', kill, { once: true });
 
-    const finish = (exitCode: number | null) => {
+    // A process that could not be started is told of with 'error', then 'close'.
+    let ended = false;
+    const finish = (exitCode: number | null, error?: NodeJS.ErrnoException) => {
+      if (ended) return;
+      ended = true;
       clearTimeout(timer);
       opts.signal?.removeEventListener('abort', kill);
+      resolve({ exitCode, timedOut, killed, ...(error ? { error } : {}) });
+    };
+    child.on('error', (err) => finish(null, err));
+    child.on('close', (code) => finish(code));
+  });
+}
+
+/** What is kept of a command's output as it runs: its log, `secrets` masked, and its end. */
+function commandOutput(command: string, opts: CommandOptions) {
+  const secrets = opts.secrets ?? [];
+  mkdirSync(dirname(opts.logPath), { recursive: true });
+  appendFileSync(opts.logPath, `\n$ ${maskSecrets(command, secrets)}\n`);
+  const log = secretStream(secrets);
+  const started = Date.now();
+  let output = '';
+  return {
+    write(text: string) {
+      output = (output + text).slice(-64_000);
+      const masked = log.write(text);
+      if (masked) appendFileSync(opts.logPath, masked);
+    },
+    /** Ends the log with the exit line; the result, its output's end masked. */
+    end(exitCode: number | null, timedOut: boolean): CommandResult {
       appendFileSync(
         opts.logPath,
         `${log.flush()}\n[exit ${exitCode}${timedOut ? ', timeout' : ''}]\n`,
       );
-      resolve({
+      return {
         command,
         passed: exitCode === 0 && !timedOut,
         exitCode,
@@ -116,19 +255,279 @@ export function runCommand(
         durationMs: Date.now() - started,
         // Masked before it is cut: the cut never leaves part of a value.
         outputTail: tail(maskSecrets(output, secrets), 4000),
-      });
-    };
-    child.on('error', (err) => {
-      output += `\n${err.message}`;
-      finish(null);
-    });
-    child.on('close', (code) => finish(code));
+      };
+    },
+  };
+}
+
+/**
+ * Run one shell command in `cwd`; output is appended to `logPath`. The log and `outputTail` have
+ * `secrets` masked before they are written or returned, a value cut between two pieces of the
+ * output too (`secretStream`). With `container`, the command runs in a container of its image
+ * (`runInContainer`); else in this machine's /bin/sh, with `env`.
+ */
+export async function runCommand(
+  command: string,
+  cwd: string,
+  opts: CommandOptions,
+): Promise<CommandResult> {
+  if (opts.container) return runInContainer(command, cwd, opts, opts.container);
+  const output = commandOutput(command, opts);
+  const ran = await runGroup(
+    '/bin/sh',
+    ['-c', command],
+    cwd,
+    { ...opts.env, ...COMMAND_ENV },
+    {
+      timeoutMs: opts.timeoutMs,
+      signal: opts.signal,
+      onOutput: output.write,
+    },
+  );
+  if (ran.error) output.write(`\n${ran.error.message}`);
+  return output.end(ran.exitCode, ran.timedOut);
+}
+
+/**
+ * Run `command` in a container of `container.image` instead of this machine's shell:
+ * `docker run --rm --init --name ares1-<id> --user <uid>:<gid> -v <cwd>:<cwd> -w <cwd>
+ * --env-file <file> <image> /bin/sh -c <command>`. Only `cwd` is mounted, at its own path. The
+ * docker CLI runs with `opts.env`, in a process group of its own; the command gets
+ * `container.env` and the variables every command gets (`COMMAND_ENV`, HOME), through an
+ * env-file of a directory of its own in the system's temporary directory, never the mounted one,
+ * removed once the command is over: no value is on docker's command line, where any user of the
+ * machine could read it. A value an env-file line cannot hold (a line break) is passed by name
+ * (`--env NAME`), from the docker CLI's environment. On the timeout or `signal`, the docker CLI
+ * is killed, which leaves its container running, so the container is removed (`docker rm -f`)
+ * before the result is given: nothing writes in `cwd` once the caller has it back. A failure for
+ * the environment is told in `environment` (`ContainerProblem`).
+ */
+async function runInContainer(
+  command: string,
+  cwd: string,
+  opts: CommandOptions,
+  container: CommandContainer,
+): Promise<CommandResult> {
+  const output = commandOutput(command, opts);
+  const result = (
+    exitCode: number | null,
+    timedOut: boolean,
+    environment?: ContainerProblem,
+  ): CommandResult => ({
+    ...output.end(exitCode, timedOut),
+    image: container.image,
+    ...(environment ? { environment } : {}),
   });
+  if (missingProgram(container.bin, opts.env) !== null) {
+    output.write(dockerMissingText(container));
+    return result(null, false, { kind: 'docker', missing: container.bin });
+  }
+
+  let envFile: EnvFile;
+  try {
+    envFile = writeEnvFile({ ...container.env, ...COMMAND_ENV, HOME: CONTAINER_HOME });
+  } catch (err) {
+    output.write(`\n${(err as Error).message}`);
+    return result(null, false);
+  }
+  let ran: GroupEnd;
+  try {
+    ran = await dockerRun(
+      container,
+      command,
+      cwd,
+      { ...opts.env, ...envFile.byName },
+      {
+        timeoutMs: opts.timeoutMs,
+        signal: opts.signal,
+        onOutput: output.write,
+        envArgs: envFile.args,
+      },
+    );
+  } finally {
+    rmSync(envFile.dir, { recursive: true, force: true });
+  }
+
+  if (ran.error) {
+    const code = ran.error.code;
+    if ((code === 'ENOENT' || code === 'EACCES') && missingProgram(container.bin, opts.env)) {
+      output.write(dockerMissingText(container));
+      return result(null, false, { kind: 'docker', missing: container.bin });
+    }
+    output.write(`\n${ran.error.message}`);
+    return result(null, false);
+  }
+  if (ran.killed) return result(ran.exitCode, ran.timedOut);
+  if (ran.exitCode === DOCKER_FAILED) {
+    return result(ran.exitCode, false, { kind: 'image', missing: container.image });
+  }
+  if (ran.exitCode === COMMAND_NOT_FOUND && !opts.signal?.aborted) {
+    const missing = await missingInImage(container, command, cwd, opts);
+    return result(ran.exitCode, false, missing ? { kind: 'program', missing } : undefined);
+  }
+  return result(ran.exitCode, false);
+}
+
+/** Why there is no running a command in a container without docker, and what to do. */
+function dockerMissingText(container: CommandContainer): string {
+  return t({
+    zh: `找不到 docker（${container.bin}）：这个仓库登记了镜像 ${container.image}，命令要在它的容器里执行，本机需要装好 docker，或者在 config.yaml 的 bins.docker 写明 docker 的路径。\n`,
+    en: `docker (${container.bin}) was not found: this repo registered the image ${container.image}, so its commands run in containers of it, which needs docker installed on this machine, or its path set as bins.docker in config.yaml.\n`,
+  });
+}
+
+/** An env-file written for a container (`writeEnvFile`). */
+interface EnvFile {
+  /** The directory holding it, removed with it. */
+  dir: string;
+  /** docker's arguments taking the variables: the file's, and those passed by name. */
+  args: string[];
+  /** The variables passed by name (`--env NAME`): the docker CLI's environment gives them. */
+  byName: Record<string, string>;
+}
+
+/**
+ * Writes `vars` into an env-file, mode 0600, in a directory of its own made for it (0700) in
+ * the system's temporary directory, one `NAME=value` a line. docker reads each line as it is,
+ * up to its line break, so a value with one (or a line longer than docker reads) goes by name
+ * instead, its value in the docker CLI's environment. A name that is not a variable's (validated
+ * long before) is left out, as it could not be one line of the file.
+ */
+function writeEnvFile(vars: Readonly<Record<string, string>>): EnvFile {
+  const lines: string[] = [];
+  const byName: Record<string, string> = {};
+  for (const [name, value] of Object.entries(vars)) {
+    if (!isEnvName(name)) continue;
+    const line = `${name}=${value}`;
+    if (/[\r\n]/.test(value) || Buffer.byteLength(line) > ENV_FILE_LINE_MAX) {
+      Object.defineProperty(byName, name, { value, enumerable: true });
+    } else {
+      lines.push(line);
+    }
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'ares1-env-'));
+  const file = join(dir, 'env');
+  try {
+    writeFileSync(file, lines.length > 0 ? `${lines.join('\n')}\n` : '', { mode: 0o600 });
+  } catch (err) {
+    rmSync(dir, { recursive: true, force: true });
+    throw err;
+  }
+  const args = ['--env-file', file, ...Object.keys(byName).flatMap((name) => ['--env', name])];
+  return { dir, args, byName };
+}
+
+/** docker's `--user` for this machine's user, so that files the container writes are theirs. */
+function userArgs(): string[] {
+  if (typeof process.getuid !== 'function' || typeof process.getgid !== 'function') return [];
+  return ['--user', `${process.getuid()}:${process.getgid()}`];
+}
+
+/**
+ * `docker run` of `script` in a container of `container.image` named `ares1-<id>`, `cwd`
+ * mounted at its own path and the working directory, with `envArgs`; the docker CLI with
+ * `env`, in a process group of its own. When it is killed (the timeout, `signal`), the
+ * container is removed by name (`removeContainer`) before this returns.
+ */
+async function dockerRun(
+  container: CommandContainer,
+  script: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  opts: {
+    timeoutMs: number;
+    signal?: AbortSignal;
+    onOutput: (text: string) => void;
+    envArgs?: readonly string[];
+  },
+): Promise<GroupEnd> {
+  const name = newId('ares1');
+  const dir = resolvePath(cwd);
+  const args = [
+    'run',
+    '--rm',
+    '--init',
+    '--name',
+    name,
+    ...userArgs(),
+    '-v',
+    `${dir}:${dir}`,
+    '-w',
+    dir,
+    ...(opts.envArgs ?? []),
+    container.image,
+    '/bin/sh',
+    '-c',
+    script,
+  ];
+  let removed: Promise<void> | undefined;
+  const ran = await runGroup(container.bin, args, cwd, env, {
+    timeoutMs: opts.timeoutMs,
+    signal: opts.signal,
+    onOutput: opts.onOutput,
+    onKilled: () => {
+      removed = removeContainer(container.bin, name, cwd, env);
+    },
+  });
+  await removed;
+  return ran;
+}
+
+/**
+ * `docker rm -f <name>`: removes the container a killed docker CLI left running, with a timeout
+ * of its own. Whether it was there to remove is not told.
+ */
+async function removeContainer(
+  bin: string,
+  name: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): Promise<void> {
+  await runGroup(bin, ['rm', '-f', name], cwd, env, {
+    timeoutMs: CONTAINER_REMOVE_TIMEOUT_MS,
+    onOutput: () => {},
+  });
+}
+
+/** `word` quoted for /bin/sh, whatever it holds. */
+function shellWord(word: string): string {
+  return `'${word.replaceAll("'", `'\\''`)}'`;
+}
+
+/**
+ * What a command that exited 127 in a container did not find there, looked for in a container
+ * of the same image: the program it starts first (`firstProgram`), when `command -v` does not
+ * find it, or /bin/sh, when the image has none (docker exits 127 for the probe too). null when
+ * both are there (the 127 came from inside the program, which the code can fix), when the
+ * program cannot be told or is a relative path (a file of the worktree: the code's), or when the
+ * probe could not tell.
+ */
+async function missingInImage(
+  container: CommandContainer,
+  command: string,
+  cwd: string,
+  opts: CommandOptions,
+): Promise<string | null> {
+  const first = firstProgram(command);
+  const program = first && !(first.includes('/') && !isAbsolute(first)) ? first : null;
+  const script = program
+    ? `command -v ${shellWord(program)} >/dev/null || exit ${PROBE_NOT_FOUND}`
+    : ':';
+  const probe = await dockerRun(container, script, cwd, opts.env, {
+    timeoutMs: Math.min(PROBE_TIMEOUT_MS, opts.timeoutMs),
+    signal: opts.signal,
+    onOutput: () => {},
+  });
+  if (probe.error || probe.killed) return null;
+  if (probe.exitCode === COMMAND_NOT_FOUND) return '/bin/sh';
+  if (program && probe.exitCode === PROBE_NOT_FOUND) return program;
+  return null;
 }
 
 /**
  * Run commands in order, stopping at the first failure. `onResult` is told of each result as soon
- * as its command ends, e.g. to show progress.
+ * as its command ends, e.g. to show progress. With `opts.container`, each command runs in a
+ * container of its own (`runCommand`).
  */
 export async function runCommands(
   commands: readonly string[],
@@ -320,9 +719,12 @@ export function missingProgram(program: string, env: NodeJS.ProcessEnv): string 
  * it, e.g. an npm script calling a tool the repo does not install, which the code can fix. A
  * relative path (`./scripts/check.sh`, `node_modules/.bin/vitest`) names a file of the worktree,
  * which is the code's as well. The output's wording is not read: it differs between shells and
- * languages.
+ * languages. A command meant for a container (`CommandResult.image`) is judged by what was found
+ * as it ran (`CommandResult.environment`): this machine's PATH has nothing to do with the image's.
+ * Its `missing` then names the docker executable, the image or the program not found in it.
  */
 export function environmentProblem(result: CommandResult, env: NodeJS.ProcessEnv): string | null {
+  if (result.image !== undefined) return result.environment?.missing ?? null;
   if (result.passed || result.timedOut || result.exitCode !== COMMAND_NOT_FOUND) return null;
   return commandMissing(result.command, env);
 }
@@ -341,12 +743,23 @@ export function commandMissing(command: string, env: NodeJS.ProcessEnv): string 
 
 /**
  * The first of `commands` that could not run with `env` for want of a program (`commandMissing`),
- * with that program; null when every one finds what it starts.
+ * with that program; null when every one finds what it starts. With `container`, the commands
+ * run in its image, which this machine's PATH says nothing about: only the docker executable is
+ * looked for (`missingProgram` of `container.bin`), and when it is not found, the first command
+ * is the one that cannot run, `missing` the executable, told as a command run would tell it
+ * (`environment`, of kind `docker`).
  */
 export function firstMissingCommand(
   commands: readonly string[],
   env: NodeJS.ProcessEnv,
-): { command: string; missing: string } | null {
+  container?: Pick<CommandContainer, 'bin'>,
+): { command: string; missing: string; environment?: ContainerProblem } | null {
+  if (container) {
+    const [first] = commands;
+    if (first === undefined || missingProgram(container.bin, env) === null) return null;
+    const missing = container.bin;
+    return { command: first, missing, environment: { kind: 'docker', missing } };
+  }
   for (const command of commands) {
     const missing = commandMissing(command, env);
     if (missing) return { command, missing };

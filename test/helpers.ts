@@ -76,6 +76,182 @@ export async function waitFor(
   throw new Error(`timed out waiting for ${what}`);
 }
 
+/** An image the fake docker cannot pull: `docker run` of it fails as docker does, with 125. */
+export const FAKE_DOCKER_MISSING_IMAGE = 'ares1-test/missing-image:1';
+
+/**
+ * An image without /bin/sh: `docker run` of it fails as docker does when the container's
+ * program cannot be found, with 127.
+ */
+export const FAKE_DOCKER_NO_SHELL_IMAGE = 'ares1-test/no-shell:1';
+
+/** One call of the fake docker (`fakeDocker`). */
+export interface FakeDockerCall {
+  /** Its arguments, `run` or `rm` first. */
+  args: string[];
+  /** For `run` with `--env-file`: the file's path, content and mode (`0o600`), read as it ran. */
+  envFile: { path: string; content: string; mode: number; dirMode: number } | null;
+  /** For `run`: the variables `--env NAME` took from the docker CLI's environment. */
+  byName: Record<string, string>;
+  /** The docker CLI's own PATH and HOME. */
+  cli: { PATH?: string; HOME?: string };
+}
+
+export interface FakeDocker {
+  /** The executable's path, for `CommandContainer.bin` or config.yaml's `bins.docker`. */
+  bin: string;
+  /** The directory holding it as `docker`, to put first in PATH. */
+  dir: string;
+  /** Its calls so far, oldest first. */
+  calls(): FakeDockerCall[];
+  /** The `docker run` calls so far, with what they ran. */
+  runs(): (FakeDockerCall & FakeDockerRun)[];
+}
+
+/** What a `docker run` call ran (`FakeDocker.runs`). */
+export interface FakeDockerRun {
+  /** `--name`. */
+  name: string;
+  image: string;
+  /** The script after `/bin/sh -c`. */
+  script: string;
+}
+
+/**
+ * A fake docker CLI, no daemon behind it, written as `docker` in a directory of its own and run
+ * by this node (its `#!` line names it, so it does not depend on PATH). Each call is recorded
+ * (`calls`) before it does anything. `run` runs its command on this machine, in the directory of
+ * `-w`, with only the variables of `--env-file` and `--env` (a bare NAME from its own
+ * environment) and PATH `path` (the image's; default `/usr/bin:/bin`), and exits with its exit
+ * code; the image `FAKE_DOCKER_MISSING_IMAGE` fails with 125 and `FAKE_DOCKER_NO_SHELL_IMAGE`
+ * with 127, as docker does. `rm -f` and anything else exit 0.
+ */
+export function fakeDocker(opts: { path?: string } = {}): FakeDocker {
+  const dir = tmpDir('ares1-docker-');
+  const bin = join(dir, 'docker');
+  const log = join(dir, 'calls.jsonl');
+  const script = `#!${process.execPath}
+const fs = process.getBuiltinModule('node:fs');
+const path = process.getBuiltinModule('node:path');
+const { spawnSync } = process.getBuiltinModule('node:child_process');
+const LOG = ${JSON.stringify(log)};
+const IMAGE_PATH = ${JSON.stringify(opts.path ?? '/usr/bin:/bin')};
+const MISSING = ${JSON.stringify(FAKE_DOCKER_MISSING_IMAGE)};
+const NO_SHELL = ${JSON.stringify(FAKE_DOCKER_NO_SHELL_IMAGE)};
+const args = process.argv.slice(2);
+const call = {
+  args,
+  envFile: null,
+  byName: {},
+  cli: { PATH: process.env.PATH, HOME: process.env.HOME },
+};
+if (args[0] !== 'run') {
+  fs.appendFileSync(LOG, JSON.stringify(call) + '\\n');
+  process.exit(0);
+}
+const takesValue = new Set(${JSON.stringify([...FAKE_DOCKER_VALUE_FLAGS])});
+const flags = {};
+const named = [];
+let i = 1;
+while (i < args.length && args[i].startsWith('-')) {
+  const flag = args[i];
+  if (!takesValue.has(flag)) { i += 1; continue; }
+  if (flag === '--env' || flag === '-e') named.push(args[i + 1]);
+  else flags[flag] = args[i + 1];
+  i += 2;
+}
+const image = args[i];
+const command = args.slice(i + 1);
+const env = { PATH: IMAGE_PATH };
+const file = flags['--env-file'];
+if (file) {
+  const content = fs.readFileSync(file, 'utf8');
+  const mode = fs.statSync(file).mode & 0o777;
+  const dirMode = fs.statSync(path.dirname(file)).mode & 0o777;
+  call.envFile = { path: file, content, mode, dirMode };
+  for (const line of content.split('\\n')) {
+    const at = line.indexOf('=');
+    if (at > 0) env[line.slice(0, at)] = line.slice(at + 1);
+  }
+}
+for (const entry of named) {
+  const at = entry.indexOf('=');
+  if (at > 0) env[entry.slice(0, at)] = entry.slice(at + 1);
+  else if (process.env[entry] !== undefined) {
+    env[entry] = process.env[entry];
+    call.byName[entry] = process.env[entry];
+  }
+}
+fs.appendFileSync(LOG, JSON.stringify(call) + '\\n');
+if (image === MISSING) {
+  process.stderr.write("Unable to find image '" + image + "' locally\\ndocker: Error response from daemon: pull access denied for " + image + '\\n');
+  process.exit(125);
+}
+if (image === NO_SHELL) {
+  process.stderr.write('docker: Error response from daemon: failed to create task: exec: "/bin/sh": stat /bin/sh: no such file or directory\\n');
+  process.exit(127);
+}
+const ran = spawnSync(command[0], command.slice(1), {
+  cwd: flags['-w'] ?? flags['--workdir'],
+  env,
+  stdio: 'inherit',
+});
+if (ran.error) {
+  process.stderr.write(String(ran.error.message) + '\\n');
+  process.exit(127);
+}
+process.exit(ran.status ?? 1);
+`;
+  writeFileSync(bin, script);
+  chmodSync(bin, 0o755);
+  const calls = (): FakeDockerCall[] =>
+    existsSync(log)
+      ? readFileSync(log, 'utf8')
+          .split('\n')
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as FakeDockerCall)
+      : [];
+  /** `docker run`'s arguments read as the fake reads them: options, the image, its command. */
+  const parseRun = (args: string[]): FakeDockerRun => {
+    let name = '';
+    let i = 1;
+    while (i < args.length && (args[i] as string).startsWith('-')) {
+      const flag = args[i] as string;
+      if (!FAKE_DOCKER_VALUE_FLAGS.has(flag)) {
+        i += 1;
+        continue;
+      }
+      if (flag === '--name') name = args[i + 1] ?? '';
+      i += 2;
+    }
+    // The command after the image: /bin/sh -c <script>.
+    return { name, image: args[i] ?? '', script: args[i + 3] ?? '' };
+  };
+  return {
+    bin,
+    dir,
+    calls,
+    runs: () =>
+      calls()
+        .filter((call) => call.args[0] === 'run')
+        .map((call) => ({ ...call, ...parseRun(call.args) })),
+  };
+}
+
+/** The options of `docker run` the fake docker knows to take a value. */
+const FAKE_DOCKER_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '--name',
+  '--user',
+  '-u',
+  '-v',
+  '--volume',
+  '-w',
+  '--workdir',
+  '--env-file',
+  '--env',
+  '-e',
+]);
+
 /** A fake ssh for git that never answers; see `hangingSsh`. */
 export interface HangingSsh {
   /** Resolves once git has started it and its writer. */

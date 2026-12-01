@@ -1,8 +1,12 @@
-import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { chmodSync, existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { dirname, join, relative } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AGENT_GH_TOKEN, agentEnv } from '../src/adapters/process.js';
+import { setLang } from '../src/i18n.js';
 import {
+  type CommandContainer,
+  commandContainer,
+  dockerBin,
   environmentProblem,
   firstMissingCommand,
   firstProgram,
@@ -11,7 +15,28 @@ import {
   runCommand,
   runCommands,
 } from '../src/verify/commands.js';
-import { readEnvFile, tmpDir } from './helpers.js';
+import {
+  FAKE_DOCKER_MISSING_IMAGE,
+  FAKE_DOCKER_NO_SHELL_IMAGE,
+  type FakeDocker,
+  fakeDocker,
+  readEnvFile,
+  tmpDir,
+  waitFor,
+} from './helpers.js';
+
+/** The programs node:child_process's spawn was called with, in order. */
+const spawned = vi.hoisted(() => ({ bins: [] as string[] }));
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return {
+    ...actual,
+    spawn: ((...args: Parameters<typeof actual.spawn>) => {
+      spawned.bins.push(String(args[0]));
+      return actual.spawn(...args);
+    }) as typeof actual.spawn,
+  };
+});
 
 describe('runCommand', () => {
   it('asks tools not to color their output', async () => {
@@ -263,5 +288,360 @@ describe('environmentProblem', () => {
     // Shell words and relative paths cannot be told, or are the code's.
     expect(firstMissingCommand(['cd web && npm test', 'node_modules/.bin/vitest'], env)).toBeNull();
     expect(firstMissingCommand([], env)).toBeNull();
+  });
+});
+
+describe('runCommand in a container', () => {
+  afterEach(() => setLang('zh'));
+
+  const CJK = /[　-〿一-鿿＀-￯]/;
+  const user = `${process.getuid?.()}:${process.getgid?.()}`;
+
+  function container(docker: FakeDocker, env: Record<string, string> = {}): CommandContainer {
+    return { image: 'node:24', bin: docker.bin, env };
+  }
+
+  function opts(dir: string, extra: Partial<Parameters<typeof runCommand>[2]> = {}) {
+    return {
+      timeoutMs: 10_000,
+      logPath: join(dir, 'logs', 'verify.log'),
+      env: process.env,
+      ...extra,
+    };
+  }
+
+  it('runs the command through docker run, the worktree mounted as this user, its variables in an env-file', async () => {
+    const docker = fakeDocker();
+    const dir = tmpDir();
+    const token = 'sk-container-0123456789';
+    const multiline = 'first line\nsecond-line-9876543210';
+    // Longer than a line docker reads of an env-file.
+    const long = 'L'.repeat(70_000);
+    const command =
+      'echo "TOKEN=$TOKEN HOME=$HOME CI=$CI NO_COLOR=$NO_COLOR"; printf %s "$MULTI" > multi.txt; printf %s "$LONG" > long.txt; env > env.txt; pwd > pwd.txt';
+    const result = await runCommand(
+      command,
+      dir,
+      opts(dir, {
+        env: { ...process.env, KEEP_ME: 'host-only' },
+        secrets: [token, multiline],
+        container: container(docker, { TOKEN: token, MULTI: multiline, LONG: long }),
+      }),
+    );
+    expect(result.passed).toBe(true);
+    expect(result.image).toBe('node:24');
+    expect(result.environment).toBeUndefined();
+    expect(environmentProblem(result, process.env)).toBeNull();
+
+    const runs = docker.runs();
+    expect(runs).toHaveLength(1);
+    const [run] = runs;
+    if (!run?.envFile) throw new Error('no env-file');
+    expect(run.name).toMatch(/^ares1-[0-9a-f]+$/);
+    expect(run.args).toEqual([
+      'run',
+      '--rm',
+      '--init',
+      '--name',
+      run.name,
+      '--user',
+      user,
+      '-v',
+      `${dir}:${dir}`,
+      '-w',
+      dir,
+      '--env-file',
+      run.envFile.path,
+      '--env',
+      'MULTI',
+      '--env',
+      'LONG',
+      'node:24',
+      '/bin/sh',
+      '-c',
+      command,
+    ]);
+    // No value on docker's command line, not even a piece of one.
+    for (const arg of run.args) {
+      expect(arg).not.toContain('sk-container');
+      expect(arg).not.toContain('second-line');
+      expect(arg).not.toContain('LLLL');
+    }
+    // The env-file: the container's variables only, none of this machine's; outside the
+    // mounted worktree, only the user can read it, and it is gone once the command is over.
+    expect(relative(dir, run.envFile.path).startsWith('..')).toBe(true);
+    expect(run.envFile.mode).toBe(0o600);
+    expect(run.envFile.dirMode).toBe(0o700);
+    expect(run.envFile.content.split('\n').filter(Boolean).sort()).toEqual(
+      ['CI=1', 'FORCE_COLOR=0', 'HOME=/tmp', 'NO_COLOR=1', `TOKEN=${token}`].sort(),
+    );
+    expect(existsSync(run.envFile.path)).toBe(false);
+    expect(existsSync(dirname(run.envFile.path))).toBe(false);
+    // The values a line cannot hold go by name, from the docker CLI's environment, which is
+    // this machine's.
+    expect(run.byName).toEqual({ MULTI: multiline, LONG: long });
+    expect(run.cli).toEqual({ PATH: process.env.PATH, HOME: process.env.HOME });
+
+    // What the command saw in the container.
+    const env = readEnvFile(join(dir, 'env.txt'));
+    expect(env.PATH).toBe('/usr/bin:/bin');
+    expect(env.HOME).toBe('/tmp');
+    expect(env.TOKEN).toBe(token);
+    expect(env.KEEP_ME).toBeUndefined();
+    expect(readFileSync(join(dir, 'multi.txt'), 'utf8')).toBe(multiline);
+    expect(readFileSync(join(dir, 'long.txt'), 'utf8')).toBe(long);
+    expect(realpathSync(readFileSync(join(dir, 'pwd.txt'), 'utf8').trim())).toBe(realpathSync(dir));
+
+    // Secrets masked as ever; the log shows the command, not docker's.
+    expect(result.outputTail.trim()).toBe('TOKEN=*** HOME=/tmp CI=1 NO_COLOR=1');
+    const log = readFileSync(join(dir, 'logs', 'verify.log'), 'utf8');
+    expect(log).not.toContain(token);
+    expect(log).toContain(`\n$ ${command}\n`);
+    expect(log).not.toContain('--env-file');
+    expect(log).toMatch(/\n\[exit 0\]\n$/);
+  });
+
+  it('finds docker by name in PATH, each of the commands in a container of its own', async () => {
+    const docker = fakeDocker();
+    const dir = tmpDir();
+    spawned.bins.length = 0;
+    const results = await runCommands(
+      ['true', 'exit 2', 'true'],
+      dir,
+      opts(dir, {
+        env: { ...process.env, PATH: `${docker.dir}:${process.env.PATH}` },
+        container: { image: 'node:24', bin: 'docker', env: {} },
+      }),
+    );
+    expect(results.map((r) => [r.command, r.exitCode, r.image])).toEqual([
+      ['true', 0, 'node:24'],
+      ['exit 2', 2, 'node:24'],
+    ]);
+    expect(results[1]?.environment).toBeUndefined();
+    const runs = docker.runs();
+    expect(runs.map((r) => r.script)).toEqual(['true', 'exit 2']);
+    expect(new Set(runs.map((r) => r.name)).size).toBe(2);
+    // What the spy sees, for the test that nothing is spawned without docker.
+    expect(spawned.bins).toEqual(['docker', 'docker']);
+  });
+
+  it('removes the container by name when the command times out', async () => {
+    const docker = fakeDocker();
+    const dir = tmpDir();
+    const result = await runCommand(
+      'sleep 60',
+      dir,
+      opts(dir, { timeoutMs: 2000, container: container(docker) }),
+    );
+    expect(result.timedOut).toBe(true);
+    expect(result.passed).toBe(false);
+    expect(result.environment).toBeUndefined();
+    expect(result.durationMs).toBeLessThan(10_000);
+    const [run] = docker.runs();
+    expect(run?.name).toMatch(/^ares1-/);
+    // Removed before the result was given.
+    expect(docker.calls().at(-1)?.args).toEqual(['rm', '-f', run?.name]);
+    expect(existsSync(run?.envFile?.path ?? '')).toBe(false);
+  });
+
+  it('removes the container by name when the command is stopped', async () => {
+    const docker = fakeDocker();
+    const dir = tmpDir();
+    const started = join(dir, 'started');
+    const controller = new AbortController();
+    const running = runCommand(
+      'touch started; sleep 60',
+      dir,
+      opts(dir, { timeoutMs: 120_000, signal: controller.signal, container: container(docker) }),
+    );
+    await waitFor(() => existsSync(started), 'the command to start');
+    controller.abort();
+    const result = await running;
+    expect(result.passed).toBe(false);
+    expect(result.timedOut).toBe(false);
+    expect(result.durationMs).toBeLessThan(10_000);
+    const [run] = docker.runs();
+    expect(docker.calls().map((c) => c.args[0])).toEqual(['run', 'rm']);
+    expect(docker.calls().at(-1)?.args).toEqual(['rm', '-f', run?.name]);
+    expect(existsSync(run?.envFile?.path ?? '')).toBe(false);
+  });
+
+  it('tells an image docker could not run (exit code 125)', async () => {
+    const docker = fakeDocker();
+    const dir = tmpDir();
+    const result = await runCommand(
+      'npm test',
+      dir,
+      opts(dir, { container: { ...container(docker), image: FAKE_DOCKER_MISSING_IMAGE } }),
+    );
+    expect(result.exitCode).toBe(125);
+    expect(result.passed).toBe(false);
+    expect(result.environment).toEqual({ kind: 'image', missing: FAKE_DOCKER_MISSING_IMAGE });
+    expect(environmentProblem(result, process.env)).toBe(FAKE_DOCKER_MISSING_IMAGE);
+    expect(result.outputTail).toContain('Unable to find image');
+    // No look for the program: docker ran nothing.
+    expect(docker.runs()).toHaveLength(1);
+  });
+
+  it('tells a program the image does not have (exit code 127), whatever this machine has', async () => {
+    const docker = fakeDocker();
+    const dir = tmpDir();
+    const result = await runCommand(
+      'ares1-no-such-tool --check',
+      dir,
+      opts(dir, { container: container(docker) }),
+    );
+    expect(result.exitCode).toBe(127);
+    expect(result.environment).toEqual({ kind: 'program', missing: 'ares1-no-such-tool' });
+    expect(environmentProblem(result, process.env)).toBe('ares1-no-such-tool');
+    // Looked for in a container of the same image, the name quoted for the shell.
+    const runs = docker.runs();
+    expect(runs).toHaveLength(2);
+    const probe = runs[1];
+    expect(probe?.image).toBe('node:24');
+    expect(probe?.script).toBe("command -v 'ares1-no-such-tool' >/dev/null || exit 3");
+    expect(probe?.args).toContain('--user');
+    expect(probe?.args).not.toContain('--env-file');
+    expect(probe?.name).not.toBe(runs[0]?.name);
+
+    // sh is in this machine's PATH, not in the image's: the image is what counts.
+    const bare = fakeDocker({ path: tmpDir('ares1-empty-path-') });
+    const sh = await runCommand('sh -c true', dir, opts(dir, { container: container(bare) }));
+    expect(sh.environment).toEqual({ kind: 'program', missing: 'sh' });
+    expect(environmentProblem(sh, process.env)).toBe('sh');
+  });
+
+  it('tells an image without /bin/sh', async () => {
+    const docker = fakeDocker();
+    const dir = tmpDir();
+    const result = await runCommand(
+      'cd web && npm test',
+      dir,
+      opts(dir, { container: { ...container(docker), image: FAKE_DOCKER_NO_SHELL_IMAGE } }),
+    );
+    expect(result.exitCode).toBe(127);
+    expect(result.environment).toEqual({ kind: 'program', missing: '/bin/sh' });
+    expect(docker.runs().map((r) => r.script)).toEqual(['cd web && npm test', ':']);
+  });
+
+  it('leaves a 127 from inside a program the image has, or from a relative path, to the code', async () => {
+    const docker = fakeDocker();
+    const dir = tmpDir();
+    const inside = await runCommand(
+      'sh -c "ares1-no-such-tool"',
+      dir,
+      opts(dir, { container: container(docker) }),
+    );
+    expect(inside.exitCode).toBe(127);
+    expect(inside.image).toBe('node:24');
+    expect(inside.environment).toBeUndefined();
+    expect(environmentProblem(inside, process.env)).toBeNull();
+    expect(docker.runs()[1]?.script).toBe("command -v 'sh' >/dev/null || exit 3");
+
+    const relativePath = await runCommand(
+      './scripts/check.sh',
+      dir,
+      opts(dir, { container: container(docker) }),
+    );
+    expect(relativePath.exitCode).toBe(127);
+    expect(relativePath.environment).toBeUndefined();
+    expect(environmentProblem(relativePath, process.env)).toBeNull();
+    // Only the shell was looked for: the file is the worktree's.
+    expect(docker.runs()[3]?.script).toBe(':');
+  });
+
+  it('tells a missing docker without running anything', async () => {
+    const dir = tmpDir();
+    const env = { ...process.env, PATH: '/usr/bin:/bin' };
+    const bin = 'ares1-no-such-docker';
+    spawned.bins.length = 0;
+    const result = await runCommand(
+      'npm test',
+      dir,
+      opts(dir, { env, container: { image: 'node:24', bin, env: { TOKEN: 'x' } } }),
+    );
+    expect(spawned.bins).toEqual([]);
+    expect(result).toMatchObject({
+      command: 'npm test',
+      passed: false,
+      exitCode: null,
+      timedOut: false,
+      image: 'node:24',
+      environment: { kind: 'docker', missing: bin },
+    });
+    expect(environmentProblem(result, env)).toBe(bin);
+    expect(result.outputTail).toContain('找不到 docker（ares1-no-such-docker）');
+    expect(result.outputTail).toContain('bins.docker');
+    const log = readFileSync(join(dir, 'logs', 'verify.log'), 'utf8');
+    expect(log).toContain('\n$ npm test\n');
+    expect(log).toContain('找不到 docker');
+    expect(log).toMatch(/\n\[exit null\]\n$/);
+
+    // An absolute path that is not there counts the same.
+    const gone = join(tmpDir(), 'docker');
+    const absolute = await runCommand(
+      'npm test',
+      dir,
+      opts(dir, { container: { image: 'node:24', bin: gone, env: {} } }),
+    );
+    expect(absolute.environment).toEqual({ kind: 'docker', missing: gone });
+    expect(spawned.bins).toEqual([]);
+  });
+
+  it('checks only for docker before running the commands of a container', () => {
+    const docker = fakeDocker();
+    const env = { ...process.env, PATH: '/usr/bin:/bin' };
+    // This machine's PATH has no say on what the image has.
+    expect(firstMissingCommand(['ares1-no-such-tool --check'], env, container(docker))).toBeNull();
+    const bin = 'ares1-no-such-docker';
+    expect(firstMissingCommand(['cd web', 'npm test'], env, { bin })).toEqual({
+      command: 'cd web',
+      missing: bin,
+      environment: { kind: 'docker', missing: bin },
+    });
+    expect(firstMissingCommand([], env, { bin })).toBeNull();
+  });
+
+  it("makes a repo's container of its image, the docker of bins and its variables", () => {
+    expect(dockerBin({})).toBe('docker');
+    expect(dockerBin({ docker: '/opt/docker/bin/docker', gh: '/usr/bin/gh' })).toBe(
+      '/opt/docker/bin/docker',
+    );
+    expect(commandContainer(null, {}, { TOKEN: 'x' })).toBeUndefined();
+    expect(commandContainer(undefined, {})).toBeUndefined();
+    expect(
+      commandContainer(
+        { image: 'node:24' },
+        { docker: '/opt/docker' },
+        { TOKEN: 'x', PATH: '/evil', HOME: '/home/x', GH_TOKEN: 'g', PORT: '1', ARES1_X: 'y' },
+      ),
+    ).toEqual({ image: 'node:24', bin: '/opt/docker', env: { TOKEN: 'x' } });
+  });
+
+  it('tells it in English', async () => {
+    setLang('en');
+    const dir = tmpDir();
+    const env = { ...process.env, PATH: '/usr/bin:/bin' };
+    const result = await runCommand(
+      'npm test',
+      dir,
+      opts(dir, { env, container: { image: 'node:24', bin: 'ares1-no-such-docker', env: {} } }),
+    );
+    expect(result.outputTail).toContain('docker (ares1-no-such-docker) was not found');
+    expect(result.outputTail).toContain('bins.docker');
+    expect(result.outputTail).not.toMatch(CJK);
+    expect(formatCommandFailure(result)).not.toMatch(CJK);
+    expect(formatCommandFailure(result, 'setup')).not.toMatch(CJK);
+
+    const docker = fakeDocker();
+    const image = await runCommand(
+      'npm test',
+      dir,
+      opts(dir, { container: { ...container(docker), image: FAKE_DOCKER_MISSING_IMAGE } }),
+    );
+    expect(formatCommandFailure(image)).toMatch(
+      /^Verify command `npm test` failed \(exit code 125\)/,
+    );
+    expect(formatCommandFailure(image)).not.toMatch(CJK);
   });
 });
