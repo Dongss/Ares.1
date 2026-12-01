@@ -5,6 +5,7 @@ import type {
   RepoTrialResult,
   RepoTrialService,
 } from '../../../src/api/types.js';
+import { MAX_REPO_FILE_BYTES } from '../../../src/config/flow.js';
 import { setLang } from '../../../src/i18n.js';
 import {
   type AddRepoForm,
@@ -21,13 +22,21 @@ import {
   noServeSuggestionNote,
   noVerifyBadge,
   noVerifyWarning,
+  pickedFilePath,
+  pickedFileProblem,
   REPO_ORIGINS,
   registerLabel,
   repoOriginHint,
   repoOriginLabel,
   repoPatch,
   repoPathLabel,
+  type SecretFileForm,
   type ServeForm,
+  secretFileDeletion,
+  secretFileFormProblems,
+  secretFilePath,
+  secretFileRegistered,
+  secretFileRequest,
   serveFormBlank,
   serveFormInit,
   serveFormProblems,
@@ -755,6 +764,84 @@ describe('the service boxes of the edit form', () => {
       ...serveFormProblems(serve({ readyPath: 'x', readyTimeoutSeconds: '0' })),
     ];
     expect(texts.at(-2)).toBe('The ready path must start with /');
+    expect(texts.join('\n')).not.toMatch(/[一-鿿]/);
+  });
+});
+
+describe('secret file form', () => {
+  const file = (path: string, content = ''): SecretFileForm => ({ path, content });
+
+  it('saves the trimmed path with the content as it is, the other files left out', () => {
+    const request = secretFileRequest(file('  config/local.json ', ' {"key": "v"}\n'));
+    expect(request).toEqual({ 'config/local.json': ' {"key": "v"}\n' });
+    expect(secretFilePath(file(' .env\t'))).toBe('.env');
+  });
+
+  it('keeps a path such as __proto__ a path of its own', () => {
+    const request = secretFileRequest(file('__proto__', 'x'));
+    expect(Object.keys(request)).toEqual(['__proto__']);
+    expect(JSON.parse(JSON.stringify(request))).toEqual(Object.fromEntries([['__proto__', 'x']]));
+    expect(Object.keys(secretFileDeletion('__proto__'))).toEqual(['__proto__']);
+  });
+
+  it('deletes one path with null', () => {
+    expect(secretFileDeletion('.env')).toEqual({ '.env': null });
+  });
+
+  it('needs a path, and a content within the limit counted in UTF-8 bytes', () => {
+    expect(secretFileFormProblems(file('.env', 'A=1'))).toEqual([]);
+    // An empty file is a file too.
+    expect(secretFileFormProblems(file('.env'))).toEqual([]);
+    expect(secretFileFormProblems(file('  ', 'A=1'))).toEqual(['要填文件的路径']);
+    expect(secretFileFormProblems(file('.env', 'x'.repeat(MAX_REPO_FILE_BYTES)))).toEqual([]);
+    expect(secretFileFormProblems(file('.env', 'x'.repeat(MAX_REPO_FILE_BYTES + 1)))).toEqual([
+      '内容超过了 1.0 MB 的上限',
+    ]);
+    // Three bytes each: fewer characters than the limit, more bytes.
+    const wide = '密'.repeat(Math.floor(MAX_REPO_FILE_BYTES / 3) + 1);
+    expect(wide.length).toBeLessThan(MAX_REPO_FILE_BYTES);
+    expect(secretFileFormProblems(file('.env', wide))).toHaveLength(1);
+  });
+
+  it('leaves the path rules to the Master', () => {
+    // The Master's answer says what is wrong with these; the form sends them as typed.
+    for (const path of ['../x', '.git/config', '/etc/hosts']) {
+      expect(secretFileFormProblems(file(path, 'x'))).toEqual([]);
+    }
+  });
+
+  it('reads a picked file within the limit only', () => {
+    expect(pickedFileProblem('.env', 12)).toBeNull();
+    expect(pickedFileProblem('.env', MAX_REPO_FILE_BYTES)).toBeNull();
+    expect(pickedFileProblem('key.json', 3 * 1024 * 1024)).toBe(
+      'key.json 有 3.0 MB，超过了私密文件 1.0 MB 的上限，没有读进来',
+    );
+  });
+
+  it('names the path after a picked file only when none was typed', () => {
+    expect(pickedFilePath('', '.env')).toBe('.env');
+    expect(pickedFilePath('  ', 'key.json')).toBe('key.json');
+    expect(pickedFilePath('config/key.json', 'downloaded.json')).toBe('config/key.json');
+  });
+
+  it('tells when the path added is registered already', () => {
+    const files = [{ path: '.env' }, { path: 'config/local.json' }];
+    expect(secretFileRegistered(file(' .env '), files)).toBe(true);
+    expect(secretFileRegistered(file('.env.local'), files)).toBe(false);
+    expect(secretFileRegistered(file('.env'), [])).toBe(false);
+  });
+
+  it('is described in English without Chinese left', () => {
+    setLang('en');
+    const texts = [
+      ...secretFileFormProblems(file('', 'x'.repeat(MAX_REPO_FILE_BYTES + 1))),
+      pickedFileProblem('key.json', 2 * MAX_REPO_FILE_BYTES) ?? '',
+    ];
+    expect(texts).toEqual([
+      "The file's path is needed",
+      'The content is larger than the limit of 1.0 MB',
+      'key.json is 2.0 MB, over the limit of 1.0 MB for a secret file, so it was not read',
+    ]);
     expect(texts.join('\n')).not.toMatch(/[一-鿿]/);
   });
 });

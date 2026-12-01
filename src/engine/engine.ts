@@ -1979,6 +1979,31 @@ export class Engine {
   }
 
   /** The Run's worktree and branch: as recorded, else where `prepareWorkspace` creates them. */
+  /**
+   * Remove the files at `paths`, secret files of the repo `repoId` a human just deleted, from the
+   * worktrees of its Runs where git does not track them (`removeUntrackedRepoFiles`). Left there,
+   * they would no longer be kept out of the Runs' commits: the next `git add -A` would commit
+   * them. A worktree they cannot be removed from is warned about in the Master's log, by the
+   * paths only. Never rejects.
+   */
+  async removeDeletedRepoFiles(repoId: string, paths: readonly string[]): Promise<void> {
+    if (paths.length === 0) return;
+    for (const run of this.store.listRuns({ repoId })) {
+      const { path } = this.workspaceOf(run);
+      if (!existsSync(path)) continue;
+      try {
+        await removeUntrackedRepoFiles(path, paths);
+      } catch (err) {
+        console.warn(
+          t({
+            zh: `[仓库私密文件] 没能从工作目录 ${path} 删掉已经删除登记的 ${joinList(paths)}：${errorMessage(err)}`,
+            en: `[repo files] Could not remove ${joinList(paths)}, no longer registered, from the worktree ${path}: ${errorMessage(err)}`,
+          }),
+        );
+      }
+    }
+  }
+
   private workspaceOf(run: Run): { path: string; branch: string } {
     const fresh = this.newWorkspace(run.id);
     return { path: run.worktreePath ?? fresh.path, branch: run.branch ?? fresh.branch };

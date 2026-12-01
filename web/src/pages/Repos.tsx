@@ -10,6 +10,7 @@ import {
   DetectionNote,
   detectHint,
   RegisterForm,
+  SecretFiles,
   ServeFields,
   ServeView,
   SourceSettings,
@@ -158,6 +159,12 @@ function RepoCard(props: {
           <dt>{t({ zh: '环境变量', en: 'Environment variables' })}</dt>
           <dd>
             <EnvNames env={repo.env} />
+          </dd>
+        </div>
+        <div className="wide">
+          <dt>{t({ zh: '私密文件', en: 'Secret files' })}</dt>
+          <dd>
+            <SecretFiles repo={repo} onChanged={onChanged} />
           </dd>
         </div>
         {config && (

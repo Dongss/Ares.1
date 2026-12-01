@@ -14,6 +14,7 @@ import { z } from 'zod';
 import { isReservedEnvName } from '../adapters/process.js';
 import { t } from '../i18n.js';
 import { errorMessage } from '../util.js';
+import { MAX_REPO_FILE_BYTES } from './flow.js';
 import type { HomePaths } from './load.js';
 
 /** A repo's environment variables: name → value. */
@@ -166,9 +167,6 @@ export function deleteRepoEnv(paths: HomePaths, repoId: string): void {
 
 /** A repo's secret files: path relative to the repo's root, `/` between its parts → content. */
 export type RepoFiles = Record<string, string>;
-
-/** The largest content a secret file may have, in bytes of UTF-8. */
-export const MAX_REPO_FILE_BYTES = 1024 * 1024;
 
 /** Characters below the space and DEL: a \0 or a line break has no place in a path. */
 // biome-ignore lint/suspicious/noControlCharactersInRegex: they are what it looks for.

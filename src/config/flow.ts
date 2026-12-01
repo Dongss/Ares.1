@@ -108,6 +108,12 @@ export function serveReadyTimeoutValid(seconds: number): boolean {
 }
 
 /**
+ * The largest content one of a repo's secret files may have, in bytes of UTF-8: the API refuses
+ * more, and the dashboard's form says so before sending it.
+ */
+export const MAX_REPO_FILE_BYTES = 1024 * 1024;
+
+/**
  * What each size means, by scope. The one definition the scout's output format, the requirement
  * assessment's prompt and the Run detail page all show, so the scout and the assessment judge a
  * requirement the same way. Lower case and without end punctuation, for callers to put in a list

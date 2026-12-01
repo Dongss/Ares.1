@@ -801,7 +801,9 @@ export function createApi(deps: ApiDeps): Hono {
   // two paths cannot be in one worktree (`repoFilePathsClash`), or a path to set is taken on the
   // repo's target branch: a committed file, a committed directory or a path under a committed
   // file (`committedPathConflict`), whose content the secret file would overwrite in the Runs'
-  // worktrees. 409 when the target branch cannot be read. Answers the repo with the paths only.
+  // worktrees. 409 when the target branch cannot be read. A file deleted also leaves the worktrees
+  // of the repo's Runs (`Engine.removeDeletedRepoFiles`), whose next commit would have it now that
+  // it is no longer kept out. Answers the repo with the paths only.
   app.put('/api/repos/:id/files', async (c) => {
     const repo = store.getRepo(c.req.param('id'));
     const input = await body(c, RepoFilesBody);
@@ -831,7 +833,9 @@ export function createApi(deps: ApiDeps): Hono {
     }
     // Read after the checks' awaits, so that what another request saved meanwhile stays. A Map:
     // a path such as __proto__ stays a path.
-    const files = new Map(Object.entries(readRepoFiles(deps.paths, repo.id)));
+    const current = readRepoFiles(deps.paths, repo.id);
+    const before = Object.keys(current);
+    const files = new Map(Object.entries(current));
     for (const [path, content] of Object.entries(input.files)) {
       if (content === null) files.delete(path);
       else files.set(path, content);
@@ -844,6 +848,11 @@ export function createApi(deps: ApiDeps): Hono {
       );
     }
     saveRepoFiles(deps.paths, repo.id, next);
+    // The files deleted leave the worktrees of the repo's Runs, which would commit them now.
+    await deps.engine.removeDeletedRepoFiles(
+      repo.id,
+      before.filter((path) => !files.has(path)),
+    );
     return c.json(repoView(repo) satisfies RepoView);
   });
 

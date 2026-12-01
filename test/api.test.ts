@@ -823,6 +823,44 @@ describe('HTTP API', () => {
       );
     });
 
+    it("removes a deleted file from the worktrees of the repo's Runs, whose commits would have it otherwise", async () => {
+      h = await harness();
+      const seen: string[] = [];
+      const deleted: number[] = [];
+      h.scripts.coder = async (ctx) => {
+        seen.push(readFileSync(join(ctx.input.workdir, '.env'), 'utf8'));
+        // Deleted while the agent works: the test repo ignores nothing, so a .env left in the
+        // worktree would go into the commit made after it.
+        deleted.push(
+          (await call('PUT', '/api/repos/demo/files', { files: { '.env': null } })).status,
+        );
+        writeFile(join(ctx.input.workdir, 'feature.txt'), 'ok\n');
+        return done();
+      };
+      await call('PUT', '/api/repos/demo/files', {
+        files: { '.env': ENV, 'config/local.json': JSON_FILE },
+      });
+      const id = h.run('加功能').id;
+      await h.waitStatus(id, 'waiting_approval');
+      expect(seen).toEqual([ENV]);
+      expect(deleted).toEqual([200]);
+      const run = h.master.store.getRun(id);
+      const committed = git(
+        h.repoDir,
+        'log',
+        '--name-only',
+        '--format=',
+        `${run.baseCommit}..${run.branch}`,
+      ).split('\n');
+      expect(committed).toContain('feature.txt');
+      expect(committed).not.toContain('.env');
+      expect(committed).not.toContain('config/local.json');
+      // Gone from the worktree; the file still registered stays.
+      const worktree = run.worktreePath as string;
+      expect(existsSync(join(worktree, '.env'))).toBe(false);
+      expect(readFileSync(join(worktree, 'config', 'local.json'), 'utf8')).toBe(JSON_FILE);
+    });
+
     it('deletes them with the repo, and keeps them while it cannot be removed', async () => {
       h = await harness();
       await call('PUT', '/api/repos/demo/files', { files: { '.env': ENV } });

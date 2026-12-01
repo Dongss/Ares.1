@@ -9,13 +9,13 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import { MAX_REPO_FILE_BYTES } from '../src/config/flow.js';
 import { homePaths } from '../src/config/load.js';
 import {
   allRepoSecretValues,
   deleteRepoEnv,
   deleteRepoFiles,
   envFileValues,
-  MAX_REPO_FILE_BYTES,
   RepoEnvNameSchema,
   RepoEnvSchema,
   RepoFilesSchema,

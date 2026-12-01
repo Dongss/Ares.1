@@ -1,5 +1,7 @@
 import type {
   RepoDetection,
+  RepoFile,
+  RepoFilesInput,
   RepoInput,
   RepoPatchInput,
   RepoServeInput,
@@ -8,6 +10,7 @@ import type {
   RepoTrialStatus,
 } from '../../../src/api/types.js';
 import {
+  MAX_REPO_FILE_BYTES,
   REPO_SERVE_DEFAULTS,
   REPO_SERVE_TIMEOUT_SECONDS,
   serveReadyPathValid,
@@ -16,6 +19,7 @@ import {
 import { t } from '../../../src/i18n.js';
 import type { Repo, RepoServe } from '../../../src/store/types.js';
 import {
+  formatBytes,
   formatDuration,
   formatSpan,
   formatTime,
@@ -708,4 +712,96 @@ export function trialNothingNote(): string {
     zh: '没有准备命令、检查命令，也没有启动命令，没什么可跑的。',
     en: 'There are no setup, verify or start commands: nothing to run.',
   });
+}
+
+/**
+ * The form that sets one of a repo's secret files, as typed: where it goes (relative to the repo's
+ * root) and its whole content. Replacing a registered file's content starts from an empty box:
+ * the Master never gives a content back.
+ */
+export interface SecretFileForm {
+  path: string;
+  content: string;
+}
+
+/** The path the form saves at: as typed, without the blanks around it. */
+export function secretFilePath(form: Pick<SecretFileForm, 'path'>): string {
+  return form.path.trim();
+}
+
+/** Bytes of `text` in UTF-8, what the size limit counts. */
+function utf8Bytes(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+/** The size limit as people read it: "1.0 MB". */
+function secretFileLimit(): string {
+  return formatBytes(MAX_REPO_FILE_BYTES);
+}
+
+/**
+ * What keeps the form from being saved, one line each: no path, or a content over the size
+ * limit. The path's other rules (relative, no `..`, not in `.git`, not a file committed on the
+ * target branch) are the Master's to check; its answer says which one a path breaks.
+ */
+export function secretFileFormProblems(form: SecretFileForm): string[] {
+  const problems: string[] = [];
+  if (secretFilePath(form) === '') {
+    problems.push(t({ zh: '要填文件的路径', en: "The file's path is needed" }));
+  }
+  if (utf8Bytes(form.content) > MAX_REPO_FILE_BYTES) {
+    problems.push(
+      t({
+        zh: `内容超过了 ${secretFileLimit()} 的上限`,
+        en: `The content is larger than the limit of ${secretFileLimit()}`,
+      }),
+    );
+  }
+  return problems;
+}
+
+/**
+ * Why the file picked on this computer (`name`, `bytes` long) is not read into the content's box,
+ * or null when it is: it is over the size limit, which reading it would not change.
+ */
+export function pickedFileProblem(name: string, bytes: number): string | null {
+  if (bytes <= MAX_REPO_FILE_BYTES) return null;
+  return t({
+    zh: `${name} 有 ${formatBytes(bytes)}，超过了私密文件 ${secretFileLimit()} 的上限，没有读进来`,
+    en: `${name} is ${formatBytes(bytes)}, over the limit of ${secretFileLimit()} for a secret file, so it was not read`,
+  });
+}
+
+/**
+ * The path box once a file is picked on this computer: the file's name when the box is blank, so
+ * that picking `.env` puts it at the repo's root; what was typed otherwise.
+ */
+export function pickedFilePath(typed: string, name: string): string {
+  return typed.trim() === '' ? name : typed;
+}
+
+/**
+ * Whether the form adding a file names a path the repo has a secret file at already, whose
+ * content saving replaces.
+ */
+export function secretFileRegistered(
+  form: Pick<SecretFileForm, 'path'>,
+  files: readonly RepoFile[],
+): boolean {
+  const path = secretFilePath(form);
+  return files.some((f) => f.path === path);
+}
+
+/**
+ * `files` of PUT /api/repos/:id/files that saves the form: its path → its content, the repo's
+ * other files left as they are. For a form without problems (`secretFileFormProblems`).
+ */
+export function secretFileRequest(form: SecretFileForm): RepoFilesInput['files'] {
+  // From entries: a path such as __proto__ stays a path.
+  return Object.fromEntries([[secretFilePath(form), form.content]]);
+}
+
+/** `files` of PUT /api/repos/:id/files that deletes the secret file at `path`, and only it. */
+export function secretFileDeletion(path: string): RepoFilesInput['files'] {
+  return Object.fromEntries([[path, null]]);
 }

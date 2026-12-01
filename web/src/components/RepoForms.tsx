@@ -1,10 +1,11 @@
-import { type FormEvent, useId, useState } from 'react';
+import { type ChangeEvent, type FormEvent, useId, useState } from 'react';
 import type {
   ConfigView,
   DetectedCommands,
   RepoDetection,
   RepoTrial,
   RepoTrialInput,
+  RepoView,
 } from '../../../src/api/types.js';
 import {
   changeRequestTerms,
@@ -24,14 +25,21 @@ import {
   newRepoInput,
   noServeNote,
   noServeSuggestionNote,
+  pickedFilePath,
+  pickedFileProblem,
   REPO_ORIGINS,
   type RepoOrigin,
   registerLabel,
   repoOriginHint,
   repoOriginLabel,
   repoPathLabel,
+  type SecretFileForm,
   type ServeForm,
   type ServeSuggestion,
+  secretFileDeletion,
+  secretFileFormProblems,
+  secretFileRegistered,
+  secretFileRequest,
   serveFormBlank,
   serveFormProblems,
   serveHint,
@@ -78,11 +86,11 @@ import {
   sourceTemplateOptions,
   templateOptionLabel,
 } from '../lib/source.js';
-import { Badge, Collapsible, ErrorBox, Pre } from './ui.js';
+import { Badge, Collapsible, ConfirmButton, ErrorBox, Pre } from './ui.js';
 
 // The pieces of the Repos page that its cards and the wizard bringing a new project in share:
-// registering a repo, its commands, its service, trying the commands, and where its requirements
-// come from.
+// registering a repo, its commands, its service, trying the commands, where its requirements
+// come from, and its secret files.
 
 /** A repo's commands, one `code` each; 「None」 without any. */
 export function CommandList({ commands }: { commands: string[] }) {
@@ -988,6 +996,231 @@ export function SourceSettings(props: {
         </button>
         <button type="button" onClick={props.onCancel} disabled={busy}>
           {props.cancelLabel ?? t({ zh: '取消', en: 'Cancel' })}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+/**
+ * A repo's secret files on its card: their paths, replacing one's content, deleting one (asked
+ * twice) and adding one, each saved at once (PUT /api/repos/:id/files). The Master never gives a
+ * content back, so the dashboard shows none. `onChanged`: after each save, to reload the repos.
+ */
+export function SecretFiles(props: { repo: RepoView; onChanged: () => void }) {
+  const { repo, onChanged } = props;
+  // The path whose content the form replaces; null: the form adds a file; undefined: no form.
+  const [editing, setEditing] = useState<string | null>();
+  const action = useAction();
+  const open = (path: string | null) => {
+    action.clearError();
+    setEditing(path);
+  };
+  const remove = async (path: string) => {
+    const saved = await action.run(() => api.setRepoFiles(repo.id, secretFileDeletion(path)));
+    if (saved) onChanged();
+  };
+  return (
+    <>
+      {repo.files.length === 0 ? (
+        <span className="muted">{t({ zh: '无', en: 'None' })}</span>
+      ) : (
+        <ul className="secret-files">
+          {repo.files.map((file) => (
+            <li key={file.path}>
+              <code>{file.path}</code>
+              <button
+                type="button"
+                onClick={() => open(file.path)}
+                disabled={action.busy || editing !== undefined}
+              >
+                {t({ zh: '替换内容', en: 'Replace content' })}
+              </button>
+              <ConfirmButton
+                label={t({ zh: '删除', en: 'Delete' })}
+                confirmLabel={t({
+                  zh: `确认删除 ${file.path}`,
+                  en: `Confirm deleting ${file.path}`,
+                })}
+                disabled={action.busy || editing !== undefined}
+                onConfirm={() => void remove(file.path)}
+              />
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="hint">
+        {t({
+          zh: '只列路径：内容保存在 Master 的数据目录里，看板读不到。这些文件会写进 Run 和试运行的工作目录，Master 的提交里永远没有它们。',
+          en: "Paths only: the contents stay in the Master's data directory, out of the dashboard's reach. The files are written into the worktrees of Runs and trials, and never go into the Master's commits.",
+        })}
+      </div>
+      <ErrorBox>{action.error}</ErrorBox>
+      {editing === undefined ? (
+        <button type="button" className="link" onClick={() => open(null)} disabled={action.busy}>
+          {t({ zh: '添加私密文件', en: 'Add a secret file' })}
+        </button>
+      ) : (
+        <SecretFileEditor
+          repo={repo}
+          replacing={editing}
+          onSaved={() => {
+            setEditing(undefined);
+            onChanged();
+          }}
+          onCancel={() => setEditing(undefined)}
+        />
+      )}
+    </>
+  );
+}
+
+/**
+ * The form that adds a secret file or replaces one's content (`replacing`: its path, which the
+ * form does not change; null when it adds one). The content is typed in, or read from a file on
+ * this computer; either way the box holds what is saved.
+ */
+function SecretFileEditor(props: {
+  repo: RepoView;
+  replacing: string | null;
+  onSaved: () => void;
+  onCancel: () => void;
+}) {
+  const { repo, replacing } = props;
+  const [form, setForm] = useState<SecretFileForm>({ path: replacing ?? '', content: '' });
+  const [pickError, setPickError] = useState<string>();
+  const action = useAction();
+  const problems = secretFileFormProblems(form);
+  const replaces = replacing === null && secretFileRegistered(form, repo.files);
+
+  const pick = async (e: ChangeEvent<HTMLInputElement>) => {
+    const input = e.currentTarget;
+    const file = input.files?.[0];
+    // Cleared, so that picking the same file again (changed meanwhile) reads it again.
+    input.value = '';
+    if (!file) return;
+    const problem = pickedFileProblem(file.name, file.size);
+    setPickError(problem ?? undefined);
+    if (problem) return;
+    try {
+      const content = await file.text();
+      setForm((f) => ({ path: replacing ?? pickedFilePath(f.path, file.name), content }));
+    } catch (err) {
+      setPickError(
+        t({
+          zh: `读不了 ${file.name}：${err instanceof Error ? err.message : String(err)}`,
+          en: `Could not read ${file.name}: ${err instanceof Error ? err.message : String(err)}`,
+        }),
+      );
+    }
+  };
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (problems.length > 0) return;
+    const saved = await action.run(() => api.setRepoFiles(repo.id, secretFileRequest(form)));
+    if (saved) props.onSaved();
+  };
+
+  return (
+    <form className="secret-file-form" onSubmit={submit}>
+      <h3>
+        {replacing === null
+          ? t({ zh: '添加私密文件', en: 'Add a secret file' })
+          : t({ zh: `替换 ${replacing} 的内容`, en: `Replace the content of ${replacing}` })}
+      </h3>
+      <fieldset className="secret-file-fields" disabled={action.busy}>
+        {replacing === null && (
+          <label className="field">
+            <span>
+              {t({ zh: '路径', en: 'Path' })}
+              <span className="hint">
+                {' '}
+                {t({
+                  zh: `相对仓库根目录，各级之间用 /，比如 .env 或 config/local.json；不能有 ..，不能在 .git 下，也不能是目标分支 ${repo.targetBranch} 上已经提交的文件`,
+                  en: `Relative to the repo's root with / between its parts, such as .env or config/local.json; no .., nothing under .git, and not a file committed on the target branch ${repo.targetBranch}`,
+                })}
+              </span>
+            </span>
+            <input
+              className="mono"
+              value={form.path}
+              onChange={(e) => setForm((f) => ({ ...f, path: e.target.value }))}
+              placeholder=".env"
+              autoComplete="off"
+              spellCheck={false}
+              required
+            />
+          </label>
+        )}
+        {replaces && (
+          <p className="hint text-attention">
+            {t({
+              zh: '这个路径已经登记过，保存会替换它的内容。',
+              en: 'This path is registered already: saving replaces its content.',
+            })}
+          </p>
+        )}
+        <label className="field">
+          <span>
+            {t({ zh: '内容', en: 'Content' })}
+            <span className="hint">
+              {' '}
+              {replacing === null
+                ? t({
+                    zh: '文件的完整内容，原样写入',
+                    en: "The file's whole content, written as it is",
+                  })
+                : t({
+                    zh: '新的完整内容：看板读不到原来的内容，这里从空白开始',
+                    en: 'The whole new content: the dashboard cannot read the old one, so this starts blank',
+                  })}
+            </span>
+          </span>
+          <textarea
+            className="mono"
+            value={form.content}
+            onChange={(e) => setForm((f) => ({ ...f, content: e.target.value }))}
+            rows={8}
+            autoComplete="off"
+            spellCheck={false}
+          />
+        </label>
+        <label className="field">
+          <span>
+            {t({ zh: '或者从本机的文件读入', en: 'Or read it from a file on this computer' })}
+            <span className="hint">
+              {' '}
+              {t({
+                zh: '文件的文本会填进上面的内容框，保存前可以检查',
+                en: 'Its text goes into the content box above, to check before saving',
+              })}
+            </span>
+          </span>
+          <input type="file" className="secret-file-pick" onChange={(e) => void pick(e)} />
+        </label>
+      </fieldset>
+      <ErrorBox>{pickError}</ErrorBox>
+      <p className="hint">
+        {t({
+          zh: '内容保存在 Master 的数据目录里（只有 Master 的系统用户能读），保存后看板读不到。Run 开始执行、工作目录重置或回退之后、试运行时都会把它写进工作目录；它不会进入 Master 的提交，Agent 自己 git add 了也一样。',
+          en: "The content is kept in the Master's data directory (readable by the Master's system user only) and is out of the dashboard's reach once saved. It is written into the worktree when a Run starts executing, after each reset or rollback of its worktree, and in trials; it never goes into the Master's commits, even when an agent git-adds it.",
+        })}
+      </p>
+      {problems.length > 0 && (
+        <ul className="secret-file-problems">
+          {problems.map((p) => (
+            <li key={p}>{p}</li>
+          ))}
+        </ul>
+      )}
+      <ErrorBox>{action.error}</ErrorBox>
+      <div className="form-actions">
+        <button type="submit" className="btn-primary" disabled={action.busy || problems.length > 0}>
+          {action.busy ? t({ zh: '保存中…', en: 'Saving…' }) : t({ zh: '保存', en: 'Save' })}
+        </button>
+        <button type="button" onClick={props.onCancel} disabled={action.busy}>
+          {t({ zh: '取消', en: 'Cancel' })}
         </button>
       </div>
     </form>
