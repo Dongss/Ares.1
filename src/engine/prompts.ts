@@ -2,6 +2,7 @@ import { brandName } from '../brand.js';
 import {
   type ChangeRequestTerms,
   difficultyMeanings,
+  isReservedEnvName,
   MAX_TOUCHES,
   PROPOSAL_SIZES,
   sizeMeanings,
@@ -37,6 +38,22 @@ export interface PromptContext {
   verifyCommands: string[];
   /** Earlier Runs of the same issue that failed, oldest first; this Run redoes them. */
   earlierAttempts?: readonly FailedAttempt[];
+  /**
+   * What the agent gets of its repo's environment: given to the agents that have it (agent,
+   * review and acceptance stages), absent for the others.
+   */
+  repoEnvironment?: RepoEnvironment;
+}
+
+/**
+ * The repo's variables and secret files an agent has, by name and path only: their values never
+ * come near a prompt, which is logged, stored and shown on the dashboard.
+ */
+export interface RepoEnvironment {
+  /** The names of the repo's variables in the agent's environment. */
+  names: readonly string[];
+  /** The paths, relative to the repo's root, of the secret files written into its worktree. */
+  files: readonly string[];
 }
 
 /** How much of each earlier failure's error goes into a prompt. */
@@ -163,6 +180,73 @@ function noCodeHostRule(): string {
   return t({
     zh: '- 需求、讨论和 issue 的内容都已经写在这里，不要自己去 GitHub 或 GitLab 读 issue 或评论（比如运行 `gh issue view`、`glab issue view`）。这里没有 GitHub 和 GitLab 的登录凭据，这类命令也会失败。\n',
     en: '- The requirement, the discussion and what the issue says are all here already; do not read issues or comments on GitHub or GitLab yourself (with `gh issue view` or `glab issue view`, for example). There are no GitHub or GitLab credentials here, so such commands fail anyway.\n',
+  });
+}
+
+/**
+ * The repo's variables and secret files, by name and path, for an agent that works on its code
+ * (`task`) or checks it (`review`, `acceptance`): so that it uses them rather than looking for
+ * them or making a value up, keeps their values out of everything it writes, and asks a human for
+ * what is missing. Reserved names are left out, as the agent's environment leaves them out
+ * (`prepareAgentEnv`). '' when the repo has neither, so the prompt stays as it was.
+ */
+function repoEnvironmentSection(
+  env: RepoEnvironment | undefined,
+  role: 'task' | 'review' | 'acceptance',
+): string {
+  const names = [...new Set(env?.names ?? [])].filter((n) => !isReservedEnvName(n)).sort();
+  const files = [...new Set(env?.files ?? [])].sort();
+  if (names.length === 0 && files.length === 0) return '';
+  const quoted = (items: string[]) => join(items.map((i) => `\`${i}\``));
+  const listed = [
+    names.length > 0
+      ? t({
+          zh: `- 环境变量（已经在你的环境里，按名字读取）：${quoted(names)}\n`,
+          en: `- Environment variables (already in your environment; read them by name): ${quoted(names)}\n`,
+        })
+      : '',
+    files.length > 0
+      ? t({
+          zh: `- 私密文件（已经写在工作目录里，路径相对仓库根目录）：${quoted(files)}\n`,
+          en: `- Secret files (already written into the working directory; paths relative to the repository root): ${quoted(files)}\n`,
+        })
+      : '',
+  ].join('');
+  const leak =
+    role === 'review'
+      ? t({
+          zh: '- 改动里出现了这些变量或文件的值（硬编码进代码、写进测试快照、打印进日志等）时，作为 must 问题指出；description 里只写位置和名字，不要引用值本身。\n',
+          en: '- When the changes contain the value of any of them (hard-coded, in a test snapshot, printed to a log, say), raise it as a must issue; in description give only where it is and the name, never the value itself.\n',
+        })
+      : role === 'acceptance'
+        ? t({
+            zh: '- 发现改动或它做出来的产品泄露了这些变量或文件的值（写进代码、日志、页面或接口的输出等）时，作为一条 fail 写进 checks；evidence 里只写位置和名字，不要写值本身。\n',
+            en: '- When the changes or what they built leak the value of any of them (in code, logs, a page or a response, say), add it to checks as a fail; in evidence give only where it is and the name, never the value itself.\n',
+          })
+        : '';
+  return t({
+    zh: `## 仓库的环境变量和私密文件
+
+这个仓库在看板上登记了以下环境变量和私密文件，供它的命令、服务和 Agent 使用：
+
+${listed}
+- 需要时直接从环境读取这些变量、从这些文件读取配置，不要自己去别处找，也不要编造一个值。
+- 不要把它们的值写进代码、测试或测试快照、提交、日志输出、summary 或结构化结果；需要提到时只写变量名或文件路径。
+- 不要删除或修改这些私密文件；它们不会进入提交。
+- 需要新的环境变量或私密文件时，不要自己造一个，在 summary 里写明要人在看板上登记什么（变量名或文件路径，以及做什么用）。
+${leak}
+`,
+    en: `## The repository's environment variables and secret files
+
+This repository registers these environment variables and secret files on the dashboard, for its commands, its service and its agents:
+
+${listed}
+- When you need them, read the variables from the environment and the settings from these files; do not look for them elsewhere, and do not make a value up.
+- Never write their values into code, tests or test snapshots, commits, log output, summary or the structured result; when you have to mention one, give only the variable's name or the file's path.
+- Do not delete or modify the secret files; they never go into a commit.
+- When the work needs a new environment variable or secret file, do not make one up: say in summary what a human should register on the dashboard (the variable's name or the file's path, and what it is for).
+${leak}
+`,
   });
 }
 
@@ -401,7 +485,7 @@ export function taskPrompt(
         en: `## The previous attempt did not pass\n\n${feedback}\n\n`,
       })
     : '';
-  const rest = `${stepSection(step)}${inputsSection(ctx.inputs)}${earlierAttemptsSection(ctx.earlierAttempts, 'task')}${stageFeedback}${mergeSection(merge)}${lastFeedback}`;
+  const rest = `${stepSection(step)}${inputsSection(ctx.inputs)}${earlierAttemptsSection(ctx.earlierAttempts, 'task')}${stageFeedback}${mergeSection(merge)}${lastFeedback}${repoEnvironmentSection(ctx.repoEnvironment, 'task')}`;
   return t({
     zh: `你是${brandName()}调度的开发 Agent，正在仓库的一个独立工作目录（git worktree）中工作。
 
@@ -695,7 +779,7 @@ export function reviewPrompt(
         en: `## Additional notes\n\n${ctx.stageFeedback}\n\n`,
       })
     : '';
-  const rest = `${previousReviewSection(previousReview)}${checks}${inputsSection(ctx.inputs)}${notes}`;
+  const rest = `${previousReviewSection(previousReview)}${checks}${inputsSection(ctx.inputs)}${notes}${repoEnvironmentSection(ctx.repoEnvironment, 'review')}`;
   return t({
     zh: `你是${brandName()}调度的代码评审 Agent。请评审当前分支相对基线 commit ${baseCommit} 的全部改动（可以运行 \`git diff ${baseCommit}...HEAD\` 查看），判断改动是否达成目标、是否存在缺陷。
 
@@ -871,7 +955,7 @@ export function acceptancePrompt(
       })
     : '';
   const serviceSection = acceptanceServiceSection(service, ctx.stage.serve === true);
-  const rest = `${previousAcceptanceSection(previous)}${inputsSection(ctx.inputs)}${notes}`;
+  const rest = `${previousAcceptanceSection(previous)}${inputsSection(ctx.inputs)}${notes}${repoEnvironmentSection(ctx.repoEnvironment, 'acceptance')}`;
   return t({
     zh: `你是${brandName()}调度的验收 Agent。当前分支相对基线 commit ${baseCommit} 做了改动（可以运行 \`git diff ${baseCommit}...HEAD\` 查看）。请像使用者一样实际操作这些改动做出来的产品，逐条核对目标里的验收标准是否达成，每条都给出证据。
 

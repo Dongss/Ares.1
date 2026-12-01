@@ -46,7 +46,7 @@ import {
   loadRepoTemplates,
   repoTemplateKey,
 } from '../config/load.js';
-import { type RepoFiles, readRepoFiles, readRepoSecrets } from '../config/repo-env.js';
+import { type RepoFiles, readRepoEnv, readRepoFiles, readRepoSecrets } from '../config/repo-env.js';
 import {
   type AgentConfig,
   agentEffort,
@@ -178,6 +178,7 @@ import {
   type PreviousReview,
   type PromptContext,
   planPrompt,
+  type RepoEnvironment,
   reviewPrompt,
   reworkPrompt,
   taskPrompt,
@@ -2609,7 +2610,11 @@ export class Engine {
     }
     const merge = await this.conflictMerge(run, sr, task, workdir, signal);
     const verify = stageVerifyCommands(eff.def, repo.verifyCommands);
-    const ctx = this.promptContext(run, sr, eff, verify);
+    const ctx: PromptContext = {
+      ...this.promptContext(run, sr, eff, verify),
+      repoEnvironment: await this.repoEnvironment(run, workdir),
+    };
+    this.checkAbort(signal);
     // A merge started just now reset the worktree: no earlier session matches it.
     const resume =
       !merge?.started && task.pendingFeedback && task.sessionId && task.sessionAgentId === agent.id
@@ -3043,8 +3048,11 @@ export class Engine {
     this.checkAbort(signal);
     const base = await this.reviewBase(run, head);
     const stat = await diffStat(workdir, base);
+    const ctx: PromptContext = {
+      ...this.promptContext(run, sr, eff, []),
+      repoEnvironment: await this.repoEnvironment(run, workdir),
+    };
     this.checkAbort(signal);
-    const ctx = this.promptContext(run, sr, eff, []);
     let prompt = reviewPrompt(
       ctx,
       base,
@@ -3152,8 +3160,11 @@ export class Engine {
     this.checkAbort(signal);
     const base = await this.reviewBase(run, head);
     const stat = await diffStat(workdir, base);
+    const ctx: PromptContext = {
+      ...this.promptContext(run, sr, eff, []),
+      repoEnvironment: await this.repoEnvironment(run, workdir),
+    };
     this.checkAbort(signal);
-    const ctx = this.promptContext(run, sr, eff, []);
     const previous = this.previousAcceptance(run, sr);
     const runEnv = this.runEnv(run);
     let served: Served<{ attempt: Attempt; result: AgentResult }>;
@@ -5154,6 +5165,18 @@ export class Engine {
       if (!committed) kept.push(path);
     }
     return kept;
+  }
+
+  /**
+   * What the prompt of an agent given the Run's repo's environment (`execute`'s `repoEnv`) says of
+   * it: the names of the variables its environment has, read as `agentEnv` reads them, and the
+   * paths of the secret files written into the worktree and kept out of its commits
+   * (`keptOutPaths`); one the repo itself commits is its own file, no secret. Never a value.
+   */
+  private async repoEnvironment(run: Run, workdir: string): Promise<RepoEnvironment> {
+    // Silent: what is wrong with the file is warned about once, by `agentEnv` right after.
+    const vars = readRepoEnv(this.deps.paths, run.repoId, () => {});
+    return { names: Object.keys(vars), files: await this.keptOutPaths(run, workdir) };
   }
 
   /**

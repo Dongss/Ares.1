@@ -506,6 +506,134 @@ describe('acceptance prompts', () => {
   });
 });
 
+describe("the repo's environment in prompts", () => {
+  afterEach(() => setLang('zh'));
+  const CJK = /[一-鿿]/;
+  // What the repo registers; only the names and paths are handed to the prompts.
+  const vars = { FOO: 'secret-value', API_KEY: 'sk-another-secret' };
+  const files = { 'config/local.json': '{"token":"file-secret"}', '.env': 'BAR=env-secret\n' };
+  const env = { names: Object.keys(vars), files: Object.keys(files) };
+  const values = [...Object.values(vars), ...Object.values(files), 'file-secret', 'env-secret'];
+  const withEnv = (stage: Partial<StageDef>, repoEnvironment = env): PromptContext => ({
+    ...ctx(stage),
+    repoEnvironment,
+  });
+  const prompts = (repoEnvironment?: typeof env, goal = ctx().goal) => {
+    const c = (stage: Partial<StageDef>): PromptContext => ({
+      ...(repoEnvironment ? withEnv(stage, repoEnvironment) : ctx(stage)),
+      goal,
+    });
+    return {
+      task: taskPrompt(c({}), 'tests failed', 'full', targetMerge(['a.ts'])),
+      safeTask: taskPrompt(c({}), null, 'safe'),
+      review: reviewPrompt(c({ id: 'review', kind: 'review' }), 'abc123', ' a.ts | 1 +', ['t'], {
+        round: 1,
+        text: 'fix it',
+      }),
+      acceptance: acceptancePrompt(c({ id: 'accept', serve: true }), 'abc123', '', {
+        url: 'http://127.0.0.1:5000',
+        port: 5000,
+      }),
+      noService: acceptancePrompt(c({ id: 'accept' }), 'abc123', '', null),
+    };
+  };
+
+  it('lists the names and paths, sorted, never a value, for coding, review and acceptance', () => {
+    for (const [name, prompt] of Object.entries(prompts(env))) {
+      expect(prompt, name).toContain('## 仓库的环境变量和私密文件');
+      expect(prompt, name).toContain(
+        '- 环境变量（已经在你的环境里，按名字读取）：`API_KEY`、`FOO`\n- 私密文件（已经写在工作目录里，路径相对仓库根目录）：`.env`、`config/local.json`\n',
+      );
+      expect(prompt, name).toContain(
+        '- 不要把它们的值写进代码、测试或测试快照、提交、日志输出、summary 或结构化结果；需要提到时只写变量名或文件路径。',
+      );
+      expect(prompt, name).toContain('- 不要删除或修改这些私密文件；它们不会进入提交。');
+      expect(prompt, name).toContain(
+        '- 需要新的环境变量或私密文件时，不要自己造一个，在 summary 里写明要人在看板上登记什么',
+      );
+      for (const value of values) expect(prompt, name).not.toContain(value);
+    }
+  });
+
+  it('asks the reviewer and the acceptance agent to raise a leaked value, not the coder', () => {
+    const p = prompts(env);
+    const reviewLeak = '作为 must 问题指出；description 里只写位置和名字，不要引用值本身。';
+    const acceptanceLeak = '作为一条 fail 写进 checks；evidence 里只写位置和名字，不要写值本身。';
+    expect(p.review).toContain(reviewLeak);
+    expect(p.review).not.toContain(acceptanceLeak);
+    for (const prompt of [p.acceptance, p.noService]) {
+      expect(prompt).toContain(acceptanceLeak);
+      expect(prompt).not.toContain(reviewLeak);
+    }
+    for (const prompt of [p.task, p.safeTask]) {
+      expect(prompt).not.toContain(reviewLeak);
+      expect(prompt).not.toContain(acceptanceLeak);
+    }
+  });
+
+  it('lists only what the repo has, and skips reserved names as the environment does', () => {
+    const namesOnly = taskPrompt(
+      withEnv({}, { names: ['FOO', 'PATH', 'ARES1_X'], files: [] }),
+      null,
+      'full',
+    );
+    expect(namesOnly).toContain('- 环境变量（已经在你的环境里，按名字读取）：`FOO`\n');
+    expect(namesOnly).not.toContain('私密文件（');
+    expect(namesOnly).not.toContain('`PATH`');
+    expect(namesOnly).not.toContain('`ARES1_X`');
+    const filesOnly = reviewPrompt(
+      withEnv({ id: 'review', kind: 'review' }, { names: [], files: ['.env'] }),
+      'abc123',
+      '',
+    );
+    expect(filesOnly).toContain('- 私密文件（已经写在工作目录里，路径相对仓库根目录）：`.env`\n');
+    expect(filesOnly).not.toContain('环境变量（');
+    // Only reserved names: nothing the agent has, so no section.
+    const reserved = taskPrompt(withEnv({}, { names: ['PATH'], files: [] }), null, 'full');
+    expect(reserved).toBe(taskPrompt(ctx(), null, 'full'));
+  });
+
+  it('leaves the prompts as they were when the repo registers nothing', () => {
+    const before = prompts();
+    expect(prompts({ names: [], files: [] })).toEqual(before);
+    for (const [name, prompt] of Object.entries(before)) {
+      expect(prompt, name).not.toContain('## 仓库的环境变量和私密文件');
+    }
+  });
+
+  it('leaves it out of the prompts of agents that do not get the environment', () => {
+    const others = {
+      plan: planPrompt(withEnv({ planning: 'llm' }), null),
+      assess: assessPrompt(withEnv({ id: 'assess', kind: 'assess' }), [], null),
+      rework: reworkPrompt('tests failed'),
+    };
+    for (const [name, prompt] of Object.entries(others)) {
+      expect(prompt, name).not.toContain('仓库的环境变量和私密文件');
+      expect(prompt, name).not.toContain('FOO');
+    }
+  });
+
+  it('writes it in English, with no Chinese left', () => {
+    setLang('en');
+    const goal = 'Add feature.txt';
+    const p = prompts(env, goal);
+    for (const [name, prompt] of Object.entries(p)) {
+      expect(prompt, name).not.toMatch(CJK);
+      expect(prompt, name).toContain("## The repository's environment variables and secret files");
+      expect(prompt, name).toContain(
+        '- Environment variables (already in your environment; read them by name): `API_KEY`, `FOO`\n- Secret files (already written into the working directory; paths relative to the repository root): `.env`, `config/local.json`\n',
+      );
+      expect(prompt, name).toContain(
+        "- Never write their values into code, tests or test snapshots, commits, log output, summary or the structured result; when you have to mention one, give only the variable's name or the file's path.",
+      );
+      for (const value of values) expect(prompt, name).not.toContain(value);
+    }
+    expect(p.review).toContain('raise it as a must issue');
+    expect(p.acceptance).toContain('add it to checks as a fail');
+    expect(prompts({ names: [], files: [] }, goal)).toEqual(prompts(undefined, goal));
+  });
+});
+
 describe('size meanings', () => {
   afterEach(() => setLang('zh'));
 

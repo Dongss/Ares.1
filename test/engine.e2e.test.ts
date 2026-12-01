@@ -1793,6 +1793,83 @@ stages:
     expect(process.env.GH_TOKEN).toBe('gho_master');
   });
 
+  it('names the variables and secret files in the prompts of the agents that get them, never a value', async () => {
+    h = await harness({
+      agents: `${ASSESS_AGENTS_YAML}  acceptor:\n    cli: fake\n    model: acceptor\n`,
+      workflow: `
+id: dev
+name: 测试流程
+defaults:
+  max_loops: 1
+stages:
+  - id: assess
+    name: 需求评估
+    kind: assess
+    agent: assessor
+  - id: implement
+    name: 编码
+    kind: agent
+    agent: coder
+  - id: review
+    name: 评审
+    kind: review
+    agent: reviewer
+    inputs: [diff]
+  - id: accept
+    name: 验收
+    kind: acceptance
+    agent: acceptor
+  - id: merge
+    name: 合并
+    kind: merge
+`,
+      scripts: {
+        assessor: () => assessment('go'),
+        coder: (ctx) => {
+          writeFile(join(ctx.input.workdir, 'feature.txt'), 'ok\n');
+          return done();
+        },
+        reviewer: () => review(),
+        acceptor: () => acceptance(),
+      },
+    });
+    // A registered file the repo commits itself is its own, no secret file of the Run's.
+    writeFile(join(h.repoDir, 'committed.json'), '{}\n');
+    git(h.repoDir, 'add', '-A');
+    git(h.repoDir, 'commit', '-q', '-m', 'committed.json');
+    setEnv({ FOO: 'secret-value' });
+    saveRepoFiles(h.master.paths, h.repo.id, {
+      '.env': 'BAR=file-secret-value\n',
+      'committed.json': '{"key":"committed-secret-value"}\n',
+    });
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const run = h.run();
+    await h.waitStatus(run.id, 'completed');
+
+    const prompts = new Map(
+      store()
+        .listRunAttempts(run.id)
+        .map((a) => [a.model, a.prompt]),
+    );
+    expect([...prompts.keys()]).toEqual(['assessor', 'coder', 'reviewer', 'acceptor']);
+    for (const model of ['coder', 'reviewer', 'acceptor']) {
+      const prompt = prompts.get(model) as string;
+      expect(prompt, model).toContain('## 仓库的环境变量和私密文件');
+      expect(prompt, model).toContain('- 环境变量（已经在你的环境里，按名字读取）：`FOO`\n');
+      expect(prompt, model).toContain(
+        '- 私密文件（已经写在工作目录里，路径相对仓库根目录）：`.env`\n',
+      );
+      expect(prompt, model).not.toContain('committed.json');
+    }
+    // The assessment only reads the code, without the variables: not told of them.
+    expect(prompts.get('assessor')).not.toContain('仓库的环境变量和私密文件');
+    for (const [model, prompt] of prompts) {
+      for (const value of ['secret-value', 'file-secret-value', 'committed-secret-value']) {
+        expect(prompt, String(model)).not.toContain(value);
+      }
+    }
+  });
+
   for (const lang of ['zh', 'en'] as const) {
     it(`masks a value a failing command printed wherever its output is kept (${lang})`, async () => {
       setLang(lang);
