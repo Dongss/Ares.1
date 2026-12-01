@@ -46,7 +46,7 @@ import {
   loadRepoTemplates,
   repoTemplateKey,
 } from '../config/load.js';
-import { readRepoSecrets } from '../config/repo-env.js';
+import { type RepoFiles, readRepoFiles, readRepoSecrets } from '../config/repo-env.js';
 import {
   type AgentConfig,
   agentEffort,
@@ -113,6 +113,7 @@ import {
   branchExists,
   commitAll,
   commitsBetween,
+  committedPathConflict,
   committedYamlFiles,
   conflictedFiles,
   currentBranch,
@@ -126,12 +127,15 @@ import {
   mergeBase,
   mergeOrAbort,
   pathDiffers,
+  removeUntrackedRepoFiles,
   removeWorktree,
   resetHard,
   restoreTo,
   revParse,
   startMerge,
   targetCheckoutDirty,
+  unstageRepoFiles,
+  writeRepoFiles,
 } from '../workspace/git.js';
 import {
   ACCEPTANCE_REPORT_JSON_SCHEMA,
@@ -1219,7 +1223,7 @@ export class Engine {
       // An internal error may have left the task half done; start it over from its base.
       const task = this.store.getTask(info.taskId);
       if (task.baseCommit) {
-        await resetHard(run.worktreePath, task.baseCommit);
+        await this.resetWorkdir(run, run.worktreePath, task.baseCommit);
         resetTo = task.baseCommit;
       }
     }
@@ -1517,6 +1521,7 @@ export class Engine {
         );
       }
       await addExistingWorktree(repo.path, path, branch);
+      await this.writeSecretFiles(run, path);
     }
     const current = await currentBranch(path).catch(() => null);
     if (current !== branch) {
@@ -1660,6 +1665,7 @@ export class Engine {
         en: `${problem.message}, and restoring it from branch ${branch} failed: ${reason}`,
       });
     }
+    await this.writeSecretFiles(run, path);
     this.checkAbort(signal);
     const again = await this.workspaceProblem(run);
     this.checkAbort(signal);
@@ -1990,6 +1996,13 @@ export class Engine {
   private async drive(runId: string, signal: AbortSignal): Promise<void> {
     try {
       if (!(await this.checkWorkspace(runId, signal))) return;
+      // What the repo's secret files are now, also for a worktree made before they were
+      // registered or changed.
+      const started = this.store.getRun(runId);
+      if (started.worktreePath && existsSync(started.worktreePath)) {
+        await this.writeSecretFiles(started, started.worktreePath);
+        this.checkAbort(signal);
+      }
       while (!signal.aborted) {
         const run = this.store.getRun(runId);
         if (run.status !== 'running') return;
@@ -2098,6 +2111,9 @@ export class Engine {
     });
     this.checkAbort(signal);
     this.store.event(run.id, 'workspace.created', { path, branch, base });
+    // Before the setup commands, which may need them.
+    await this.writeSecretFiles(run, path);
+    this.checkAbort(signal);
 
     if (repo.setupCommands.length > 0) {
       const { env, secrets } = this.runEnv(run);
@@ -2674,7 +2690,7 @@ export class Engine {
     const nodeGone = this.deps.nodeMissing?.() === true;
     const missing = nodeGone ? null : firstMissingCommand(verify, this.runEnv(run).env);
     if (!nodeGone && !missing) return false;
-    if (task.baseCommit) await resetHard(this.workdir(run), task.baseCommit);
+    if (task.baseCommit) await this.resetWorkdir(run, this.workdir(run), task.baseCommit);
     this.checkAbort(signal);
     this.store.tx(() => {
       this.store.updateTask(task.id, {
@@ -2748,6 +2764,8 @@ export class Engine {
     // Passed: one commit per task, the merge commit when resolving a merge. A plan of a single
     // step is the whole stage, committed as without a plan.
     const step = planSteps(this.store.listTasks(sr.id)).get(task.id);
+    // The repo's secret files stay out, also when the agent staged them itself.
+    const keptOut = await this.keptOutPaths(run, workdir);
     const sha = await commitAll(
       workdir,
       commitMessage({
@@ -2761,6 +2779,7 @@ export class Engine {
         ...(step ? { step: { index: step.index, total: step.total, title: task.title } } : {}),
         secrets,
       }),
+      keptOut,
     );
     this.checkAbort(signal);
     this.store.tx(() => {
@@ -2814,7 +2833,7 @@ export class Engine {
       else if (wanted) usable = false;
     }
     if (!attempt || !report?.ok || !usable) {
-      if (task.baseCommit) await resetHard(workdir, task.baseCommit);
+      if (task.baseCommit) await this.resetWorkdir(run, workdir, task.baseCommit);
       this.checkAbort(signal);
       this.store.tx(() => {
         this.store.updateTask(task.id, {
@@ -2878,8 +2897,8 @@ export class Engine {
       return { source, target, targetHead, files, host, started: false };
     }
     // Only an agent that gave up the merge itself leaves changes without one: start over.
-    if (await hasChanges(workdir)) await resetHard(workdir, 'HEAD');
-    const files = await startMerge(workdir, targetHead);
+    if (await this.workdirChanged(run, workdir)) await this.resetWorkdir(run, workdir, 'HEAD');
+    const files = await this.mergeInto(run, workdir, () => startMerge(workdir, targetHead));
     this.checkAbort(signal);
     this.store.event(run.id, 'merge.started', {
       taskId: task.id,
@@ -3218,8 +3237,8 @@ export class Engine {
     });
 
     // Read-only by the CLI; still, nothing an assessment leaves behind is kept.
-    if (await hasChanges(workdir)) {
-      await resetHard(workdir, 'HEAD');
+    if (await this.workdirChanged(run, workdir)) {
+      await this.resetWorkdir(run, workdir, 'HEAD');
       this.store.event(run.id, 'assess.changes_discarded', { attemptId: attempt.id });
     }
     this.checkAbort(signal);
@@ -3351,8 +3370,8 @@ export class Engine {
     });
 
     // Read-only by the CLI; still, nothing a plan leaves behind is kept.
-    if (await hasChanges(workdir)) {
-      await resetHard(workdir, 'HEAD');
+    if (await this.workdirChanged(run, workdir)) {
+      await this.resetWorkdir(run, workdir, 'HEAD');
       this.store.event(run.id, 'plan.changes_discarded', { attemptId: attempt.id });
     }
     this.checkAbort(signal);
@@ -3864,7 +3883,7 @@ export class Engine {
   /** Final failure: roll the worktree back to before the task. */
   private async failTask(run: Run, task: Task, retries: number, feedback: string | null) {
     if (task.baseCommit) {
-      await resetHard(this.workdir(run), task.baseCommit);
+      await this.resetWorkdir(run, this.workdir(run), task.baseCommit);
       this.store.updateRun(run.id, { headCommit: task.baseCommit });
     }
     this.store.updateTask(task.id, { status: 'failed', retries, pendingFeedback: feedback });
@@ -4219,8 +4238,8 @@ export class Engine {
     const repo = this.store.getRepo(run.repoId);
     const workdir = this.workdir(run);
     const target = repo.targetBranch;
-    if (await hasChanges(workdir)) {
-      await resetHard(workdir, 'HEAD');
+    if (await this.workdirChanged(run, workdir)) {
+      await this.resetWorkdir(run, workdir, 'HEAD');
       this.store.event(run.id, 'merge.discarded_changes', {});
     }
     const targetHead = await revParse(repo.path, target);
@@ -4229,10 +4248,13 @@ export class Engine {
 
     let synced = false;
     if (!(await isAncestor(workdir, targetHead, head))) {
-      const merged = await mergeOrAbort(
-        workdir,
-        targetHead,
-        redactForGitHub(`Merge ${target} into ${run.branch}`, undefined, this.runEnv(run).secrets),
+      const message = redactForGitHub(
+        `Merge ${target} into ${run.branch}`,
+        undefined,
+        this.runEnv(run).secrets,
+      );
+      const merged = await this.mergeInto(run, workdir, () =>
+        mergeOrAbort(workdir, targetHead, message),
       );
       this.checkAbort(signal);
       if (!merged.ok) {
@@ -4265,7 +4287,7 @@ export class Engine {
       // Blocked on the environment, the merge stage goes on later like after an interruption:
       // a merge of the target branch made just now is given up and done again then.
       const giveUpSync = async () => {
-        if (synced && run.headCommit) await resetHard(workdir, run.headCommit);
+        if (synced && run.headCommit) await this.resetWorkdir(run, workdir, run.headCommit);
       };
       if (commands.length > 0 && this.deps.nodeMissing?.()) {
         await giveUpSync();
@@ -5020,7 +5042,7 @@ export class Engine {
       let deferred: { kind: CheckerKind; error: string } | null = null;
       if (path && task.baseCommit) {
         const kind = this.stageKindOf(run, task);
-        if (!isCheckerKind(kind)) await resetHard(path, task.baseCommit);
+        if (!isCheckerKind(kind)) await this.resetWorkdir(run, path, task.baseCommit);
         else {
           const error = await this.discardStoppedCheck(run, task, path, task.baseCommit, kind);
           if (error !== null) deferred = { kind, error };
@@ -5048,10 +5070,10 @@ export class Engine {
     // may leave nothing else to see; it starts again with the task.
     if (
       run.worktreePath &&
-      ((await hasChanges(run.worktreePath).catch(() => false)) ||
+      ((await this.workdirChanged(run, run.worktreePath).catch(() => false)) ||
         (await isMerging(run.worktreePath)))
     ) {
-      await resetHard(run.worktreePath, 'HEAD');
+      await this.resetWorkdir(run, run.worktreePath, 'HEAD');
     }
     // A merge stage may have merged the target branch in without finishing its checks:
     // go back to the last accepted commit; the merge is redone.
@@ -5060,9 +5082,104 @@ export class Engine {
     if (kind === 'merge' && sr?.status === 'executing' && run.worktreePath && run.headCommit) {
       const head = await revParse(run.worktreePath, 'HEAD').catch(() => null);
       if (head && head !== run.headCommit) {
-        await resetHard(run.worktreePath, run.headCommit);
+        await this.resetWorkdir(run, run.worktreePath, run.headCommit);
         this.store.event(run.id, 'merge.unchecked_discarded', { head, to: run.headCommit });
       }
+    }
+  }
+
+  /** The secret files the Run's repo has now (`readRepoFiles`), read anew each time. */
+  private repoFiles(run: Pick<Run, 'repoId'>): RepoFiles {
+    return readRepoFiles(this.deps.paths, run.repoId);
+  }
+
+  /**
+   * Write the secret files the Run's repo has now into its worktree (`writeRepoFiles`): once the
+   * worktree is made or checked out again, each time the Run starts executing (so that it gets
+   * what a human registered or changed meanwhile), and after every reset (`resetWorkdir` /
+   * `restoreWorkdir`), which removes them. A file git tracks there is left as it is. What is not
+   * written is warned about in the Master's log, by its path only. The scout's worktrees, which
+   * are no Run's, get none.
+   */
+  private async writeSecretFiles(run: Pick<Run, 'repoId'>, workdir: string): Promise<void> {
+    const files = this.repoFiles(run);
+    if (Object.keys(files).length === 0) return;
+    await writeRepoFiles(workdir, files, (message) => console.warn(message));
+  }
+
+  /**
+   * The paths of the Run's repo's secret files its commits must not have: all of them but those a
+   * commit in the worktree already has, at HEAD or, during a merge, at the commit being merged,
+   * which are then the repo's own files (its target branch committed one after it was
+   * registered, say) and change, are committed and merged like any other.
+   */
+  private async keptOutPaths(run: Pick<Run, 'repoId'>, workdir: string): Promise<string[]> {
+    const paths = Object.keys(this.repoFiles(run));
+    if (paths.length === 0) return [];
+    const commits = (await isMerging(workdir)) ? ['HEAD', 'MERGE_HEAD'] : ['HEAD'];
+    const kept: string[] = [];
+    for (const path of paths) {
+      let committed = false;
+      for (const commit of commits) {
+        if (await committedPathConflict(workdir, commit, path)) {
+          committed = true;
+          break;
+        }
+      }
+      if (!committed) kept.push(path);
+    }
+    return kept;
+  }
+
+  /**
+   * Whether the Run's worktree has uncommitted changes (`hasChanges`), its repo's secret files
+   * left out (`keptOutPaths`): the Master writes them there, and they are never the work.
+   */
+  private async workdirChanged(run: Pick<Run, 'repoId'>, workdir: string): Promise<boolean> {
+    return hasChanges(workdir, await this.keptOutPaths(run, workdir));
+  }
+
+  /** `resetHard` in the Run's worktree, its repo's secret files written back after. */
+  private async resetWorkdir(
+    run: Pick<Run, 'repoId'>,
+    workdir: string,
+    ref: string,
+  ): Promise<void> {
+    await resetHard(workdir, ref);
+    await this.writeSecretFiles(run, workdir);
+  }
+
+  /** `restoreTo` in the Run's worktree, its repo's secret files written back after. */
+  private async restoreWorkdir(
+    run: Pick<Run, 'repoId'>,
+    workdir: string,
+    branch: string,
+    commit: string,
+  ): Promise<void> {
+    await restoreTo(workdir, branch, commit);
+    await this.writeSecretFiles(run, workdir);
+  }
+
+  /**
+   * Merge another commit into the Run's worktree (`merge`: `startMerge` or `mergeOrAbort`) with
+   * its repo's secret files out of the way: taken out of the index (a merge does not start with
+   * them staged, by an agent's `git add`, say) and removed while git does not track them (a merge
+   * does not overwrite them with a file the commit has, which the target branch may have committed
+   * after they were registered). Written back after, however the merge went, but where git then
+   * tracks them: a merge in progress or made brought those in.
+   */
+  private async mergeInto<T>(
+    run: Pick<Run, 'repoId'>,
+    workdir: string,
+    merge: () => Promise<T>,
+  ): Promise<T> {
+    const kept = await this.keptOutPaths(run, workdir);
+    await unstageRepoFiles(workdir, kept);
+    await removeUntrackedRepoFiles(workdir, kept);
+    try {
+      return await merge();
+    } finally {
+      await this.writeSecretFiles(run, workdir);
     }
   }
 
@@ -5080,17 +5197,17 @@ export class Engine {
     const { branch } = run;
     if (!branch) {
       // Never the case: a Run gets its worktree and branch together.
-      if (!(await hasChanges(workdir))) return null;
-      await resetHard(workdir, from);
+      if (!(await this.workdirChanged(run, workdir))) return null;
+      await this.resetWorkdir(run, workdir, from);
       return { fromHead: from, toHead: from, discardedCommits: [], uncommitted: true };
     }
     const checkedOut = await currentBranch(workdir).catch(() => null);
     const toHead = await revParse(workdir, `refs/heads/${branch}`).catch(() => null);
-    const uncommitted = await hasChanges(workdir);
+    const uncommitted = await this.workdirChanged(run, workdir);
     if (checkedOut === branch && toHead === from && !uncommitted) return null;
     const discardedCommits =
       toHead && toHead !== from ? await commitsBetween(workdir, from, toHead) : [];
-    await restoreTo(workdir, branch, from);
+    await this.restoreWorkdir(run, workdir, branch, from);
     return {
       fromHead: from,
       toHead,

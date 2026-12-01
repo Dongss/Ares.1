@@ -40,6 +40,7 @@ import {
   revParse,
   startMerge,
   targetCheckoutDirty,
+  unstageRepoFiles,
   validBranchName,
   withoutUrlCredentials,
   writeRepoFiles,
@@ -492,6 +493,41 @@ describe("a repo's secret files in a worktree", () => {
     expect(existsSync(join(outside, 'x.json'))).toBe(true);
     expect(existsSync(join(wt, 'adir'))).toBe(true);
     expect(await removeUntrackedRepoFiles(wt, [])).toEqual([]);
+  });
+
+  it('unstageRepoFiles takes staged secret files out of the index, so that a merge can start', async () => {
+    const repo = initRepo();
+    const { wt } = await branchWithCommit(repo);
+    writeFile(join(repo, 'main.txt'), 'main\n');
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-q', '-m', 'main');
+    await writeRepoFiles(wt, { '.env': 'TOKEN=secret-value\n' }, () => {});
+    git(wt, 'add', '.env');
+    await unstageRepoFiles(wt, ['.env']);
+    expect(git(wt, 'status', '--porcelain')).toBe('?? .env');
+    expect(readFileSync(join(wt, '.env'), 'utf8')).toBe('TOKEN=secret-value\n');
+    await unstageRepoFiles(wt, []);
+    expect((await mergeOrAbort(wt, 'main', 'merge main')).ok).toBe(true);
+  });
+
+  it('writeRepoFiles leaves a file a merge in progress brings in', async () => {
+    const repo = initRepo();
+    const { wt } = await branchWithCommit(repo);
+    writeFile(join(repo, '.env'), 'TOKEN=committed\n');
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-q', '-m', 'commit .env');
+    expect(await startMerge(wt, 'main')).toEqual([]);
+    const warnings: string[] = [];
+    const written = await writeRepoFiles(
+      wt,
+      { '.env': 'TOKEN=secret-value\n', 'config/local.json': '{}' },
+      (message) => warnings.push(message),
+    );
+    expect(written).toEqual(['config/local.json']);
+    expect(readFileSync(join(wt, '.env'), 'utf8')).toBe('TOKEN=committed\n');
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('.env');
+    expect(warnings[0]).not.toContain('secret-value');
   });
 
   it('committedPathConflict tells a committed file, a directory and a file for a parent', async () => {

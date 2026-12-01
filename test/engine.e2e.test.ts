@@ -5,6 +5,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -1891,6 +1892,131 @@ stages:
       expect(log).not.toContain(fileValue);
       expect(log).not.toContain(content);
     }
+  });
+});
+
+describe("engine: the repo's secret files", () => {
+  const store = () => (h as Harness).master.store;
+  const eventTypes = (runId: string) =>
+    store()
+      .listEvents(runId)
+      .map((e) => e.type);
+  /** Values long enough to be masked, which no text of the Master has by chance. */
+  const SECRET = 'sk-file-0a1b2c3d4e5f6a7b';
+  const CHANGED = 'sk-file-9z8y7x6w5v4u3t2s';
+  const ENV = `TOKEN=${SECRET}\n`;
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("are in the Run's worktree for its commands and agents, stay out of its commits and come back after a reset", async () => {
+    const out = tmpDir('ares1-secret-files-');
+    // The test repo ignores nothing: git sees .env as any other new file.
+    // Fails the first time, printing the file and its value; passes the next time with the file
+    // still there.
+    const verify = `if [ -f ${out}/once ]; then grep -q TOKEN= .env && grep -q ok feature.txt; else touch ${out}/once; cat .env; echo "value: $(cut -d= -f2 .env)"; exit 1; fi`;
+    const seen: string[] = [];
+    h = await harness({
+      workflow: WAIT_WHEN_EXHAUSTED,
+      setupCommands: ['grep -q TOKEN= .env'],
+      verifyCommands: [verify],
+    });
+    h.scripts.coder = (ctx) => {
+      seen.push(readFileSync(join(ctx.input.workdir, '.env'), 'utf8'));
+      writeFile(join(ctx.input.workdir, 'feature.txt'), 'ok\n');
+      // Staged by the agent itself: kept out of the commit all the same.
+      git(ctx.input.workdir, 'add', '.env', 'feature.txt');
+      return done();
+    };
+    saveRepoFiles(h.master.paths, h.repo.id, { '.env': ENV });
+    // No rework: the failed check rolls the task back to its base commit and waits for a human.
+    const run = h.run(undefined, { stages: { implement: { escalate: { max_retries: 0 } } } });
+    const blocked = await h.waitStatus(run.id, 'blocked');
+    expect(blocked.blocked?.kind).toBe('task_failed');
+    const worktree = blocked.worktreePath as string;
+    // The agent's work is gone with the reset, the file is back as registered, untracked.
+    expect(existsSync(join(worktree, 'feature.txt'))).toBe(false);
+    expect(readFileSync(join(worktree, '.env'), 'utf8')).toBe(ENV);
+    expect(statSync(join(worktree, '.env')).mode & 0o777).toBe(0o600);
+    expect(git(worktree, 'status', '--porcelain')).toBe('?? .env');
+    // The check that printed it keeps it masked.
+    const [failed] = store()
+      .listChecks(run.id)
+      .filter((c) => !c.passed);
+    expect(failed?.name).toBe(verify);
+    expect(failed?.detail).toContain('value: ***');
+    expect(JSON.stringify(store().listChecks(run.id))).not.toContain(SECRET);
+    const verifyLogs = readdirSync(join(h.master.paths.logsDir, run.id)).filter((f) =>
+      f.endsWith('.verify.log'),
+    );
+    expect(verifyLogs.length).toBeGreaterThan(0);
+    for (const f of verifyLogs) {
+      expect(readFileSync(join(h.master.paths.logsDir, run.id, f), 'utf8')).not.toContain(SECRET);
+    }
+
+    // Changed while the Run waits: it goes on with what is registered now.
+    saveRepoFiles(h.master.paths, h.repo.id, { '.env': `TOKEN=${CHANGED}\n` });
+    await h.master.engine.retry(run.id);
+    await h.waitStatus(run.id, 'waiting_approval');
+    expect(seen).toEqual([ENV, `TOKEN=${CHANGED}\n`]);
+    expect(
+      store()
+        .listChecks(run.id)
+        .filter((c) => c.kind === 'command')
+        .map((c) => [c.name, c.passed]),
+    ).toEqual([
+      ['准备：grep -q TOKEN= .env', true],
+      [verify, false],
+      [verify, true],
+    ]);
+    // No commit of the Run's branch has it, and the review found nothing of its own to discard.
+    const current = store().getRun(run.id);
+    const committed = git(
+      h.repoDir,
+      'log',
+      '--name-only',
+      '--format=',
+      `${current.baseCommit}..${current.branch}`,
+    ).split('\n');
+    expect(committed).toContain('feature.txt');
+    expect(committed).not.toContain('.env');
+    expect(eventTypes(run.id)).not.toContain('review.changes_discarded');
+    expect(readFileSync(join(worktree, '.env'), 'utf8')).toBe(`TOKEN=${CHANGED}\n`);
+
+    h.master.engine.approve(run.id);
+    await h.waitStatus(run.id, 'completed');
+    const onMain = git(h.repoDir, 'ls-tree', '-r', '--name-only', 'main').split('\n');
+    expect(onMain).toContain('feature.txt');
+    expect(onMain).not.toContain('.env');
+    expect(existsSync(join(h.repoDir, '.env'))).toBe(false);
+  });
+
+  it('get out of the way of a merge that brings the same file in, which is then left as committed', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const out = tmpDir('ares1-secret-files-');
+    // Records what the checks find there each time.
+    h = await harness({
+      verifyCommands: [`cat .env >> ${out}/seen`, 'grep -q ok feature.txt'],
+    });
+    saveRepoFiles(h.master.paths, h.repo.id, { '.env': ENV });
+    const run = h.run();
+    await h.waitStatus(run.id, 'waiting_approval');
+    const worktree = store().getRun(run.id).worktreePath as string;
+    // The target branch commits a file at the same path after it was registered.
+    writeFile(join(h.repoDir, '.env'), 'TOKEN=committed\n');
+    git(h.repoDir, 'add', '.env');
+    git(h.repoDir, 'commit', '-q', '-m', 'commit .env');
+    h.master.engine.approve(run.id);
+    await h.waitStatus(run.id, 'completed');
+    // Merged without a conflict and checked again, with the committed file.
+    expect(eventTypes(run.id)).toContain('merge.synced');
+    expect(readFileSync(join(out, 'seen'), 'utf8')).toBe(`${ENV}TOKEN=committed\n`);
+    expect(git(h.repoDir, 'show', 'main:.env')).toBe('TOKEN=committed');
+    expect(git(h.repoDir, 'show', 'main:feature.txt')).toBe('ok');
+    // Not written over it, which the Master's log says by the path only.
+    const warnings = warn.mock.calls.map(([message]) => String(message));
+    expect(warnings.some((w) => w.includes('.env') && w.includes(worktree))).toBe(true);
+    expect(warnings.join('\n')).not.toContain(SECRET);
   });
 });
 

@@ -416,6 +416,17 @@ export async function hasChanges(cwd: string, exclude: readonly string[] = []): 
 }
 
 /**
+ * Take the paths of a repo's secret files out of the index, staged by anyone (an agent's own
+ * `git add`), leaving the files in the worktree: back to what HEAD has, which is nothing for a
+ * path it lacks (and with no HEAD yet). A merge would refuse to start with them staged.
+ */
+export async function unstageRepoFiles(cwd: string, paths: readonly string[]): Promise<void> {
+  if (paths.length === 0) return;
+  // A pathspec that matches nothing is no error for reset.
+  await git(cwd, ['reset', '-q', '--', ...paths.map((path) => keptOutPathspec(path))]);
+}
+
+/**
  * Commit everything in the worktree but the paths of `exclude` (a repo's secret files): they are
  * taken out of the index after `git add -A`, staged by it or by anyone before (an agent's own
  * `git add`), so that no commit the Master makes has them. Uses the repo's identity when
@@ -430,11 +441,7 @@ export async function commitAll(
   exclude: readonly string[] = [],
 ): Promise<string | null> {
   await git(cwd, ['add', '-A']);
-  if (exclude.length > 0) {
-    // Back to what HEAD has, which is nothing for a path it lacks (and with no HEAD yet). A
-    // pathspec that matches nothing is no error for reset.
-    await git(cwd, ['reset', '-q', '--', ...exclude.map((path) => keptOutPathspec(path))]);
-  }
+  await unstageRepoFiles(cwd, exclude);
   if (!(await isMerging(cwd)) && (await gitOk(cwd, ['diff', '--cached', '--quiet']))) return null;
   const identity = await identityArgs(cwd);
   await git(cwd, [...identity, 'commit', '--no-verify', '-q', '-m', message]);
@@ -590,11 +597,11 @@ function secretFileTarget(
  * place that does: parent directories are made, each file is written over whatever it had, with
  * mode 0600. A file goes nowhere when that could overwrite what the repo has or leave the
  * worktree, which is warned about, with its path only: its path is committed at HEAD (as a file,
- * a directory, or with a file for a parent), the index has it in another case (the same file on
- * macOS), a symlink or file is in the way of its directories, a directory is where it goes, or
- * its path is not valid. A symlink where the file goes is removed, not followed. A file that
- * cannot be written is warned about too; the others are written all the same. Returns the paths
- * written.
+ * a directory, or with a file for a parent), the index has it (a merge in progress brought it in),
+ * or in another case (the same file on macOS), a symlink or file is in the way of its
+ * directories, a directory is where it goes, or its path is not valid. A symlink where the file
+ * goes is removed, not followed. A file that cannot be written is warned about too; the others
+ * are written all the same. Returns the paths written.
  */
 export async function writeRepoFiles(
   workdir: string,
@@ -632,6 +639,18 @@ export async function writeRepoFiles(
       const conflict = await committedPathConflict(workdir, 'HEAD', path);
       if (conflict) {
         skip(path, committedConflictText(path, conflict));
+        continue;
+      }
+      // Not committed, but in the index: a merge in progress brought it in, whose file it is
+      // then, or somebody staged it. Left to git either way.
+      if (tracked.includes(path)) {
+        skip(
+          path,
+          t({
+            zh: `git 的暂存区里有 ${path}（比如进行中的合并带来了它）`,
+            en: `git's index has ${path} (a merge in progress brought it in, say)`,
+          }),
+        );
         continue;
       }
       const place = secretFileTarget(workdir, path, true);
