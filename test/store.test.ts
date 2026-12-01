@@ -179,11 +179,75 @@ describe('store', () => {
       setupCommands: ['npm ci'],
       mergeMode: 'direct',
       serve: null,
+      container: null,
       createdAt: 't',
     });
     expect(store.getRun('run')).toMatchObject({ repoId: 'r', goal: 'g', status: 'running' });
     store.close();
     expect(readdirSync(dir).filter((f) => f.includes('.bak-v16-'))).toHaveLength(1);
+  });
+
+  it('migrates a v17 database: its repos have no container image and keep their service', () => {
+    const dir = tmpDir('ares1-db-');
+    const file = join(dir, 'ares1.db');
+    const old = new DatabaseSync(file);
+    for (const m of MIGRATIONS.slice(0, 17)) old.exec(m);
+    old.exec('PRAGMA user_version = 17');
+    old.exec(`
+      INSERT INTO repos (id, name, path, target_branch, verify_commands, created_at, serve_command)
+        VALUES ('r', 'r', '/r', 'main', '["npm test"]', 't', 'npm start');
+    `);
+    old.close();
+
+    const store = new Store(file);
+    const repo = store.getRepo('r');
+    expect(repo.container).toBeNull();
+    expect(repo.serve).toEqual({ command: 'npm start', readyPath: '/', readyTimeoutSeconds: 120 });
+    expect(repo.verifyCommands).toEqual(['npm test']);
+    store.close();
+    expect(readdirSync(dir).filter((f) => f.includes('.bak-v17-'))).toHaveLength(1);
+  });
+
+  it("keeps a repo's container image in its own column: written, read back and removed", () => {
+    const store = new Store(':memory:');
+    const { repo } = seed(store);
+    // Left out when the repo was made: none.
+    expect(repo.container).toBeNull();
+    expect(store.getRepo(repo.id).container).toBeNull();
+
+    const container = { image: 'node:24-bookworm' };
+    expect(store.updateRepo(repo.id, { container }).container).toEqual(container);
+    expect(store.findRepo('r')?.container).toEqual(container);
+    expect(store.listRepos()[0]?.container).toEqual(container);
+    // Other changes leave it alone, and it leaves them alone.
+    const serve = { command: 'npm start', readyPath: '/', readyTimeoutSeconds: 120 };
+    const updated = store.updateRepo(repo.id, { verifyCommands: ['npm run lint'], serve });
+    expect(updated.container).toEqual(container);
+    expect(updated.serve).toEqual(serve);
+    expect(store.updateRepo(repo.id, { targetBranch: 'dev' }).container).toEqual(container);
+
+    // Removed: the column is null again, nothing else changed.
+    const cleared = store.updateRepo(repo.id, { container: null });
+    expect(cleared.container).toBeNull();
+    expect(cleared).toMatchObject({ targetBranch: 'dev', verifyCommands: ['npm run lint'], serve });
+    expect(store.db.prepare('SELECT container_image FROM repos WHERE id = ?').get(repo.id)).toEqual(
+      { container_image: null },
+    );
+
+    // Given when the repo is made.
+    const other = store.createRepo({
+      name: 'o',
+      path: '/tmp/o',
+      targetBranch: 'main',
+      verifyCommands: [],
+      setupCommands: [],
+      mergeMode: 'direct',
+      container: { image: 'ghcr.io/org/tool@sha256:abc' },
+    });
+    expect(other.container).toEqual({ image: 'ghcr.io/org/tool@sha256:abc' });
+    expect(store.getRepo(other.id).container).toEqual({ image: 'ghcr.io/org/tool@sha256:abc' });
+    expect(store.getRepo(other.id).serve).toBeNull();
+    store.close();
   });
 
   it("keeps a repo's service in its own columns: written, read back and removed", () => {

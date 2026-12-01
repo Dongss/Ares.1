@@ -29,6 +29,7 @@ import type {
   IterationChild,
   Proposal,
   Repo,
+  RepoContainer,
   RepoServe,
   Run,
   RunStatus,
@@ -81,6 +82,8 @@ export interface RepoInput {
   setupCommands: string[];
   /** Left out or null: no service. */
   serve?: RepoServeInput | null;
+  /** Left out or null: no image, the commands run in this machine's shell. */
+  container?: RepoContainer | null;
   source?: RepoInputSource;
 }
 
@@ -93,13 +96,14 @@ export type RepoServeInput = Pick<RepoServe, 'command'> &
 
 /**
  * Body of PATCH /api/repos/:id: what is left out stays as it is; `serve: null` removes the
- * repo's service.
+ * repo's service, `container: null` its image (the commands go back to this machine's shell).
  */
 export interface RepoPatchInput {
   targetBranch?: string;
   verifyCommands?: string[];
   setupCommands?: string[];
   serve?: RepoServeInput | null;
+  container?: RepoContainer | null;
 }
 
 /** One of a repo's environment variables as the API shows it: its name, never its value. */
@@ -117,8 +121,9 @@ export interface RepoFile {
 
 /**
  * A repo as GET /api/repos lists it, and as POST, PATCH /api/repos/:id, PUT /api/repos/:id/env
- * and PUT /api/repos/:id/files answer: the registration, the names of its environment variables
- * and the paths of its secret files, each sorted. Their values and contents stay with the Master.
+ * and PUT /api/repos/:id/files answer: the registration (its service and container image
+ * included), the names of its environment variables and the paths of its secret files, each
+ * sorted. Their values and contents stay with the Master.
  */
 export type RepoView = Repo & { env: RepoEnvVar[]; files: RepoFile[] };
 

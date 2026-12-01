@@ -100,6 +100,7 @@ const SPLIT_COLUMNS: Partial<Record<Table, Record<string, SplitField>>> = {
       // The columns' defaults (migration v17), which the API and the dashboard's form go by too.
       empty: { ...REPO_SERVE_DEFAULTS },
     },
+    container: { parts: ['image'], key: 'image' },
   },
 };
 
@@ -600,11 +601,15 @@ export class Store {
 
   // ---- repos ---------------------------------------------------------------
 
-  /** `serve` left out: the repo has no service. */
-  createRepo(input: Omit<Repo, 'id' | 'createdAt' | 'serve'> & Partial<Pick<Repo, 'serve'>>): Repo {
+  /** `serve` left out: the repo has no service; `container` left out: no image. */
+  createRepo(
+    input: Omit<Repo, 'id' | 'createdAt' | 'serve' | 'container'> &
+      Partial<Pick<Repo, 'serve' | 'container'>>,
+  ): Repo {
     const repo: Repo = {
       ...input,
       serve: input.serve ?? null,
+      container: input.container ?? null,
       id: newId('repo'),
       createdAt: nowIso(),
     };
@@ -632,7 +637,9 @@ export class Store {
 
   updateRepo(
     id: string,
-    patch: Partial<Pick<Repo, 'targetBranch' | 'verifyCommands' | 'setupCommands' | 'serve'>>,
+    patch: Partial<
+      Pick<Repo, 'targetBranch' | 'verifyCommands' | 'setupCommands' | 'serve' | 'container'>
+    >,
   ): Repo {
     this.patch('repos', id, patch);
     return this.getRepo(id);

@@ -9,6 +9,7 @@ import {
   childReady,
   chooseStageAgent,
   conflictBlocker,
+  containerImageProblem,
   deliversByPr,
   discussionReplyWait,
   effectiveDependencies,
@@ -24,6 +25,7 @@ import {
   levelRank,
   limitedScout,
   loopsExhausted,
+  MAX_CONTAINER_IMAGE_LENGTH,
   MAX_ITERATION_CHILDREN,
   MAX_TOUCHES,
   normalizeTouches,
@@ -4149,6 +4151,67 @@ describe('sourcePollMinutes', () => {
     // A repo in more than one source is the first's; one in none waits the default.
     expect(minutes).toEqual([1, 2, 3, 1, 5, 5]);
     expect(sourcePollMinutes({}, 'hub')).toBe(5);
+  });
+});
+
+describe('containerImageProblem', () => {
+  it('takes the image names docker takes: tags, registries, ports and digests', () => {
+    for (const image of [
+      'node',
+      'node:24',
+      'node:24-bookworm-slim',
+      'library/python:3.13',
+      'ghcr.io/org/team/tool:1.2.3',
+      'registry.local:5000/app:latest',
+      `alpine@sha256:${'a'.repeat(64)}`,
+      'x'.repeat(MAX_CONTAINER_IMAGE_LENGTH),
+    ]) {
+      expect(containerImageProblem(image), image).toBeNull();
+    }
+  });
+
+  it('says why a name cannot be an image: empty, split, an option, or too long', () => {
+    expect(containerImageProblem('')).toBe('镜像名不能为空');
+    for (const image of [
+      'node 24',
+      ' node',
+      'node\t',
+      'node:24\nrm -rf /',
+      'a\u0000b',
+      'a\u007f',
+    ]) {
+      expect(containerImageProblem(image), JSON.stringify(image)).toContain(
+        '不能包含空白或控制字符',
+      );
+    }
+    // Unicode spaces split a name as much as ASCII ones do.
+    expect(containerImageProblem('node 24')).toContain('不能包含空白或控制字符');
+    expect(containerImageProblem('node　')).toContain('不能包含空白或控制字符');
+    for (const image of ['-v', '--privileged', '-node:24']) {
+      expect(containerImageProblem(image), image).toContain('不能以 - 开头');
+    }
+    expect(containerImageProblem('x'.repeat(MAX_CONTAINER_IMAGE_LENGTH + 1))).toBe(
+      `镜像名太长：最多 ${MAX_CONTAINER_IMAGE_LENGTH} 个字符`,
+    );
+    // The name is shown, quoted, so that a stray character can be seen.
+    expect(containerImageProblem('node 24')).toContain('"node 24"');
+  });
+
+  it('says it in English, with no Chinese left', () => {
+    setLang('en');
+    const problems = [
+      containerImageProblem(''),
+      containerImageProblem('node 24'),
+      containerImageProblem('--privileged'),
+      containerImageProblem('x'.repeat(MAX_CONTAINER_IMAGE_LENGTH + 1)),
+    ];
+    expect(problems).toEqual([
+      'The image name is empty',
+      'The image name "node 24" may not contain whitespace or control characters',
+      'The image name "--privileged" may not start with -: docker would take it for an option',
+      `The image name is too long: at most ${MAX_CONTAINER_IMAGE_LENGTH} characters`,
+    ]);
+    for (const problem of problems) expect(problem).not.toMatch(/[一-鿿]/);
   });
 });
 

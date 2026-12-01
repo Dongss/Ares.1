@@ -108,6 +108,46 @@ export function serveReadyTimeoutValid(seconds: number): boolean {
   );
 }
 
+/** The longest container image name a repo may register, in characters. */
+export const MAX_CONTAINER_IMAGE_LENGTH = 512;
+
+/** Whitespace, characters below the space, DEL and the C1 controls. */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: they are what it looks for.
+const IMAGE_FORBIDDEN = /[\s\u0000-\u001f\u007f-\u009f]/u;
+
+/**
+ * Why `image` cannot be the container image a repo's commands run in (`Repo.container`), or null
+ * when it can: the API's check, and the dashboard's form's. Whether docker can pull it is for
+ * docker to say; this only keeps out what would be no image at all or would reach docker's
+ * command line as something else: nothing, a space or control character splitting it, a leading
+ * `-` docker would take for an option.
+ */
+export function containerImageProblem(image: string): string | null {
+  if (image === '') {
+    return t({ zh: '镜像名不能为空', en: 'The image name is empty' });
+  }
+  if (image.length > MAX_CONTAINER_IMAGE_LENGTH) {
+    return t({
+      zh: `镜像名太长：最多 ${MAX_CONTAINER_IMAGE_LENGTH} 个字符`,
+      en: `The image name is too long: at most ${MAX_CONTAINER_IMAGE_LENGTH} characters`,
+    });
+  }
+  const shown = JSON.stringify(image);
+  if (IMAGE_FORBIDDEN.test(image)) {
+    return t({
+      zh: `镜像名 ${shown} 不能包含空白或控制字符`,
+      en: `The image name ${shown} may not contain whitespace or control characters`,
+    });
+  }
+  if (image.startsWith('-')) {
+    return t({
+      zh: `镜像名 ${shown} 不能以 - 开头：docker 会把它当成选项`,
+      en: `The image name ${shown} may not start with -: docker would take it for an option`,
+    });
+  }
+  return null;
+}
+
 /**
  * The largest content one of a repo's secret files may have, in bytes of UTF-8: the API refuses
  * more, and the dashboard's form says so before sending it.

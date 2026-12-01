@@ -47,6 +47,7 @@ import type {
   StatsView,
 } from '../src/api/types.js';
 import {
+  MAX_CONTAINER_IMAGE_LENGTH,
   repoEnvNameProblem,
   repoEnvValueProblem,
   SCOUT_FAILURE_NOTIFY_AFTER,
@@ -497,6 +498,123 @@ describe('HTTP API', () => {
       ).status,
     ).toBe(400);
     expect(h.master.store.findRepo('bad')).toBeUndefined();
+  });
+
+  describe("a repo's container image", () => {
+    it('sets, keeps and clears it with PATCH, and lists it', async () => {
+      h = await harness();
+      expect(h.master.store.getRepo('demo').container).toBeNull();
+      expect((await call('GET', '/api/repos')).json[0]).toMatchObject({
+        name: 'demo',
+        container: null,
+      });
+
+      // Trimmed like the other fields people type.
+      const set = await call('PATCH', '/api/repos/demo', { container: { image: ' node:24 ' } });
+      expect(set.status).toBe(200);
+      expect(set.json.container).toEqual({ image: 'node:24' });
+      expect(h.master.store.getRepo('demo').container).toEqual({ image: 'node:24' });
+      const listed = (await call('GET', '/api/repos')).json[0];
+      expect(listed).toMatchObject({ name: 'demo', container: { image: 'node:24' } });
+
+      // Left out: as it is, whatever else changes.
+      const other = await call('PATCH', '/api/repos/demo', {
+        verifyCommands: ['true'],
+        serve: { command: 'npm start' },
+      });
+      expect(other.status).toBe(200);
+      expect(other.json).toMatchObject({
+        verifyCommands: ['true'],
+        container: { image: 'node:24' },
+      });
+      const image = 'ghcr.io/org/tool@sha256:0123abcd';
+      expect((await call('PATCH', '/api/repos/demo', { container: { image } })).json).toMatchObject(
+        { container: { image }, serve: { command: 'npm start' } },
+      );
+
+      // null clears it and leaves the rest.
+      const cleared = await call('PATCH', '/api/repos/demo', { container: null });
+      expect(cleared.status).toBe(200);
+      expect(cleared.json).toMatchObject({
+        container: null,
+        verifyCommands: ['true'],
+        serve: { command: 'npm start' },
+      });
+      expect(h.master.store.getRepo('demo').container).toBeNull();
+    });
+
+    it('registers a repo with an image, or without one', async () => {
+      h = await harness();
+      const created = await call('POST', '/api/repos', {
+        name: 'boxed',
+        path: initRepo(),
+        container: { image: 'python:3.13-slim' },
+      });
+      expect(created.status).toBe(201);
+      expect(created.json.container).toEqual({ image: 'python:3.13-slim' });
+      expect(h.master.store.getRepo('boxed').container).toEqual({ image: 'python:3.13-slim' });
+
+      const plain = await call('POST', '/api/repos', { name: 'plain', path: initRepo() });
+      expect(plain.json.container).toBeNull();
+      const nulled = await call('POST', '/api/repos', {
+        name: 'nulled',
+        path: initRepo(),
+        container: null,
+      });
+      expect(nulled.status).toBe(201);
+      expect(nulled.json.container).toBeNull();
+
+      const bad = await call('POST', '/api/repos', {
+        name: 'bad',
+        path: initRepo(),
+        container: { image: '--privileged' },
+      });
+      expect(bad.status).toBe(400);
+      expect(h.master.store.findRepo('bad')).toBeUndefined();
+    });
+
+    it('rejects an image name that is wrong, saying why, in either language', async () => {
+      h = await harness();
+      await call('PATCH', '/api/repos/demo', { container: { image: 'node:24' } });
+      const rejected = async (value: unknown) => {
+        const res = await call('PATCH', '/api/repos/demo', { container: value });
+        expect(res.status, JSON.stringify(value)).toBe(400);
+        return res.json.error as string;
+      };
+      expect(await rejected({ image: '' })).toContain('镜像名不能为空');
+      expect(await rejected({ image: '   ' })).toContain('镜像名不能为空');
+      expect(await rejected({ image: 'node 24' })).toContain('不能包含空白或控制字符');
+      expect(await rejected({ image: 'node:24\nrm' })).toContain('不能包含空白或控制字符');
+      expect(await rejected({ image: 'node\u0000' })).toContain('不能包含空白或控制字符');
+      expect(await rejected({ image: '-v/:/host' })).toContain('不能以 - 开头');
+      expect(await rejected({ image: 'a'.repeat(MAX_CONTAINER_IMAGE_LENGTH + 1) })).toContain(
+        `最多 ${MAX_CONTAINER_IMAGE_LENGTH} 个字符`,
+      );
+      await rejected({});
+      await rejected({ image: 24 });
+      await rejected({ image: 'node:24', pull: true });
+      await rejected('node:24');
+      // None of them changed it.
+      expect(h.master.store.getRepo('demo').container).toEqual({ image: 'node:24' });
+
+      setLang('en');
+      try {
+        const english = [
+          [{ image: '' }, 'The image name is empty'],
+          [{ image: 'node 24' }, 'may not contain whitespace or control characters'],
+          [{ image: '--privileged' }, 'may not start with -'],
+          [{ image: 'a'.repeat(600) }, `at most ${MAX_CONTAINER_IMAGE_LENGTH} characters`],
+        ] as const;
+        for (const [value, text] of english) {
+          const error = await rejected(value);
+          expect(error).toContain(text);
+          expect(error).not.toMatch(/[一-鿿]/);
+        }
+      } finally {
+        setLang('zh');
+      }
+      expect(h.master.store.getRepo('demo').container).toEqual({ image: 'node:24' });
+    });
   });
 
   describe("a repo's environment variables", () => {

@@ -47,7 +47,18 @@ export interface Repo {
   mergeMode: 'direct';
   /** How to start the repo's service for the command stages with `serve: true`; null = none. */
   serve: RepoServe | null;
+  /**
+   * The container image the repo's commands run in; null = this machine's /bin/sh, as for every
+   * repo registered before images could be.
+   */
+  container: RepoContainer | null;
   createdAt: string;
+}
+
+/** Where a repo's commands run instead of this machine's shell: a container of a docker image. */
+export interface RepoContainer {
+  /** The image, as docker takes it: `node:24`, `ghcr.io/org/tool:1.2`, a digest. */
+  image: string;
 }
 
 /**

@@ -289,4 +289,9 @@ export const MIGRATIONS: readonly string[] = [
   ALTER TABLE repos ADD COLUMN serve_ready_path TEXT NOT NULL DEFAULT '/';
   ALTER TABLE repos ADD COLUMN serve_ready_timeout_seconds INTEGER NOT NULL DEFAULT 120;
   `,
+  // v18: the container image a repo's commands run in. Null (the repos recorded before included)
+  // = no image: the commands run in this machine's shell.
+  `
+  ALTER TABLE repos ADD COLUMN container_image TEXT;
+  `,
 ];

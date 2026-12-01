@@ -6,6 +6,7 @@ import { z } from 'zod';
 import type { LocalBacklog } from '../backlog/local.js';
 import { RepoSourceInputSchema, SourceEditConflict, SourceEditInvalid } from '../config/edit.js';
 import {
+  containerImageProblem,
   PROPOSAL_SIZES,
   RAW_LOG_KEEP_DAYS,
   REPO_SERVE_DEFAULTS,
@@ -61,6 +62,7 @@ import {
   PROPOSAL_CATEGORIES,
   PROPOSAL_STATUSES,
   type Repo,
+  type RepoContainer,
   type RepoServe,
   type RunStatus,
 } from '../store/types.js';
@@ -224,6 +226,17 @@ const RepoServeSchema = z.strictObject({
     .default(REPO_SERVE_DEFAULTS.readyTimeoutSeconds),
 }) satisfies z.ZodType<RepoServe, RepoServeInput>;
 
+/** The container image a repo's commands run in; `containerImageProblem` says what is wrong. */
+const RepoContainerSchema = z.strictObject({
+  image: z
+    .string()
+    .trim()
+    .superRefine((image, ctx) => {
+      const problem = containerImageProblem(image);
+      if (problem !== null) ctx.addIssue({ code: 'custom', message: problem });
+    }),
+}) satisfies z.ZodType<RepoContainer>;
+
 const RepoInput = z.strictObject({
   name: z.string().regex(/^[\w.-]+$/, {
     error: () =>
@@ -237,6 +250,7 @@ const RepoInput = z.strictObject({
   verifyCommands: z.array(z.string()).default([]),
   setupCommands: z.array(z.string()).default([]),
   serve: RepoServeSchema.nullable().optional(),
+  container: RepoContainerSchema.nullable().optional(),
   source: RepoInputSourceSchema.optional(),
 });
 
@@ -282,6 +296,7 @@ const RepoPatch = z.strictObject({
   verifyCommands: z.array(z.string()).optional(),
   setupCommands: z.array(z.string()).optional(),
   serve: RepoServeSchema.nullable().optional(),
+  container: RepoContainerSchema.nullable().optional(),
 }) satisfies z.ZodType<unknown, RepoPatchInput>;
 
 /**
@@ -744,6 +759,7 @@ export function createApi(deps: ApiDeps): Hono {
         setupCommands: input.setupCommands,
         mergeMode: 'direct',
         serve: input.serve ?? null,
+        container: input.container ?? null,
       });
     let repo: Repo;
     if (input.source) {

@@ -111,7 +111,13 @@ Ares.1 开发的每个仓库都要先在看板的「仓库」页登记（第一�
 - 克隆或新建失败（地址不对、没有权限、超时、远端是空仓库所以没有分支等）时返回 400，错误信息末尾是 git 输出的最后几行，其中地址里的用户名、密码或 token 已经去掉。为这次登记新建的目录（包括一起建的上级目录）整个删掉；给的是一个空目录时只清空，目录本身留着。仓库不登记。
 - 克隆可能要一会儿，请求等克隆完才返回，看板上的按钮这期间显示「正在克隆…」。
 
-API 是 `POST /api/repos`，请求体是 `{ name, path, targetBranch?, verifyCommands?, setupCommands?, serve?, source? }`。不带 `source` 就是登记已有的本地仓库，和以前完全一样：`path` 必须是 git 仓库，目标分支必须存在。`source` 是 `{ "kind": "clone", "url": "<地址>" }` 或 `{ "kind": "init" }`。`serve` 是服务启动命令，见下面的「服务启动命令」，不带或传 `null` 就是没有。成功时返回 201 和登记的仓库，格式同 `GET /api/repos` 的各项。登记以后改目标分支、命令或服务启动命令用 `PATCH /api/repos/:id`（`:id` 是仓库的 id 或名字），只改请求体里带了的字段。
+API 是 `POST /api/repos`，请求体是 `{ name, path, targetBranch?, verifyCommands?, setupCommands?, serve?, container?, source? }`。不带 `source` 就是登记已有的本地仓库，和以前完全一样：`path` 必须是 git 仓库，目标分支必须存在。`source` 是 `{ "kind": "clone", "url": "<地址>" }` 或 `{ "kind": "init" }`。`serve` 是服务启动命令，见下面的「服务启动命令」，不带或传 `null` 就是没有。`container` 是仓库的运行环境，见下面的「运行环境（容器镜像）」，不带或传 `null` 就是没有。成功时返回 201 和登记的仓库，格式同 `GET /api/repos` 的各项。登记以后改目标分支、命令、服务启动命令或运行环境用 `PATCH /api/repos/:id`（`:id` 是仓库的 id 或名字），只改请求体里带了的字段。
+
+### 运行环境（容器镜像）
+
+仓库可以登记一个容器镜像作为运行环境，`GET /api/repos` 各项的 `container` 是 `{ "image": "<镜像名>" }`，没登记时是 `null`（以前登记的仓库都是 `null`）。
+
+API：`PATCH /api/repos/:id` 带 `container` 字段设置它，比如 `{ "container": { "image": "node:24" } }`；传 `null` 清除；不带 `container` 的 PATCH 不动它。`POST /api/repos` 登记时带的 `container` 规则相同。镜像名先去掉首尾空白，然后为空、含空白或控制字符、以 `-` 开头（docker 会把它当成选项）、超过 512 个字符，或者带了 `image` 以外的字段时，返回 400，`error` 写明原因，什么都不改。镜像能不能拉下来由 docker 判断，登记时不检查。
 
 ### 服务启动命令
 
