@@ -634,6 +634,111 @@ describe("the repo's environment in prompts", () => {
   });
 });
 
+describe("the repo's runtime environment (image) in prompts", () => {
+  afterEach(() => setLang('zh'));
+  const CJK = /[一-鿿]/;
+  const IMAGE = 'ghcr.io/org/tool:1.2';
+  const withImage = (stage: Partial<StageDef>, image?: string): PromptContext => ({
+    ...ctx(stage),
+    ...(image === undefined ? {} : { repoEnvironment: { names: [], files: [], image } }),
+  });
+  const service = { url: 'http://127.0.0.1:5000', port: 5000 };
+  const prompts = (image?: string) => ({
+    task: taskPrompt(withImage({}, image), 'tests failed', 'full'),
+    review: reviewPrompt(withImage({ id: 'review', kind: 'review' }, image), 'abc123', '', ['t']),
+    acceptance: acceptancePrompt(
+      withImage({ id: 'accept', serve: true }, image),
+      'abc',
+      '',
+      service,
+    ),
+    noService: acceptancePrompt(withImage({ id: 'accept' }, image), 'abc', '', null),
+  });
+
+  it('tells coding, review and acceptance to run the commands through ares1-run, with the image', () => {
+    for (const [name, prompt] of Object.entries(prompts(IMAGE))) {
+      expect(prompt, name).toContain('## 仓库的运行环境');
+      expect(prompt, name).toContain(
+        `这个仓库登记了容器镜像 \`${IMAGE}\` 作为运行环境：Master 的准备命令和检查命令都在这个镜像的容器里运行。`,
+      );
+      expect(prompt, name).toContain(
+        '- 项目的命令（安装依赖、构建、测试、lint、运行项目的脚本等）要通过 `ares1-run <命令>` 在仓库的运行环境里执行',
+      );
+      expect(prompt, name).toContain(
+        `\`ares1-run\` 用 \`docker run\` 在镜像 \`${IMAGE}\` 的容器里运行命令`,
+      );
+      expect(prompt, name).toContain("整条命令要用引号括起来：`ares1-run 'npm ci && npm test'`");
+      expect(prompt, name).toContain('git 命令，以及要用到工作目录以外文件的命令，直接在本机运行');
+      // Nothing of the variables when the repo registers none.
+      expect(prompt, name).not.toContain('## 仓库的环境变量和私密文件');
+    }
+  });
+
+  it("shows it with the stage's first verify command, quoted for the shell", () => {
+    const p = prompts(IMAGE);
+    expect(p.task).toContain("执行，比如 `ares1-run 'npm test'`；不要直接在本机运行");
+    const quoted = taskPrompt(
+      { ...withImage({}, IMAGE), verifyCommands: ["grep -q 'ok' a.txt", 'npm test'] },
+      null,
+      'full',
+    );
+    expect(quoted).toContain("比如 `ares1-run 'grep -q '\\''ok'\\'' a.txt'`");
+    // None to show: no example.
+    expect(p.review).toContain('在仓库的运行环境里执行；不要直接在本机运行');
+  });
+
+  it('tells the acceptance with a service to reach it on this machine', () => {
+    const p = prompts(IMAGE);
+    const line = '- 服务在本机运行，不在容器里，容器里的 127.0.0.1 是容器自己';
+    expect(p.acceptance).toContain(line);
+    for (const prompt of [p.task, p.review, p.noService]) expect(prompt).not.toContain(line);
+  });
+
+  it('leaves it out for a coder that may not run commands, and of the other agents', () => {
+    const c = withImage({ planning: 'llm' }, IMAGE);
+    const others = {
+      safeTask: taskPrompt(withImage({}, IMAGE), null, 'safe'),
+      plan: planPrompt(c, null),
+      assess: assessPrompt(withImage({ id: 'assess', kind: 'assess' }, IMAGE), [], null),
+    };
+    for (const [name, prompt] of Object.entries(others)) {
+      expect(prompt, name).not.toContain('ares1-run');
+      expect(prompt, name).not.toContain(IMAGE);
+    }
+  });
+
+  it('leaves the prompts as they were without an image', () => {
+    const before = prompts();
+    expect(prompts('')).toEqual(before);
+    expect(
+      taskPrompt({ ...ctx(), repoEnvironment: { names: [], files: [] } }, 'tests failed', 'full'),
+    ).toBe(before.task);
+    for (const [name, prompt] of Object.entries(before)) {
+      expect(prompt, name).not.toContain('ares1-run');
+    }
+  });
+
+  it('writes it in English, with no Chinese left', () => {
+    setLang('en');
+    const p = prompts(IMAGE);
+    for (const [name, prompt] of Object.entries(p)) {
+      const section = prompt.slice(prompt.indexOf("## The repository's runtime environment"));
+      expect(section.startsWith("## The repository's runtime environment"), name).toBe(true);
+      expect(section, name).not.toMatch(CJK);
+      expect(prompt, name).toContain(
+        `This repository registers the container image \`${IMAGE}\` as its runtime environment`,
+      );
+      expect(prompt, name).toContain(
+        "in the repository's runtime environment with `ares1-run <command>`",
+      );
+      expect(prompt, name).toContain(`runs the command in a container of the image \`${IMAGE}\``);
+    }
+    expect(p.task).toContain("with `ares1-run <command>`, e.g. `ares1-run 'npm test'`;");
+    expect(p.acceptance).toContain('- The service runs on this machine, not in the container');
+    expect(prompts('')).toEqual(prompts());
+  });
+});
+
 describe('size meanings', () => {
   afterEach(() => setLang('zh'));
 

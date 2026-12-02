@@ -120,13 +120,13 @@ export function commandContainer(
  * The variables every command gets besides its environment. NO_COLOR as well: tools using
  * tinyrainbow (vitest) treat any FORCE_COLOR, even "0", as "on".
  */
-const COMMAND_ENV = { CI: '1', FORCE_COLOR: '0', NO_COLOR: '1' } as const;
+export const COMMAND_ENV = { CI: '1', FORCE_COLOR: '0', NO_COLOR: '1' } as const;
 
 /**
  * HOME of a command in a container: one any user can write to, since the command runs as this
  * machine's user (`--user`), whom the image does not know.
  */
-const CONTAINER_HOME = '/tmp';
+export const CONTAINER_HOME = '/tmp';
 
 /**
  * The longest line of an env-file written, in bytes: docker reads the file a line at a time and
@@ -424,6 +424,37 @@ function userArgs(): string[] {
 }
 
 /**
+ * `docker run`'s arguments up to the image, which they end with; what the container runs goes
+ * after. A container removed once it ends (`--rm`), with an init process that reaps its children
+ * and passes signals on (`--init`), named `name`, run as this machine's user (`userArgs`), `mount`
+ * mounted at its own path, in `workdir`, its variables given by `envArgs`. The Master's commands
+ * (`runCommand`) and the agents' `ares1-run` (`src/verify/run-script.ts`) run their containers
+ * alike.
+ */
+export function dockerRunArgs(opts: {
+  name: string;
+  mount: string;
+  workdir: string;
+  envArgs: readonly string[];
+  image: string;
+}): string[] {
+  return [
+    'run',
+    '--rm',
+    '--init',
+    '--name',
+    opts.name,
+    ...userArgs(),
+    '-v',
+    `${opts.mount}:${opts.mount}`,
+    '-w',
+    opts.workdir,
+    ...opts.envArgs,
+    opts.image,
+  ];
+}
+
+/**
  * `docker run` of `script` in a container of `container.image` named `ares1-<id>`, `cwd`
  * mounted at its own path and the working directory, with `envArgs`; the docker CLI with
  * `env`, in a process group of its own. When it is killed (the timeout, `signal`), the
@@ -444,18 +475,13 @@ async function dockerRun(
   const name = newId('ares1');
   const dir = resolvePath(cwd);
   const args = [
-    'run',
-    '--rm',
-    '--init',
-    '--name',
-    name,
-    ...userArgs(),
-    '-v',
-    `${dir}:${dir}`,
-    '-w',
-    dir,
-    ...(opts.envArgs ?? []),
-    container.image,
+    ...dockerRunArgs({
+      name,
+      mount: dir,
+      workdir: dir,
+      envArgs: opts.envArgs ?? [],
+      image: container.image,
+    }),
     '/bin/sh',
     '-c',
     script,
@@ -484,6 +510,36 @@ async function removeContainer(
   env: NodeJS.ProcessEnv,
 ): Promise<void> {
   await runGroup(bin, ['rm', '-f', name], cwd, env, {
+    timeoutMs: CONTAINER_REMOVE_TIMEOUT_MS,
+    onOutput: () => {},
+  });
+}
+
+/**
+ * Removes (`docker rm -f`) every container, running or not, whose name has `part` in it
+ * (`docker ps -a --filter name=<part>`, which matches anywhere in the name), through the docker
+ * executable `bin` with `env`; each docker call with a timeout of its own. Whether there were
+ * any, or docker could be reached at all, is not told: there is nothing to do about either.
+ */
+export async function removeContainersNamed(
+  bin: string,
+  part: string,
+  env: NodeJS.ProcessEnv,
+): Promise<void> {
+  // Any directory that is there will do: nothing is run in it.
+  const cwd = tmpdir();
+  let listed = '';
+  const ps = await runGroup(bin, ['ps', '-aq', '--filter', `name=${part}`], cwd, env, {
+    timeoutMs: CONTAINER_REMOVE_TIMEOUT_MS,
+    onOutput: (text) => {
+      listed += text;
+    },
+  });
+  if (ps.error || ps.exitCode !== 0) return;
+  // Container ids only: a warning docker printed on stderr is no container.
+  const ids = listed.split(/\s+/).filter((word) => /^[0-9a-f]{12,64}$/.test(word));
+  if (ids.length === 0) return;
+  await runGroup(bin, ['rm', '-f', ...ids], cwd, env, {
     timeoutMs: CONTAINER_REMOVE_TIMEOUT_MS,
     onOutput: () => {},
   });

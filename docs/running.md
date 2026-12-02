@@ -25,6 +25,7 @@ node dist/cli.js      # 数据目录 ~/.ares1（或 $ARES1_HOME），端口 4870
 | `data/logs/` | 执行日志：`<Run id>/` 下每次 Agent 执行的原始输出（`<执行 id>.jsonl` 和 `.jsonl.stderr`）、看板展示用的精简事件（`.events.jsonl`）、检查命令的输出（`.verify.log`），以及 `setup.log`、`command-*.log`、`serve-*.log`（命令阶段、验收阶段起的服务的输出）、`merge-*.log`；`scouts/` 下是侦察的原始输出；`trial-<仓库名>.log` 是仓库最近一次试运行的输出，命令和试的服务的都在里面（见「试运行准备命令和检查命令」）。原始输出在 Run 或侦察结束 30 天后自动删掉，其余一直保留（见下面「原始日志的保留期」） |
 | `data/artifacts/` | 评审意见等产物 |
 | `data/agent-gh-config/` | 给 Agent 用的空 gh 配置目录，每次用之前清空（见「Agent 拿不到 GitHub 和 GitLab 凭据」） |
+| `data/agent-run/` | 登记了容器镜像的仓库，编码、评审、验收 Agent 运行期间，每个 Run 一个 `<Run id>/`，放 `ares1-run` 和它的 env-file，Agent 结束就删（见「运行环境（容器镜像）」的「Agent 用 ares1-run 在容器里运行命令」） |
 | `worktrees/` | 每个 Run 的工作目录；`scouts/` 下是侦察的临时工作目录，`trial-<仓库 id>-<随机串>` 是试运行的临时工作目录，用完就删 |
 | `data/master-running.json` | Master 运行时的标记，正常停止时删掉（见「保活」） |
 | `data/self-upgrade.sh`、`data/find-node.sh`、`data/webhook.sh` | 自动升级时从安装目录复制过来的升级脚本、找 node 的脚本和发 webhook 通知的脚本（见「稳定副本和自动升级」） |
@@ -150,7 +151,7 @@ curl -X PATCH http://127.0.0.1:4870/api/repos/<仓库名> \
 
 这些仍在本机运行，和没登记镜像时一样：
 
-- Agent（需求评估、编码、评审、验收、拆分任务、侦察）：Agent 的 CLI 在本机运行，它在自己的 shell 里跑的命令（比如编码 Agent 自己先跑一遍测试）用的是本机的环境，本机没有的工具它也用不了。是否通过以 Master 在容器里跑的检查为准。
+- Agent（需求评估、编码、评审、验收、拆分任务、侦察）：Agent 的 CLI 在本机运行。编码、评审和验收 Agent 要在仓库的运行环境里跑项目的命令（比如自己先跑一遍测试）时，用 Master 给的 `ares1-run`，见下面的「Agent 用 ares1-run 在容器里运行命令」；不经过它直接跑的命令用的是本机的环境。是否通过以 Master 在容器里跑的检查为准。
 - 服务启动命令（`serve`）：命令阶段、验收阶段和试运行起的服务都在本机运行，环境、端口和以前一样。
 - Master 自己的 git 操作（建工作目录、提交、合并、推送）。
 
@@ -175,6 +176,24 @@ docker run --rm --init --name ares1-<随机 id> --user <uid>:<gid> \
 - **日志**：日志里的 `$ <命令>` 一行照旧只写仓库登记的命令，不写 docker 的参数；输出照常写进日志，变量的值和私密文件的内容在写入前替换成 `***`。
 - **超时和停止**：超时（`defaults.command_timeout_minutes`）、Run 被暂停或终止、Master 停止时，先结束 docker CLI 的整个进程组，再用 `docker rm -f <容器名>` 删掉还在运行的容器（最多等 30 秒），删完才算这条命令结束，之后不会再有容器往工作目录里写。超时照常算命令没通过。
 - **node 不在时**：Master 运行的 node 不见了时（见「换 Node 版本时」），本机的命令会推迟到 node 回来；在容器里运行的命令不用本机的 node，照常运行。只有起服务的命令阶段还会推迟，因为服务在本机运行。
+
+**Agent 用 ares1-run 在容器里运行命令**
+
+Agent 的 CLI 在本机运行，本机可能没有项目要的工具链，或者版本和镜像里的不同：Agent 自己在本机跑测试会失败，或者结果和 Master 的检查对不上，于是反复返工。所以登记了镜像的仓库，编码、评审和验收 Agent 的环境里多一个命令 `ares1-run`，它用和检查命令一样的方式，在镜像的容器里运行项目的命令：
+
+```bash
+ares1-run 'npm ci && npm test'    # 一个参数：当作命令行，在容器里用 /bin/sh -c 执行
+ares1-run npm test                # 多个参数：当作程序和它的参数直接执行
+```
+
+- **谁有**：agent（编码）、review（评审）、acceptance（验收）阶段的 Agent，也就是本来就拿得到仓库环境变量的那些。需求评估、拆分任务和侦察没有。没登记镜像的仓库什么都不加，Agent 的环境和提示词和以前完全一样。
+- **放在哪里**：数据目录下每个 Run 一个目录 `data/agent-run/<Run id>/`（0700），里面是 `bin/ares1-run`（0700）和 env-file `env`（0600），都不在工作目录里，不会进提交。每个这样的 Agent 启动前，按当时的镜像、`bins.docker` 和仓库登记的变量名重新写一遍，`bin/` 放在 Agent 的 `PATH` 最前面（`bin/` 里只有这一个文件）；Agent 结束（完成、出错、超时、Run 被暂停或终止）后整个目录删掉。Master 异常退出时没来得及删的，下次启动时删掉。
+- **怎么运行**：`docker run --rm --init --name ares1-<Run id>-<进程号>-<时间> --user <uid>:<gid> -v <工作目录>:<工作目录> -w <目录> --env-file data/agent-run/<Run id>/env <镜像> …`，参数和检查命令的一样（见上面的「怎么运行」），只有两处不同：`-w` 是调用 `ares1-run` 时所在的目录（在工作目录的子目录里调用，命令就在那个子目录里运行；在工作目录以外调用时是工作目录本身）；容器名带着 Run 的 id，Master 按它找这个 Run 的容器。docker 写的是绝对路径：`bins.docker` 写的路径，没写时 Master 的 PATH 里找到的 `docker`；找不到时写 `docker`，调用时在 Agent 的 PATH 里找。`exec` 直接换成 docker，Agent 中途停掉命令时，docker 把收到的 SIGINT、SIGTERM 转给容器。
+- **环境变量**：env-file 里只写变量名，不写值：仓库登记的变量（保留名除外）一行一个名字，docker 从调用 `ares1-run` 的进程的环境里取值，也就是 Agent 的环境，本来就带着仓库的变量（Agent 在命令前临时改了某个变量，容器里拿到的就是改过的值；环境里没有的变量不传）。另外是 Master 定的 `CI=1`、`FORCE_COLOR=0`、`NO_COLOR=1`、`HOME=/tmp`，和检查命令一样。验收阶段写了 `serve: true`、起了服务时，还有 `PORT` 和 `ARES1_SERVICE_URL`，同样只写名字。脚本和 env-file 里都没有变量的值，也没有 GitHub 或 GitLab 的凭据；docker CLI 跑在 Agent 的环境里，同样拿不到这些凭据（见「Agent 拿不到 GitHub 和 GitLab 凭据」）。
+- **docker 自己的变量**：仓库登记的以 `DOCKER_` 开头的变量（`DOCKER_HOST`、`DOCKER_CONTEXT`、`DOCKER_CONFIG` 等），脚本先 `unset` 再运行 docker，免得仓库给项目自己用的这些设置改了 docker 在哪里、怎么运行这个容器；它们也就不进容器（容器里没有 docker，也用不上）。Master 自己环境里的 `DOCKER_*` 照常生效；仓库登记了同名的变量时，这个名字 docker 两边都不用，按 docker 的默认设置运行。
+- **用完删容器**：每个这样的 Agent 结束后，Master 用 `docker ps -aq --filter name=ares1-<Run id>-` 找这个 Run 的 Agent 起的容器，还在的（Agent 放到后台没结束的，docker CLI 被强行杀掉留下的）用 `docker rm -f` 删掉，每次调用最多等 30 秒，删完才接着往下走：之后不会再有这些容器往工作目录里写。用的是写进脚本的那个 docker，环境和检查命令的 docker CLI 一样，不带仓库的变量。Agent 没用 `ares1-run` 时也查一次（查不到就什么都不删）。
+- **提示词**：这三类 Agent 的提示词（中英文）多一节「仓库的运行环境」：写明镜像名，项目的命令（安装依赖、构建、测试、lint 等）要通过 `ares1-run <命令>` 在仓库的运行环境里执行、不要直接在本机跑（编码阶段拿第一条检查命令举例），一个参数和多个参数的区别，git 命令和要用工作目录以外文件的命令直接在本机运行；验收阶段起了服务时，还写明服务在本机、不在容器里，访问服务直接在本机进行。`permission: safe` 的编码 Agent 不能运行命令，提示词里没有这一节（环境里照样有 `ares1-run`）。需求评估、拆分任务、侦察和接着上次会话返工的提示词也没有。
+- **限制**：和检查命令一样，容器里只有工作目录，git 命令在容器里会失败，看不到本机的 `~/.npmrc` 等文件（见下面的「限制」）；容器里能不能连上 `ARES1_SERVICE_URL` 同样取决于 docker 的网络。Agent 用不用 `ares1-run` 由 Agent 自己决定，是否通过仍以 Master 在容器里跑的检查为准。Agent 的 CLI 有自己的沙箱时（比如 Codex 的 `workspace-write`），沙箱可能不让它连 docker，这时 `ares1-run` 会失败。
 
 **三种运行环境问题**
 
@@ -201,7 +220,7 @@ docker run --rm --init --name ares1-<随机 id> --user <uid>:<gid> \
 - **容器里的 git 命令会失败**：Run 的工作目录是 git worktree，它的 `.git` 是一个文件，指向主仓库里的 `.git/worktrees/…`，主仓库不在挂载范围内。所以检查命令里的 `git status`、`git diff`，还有构建时读 git 信息的工具，在容器里都会出错。检查命令不要依赖 git。
 - **只挂载工作目录**：工作目录以外的东西（本机的 `~/.npmrc`、`~/.cache`、全局装的工具、登记的仓库本身）容器里都看不到。命令要的配置文件放进仓库的私密文件，写进工作目录；要的工具做进镜像。
 - **要本机装好 docker**：并且 docker 服务在运行（macOS 上是 Docker Desktop、OrbStack、colima 之类）。macOS 上 docker 跑在虚拟机里，只有共享给它的目录才能挂载，默认共享的有 `/Users` 和临时目录（`/tmp`、`/var/folders`、`/private` 等）。Run 和试运行的工作目录在数据目录（默认 `~/.ares1`）的 `worktrees/` 下，自动合并的临时工作目录在系统临时目录，默认设置下都能挂载；用 `--home` 把数据目录放到没共享的地方时，要在 docker 的设置里把它加进共享目录，否则 `docker run` 以 125 退出，看起来就是「镜像用不了」。
-- **异常退出时留下的容器**：Master 正常停止时，正在运行的命令被中止，容器也删掉。Master 异常退出（被 `kill -9`、机器断电）时没人删，容器会一直运行到它的命令结束（之后 `--rm` 让 docker 自己删掉）；卡住不结束的会一直留着。系统临时目录里也可能留下 `ares1-env-*` 目录，里面的 env-file 有变量的值（只有运行 Master 的用户读得到）。Master 不按 `ares1-` 前缀自动清理容器，因为同一台机器上可能有别的 Master（另一个数据目录）的命令正在容器里运行。要清理时手动查看、删掉：
+- **异常退出时留下的容器**：Master 正常停止时，正在运行的命令被中止，容器也删掉。Master 异常退出（被 `kill -9`、机器断电）时没人删，容器会一直运行到它的命令结束（之后 `--rm` 让 docker 自己删掉）；卡住不结束的会一直留着。系统临时目录里也可能留下 `ares1-env-*` 目录，里面的 env-file 有变量的值（只有运行 Master 的用户读得到）。Agent 用 `ares1-run` 起的容器（名字是 `ares1-<Run id>-…`）也一样会留下，这个 Run 下一个编码、评审或验收 Agent 结束时 Master 会删掉它们；`data/agent-run/` 下留下的目录（env-file 里只有变量名）在 Master 下次启动时删掉。Master 不按 `ares1-` 前缀自动清理容器，因为同一台机器上可能有别的 Master（另一个数据目录）的命令正在容器里运行。要清理时手动查看、删掉：
 
 ```bash
 # 列出名字带 ares1- 的容器：状态、运行了多久、在跑什么命令

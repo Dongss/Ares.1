@@ -1,7 +1,7 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import {
   AGENT_GH_TOKEN,
@@ -586,6 +586,18 @@ describe('prepareAgentEnv', () => {
     expect(env.FOO).toBe('bar');
     expect(env.GH_TOKEN).toBe(AGENT_GH_TOKEN);
     expect(env.GH_CONFIG_DIR).toBe(dir);
+  });
+
+  it("puts ares1-run's directory first in PATH when given one, and leaves PATH alone otherwise", () => {
+    const dir = join(tmp(), 'agent-gh-config');
+    const bin = join(tmp(), 'agent-run', 'run-1', 'bin');
+    const env = prepareAgentEnv(dir, { FOO: 'bar', PATH: '/repo/bin' }, bin);
+    expect(env.PATH).toBe(`${bin}${delimiter}${process.env.PATH}`);
+    expect(env).toEqual({ ...agentEnv(process.env, dir, { FOO: 'bar' }), PATH: env.PATH });
+    expect(prepareAgentEnv(dir, { FOO: 'bar' }).PATH).toBe(process.env.PATH);
+    // No PATH to put it before: no empty entry, which shells take for the current directory.
+    expect(agentEnv({ HOME: '/Users/me' }, dir, {}, bin).PATH).toBe(bin);
+    expect(agentEnv({ PATH: '' }, dir, {}, bin).PATH).toBe(bin);
   });
 
   it('empties the gh config dir of whatever an earlier agent left there', () => {

@@ -91,10 +91,17 @@ export interface FakeDockerCall {
   args: string[];
   /** For `run` with `--env-file`: the file's path, content and mode (`0o600`), read as it ran. */
   envFile: { path: string; content: string; mode: number; dirMode: number } | null;
-  /** For `run`: the variables `--env NAME` took from the docker CLI's environment. */
+  /**
+   * For `run`: the variables `--env NAME`, or a line of the env-file with a name alone, took from
+   * the docker CLI's environment.
+   */
   byName: Record<string, string>;
   /** The docker CLI's own PATH and HOME. */
   cli: { PATH?: string; HOME?: string };
+  /** The docker CLI's own variables whose names start with DOCKER_. */
+  cliDocker: Record<string, string>;
+  /** The directory it was started in. */
+  cwd: string;
 }
 
 export interface FakeDocker {
@@ -121,7 +128,7 @@ export interface FakeDockerRun {
  * A fake docker CLI, no daemon behind it, written as `docker` in a directory of its own and run
  * by this node (its `#!` line names it, so it does not depend on PATH). Each call is recorded
  * (`calls`) before it does anything. `run` runs its command on this machine, in the directory of
- * `-w`, with only the variables of `--env-file` and `--env` (a bare NAME from its own
+ * `-w`, with only the variables of `--env-file` and `--env` (a bare NAME, on either, from its own
  * environment) and PATH `path` (the image's; default `/usr/bin:/bin`), and exits with its exit
  * code; the image `FAKE_DOCKER_MISSING_IMAGE` fails with 125 and `FAKE_DOCKER_NO_SHELL_IMAGE`
  * with 127, as docker does. `rm -f` and anything else exit 0.
@@ -144,6 +151,8 @@ const call = {
   envFile: null,
   byName: {},
   cli: { PATH: process.env.PATH, HOME: process.env.HOME },
+  cliDocker: Object.fromEntries(Object.entries(process.env).filter(([k]) => k.startsWith('DOCKER_'))),
+  cwd: process.cwd(),
 };
 if (args[0] !== 'run') {
   fs.appendFileSync(LOG, JSON.stringify(call) + '\\n');
@@ -170,8 +179,13 @@ if (file) {
   const dirMode = fs.statSync(path.dirname(file)).mode & 0o777;
   call.envFile = { path: file, content, mode, dirMode };
   for (const line of content.split('\\n')) {
+    if (!line) continue;
     const at = line.indexOf('=');
     if (at > 0) env[line.slice(0, at)] = line.slice(at + 1);
+    else if (process.env[line] !== undefined) {
+      env[line] = process.env[line];
+      call.byName[line] = process.env[line];
+    }
   }
 }
 for (const entry of named) {

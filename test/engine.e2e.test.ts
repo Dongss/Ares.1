@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -11,7 +12,7 @@ import {
 } from 'node:fs';
 import { get } from 'node:http';
 import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FakeAdapter, type FakeContext, type FakeOutcome } from '../src/adapters/fake.js';
 import { AGENT_GH_TOKEN, AGENT_GITLAB_TOKEN } from '../src/adapters/process.js';
@@ -38,6 +39,7 @@ import { setLang } from '../src/i18n.js';
 import { noticeFor } from '../src/notify/notice.js';
 import { NotFoundError } from '../src/store/store.js';
 import type { BlockInfo, Run, StageRun, Task } from '../src/store/types.js';
+import { runScriptDir } from '../src/verify/run-script.js';
 import {
   ASSESS_AGENTS_YAML,
   ASSESS_WORKFLOW_YAML,
@@ -4233,6 +4235,231 @@ describe("engine: commands in a container of the repo's image", () => {
     ]);
     expect(types(run.id)).toContain('merge.synced');
     expect(types(run.id)).not.toContain('run.blocked');
+  });
+
+  describe('ares1-run for the agents', () => {
+    /** What an agent found of ares1-run, and how the command it ran through it went. */
+    interface RunSeen {
+      /** The first directory of its PATH. */
+      first: string;
+      /** Where its shell finds ares1-run. */
+      found: string;
+      script: string;
+      envFile: string;
+      workdir: string;
+      status: number | null;
+      output: string;
+    }
+    let seen: Map<string, RunSeen>;
+    let paths: Map<string, string>;
+    /** Records the agent `model`'s PATH; when it has ares1-run, runs `command` through it. */
+    const callRun = (model: string, ctx: FakeContext, command?: string) => {
+      const env = ctx.input.env as NodeJS.ProcessEnv;
+      paths.set(model, env.PATH ?? '');
+      if (command === undefined) return;
+      const first = (env.PATH ?? '').split(delimiter)[0] as string;
+      const ran = spawnSync('/bin/sh', ['-c', `ares1-run '${command}'`], {
+        cwd: ctx.input.workdir,
+        env,
+        encoding: 'utf8',
+      });
+      seen.set(model, {
+        first,
+        found: spawnSync('/bin/sh', ['-c', 'command -v ares1-run'], {
+          env,
+          encoding: 'utf8',
+        }).stdout.trim(),
+        script: readFileSync(join(first, 'ares1-run'), 'utf8'),
+        envFile: readFileSync(join(dirname(first), 'env'), 'utf8'),
+        workdir: ctx.input.workdir,
+        status: ran.status,
+        output: `${ran.stdout}${ran.stderr}`,
+      });
+    };
+    /** Where the coder's container writes what it got: outside the worktree, which is committed. */
+    const out = tmpDir('ares1-run-out-');
+    const CODER = `printf %s "$TOKEN|$HOME|$CI" > ${join(out, 'seen.txt')} && echo ok > feature.txt`;
+    const REVIEWER = 'grep -q ok feature.txt';
+    const ACCEPTOR = 'test -n "$ARES1_SERVICE_URL" && test -n "$PORT" && grep -q ok feature.txt';
+
+    it('gives the coding, review and acceptance agents ares1-run first in PATH, which runs their commands through docker run in the image', async () => {
+      seen = new Map();
+      paths = new Map();
+      const service = serviceScripts();
+      const docker = await inContainer({
+        agents: `${ASSESS_AGENTS_YAML}  acceptor:\n    cli: fake\n    model: acceptor\n`,
+        workflow: acceptWorkflow('    serve: true\n').replace(
+          'stages:\n',
+          'stages:\n  - id: assess\n    name: 需求评估\n    kind: assess\n    agent: assessor\n',
+        ),
+        scripts: {
+          assessor: (ctx) => {
+            callRun('assessor', ctx);
+            return assessment('go');
+          },
+          coder: (ctx) => {
+            callRun('coder', ctx, CODER);
+            return done();
+          },
+          reviewer: (ctx) => {
+            callRun('reviewer', ctx, REVIEWER);
+            return review();
+          },
+          acceptor: (ctx) => {
+            callRun('acceptor', ctx, ACCEPTOR);
+            return acceptance();
+          },
+        },
+      });
+      // A variable for docker itself, which must not change where docker runs the container.
+      writeRepoEnv((h as Harness).master.paths, (h as Harness).repo.id, {
+        TOKEN: SECRET,
+        DOCKER_HOST: 'tcp://repo-docker.invalid:2375',
+      });
+      setServe(service.startCommand);
+      const run = (h as Harness).run();
+      await (h as Harness).waitStatus(run.id, 'completed');
+      const { agentRunDir } = (h as Harness).master.paths;
+      const dir = runScriptDir(agentRunDir, run.id);
+
+      for (const model of ['coder', 'reviewer', 'acceptor']) {
+        const s = seen.get(model) as RunSeen;
+        expect(s.status, `${model}: ${s.output}`).toBe(0);
+        // First in PATH, in the Run's directory under the data directory, not in the worktree.
+        expect(s.first, model).toBe(join(dir, 'bin'));
+        expect(s.found, model).toBe(join(dir, 'bin', 'ares1-run'));
+        expect(s.first.startsWith(s.workdir), model).toBe(false);
+        // Neither the script nor its env-file holds a value, only the names.
+        for (const text of [s.script, s.envFile]) {
+          expect(text, model).not.toContain(SECRET);
+          expect(text, model).not.toContain('repo-docker');
+        }
+        expect(s.envFile.split('\n'), model).toContain('TOKEN');
+        expect(s.envFile, model).not.toContain('DOCKER_HOST');
+        expect(s.script, model).toContain('unset DOCKER_HOST');
+      }
+      // The service's address by name for the acceptance only, which has one.
+      expect(seen.get('acceptor')?.envFile.split('\n')).toEqual(
+        expect.arrayContaining(['PORT', 'ARES1_SERVICE_URL']),
+      );
+      expect(seen.get('coder')?.envFile).not.toContain('ARES1_SERVICE_URL');
+      // Not for the assessment, which only reads the code.
+      expect(paths.get('assessor')).not.toContain(agentRunDir);
+      expect(seen.has('assessor')).toBe(false);
+
+      // Each ran through docker run in the image, as the Master's own commands do.
+      const worktree = (seen.get('coder') as RunSeen).workdir;
+      const prefix = `ares1-${run.id}-`;
+      const agentRuns = docker.runs().filter((r) => r.name.startsWith(prefix));
+      expect(agentRuns.map((r) => r.script)).toEqual([CODER, REVIEWER, ACCEPTOR]);
+      for (const call of agentRuns) {
+        const { args } = call;
+        expect(call.image).toBe(IMAGE);
+        expect(args.slice(0, 3)).toEqual(['run', '--rm', '--init']);
+        expect(args[args.indexOf('-v') + 1]).toBe(`${worktree}:${worktree}`);
+        expect(args[args.indexOf('-w') + 1]).toBe(worktree);
+        expect(args[args.indexOf('--user') + 1]).toBe(
+          `${process.getuid?.()}:${process.getgid?.()}`,
+        );
+        expect(call.envFile?.path).toBe(join(dir, 'env'));
+        expect(call.envFile?.mode).toBe(0o600);
+        expect(call.byName.TOKEN).toBe(SECRET);
+        expect(JSON.stringify(args)).not.toContain(SECRET);
+        expect(call.cliDocker.DOCKER_HOST).toBeUndefined();
+      }
+      expect(readFileSync(join(out, 'seen.txt'), 'utf8')).toBe(`${SECRET}|/tmp|1`);
+      expect(agentRuns[2]?.byName.ARES1_SERVICE_URL).toBe(service.services()[0]?.url);
+      // The Master's checks ran in containers of their own.
+      expect(docker.runs().some((r) => r.script === 'grep -q ok feature.txt')).toBe(true);
+
+      // Gone once each agent ended, its containers looked for and removed by name.
+      expect(existsSync(dir)).toBe(false);
+      const swept = docker.calls().filter((c) => c.args[0] === 'ps');
+      expect(swept.map((c) => c.args)).toEqual(
+        Array(3).fill(['ps', '-aq', '--filter', `name=${prefix}`]),
+      );
+      // Never in a commit.
+      const committed = git((h as Harness).repoDir, 'log', '--name-only', '--format=', 'main');
+      expect(committed).toContain('feature.txt');
+      expect(committed).not.toContain('ares1-run');
+      expect(committed.split('\n')).not.toContain('env');
+
+      // Their prompts say so, with the image; the assessment's does not.
+      const prompts = new Map(
+        store()
+          .listRunAttempts(run.id)
+          .map((a) => [a.model, a.prompt]),
+      );
+      for (const model of ['coder', 'reviewer', 'acceptor']) {
+        const prompt = prompts.get(model) as string;
+        expect(prompt, model).toContain('## 仓库的运行环境');
+        expect(prompt, model).toContain(`这个仓库登记了容器镜像 \`${IMAGE}\` 作为运行环境`);
+        expect(prompt, model).toContain('要通过 `ares1-run <命令>` 在仓库的运行环境里执行');
+      }
+      expect(prompts.get('coder')).toContain("比如 `ares1-run 'grep -q ok feature.txt'`");
+      expect(prompts.get('acceptor')).toContain('- 服务在本机运行，不在容器里');
+      expect(prompts.get('assessor')).not.toContain('ares1-run');
+    });
+
+    it('removes it, and the containers it started, when the Run is cancelled while its agent runs', async () => {
+      seen = new Map();
+      paths = new Map();
+      const docker = await inContainer();
+      let dirWhileRunning = false;
+      (h as Harness).scripts.coder = async (ctx) => {
+        callRun('coder', ctx, 'true');
+        dirWhileRunning = existsSync((seen.get('coder') as RunSeen).first);
+        await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve));
+        return done();
+      };
+      const run = (h as Harness).run();
+      await waitFor(() => seen.has('coder'), 'the agent to use ares1-run');
+      const dir = runScriptDir((h as Harness).master.paths.agentRunDir, run.id);
+      expect(dirWhileRunning).toBe(true);
+      await (h as Harness).master.engine.cancel(run.id);
+      await waitFor(() => !existsSync(dir), 'the directory to be removed');
+      await waitFor(
+        () => docker.calls().some((c) => c.args[0] === 'ps'),
+        'the containers to be looked for',
+      );
+      expect(docker.runs().filter((r) => r.name.startsWith(`ares1-${run.id}-`))).toHaveLength(1);
+    });
+
+    it('removes what a Master that stopped without removing it left', async () => {
+      const home = tmpDir('ares1-home-');
+      const left = join(home, 'data', 'agent-run', 'run-left', 'bin');
+      mkdirSync(left, { recursive: true });
+      writeFile(join(left, 'ares1-run'), '#!/bin/sh\n');
+      h = await harness({ home });
+      expect(existsSync(join(home, 'data', 'agent-run'))).toBe(false);
+    });
+
+    it('adds nothing to the agents of a repo that registered no image', async () => {
+      paths = new Map();
+      h = await harness({
+        scripts: {
+          coder: (ctx) => {
+            callRun('coder', ctx);
+            writeFile(join(ctx.input.workdir, 'feature.txt'), 'ok\n');
+            return done();
+          },
+          reviewer: (ctx) => {
+            callRun('reviewer', ctx);
+            return review();
+          },
+        },
+      });
+      writeRepoEnv(h.master.paths, h.repo.id, { TOKEN: SECRET });
+      const run = h.run();
+      await h.waitStatus(run.id, 'waiting_approval');
+      expect(paths.get('coder')).toBe(process.env.PATH);
+      expect(paths.get('reviewer')).toBe(process.env.PATH);
+      expect(existsSync(h.master.paths.agentRunDir)).toBe(false);
+      for (const attempt of store().listRunAttempts(run.id)) {
+        expect(attempt.prompt).not.toContain('ares1-run');
+        expect(attempt.prompt).not.toContain('## 仓库的运行环境');
+      }
+    });
   });
 
   it('says so in English', async () => {

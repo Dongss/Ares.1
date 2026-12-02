@@ -118,8 +118,15 @@ import {
   firstMissingCommand,
   formatCommandFailure,
   missingProgram,
+  removeContainersNamed,
   runCommands,
 } from '../verify/commands.js';
+import {
+  type RunScript,
+  removeRunScript,
+  runScriptDir,
+  writeRunScript,
+} from '../verify/run-script.js';
 import {
   formatServiceFailure,
   type RunningService,
@@ -482,6 +489,28 @@ interface RunEnv {
   container?: CommandContainer;
 }
 
+/** How the engine runs an agent (`Engine.execute`). */
+interface ExecuteOptions {
+  prompt: string;
+  resume?: string;
+  outputSchema: object;
+  timeoutMs: number;
+  /** Only read and search the worktree (the adapter must support it). */
+  readOnly?: boolean;
+  /**
+   * Whether the agent gets the variables the Run's repo has now (`agentEnv`), and `ares1-run`
+   * when the repo registered an image: those that work on its code or check it do (agent, review
+   * and acceptance stages); those that only read it do not (an assessment, a plan).
+   */
+  repoEnv?: boolean;
+  /**
+   * More environment for the agent (an acceptance's service: `PORT`, `ARES1_SERVICE_URL`), over
+   * the agents' own (`agentEnv`), which still carries no GitHub or GitLab credentials.
+   */
+  env?: ServiceEnv;
+  signal: AbortSignal;
+}
+
 /**
  * What a Run blocked on the environment lacked, as its block records it (`BlockInfo`): the
  * program, or for commands meant for a container, what kept them from running there and the
@@ -704,6 +733,9 @@ export class Engine {
    * their agent's quota, then start scheduling.
    */
   async start(): Promise<void> {
+    // What `ares1-run` an agent of the last Master had is left only when that Master did not get
+    // to remove it; whichever agent runs next is given its own.
+    removeRunScript(this.deps.paths.agentRunDir);
     for (const run of this.store.listRuns({ status: 'running' })) {
       for (const attempt of this.store.listRunAttempts(run.id, 'running')) {
         await this.killOrphan(attempt);
@@ -3679,36 +3711,78 @@ export class Engine {
     };
   }
 
-  /** Start the agent, stream its events, and persist the attempt. */
+  /**
+   * Start the agent, stream its events, and persist the attempt (`runAgent`). An agent given the
+   * repo's environment (`repoEnv`) of a repo that registered an image gets `ares1-run` first in
+   * its PATH (`writeAgentRunScript`), which is gone again once the agent is, every container it
+   * started too, before this returns: nothing of it writes in the worktree after.
+   */
   private async execute(
     run: Run,
     task: Task,
     agent: AgentConfig,
     adapter: AgentAdapter,
-    opts: {
-      prompt: string;
-      resume?: string;
-      outputSchema: object;
-      timeoutMs: number;
-      /** Only read and search the worktree (the adapter must support it). */
-      readOnly?: boolean;
-      /**
-       * Whether the agent gets the variables the Run's repo has now (`agentEnv`): those that work
-       * on its code or check it do (agent, review and acceptance stages); those that only read
-       * it do not (an assessment, a plan).
-       */
-      repoEnv?: boolean;
-      /**
-       * More environment for the agent (an acceptance's service: `PORT`, `ARES1_SERVICE_URL`),
-       * over the agents' own (`agentEnv`), which still carries no GitHub or GitLab credentials.
-       */
-      env?: ServiceEnv;
-      signal: AbortSignal;
-    },
+    opts: ExecuteOptions,
   ): Promise<{ attempt: Attempt; result: AgentResult }> {
     this.checkAbort(opts.signal);
     // Before the attempt is recorded, so that a failure here leaves no attempt running.
-    const env = { ...this.agentEnv(opts.repoEnv ? run : undefined), ...opts.env };
+    const script = opts.repoEnv ? this.writeAgentRunScript(run, opts.env !== undefined) : null;
+    try {
+      return await this.runAgent(run, task, agent, adapter, opts, script?.binDir);
+    } finally {
+      if (script) await this.removeAgentRunScript(script);
+    }
+  }
+
+  /**
+   * `ares1-run` for an agent of the Run that works on its code or checks it, when its repo
+   * registered an image (`writeRunScript`), in the Run's directory under the data directory, with
+   * the image and the docker executable config.yaml names now, the names of the repo's variables
+   * and, with a service (`service`), its `PORT` and `ARES1_SERVICE_URL`. null for a repo without
+   * an image, whose agents get nothing of it.
+   */
+  private writeAgentRunScript(run: Run, service: boolean): RunScript | null {
+    const image = this.store.getRepo(run.repoId).container?.image;
+    if (!image) return null;
+    return writeRunScript({
+      dir: runScriptDir(this.deps.paths.agentRunDir, run.id),
+      runId: run.id,
+      workdir: this.workdir(run),
+      image,
+      bin: dockerBin(this.cfg.master.bins),
+      // Silent: what is wrong with the file is warned about by `agentEnv` right after.
+      names: Object.keys(readRepoEnv(this.deps.paths, run.repoId, () => {})),
+      service,
+      env: process.env,
+    });
+  }
+
+  /**
+   * Removes `ares1-run` once its agent ended, and then every container it started (by its name,
+   * `RunScript.prefix`) that is still there: one the agent left running in the background, or
+   * whose docker CLI was killed. Through the same docker executable, with the environment of the
+   * docker CLI of the Run's commands (`commandEnv`): none of the repo's variables.
+   */
+  private async removeAgentRunScript(script: RunScript): Promise<void> {
+    removeRunScript(script.dir);
+    await removeContainersNamed(
+      script.bin,
+      script.prefix,
+      agentEnvOf(process.env, this.deps.paths.agentGhConfigDir),
+    );
+  }
+
+  /** `execute` with the agent's `ares1-run` directory (`binDir`) when it has one. */
+  private async runAgent(
+    run: Run,
+    task: Task,
+    agent: AgentConfig,
+    adapter: AgentAdapter,
+    opts: ExecuteOptions,
+    binDir: string | undefined,
+  ): Promise<{ attempt: Attempt; result: AgentResult }> {
+    // Before the attempt is recorded, so that a failure here leaves no attempt running.
+    const env = { ...this.agentEnv(opts.repoEnv ? run : undefined, binDir), ...opts.env };
     // What the agent may quote of its repo's variables and secret files: masked in its raw log,
     // its events and its result before any of them is kept or used. Whatever its environment:
     // the secret files are in the worktree, which read-only agents read too.
@@ -5351,12 +5425,19 @@ export class Engine {
    * What the prompt of an agent given the Run's repo's environment (`execute`'s `repoEnv`) says of
    * it: the names of the variables its environment has, read as `agentEnv` reads them, and the
    * paths of the secret files written into the worktree and kept out of its commits
-   * (`keptOutPaths`); one the repo itself commits is its own file, no secret. Never a value.
+   * (`keptOutPaths`); one the repo itself commits is its own file, no secret. Never a value. With
+   * the image the repo registered, which the agent's `ares1-run` runs commands in
+   * (`writeAgentRunScript`).
    */
   private async repoEnvironment(run: Run, workdir: string): Promise<RepoEnvironment> {
     // Silent: what is wrong with the file is warned about once, by `agentEnv` right after.
     const vars = readRepoEnv(this.deps.paths, run.repoId, () => {});
-    return { names: Object.keys(vars), files: await this.keptOutPaths(run, workdir) };
+    const image = this.store.getRepo(run.repoId).container?.image;
+    return {
+      names: Object.keys(vars),
+      files: await this.keptOutPaths(run, workdir),
+      ...(image ? { image } : {}),
+    };
   }
 
   /**
@@ -5833,10 +5914,14 @@ export class Engine {
    * credentials. With `run`, the variables its repo has now (`readRepoSecrets`, read anew each
    * time) go in too, as `runEnv` gives them: for the agents that work on its code or check it
    * (agent, review and acceptance stages). Without, for those that only read it (an assessment,
-   * a plan), as for the scout.
+   * a plan), as for the scout. `binDir`, the directory of the agent's `ares1-run` when it has one
+   * (`writeAgentRunScript`), comes first in PATH.
    */
-  private agentEnv(run?: Pick<Run, 'repoId'>): NodeJS.ProcessEnv {
-    return run ? this.runEnv(run).env : prepareAgentEnv(this.deps.paths.agentGhConfigDir);
+  private agentEnv(run?: Pick<Run, 'repoId'>, binDir?: string): NodeJS.ProcessEnv {
+    if (!run) return prepareAgentEnv(this.deps.paths.agentGhConfigDir);
+    if (binDir === undefined) return this.runEnv(run).env;
+    const { vars } = readRepoSecrets(this.deps.paths, run.repoId);
+    return prepareAgentEnv(this.deps.paths.agentGhConfigDir, vars, binDir);
   }
 
   /**
