@@ -237,6 +237,18 @@ export interface LeftoverServiceContainersOptions {
   signal?: AbortSignal;
 }
 
+/** What a sweep of leftover service containers did (`removeLeftoverServiceContainers`). */
+export interface LeftoverServiceContainers {
+  /** The names removed. */
+  removed: string[];
+  /**
+   * Whether any of this home's service containers may still be there: one docker listed was left
+   * to a Run executing or a repo trying, or not reached before `signal` aborted, or docker was
+   * not looked at (no executable, `signal` aborted already). False once each one listed is gone.
+   */
+  remaining: boolean;
+}
+
 /**
  * Removes the containers of services this Master left behind, having stopped before it removed
  * them (`leftoverServiceContainers`). docker lists the containers of every state labelled as this
@@ -250,15 +262,18 @@ export interface LeftoverServiceContainersOptions {
  * the others, and once each has been tried the call rejects naming those left, which the next
  * sweep tries again.
  *
- * Resolves with the names removed. Without the docker executable (`missingProgram`), nothing is
- * looked at and none is removed: no container can have been started. A docker that does not
- * answer (no daemon) rejects. Once `signal` aborts, the docker call under way is killed and the
- * call resolves with what it removed so far, the rest left to the next Master's sweep.
+ * Resolves with the names removed, and whether any of this home's service containers may be left
+ * (`LeftoverServiceContainers.remaining`). Without the docker executable (`missingProgram`),
+ * nothing is looked at and none is removed: no container can have been started. A docker that
+ * does not answer (no daemon) rejects. Once `signal` aborts, the docker call under way is killed
+ * and the call resolves with what it removed so far, the rest left to the next Master's sweep.
  */
 export async function removeLeftoverServiceContainers(
   opts: LeftoverServiceContainersOptions,
-): Promise<string[]> {
-  if (opts.signal?.aborted || missingProgram(opts.bin, opts.env) !== null) return [];
+): Promise<LeftoverServiceContainers> {
+  // Not looked at: whatever is left stays so.
+  const unseen: LeftoverServiceContainers = { removed: [], remaining: true };
+  if (opts.signal?.aborted || missingProgram(opts.bin, opts.env) !== null) return unseen;
   const docker = (args: readonly string[]) => dockerOutput(opts, args);
   let listed: string;
   try {
@@ -274,16 +289,21 @@ export async function removeLeftoverServiceContainers(
     ]);
   } catch (err) {
     // Killed as the Master stops: the next Master's sweep looks again.
-    if (opts.signal?.aborted) return [];
+    if (opts.signal?.aborted) return unseen;
     throw err;
   }
   const names = listed
     .split('\n')
     .map((line) => line.trim())
     .filter(Boolean);
+  // Every service's container listed, whoever's: with no Run executing and no repo trying, each
+  // one would be a leftover.
+  const services = leftoverServiceContainers(names, [], new Set()).length;
   const leftovers = leftoverServiceContainers(names, opts.activeRunIds(), opts.trying());
   const removed: string[] = [];
   const failed: string[] = [];
+  // Those gone by themselves before their `docker rm -f`.
+  let vanished = 0;
   for (const name of leftovers) {
     if (opts.signal?.aborted) break;
     // Read again before each: a Run's stage round names its container the same each time it
@@ -297,7 +317,10 @@ export async function removeLeftoverServiceContainers(
     } catch (err) {
       if (opts.signal?.aborted) break;
       // Gone meanwhile, its service having ended (`--rm`): what the sweep was after.
-      if (/no such container/i.test(errorMessage(err))) continue;
+      if (/no such container/i.test(errorMessage(err))) {
+        vanished++;
+        continue;
+      }
       failed.push(`${name}: ${errorMessage(err).trim()}`);
     }
   }
@@ -309,7 +332,8 @@ export async function removeLeftoverServiceContainers(
       }),
     );
   }
-  return removed;
+  // Left: those of a Run executing or a repo trying, and those the abort kept it from.
+  return { removed, remaining: removed.length + vanished < services };
 }
 
 /**

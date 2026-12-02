@@ -4452,6 +4452,9 @@ export class Engine {
     // In a container, the docker CLI gets the environment it gets for the commands, without the
     // repo's variables, which go to the service in the container.
     const { container } = runEnv;
+    // Before the container may exist: should this Master stop before removing it, the sweep
+    // looks for it even once the repo no longer registers an image.
+    if (container) this.store.setServiceContainersUsed(true);
     try {
       // Aborted while it starts, it stops itself and says so (`aborted`).
       const started = await startService({

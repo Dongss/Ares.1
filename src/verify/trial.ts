@@ -318,6 +318,9 @@ export class RepoTrials {
       if (setup.every((r) => r.passed) && !signal.aborted) {
         if (serve) {
           const begun = Date.now();
+          // Before the container may exist: should this Master stop before removing it, the sweep
+          // looks for it even once the repo no longer registers an image.
+          if (container) this.deps.store.setServiceContainersUsed(true);
           // Aborted while it starts, it stops itself and says so (`aborted`). In a container, the
           // docker CLI gets the commands' environment, and the container the repo's variables.
           const started = await startService({

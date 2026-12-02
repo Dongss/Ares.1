@@ -782,7 +782,8 @@ describe('removeLeftoverServiceContainers', () => {
 
   it("lists this home's service containers and removes those of no Run executing and no repo trying", async () => {
     const docker = populated();
-    expect(await sweep(docker)).toEqual([leftRun, leftTrial]);
+    // Those of the Run executing and of the repo trying are left.
+    expect(await sweep(docker)).toEqual({ removed: [leftRun, leftTrial], remaining: true });
     const calls = docker.calls().map((call) => call.args);
     expect(calls).toEqual([
       [
@@ -818,7 +819,7 @@ describe('removeLeftoverServiceContainers', () => {
       trying: () => new Set(),
     });
     expect(reads.every(Boolean)).toBe(true);
-    expect(removed).toEqual([executing, leftTrial, trying]);
+    expect(removed).toEqual({ removed: [executing, leftTrial, trying], remaining: true });
     expect(docker.containers()).toContain(leftRun);
     expect(docker.calls().map((call) => call.args.join(' '))).not.toContain(`rm -f ${leftRun}`);
   });
@@ -841,7 +842,8 @@ describe('removeLeftoverServiceContainers', () => {
 
   it('looks at nothing without the docker executable, and rejects when docker does not answer', async () => {
     const missing = join(tmpDir('ares1-no-docker-'), 'docker');
-    expect(await sweep(fakeDocker(), { bin: missing })).toEqual([]);
+    // Not looked at, so maybe left.
+    expect(await sweep(fakeDocker(), { bin: missing })).toEqual({ removed: [], remaining: true });
 
     const down = shellDocker(
       'echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock." >&2; exit 1',
@@ -873,13 +875,36 @@ describe('removeLeftoverServiceContainers', () => {
     await waitFor(() => existsSync(started) && readFileSync(started, 'utf8').trim() !== '', 'ps');
     const pid = Number(readFileSync(started, 'utf8'));
     controller.abort();
-    expect(await sweeping).toEqual([]);
+    expect(await sweeping).toEqual({ removed: [], remaining: true });
     await waitFor(() => !processAlive(pid), 'docker ps to be killed');
 
     // Aborted already: docker is not called at all.
     const docker = populated();
-    expect(await sweep(docker, { signal: AbortSignal.abort() })).toEqual([]);
+    expect(await sweep(docker, { signal: AbortSignal.abort() })).toEqual({
+      removed: [],
+      remaining: true,
+    });
     expect(docker.calls()).toEqual([]);
+  });
+
+  it("says none is left once each of this home's service containers listed is gone", async () => {
+    // A command's container, another home's and anything else are no service's of this home.
+    const docker = populated();
+    expect(await sweep(docker, { activeRunIds: () => [], trying: () => new Set() })).toEqual({
+      removed: [leftRun, executing, leftTrial, trying],
+      remaining: false,
+    });
+    expect(docker.containers()).toEqual([another, command, 'postgres'].sort());
+    expect(await sweep(docker)).toEqual({ removed: [], remaining: false });
+
+    // One gone by itself before its `docker rm -f` (`--rm`) is gone all the same.
+    const vanishing = shellDocker(
+      `if [ "$1" = ps ]; then echo ${leftRun}; exit 0; fi\necho "Error response from daemon: No such container: $3" >&2; exit 1`,
+    );
+    expect(await sweep(fakeDocker(), { bin: vanishing })).toEqual({
+      removed: [],
+      remaining: false,
+    });
   });
 });
 

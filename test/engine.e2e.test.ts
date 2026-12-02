@@ -4597,6 +4597,72 @@ describe("engine: commands in a container of the repo's image", () => {
         expect(await (h as Harness).master.sweepServiceContainers()).toEqual([]);
         expect(docker.calls()).toEqual([]);
         expect(docker.containers()).toEqual([LEFT_RUN]);
+        expect(store().serviceContainersUsed).toBe(false);
+      });
+
+      /**
+       * A harness whose repo ran a `serve: true` stage in a container of its image, then dropped
+       * the image; the service's container went as the stage ended. Returns the fake docker.
+       */
+      const servedThenDropped = async (): Promise<FakeDocker> => {
+        const s = serviceScripts();
+        const docker = await inContainer({ verifyCommands: [], workflow: serveStage(s.client()) });
+        setServe(s.startCommand);
+        expect(store().serviceContainersUsed).toBe(false);
+        const run = (h as Harness).run();
+        await (h as Harness).waitStatus(run.id, 'waiting_approval');
+        expect(store().serviceContainersUsed).toBe(true);
+        expect(docker.containers()).toEqual([]);
+        store().updateRepo((h as Harness).repo.id, { container: null });
+        return docker;
+      };
+
+      it('still removes what a repo left once it dropped its image, then calls docker no more', async () => {
+        const docker = await servedThenDropped();
+        const mine = serviceContainerLabels((h as Harness).home);
+        docker.addContainer(LEFT_RUN, mine);
+        docker.addContainer(ANOTHER, otherHome());
+        const before = docker.calls().length;
+        await restart();
+
+        await waitFor(() => !store().serviceContainersUsed, 'the mark to be cleared');
+        expect(docker.containers()).toEqual([ANOTHER]);
+        expect(callsOf(docker).slice(before)).toEqual([
+          `ps -a --filter label=ares1.home=${mine['ares1.home']} --filter name=ares1- --format {{.Names}}`,
+          `rm -f ${LEFT_RUN}`,
+        ]);
+        // Nothing left of this home's: the next sweeps look no more.
+        docker.addContainer(LEFT_RUN, mine);
+        const after = docker.calls().length;
+        expect(await (h as Harness).master.sweepServiceContainers()).toEqual([]);
+        expect(docker.calls()).toHaveLength(after);
+        expect(docker.containers()).toContain(LEFT_RUN);
+      });
+
+      it('keeps the mark while a leftover cannot be removed, and tries it again', async () => {
+        const docker = await servedThenDropped();
+        docker.addContainer(LEFT_RUN, serviceContainerLabels((h as Harness).home), {
+          rmFails: true,
+        });
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+          await restart();
+          await waitFor(
+            () => warn.mock.calls.some(([message]) => String(message).startsWith('[容器]')),
+            'the warning',
+          );
+        } finally {
+          warn.mockRestore();
+        }
+        expect(store().serviceContainersUsed).toBe(true);
+        await expect((h as Harness).master.sweepServiceContainers()).rejects.toThrow(LEFT_RUN);
+        expect(callsOf(docker).filter((call) => call === `rm -f ${LEFT_RUN}`)).toHaveLength(2);
+        expect(store().serviceContainersUsed).toBe(true);
+
+        // Removable at last: the mark goes with it.
+        docker.addContainer(LEFT_RUN, serviceContainerLabels((h as Harness).home));
+        expect(await (h as Harness).master.sweepServiceContainers()).toEqual([LEFT_RUN]);
+        expect(store().serviceContainersUsed).toBe(false);
       });
 
       it('warns about a leftover it cannot remove, which the next sweep tries again', async () => {

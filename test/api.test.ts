@@ -6470,6 +6470,8 @@ describe('trying a repo’s commands', () => {
         "() => console.log('listening on ' + process.env.PORT));",
       ].join(' ');
       const command = `echo "token=$TOKEN home=$HOME"; exec ${JSON.stringify(process.execPath)} -e ${JSON.stringify(server)}`;
+      const { store } = (h as Harness).master;
+      expect(store.serviceContainersUsed).toBe(false);
       const started = await call('POST', '/api/repos/demo/trial', {
         serve: { command, readyPath: '/health' },
       });
@@ -6484,6 +6486,8 @@ describe('trying a repo’s commands', () => {
         ],
         serviceResult: { ok: true, reason: null, exitCode: null, missingProgram: null },
       });
+      // Marked, so that the sweep still looks for its container once the repo drops the image.
+      expect(store.serviceContainersUsed).toBe(true);
       expect(over.serviceResult).not.toHaveProperty('container');
       const port = over.serviceResult?.port as number;
       const url = `http://127.0.0.1:${port}`;

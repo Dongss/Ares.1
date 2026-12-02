@@ -280,19 +280,26 @@ export class Master {
    * labelled as this home's, of no Run executing now and of no repo trying now. Called with the
    * leftover worktrees: at start, once the engine has recovered the Runs, and then daily. A
    * recovered Run's service starts anew in a container of the same name, which goes first, so
-   * one the sweep leaves to an executing Run never outlives its next start. Without a repo that
-   * registered an image (`Repo.container`), docker is not called: no service runs in a container
-   * then. Through the docker executable config.yaml names (`dockerBin`), with the agents'
-   * environment (no GitHub or GitLab credentials); without it, nothing to do. A call while one is
-   * in progress joins it. Resolves with the names removed; rejects naming the containers it could
-   * not remove, or when docker does not answer.
+   * one the sweep leaves to an executing Run never outlives its next start. docker is called
+   * only when a repo registered an image (`Repo.container`), or when this Master has started a
+   * service in a container that no sweep has seen gone since (`Store.serviceContainersUsed`), so
+   * that what a repo left is still swept once its image was dropped or the repo removed; with
+   * neither, no service runs in a container nor can one be left. With no repo registering an
+   * image, a sweep that leaves none of this home's service containers there (none kept for a Run
+   * executing or a repo trying, none it could not remove) clears that mark, and docker is not
+   * called again until a service starts in a container. Through the docker executable
+   * config.yaml names (`dockerBin`), with the agents' environment (no GitHub or GitLab
+   * credentials); without it, nothing to do, and the mark stays. A call while one is in progress
+   * joins it. Resolves with the names removed; rejects naming the containers it could not
+   * remove, or when docker does not answer.
    */
   sweepServiceContainers(): Promise<string[]> {
+    const imaged = () => this.store.listRepos().some((repo) => repo.container);
     this.sweepingContainers ??= this.containerSweeps
       // Async, so that the store failing rejects rather than throws into the pruner's round.
       .run(async (signal) => {
-        if (!this.store.listRepos().some((repo) => repo.container)) return [];
-        return removeLeftoverServiceContainers({
+        if (!imaged() && !this.store.serviceContainersUsed) return [];
+        const { removed, remaining } = await removeLeftoverServiceContainers({
           bin: dockerBin(this.config.master.bins),
           env: agentEnv(process.env, this.paths.agentGhConfigDir),
           home: this.paths.home,
@@ -300,6 +307,10 @@ export class Master {
           trying: () => this.trials.trying(),
           signal,
         });
+        // Read again, not before: while a repo registers an image, a service may start in a
+        // container of it at any time.
+        if (!remaining && !imaged()) this.store.setServiceContainersUsed(false);
+        return removed;
       })
       .finally(() => {
         this.sweepingContainers = undefined;

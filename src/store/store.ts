@@ -57,6 +57,13 @@ export type RunIssueKey = Pick<RunIssue, 'repo' | 'number' | 'platform'>;
 const OF_ISSUE = `json_extract(issue, '$.repo') = ? AND json_extract(issue, '$.number') = ?
   AND COALESCE(json_extract(issue, '$.platform'), 'github') = ?`;
 
+/**
+ * The settings key of `Store.serviceContainersUsed`: present ('true') once this Master starts a
+ * service in a container, deleted once a sweep with no repo registering an image finds none of
+ * this home's service containers left.
+ */
+const SERVICE_CONTAINERS_USED_KEY = 'serviceContainersUsed';
+
 /** The parameters of `OF_ISSUE` for the issue. */
 function issueParams(issue: RunIssueKey): SQLInputValue[] {
   return [issue.repo, issue.number, issue.platform ?? 'github'];
@@ -547,6 +554,20 @@ export class Store {
       this.setSetting('working', String(on));
       this.event(null, 'master.working', { on });
     });
+  }
+
+  /**
+   * Whether this Master has started a service in a container of a repo's image (`serve: true`
+   * stages, trials) and no sweep has confirmed since that none of its containers is left
+   * (`Master.sweepServiceContainers`). It outlives the image, so that the containers a repo left
+   * before its image was dropped, or the repo removed, are still swept. Off by default.
+   */
+  get serviceContainersUsed(): boolean {
+    return this.getSetting(SERVICE_CONTAINERS_USED_KEY) === 'true';
+  }
+
+  setServiceContainersUsed(on: boolean): void {
+    this.setSetting(SERVICE_CONTAINERS_USED_KEY, on ? 'true' : null);
   }
 
   listEvents(runId: string, afterId = 0): EventRow[] {
