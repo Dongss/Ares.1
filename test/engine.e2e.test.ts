@@ -23,6 +23,7 @@ import {
   REDO_BACKOFF_MAX_HOURS,
   rateLimitDelayMs,
   serviceContainerName,
+  trialServiceContainerName,
 } from '../src/config/flow.js';
 import { repoEnvFile, saveRepoFiles, writeRepoEnv } from '../src/config/repo-env.js';
 import {
@@ -4366,6 +4367,128 @@ describe("engine: commands in a container of the repo's image", () => {
       } finally {
         setLang('zh');
       }
+    });
+
+    describe('leftover service containers', () => {
+      const LEFT_RUN = serviceContainerName('run-0123456789', 'stage-0123456789');
+      /** A command's container, named as `runInContainer` names them. */
+      const COMMAND = 'ares1-0123456789abcdef';
+      const ANOTHER = serviceContainerName('run-9876543210', 'stage-9876543210');
+      /** The labels of another Master's containers on this machine. */
+      const otherHome = () => serviceContainerLabels(tmpDir('ares1-other-home-'));
+      /** Closes the harness and opens a Master on its home and repo again. */
+      const restart = async () => {
+        const { home, repoDir } = h as Harness;
+        await (h as Harness).close();
+        h = await harness({ home, repoDir });
+      };
+
+      it('removes the service containers the last Master left when the next one starts, and no other', async () => {
+        const docker = await inContainer({ verifyCommands: [] });
+        const { home, repo } = h as Harness;
+        const mine = serviceContainerLabels(home);
+        const leftTrial = trialServiceContainerName(repo.id, 'dead01');
+        docker.addContainer(LEFT_RUN, mine);
+        docker.addContainer(leftTrial, mine);
+        docker.addContainer(COMMAND, mine);
+        docker.addContainer(ANOTHER, otherHome());
+        await restart();
+
+        await waitFor(() => docker.containers().length === 2, 'the leftover containers to go');
+        // A command's container and another Master's stay.
+        expect(docker.containers()).toEqual([ANOTHER, COMMAND].sort());
+        expect(callsOf(docker)).toEqual([
+          `ps -a --filter label=ares1.home=${mine['ares1.home']} --filter name=ares1- --format {{.Names}}`,
+          `rm -f ${LEFT_RUN}`,
+          `rm -f ${leftTrial}`,
+        ]);
+      });
+
+      it('keeps the service container of a Run executing, which its stage removes as it ends', async () => {
+        const s = serviceScripts();
+        const gate = tmpDir('ares1-gate-');
+        const docker = await inContainer({
+          verifyCommands: [],
+          workflow: serveStage(`while [ ! -f ${gate}/go ]; do sleep 0.02; done`),
+        });
+        setServe(s.startCommand);
+        docker.addContainer(LEFT_RUN, serviceContainerLabels((h as Harness).home));
+        const run = (h as Harness).run();
+        await waitFor(() => docker.runs().some((r) => r.network !== null), 'the E2E command');
+        const name = serviceContainerName(run.id, stageRun(run.id, 'e2e').id);
+        expect(docker.containers()).toContain(name);
+
+        expect(await (h as Harness).master.sweepServiceContainers()).toEqual([LEFT_RUN]);
+        expect(docker.containers()).toContain(name);
+        expect(docker.containers()).not.toContain(LEFT_RUN);
+
+        writeFile(join(gate, 'go'), '');
+        await (h as Harness).waitStatus(run.id, 'waiting_approval');
+        expect(stageRun(run.id, 'e2e').status).toBe('passed');
+        // The command's container went with --rm, the service's with rm -f.
+        expect(docker.containers()).toEqual([]);
+      });
+
+      it('calls no docker when no repo registered an image', async () => {
+        const docker = fakeDocker();
+        h = await harness({ config: `bins:\n  docker: ${JSON.stringify(docker.bin)}\n` });
+        docker.addContainer(LEFT_RUN, serviceContainerLabels(h.home));
+        await restart();
+        expect(await (h as Harness).master.sweepServiceContainers()).toEqual([]);
+        expect(docker.calls()).toEqual([]);
+        expect(docker.containers()).toEqual([LEFT_RUN]);
+      });
+
+      it('warns about a leftover it cannot remove, which the next sweep tries again', async () => {
+        const docker = await inContainer({ verifyCommands: [] });
+        docker.addContainer(LEFT_RUN, serviceContainerLabels((h as Harness).home), {
+          rmFails: true,
+        });
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+          await restart();
+          const warned = () =>
+            warn.mock.calls
+              .map(([message]) => String(message))
+              .filter((m) => m.startsWith('[容器]'));
+          await waitFor(() => warned().length > 0, 'the warning');
+          expect(warned()).toEqual([
+            `[容器] 补删服务留下的容器失败：1 个容器没删掉，下次再试：\n${LEFT_RUN}: Error response from daemon: cannot remove container "/${LEFT_RUN}": could not kill: permission denied (docker rm)`,
+          ]);
+        } finally {
+          warn.mockRestore();
+        }
+        expect(docker.containers()).toEqual([LEFT_RUN]);
+        await expect((h as Harness).master.sweepServiceContainers()).rejects.toThrow(LEFT_RUN);
+        expect(callsOf(docker).filter((call) => call === `rm -f ${LEFT_RUN}`)).toHaveLength(2);
+      });
+
+      it('kills the docker call of a sweep under way when the Master stops', async () => {
+        const dir = tmpDir('ares1-docker-');
+        const pidFile = join(dir, 'pid');
+        const bin = join(dir, 'docker');
+        writeFile(bin, `#!/bin/sh\necho $$ > ${JSON.stringify(pidFile)}\nexec sleep 30\n`);
+        chmodSync(bin, 0o755);
+        await inContainer({ docker: bin, verifyCommands: [] });
+        const sweeping = (h as Harness).master.sweepServiceContainers();
+        // A second call joins it.
+        expect((h as Harness).master.sweepServiceContainers()).toBe(sweeping);
+        await waitFor(
+          () => existsSync(pidFile) && readFileSync(pidFile, 'utf8').trim() !== '',
+          'docker ps',
+        );
+        const pid = Number(readFileSync(pidFile, 'utf8'));
+        await (h as Harness).close();
+        expect(await sweeping).toEqual([]);
+        await waitFor(() => {
+          try {
+            process.kill(pid, 0);
+            return false;
+          } catch {
+            return true;
+          }
+        }, 'docker ps to be killed');
+      });
     });
   });
 

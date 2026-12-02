@@ -1,11 +1,14 @@
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { serviceContainerName, trialServiceContainerName } from '../src/config/flow.js';
 import { setLang } from '../src/i18n.js';
 import {
   formatServiceFailure,
   freePort,
+  type LeftoverServiceContainersOptions,
+  removeLeftoverServiceContainers,
   type ServiceContainer,
   type ServiceFailure,
   type ServiceOptions,
@@ -684,6 +687,159 @@ describe('startService in a container', () => {
     expect(serviceEnvironmentProblem(inside, 'sh -c "exit 127"', process.env)).toBeNull();
   });
 });
+
+describe('removeLeftoverServiceContainers', () => {
+  const home = tmpDir('ares1-home-');
+  const mine = serviceContainerLabels(home);
+  const theirs = serviceContainerLabels(tmpDir('ares1-other-home-'));
+  const leftRun = serviceContainerName('run-aaaaaaaaaa', 'stage-0000000001');
+  const executing = serviceContainerName('run-bbbbbbbbbb', 'stage-0000000002');
+  const leftTrial = trialServiceContainerName('repo-cccccccccc', 'beef0001');
+  const trying = trialServiceContainerName('repo-dddddddddd', 'beef0002');
+  const command = 'ares1-0123456789abcdef';
+  const another = serviceContainerName('run-eeeeeeeeee', 'stage-0000000003');
+
+  /** A fake docker listing every kind of container: this home's, another's, none's. */
+  function populated(): FakeDocker {
+    const docker = fakeDocker();
+    for (const name of [leftRun, executing, leftTrial, trying, command]) {
+      docker.addContainer(name, mine);
+    }
+    docker.addContainer(another, theirs);
+    docker.addContainer('postgres');
+    return docker;
+  }
+
+  const sweep = (docker: FakeDocker, over: Partial<LeftoverServiceContainersOptions> = {}) =>
+    removeLeftoverServiceContainers({
+      bin: docker.bin,
+      env: process.env,
+      home,
+      activeRunIds: () => ['run-bbbbbbbbbb'],
+      trying: () => new Set(['repo-dddddddddd']),
+      ...over,
+    });
+
+  /** A docker executable that runs `script` with /bin/sh, whatever it is asked. */
+  function shellDocker(script: string): string {
+    const bin = join(tmpDir('ares1-docker-'), 'docker');
+    writeFile(bin, `#!/bin/sh\n${script}\n`);
+    chmodSync(bin, 0o755);
+    return bin;
+  }
+
+  it("lists this home's service containers and removes those of no Run executing and no repo trying", async () => {
+    const docker = populated();
+    expect(await sweep(docker)).toEqual([leftRun, leftTrial]);
+    const calls = docker.calls().map((call) => call.args);
+    expect(calls).toEqual([
+      [
+        'ps',
+        '-a',
+        '--filter',
+        `label=ares1.home=${mine['ares1.home']}`,
+        '--filter',
+        'name=ares1-',
+        '--format',
+        '{{.Names}}',
+      ],
+      ['rm', '-f', leftRun],
+      ['rm', '-f', leftTrial],
+    ]);
+    // A command's container, another home's and anything else stay.
+    expect(docker.containers()).toEqual([another, command, executing, trying, 'postgres'].sort());
+  });
+
+  it('reads the Runs executing and the repos trying once the containers are listed, and again before each removal', async () => {
+    const docker = populated();
+    const listed = () => docker.calls().some((call) => call.args[0] === 'ps');
+    const reads: boolean[] = [];
+    // Nothing executes at the first read; the Run of leftRun starts executing right after it.
+    let active: string[] = [];
+    const removed = await sweep(docker, {
+      activeRunIds: () => {
+        reads.push(listed());
+        const now = active;
+        active = ['run-aaaaaaaaaa'];
+        return now;
+      },
+      trying: () => new Set(),
+    });
+    expect(reads.every(Boolean)).toBe(true);
+    expect(removed).toEqual([executing, leftTrial, trying]);
+    expect(docker.containers()).toContain(leftRun);
+    expect(docker.calls().map((call) => call.args.join(' '))).not.toContain(`rm -f ${leftRun}`);
+  });
+
+  it('goes on to the next container when one cannot be removed, and names it', async () => {
+    const docker = fakeDocker();
+    docker.addContainer(leftRun, mine, { rmFails: true });
+    docker.addContainer(leftTrial, mine);
+    await expect(sweep(docker)).rejects.toThrow(
+      `1 个容器没删掉，下次再试：\n${leftRun}: Error response from daemon: cannot remove container "/${leftRun}": could not kill: permission denied (docker rm)`,
+    );
+    expect(docker.containers()).toEqual([leftRun]);
+
+    setLang('en');
+    docker.addContainer(leftTrial, mine, { rmFails: true });
+    const error = await sweep(docker).catch((err: Error) => err.message);
+    expect(error).toMatch(/^2 containers were not removed and will be tried again next time:\n/);
+    expect(error).not.toMatch(/[一-鿿]/);
+  });
+
+  it('looks at nothing without the docker executable, and rejects when docker does not answer', async () => {
+    const missing = join(tmpDir('ares1-no-docker-'), 'docker');
+    expect(await sweep(fakeDocker(), { bin: missing })).toEqual([]);
+
+    const down = shellDocker(
+      'echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock." >&2; exit 1',
+    );
+    await expect(
+      removeLeftoverServiceContainers({
+        bin: down,
+        env: process.env,
+        home,
+        activeRunIds: () => [],
+        trying: () => new Set(),
+      }),
+    ).rejects.toThrow('Cannot connect to the Docker daemon');
+  });
+
+  it('kills the docker call under way when the signal aborts, and resolves with what it removed', async () => {
+    const dir = tmpDir('ares1-docker-');
+    const started = join(dir, 'started');
+    const hangs = shellDocker(`echo $$ > ${JSON.stringify(started)}; exec sleep 30`);
+    const controller = new AbortController();
+    const sweeping = removeLeftoverServiceContainers({
+      bin: hangs,
+      env: process.env,
+      home,
+      activeRunIds: () => [],
+      trying: () => new Set(),
+      signal: controller.signal,
+    });
+    await waitFor(() => existsSync(started) && readFileSync(started, 'utf8').trim() !== '', 'ps');
+    const pid = Number(readFileSync(started, 'utf8'));
+    controller.abort();
+    expect(await sweeping).toEqual([]);
+    await waitFor(() => !processAlive(pid), 'docker ps to be killed');
+
+    // Aborted already: docker is not called at all.
+    const docker = populated();
+    expect(await sweep(docker, { signal: AbortSignal.abort() })).toEqual([]);
+    expect(docker.calls()).toEqual([]);
+  });
+});
+
+/** Whether the process `pid` is alive. */
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 describe('formatServiceFailure', () => {
   const failure = (over: Partial<ServiceFailure>): ServiceFailure => ({

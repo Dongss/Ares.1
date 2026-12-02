@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   writeFileSync,
 } from 'node:fs';
@@ -87,7 +88,7 @@ export const FAKE_DOCKER_NO_SHELL_IMAGE = 'ares1-test/no-shell:1';
 
 /** One call of the fake docker (`fakeDocker`). */
 export interface FakeDockerCall {
-  /** Its arguments, `run` or `rm` first. */
+  /** Its arguments, `run`, `rm` or `ps` first. */
   args: string[];
   /** For `run` with `--env-file`: the file's path, content and mode (`0o600`), read as it ran. */
   envFile: { path: string; content: string; mode: number; dirMode: number } | null;
@@ -106,6 +107,18 @@ export interface FakeDocker {
   calls(): FakeDockerCall[];
   /** The `docker run` calls so far, with what they ran. */
   runs(): (FakeDockerCall & FakeDockerRun)[];
+  /**
+   * Puts a container named `name` with `labels` on its list, as one left behind would be: `ps`
+   * lists it until `rm -f` removes it. With `rmFails`, `rm` of it fails as docker's does when it
+   * cannot remove a container, and it stays.
+   */
+  addContainer(
+    name: string,
+    labels?: Readonly<Record<string, string>>,
+    opts?: { rmFails?: boolean },
+  ): void;
+  /** The names of the containers on its list now, sorted. */
+  containers(): string[];
 }
 
 /** What a `docker run` call ran (`FakeDocker.runs`). */
@@ -132,18 +145,29 @@ export interface FakeDockerRun {
  * code; the image `FAKE_DOCKER_MISSING_IMAGE` fails with 125 and `FAKE_DOCKER_NO_SHELL_IMAGE`
  * with 127, as docker does. A service's container (`-p 127.0.0.1:P:P`) listens on this machine:
  * the `PORT` of its env-file is P, so it is at 127.0.0.1:P as the published port would be. It
- * runs in the docker CLI's process group, so stopping that stops it too. `rm -f` and anything
- * else exit 0.
+ * runs in the docker CLI's process group, so stopping that stops it too.
+ *
+ * It keeps a list of containers, one file each: a named container (`--name`) is on it while its
+ * `run` runs, with its `--label`s, and stays when the docker CLI is killed, as docker's would;
+ * `--rm` takes it off once its command exits by itself. `rm` (`-f`) takes each container named
+ * off, passing over those not on it, as docker's `-f` does; a container added with `rmFails`
+ * (`addContainer`) stays, and `rm` fails with 1 once the others are off. `ps` lists the names
+ * on it, one a line, of those that pass every `--filter`: each `label=<key>` or
+ * `label=<key>=<value>` (all of them), and `name=<part>`, a part of the name (any of them).
+ * Anything else exits 0.
  */
 export function fakeDocker(opts: { path?: string } = {}): FakeDocker {
   const dir = tmpDir('ares1-docker-');
   const bin = join(dir, 'docker');
   const log = join(dir, 'calls.jsonl');
+  const listDir = join(dir, 'containers');
+  mkdirSync(listDir);
   const script = `#!${process.execPath}
 const fs = process.getBuiltinModule('node:fs');
 const path = process.getBuiltinModule('node:path');
 const { spawnSync } = process.getBuiltinModule('node:child_process');
 const LOG = ${JSON.stringify(log)};
+const LIST = ${JSON.stringify(listDir)};
 const IMAGE_PATH = ${JSON.stringify(opts.path ?? '/usr/bin:/bin')};
 const MISSING = ${JSON.stringify(FAKE_DOCKER_MISSING_IMAGE)};
 const NO_SHELL = ${JSON.stringify(FAKE_DOCKER_NO_SHELL_IMAGE)};
@@ -154,6 +178,48 @@ const call = {
   byName: {},
   cli: { PATH: process.env.PATH, HOME: process.env.HOME },
 };
+const listed = () =>
+  fs.readdirSync(LIST).sort().map((name) => ({
+    name,
+    ...JSON.parse(fs.readFileSync(path.join(LIST, name), 'utf8')),
+  }));
+if (args[0] === 'rm') {
+  fs.appendFileSync(LOG, JSON.stringify(call) + '\\n');
+  let failed = false;
+  for (const name of args.slice(1).filter((arg) => !arg.startsWith('-'))) {
+    const file = path.join(LIST, name);
+    if (!fs.existsSync(file)) continue;
+    if (JSON.parse(fs.readFileSync(file, 'utf8')).rmFails) {
+      process.stderr.write('Error response from daemon: cannot remove container "/' + name + '": could not kill: permission denied\\n');
+      failed = true;
+      continue;
+    }
+    fs.rmSync(file, { force: true });
+  }
+  process.exit(failed ? 1 : 0);
+}
+if (args[0] === 'ps') {
+  fs.appendFileSync(LOG, JSON.stringify(call) + '\\n');
+  const labels = [];
+  const names = [];
+  for (let j = 1; j < args.length; j++) {
+    if (args[j] !== '--filter' && args[j] !== '-f') continue;
+    const filter = args[++j];
+    if (filter.startsWith('label=')) labels.push(filter.slice('label='.length));
+    else if (filter.startsWith('name=')) names.push(filter.slice('name='.length));
+  }
+  const labelled = (c, filter) => {
+    const at = filter.indexOf('=');
+    if (at < 0) return Object.hasOwn(c.labels, filter);
+    return c.labels[filter.slice(0, at)] === filter.slice(at + 1);
+  };
+  for (const c of listed()) {
+    if (!labels.every((filter) => labelled(c, filter))) continue;
+    if (names.length > 0 && !names.some((part) => c.name.includes(part))) continue;
+    process.stdout.write(c.name + '\\n');
+  }
+  process.exit(0);
+}
 if (args[0] !== 'run') {
   fs.appendFileSync(LOG, JSON.stringify(call) + '\\n');
   process.exit(0);
@@ -161,12 +227,19 @@ if (args[0] !== 'run') {
 const takesValue = new Set(${JSON.stringify([...FAKE_DOCKER_VALUE_FLAGS])});
 const flags = {};
 const named = [];
+const labels = {};
+let removed = false;
 let i = 1;
 while (i < args.length && args[i].startsWith('-')) {
   const flag = args[i];
+  if (flag === '--rm') removed = true;
   if (!takesValue.has(flag)) { i += 1; continue; }
   if (flag === '--env' || flag === '-e') named.push(args[i + 1]);
-  else flags[flag] = args[i + 1];
+  else if (flag === '--label' || flag === '-l') {
+    const at = args[i + 1].indexOf('=');
+    if (at < 0) labels[args[i + 1]] = '';
+    else labels[args[i + 1].slice(0, at)] = args[i + 1].slice(at + 1);
+  } else flags[flag] = args[i + 1];
   i += 2;
 }
 const image = args[i];
@@ -200,11 +273,14 @@ if (image === NO_SHELL) {
   process.stderr.write('docker: Error response from daemon: failed to create task: exec: "/bin/sh": stat /bin/sh: no such file or directory\\n');
   process.exit(127);
 }
+const listFile = flags['--name'] ? path.join(LIST, flags['--name']) : null;
+if (listFile) fs.writeFileSync(listFile, JSON.stringify({ labels }));
 const ran = spawnSync(command[0], command.slice(1), {
   cwd: flags['-w'] ?? flags['--workdir'],
   env,
   stdio: 'inherit',
 });
+if (listFile && removed) fs.rmSync(listFile, { force: true });
 if (ran.error) {
   process.stderr.write(String(ran.error.message) + '\\n');
   process.exit(127);
@@ -251,6 +327,13 @@ process.exit(ran.status ?? 1);
       calls()
         .filter((call) => call.args[0] === 'run')
         .map((call) => ({ ...call, ...parseRun(call.args) })),
+    addContainer: (name, labels = {}, add = {}) => {
+      writeFileSync(
+        join(listDir, name),
+        JSON.stringify({ labels, ...(add.rmFails ? { rmFails: true } : {}) }),
+      );
+    },
+    containers: () => readdirSync(listDir).sort(),
   };
 }
 

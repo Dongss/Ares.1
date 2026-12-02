@@ -7,6 +7,7 @@ import type { Hono } from 'hono';
 import { ClaudeCodeAdapter } from './adapters/claude-code.js';
 import { CodexAdapter } from './adapters/codex.js';
 import { CursorAgentAdapter } from './adapters/cursor-agent.js';
+import { agentEnv } from './adapters/process.js';
 import { type AgentAdapter, readOnlyClis as readOnlyClisOf } from './adapters/types.js';
 import { createApi } from './api/server.js';
 import { defaultWebDir } from './api/static.js';
@@ -41,6 +42,8 @@ import {
   Upgrader,
 } from './upgrade/upgrader.js';
 import { errorMessage, newId, nowIso, parseJson, StoppableWork } from './util.js';
+import { dockerBin } from './verify/commands.js';
+import { removeLeftoverServiceContainers } from './verify/serve.js';
 import { RepoTrials } from './verify/trial.js';
 import { git, revParse } from './workspace/git.js';
 
@@ -235,6 +238,10 @@ export class Master {
   private readonly onEvent = (e: EventRow) => {
     if (targetBranchMovedBy(e.type)) void this.repoWorkflows.refresh();
   };
+  /** The sweeps of leftover service containers: `close` kills their docker call and waits. */
+  private readonly containerSweeps = new StoppableWork();
+  /** The `sweepServiceContainers` in progress; a second call joins it. */
+  private sweepingContainers: Promise<string[]> | undefined;
 
   private constructor(
     readonly paths: HomePaths,
@@ -265,6 +272,39 @@ export class Master {
   /** The configuration in use; reloaded when the files change. */
   get config(): LoadedConfig {
     return this.configWatcher.current;
+  }
+
+  /**
+   * Removes the containers of the services (`serve: true` stages, trials) a previous Master left
+   * behind, having stopped before it removed them (`removeLeftoverServiceContainers`): those
+   * labelled as this home's, of no Run executing now and of no repo trying now. Called with the
+   * leftover worktrees: at start, once the engine has recovered the Runs, and then daily. A
+   * recovered Run's service starts anew in a container of the same name, which goes first, so
+   * one the sweep leaves to an executing Run never outlives its next start. Without a repo that
+   * registered an image (`Repo.container`), docker is not called: no service runs in a container
+   * then. Through the docker executable config.yaml names (`dockerBin`), with the agents'
+   * environment (no GitHub or GitLab credentials); without it, nothing to do. A call while one is
+   * in progress joins it. Resolves with the names removed; rejects naming the containers it could
+   * not remove, or when docker does not answer.
+   */
+  sweepServiceContainers(): Promise<string[]> {
+    this.sweepingContainers ??= this.containerSweeps
+      // Async, so that the store failing rejects rather than throws into the pruner's round.
+      .run(async (signal) => {
+        if (!this.store.listRepos().some((repo) => repo.container)) return [];
+        return removeLeftoverServiceContainers({
+          bin: dockerBin(this.config.master.bins),
+          env: agentEnv(process.env, this.paths.agentGhConfigDir),
+          home: this.paths.home,
+          activeRunIds: () => this.engine.activeRunIds,
+          trying: () => this.trials.trying(),
+          signal,
+        });
+      })
+      .finally(() => {
+        this.sweepingContainers = undefined;
+      });
+    return this.sweepingContainers;
   }
 
   /** Open the home directory, load config and recover state. Throws if config.yaml is invalid. */
@@ -401,7 +441,8 @@ export class Master {
       })),
     });
     // Leftover worktrees of failed and cancelled Runs, and of trials a Master stopped in, go with
-    // the raw logs: at start, once the engine has recovered the Runs, and then daily.
+    // the raw logs: at start, once the engine has recovered the Runs, and then daily; so do the
+    // containers of the services a Master stopped in.
     const logPruner = new RawLogPruner(store, opts.now, () => {
       engine.sweepLeftoverWorkspaces().catch((err) => {
         console.warn(
@@ -416,6 +457,14 @@ export class Master {
           t({
             zh: `[工作目录] 补删试运行留下的工作目录失败：${errorMessage(err)}`,
             en: `[workspaces] Could not remove the leftover working directories of trials: ${errorMessage(err)}`,
+          }),
+        );
+      });
+      master?.sweepServiceContainers().catch((err) => {
+        console.warn(
+          t({
+            zh: `[容器] 补删服务留下的容器失败：${errorMessage(err)}`,
+            en: `[containers] Could not remove the leftover containers of services: ${errorMessage(err)}`,
           }),
         );
       });
@@ -498,7 +547,8 @@ export class Master {
     // Together: the scouts record that they were cut short and delete their temporary worktrees
     // while the bridges and the local backlog finish their rounds; the trials' commands are
     // killed and their worktrees deleted; the clones of repos being registered are stopped, with
-    // the programs git started, and what they cloned removed.
+    // the programs git started, and what they cloned removed; the docker call of a sweep of
+    // leftover service containers is killed, the rest left to the next Master's.
     await Promise.all([
       this.issues.stop(),
       this.gitlabIssues.stop(),
@@ -506,6 +556,7 @@ export class Master {
       this.scouting.stop(),
       this.trials.stop(),
       this.newRepos.stop(),
+      this.containerSweeps.stop(),
     ]);
     await this.engine.stop();
     await this.repoWorkflows.stop();

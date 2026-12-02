@@ -20,6 +20,7 @@ import {
   iterationKind,
   iterationProgress,
   iterationStatusOf,
+  leftoverServiceContainers,
   leftoverTrialWorktrees,
   leftoverWorkspaces,
   levelRank,
@@ -3807,6 +3808,79 @@ describe('service containers', () => {
     }
     expect(SERVICE_CONTAINER_PREFIX.startsWith(TRIAL_SERVICE_CONTAINER_PREFIX)).toBe(false);
     expect(TRIAL_SERVICE_CONTAINER_PREFIX.startsWith(SERVICE_CONTAINER_PREFIX)).toBe(false);
+  });
+
+  describe('leftoverServiceContainers', () => {
+    const left = serviceContainerName('run-aaaaaaaaaa', 'stage-0000000001');
+    const leftToo = serviceContainerName('run-aaaaaaaaaa', 'stage-0000000002');
+    const executing = serviceContainerName('run-bbbbbbbbbb', 'stage-0000000003');
+    const triedBefore = trialServiceContainerName('repo-cccccccccc', 'beef0001');
+    const trying = trialServiceContainerName('repo-dddddddddd', 'beef0002');
+    const names = [
+      left,
+      leftToo,
+      executing,
+      triedBefore,
+      trying,
+      // Commands' containers, whether their command still runs or not.
+      'ares1-0123456789',
+      'ares1-abcdefabcd',
+      // Not told by the name: a trial's without its repo, and the bare prefixes.
+      'ares1-trial-junk',
+      'ares1-trial-',
+      'ares1-serve-',
+      // Anything else docker's name filter (a substring) lets through.
+      'my-ares1-serve-run-aaaaaaaaaa-stage-x',
+      'ares1',
+      'postgres',
+    ];
+
+    it('lists the services of Runs not executing and of repos not trying, and nothing else', () => {
+      expect(
+        leftoverServiceContainers(names, ['run-bbbbbbbbbb'], new Set(['repo-dddddddddd'])),
+      ).toEqual([left, leftToo, triedBefore, 'ares1-trial-junk', 'ares1-trial-', 'ares1-serve-']);
+    });
+
+    it('takes every service of this Master when nothing executes or tries', () => {
+      expect(leftoverServiceContainers(names, [], new Set())).toEqual([
+        left,
+        leftToo,
+        executing,
+        triedBefore,
+        trying,
+        'ares1-trial-junk',
+        'ares1-trial-',
+        'ares1-serve-',
+      ]);
+    });
+
+    it('keeps every service of a Run executing, whatever its stage round', () => {
+      expect(
+        leftoverServiceContainers(
+          [left, leftToo, executing],
+          new Set(['run-aaaaaaaaaa', 'run-bbbbbbbbbb']),
+          new Set(),
+        ),
+      ).toEqual([]);
+    });
+
+    it("never takes a Run's id for the start of another's", () => {
+      // run-aaaaaaaaaa executing keeps its own, not run-aaaaaaaaaab's.
+      const longer = serviceContainerName('run-aaaaaaaaaab', 'stage-0000000004');
+      expect(leftoverServiceContainers([longer, left], ['run-aaaaaaaaaa'], new Set())).toEqual([
+        longer,
+      ]);
+    });
+
+    it('takes no command container and nothing that is not a service', () => {
+      expect(
+        leftoverServiceContainers(
+          ['ares1-0123456789', 'ares1-abcdefabcd', 'postgres', 'ares1', 'xares1-serve-run-a-b'],
+          [],
+          new Set(),
+        ),
+      ).toEqual([]);
+    });
   });
 });
 

@@ -1750,8 +1750,17 @@ export function trialWorktreeName(repoId: string, suffix: string): string {
  * trial's, or a trial's whose repo cannot be read from it.
  */
 export function trialWorktreeRepo(name: string): string | null {
-  if (!name.startsWith(TRIAL_WORKTREE_PREFIX)) return null;
-  const rest = name.slice(TRIAL_WORKTREE_PREFIX.length);
+  return trialRepoOf(name, TRIAL_WORKTREE_PREFIX);
+}
+
+/**
+ * The repo of a trial's worktree or service container, named `<prefix><repo id>-<random word>`:
+ * the repo id may hold `-`, the word does not. null for a name without `prefix`, or without a
+ * repo id before the last `-`.
+ */
+function trialRepoOf(name: string, prefix: string): string | null {
+  if (!name.startsWith(prefix)) return null;
+  const rest = name.slice(prefix.length);
   const dash = rest.lastIndexOf('-');
   return dash > 0 ? rest.slice(0, dash) : null;
 }
@@ -1800,6 +1809,34 @@ export function serviceContainerName(runId: string, stageRunId: string): string 
  */
 export function trialServiceContainerName(repoId: string, suffix: string): string {
   return `${TRIAL_SERVICE_CONTAINER_PREFIX}${repoId}-${suffix}`;
+}
+
+/**
+ * The service containers a Master left behind, having stopped before it removed them (crashed,
+ * killed, its `docker rm -f` failing): of `names`, the containers docker lists with this Master's
+ * label (`serviceContainerLabels`), those of a Run's stage (`serviceContainerName`) of no Run
+ * executing now (`activeRunIds`), and those of a trial (`trialServiceContainerName`) of no repo
+ * trying now (`trying`, repo ids). A service's container is removed before its stage, or its
+ * trial, counts as over, so a Run that is not executing, or a repo that is not trying, has none of
+ * its own in use. A trial's name the repo cannot be read from is nobody's. Any other name, a
+ * command's container (`ares1-<random id>`) among them, is not a service's: it is never taken,
+ * whether its command still runs or not.
+ */
+export function leftoverServiceContainers(
+  names: readonly string[],
+  activeRunIds: Iterable<string>,
+  trying: ReadonlySet<string>,
+): string[] {
+  // The Run's id, then `-` and the stage round's: a prefix, since both ids may hold `-`.
+  const inUse = [...activeRunIds].map((runId) => `${SERVICE_CONTAINER_PREFIX}${runId}-`);
+  return names.filter((name) => {
+    if (name.startsWith(SERVICE_CONTAINER_PREFIX)) {
+      return !inUse.some((prefix) => name.startsWith(prefix));
+    }
+    if (!name.startsWith(TRIAL_SERVICE_CONTAINER_PREFIX)) return false;
+    const repo = trialRepoOf(name, TRIAL_SERVICE_CONTAINER_PREFIX);
+    return repo === null || !trying.has(repo);
+  });
 }
 
 function stripUndefined<T extends object>(obj: T | undefined): Partial<T> {

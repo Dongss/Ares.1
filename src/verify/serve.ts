@@ -8,9 +8,10 @@
  * A repo that registered a container image gets its service in a container of it instead: the
  * docker CLI runs in the foreground in that process group, docker publishing the container's port
  * on the same port of 127.0.0.1 here, and the container is removed (`docker rm -f`) once the
- * group is stopped.
+ * group is stopped. Those a Master left behind, having stopped first, are removed by the next one
+ * (`removeLeftoverServiceContainers`).
  */
-import { type ChildProcessByStdio, spawn } from 'node:child_process';
+import { type ChildProcessByStdio, execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, mkdirSync, rmSync } from 'node:fs';
 import { request } from 'node:http';
@@ -18,6 +19,7 @@ import { createServer } from 'node:net';
 import { dirname, resolve as resolvePath } from 'node:path';
 import type { Readable } from 'node:stream';
 import { stopProcessGroup } from '../adapters/process.js';
+import { leftoverServiceContainers } from '../config/flow.js';
 import { maskSecrets, secretStream } from '../github/redact.js';
 import { t } from '../i18n.js';
 import { errorMessage, tail } from '../util.js';
@@ -191,6 +193,133 @@ export const SERVICE_HOME_LABEL = 'ares1.home';
 export function serviceContainerLabels(home: string): Record<string, string> {
   const hash = createHash('sha256').update(resolvePath(home)).digest('hex').slice(0, 16);
   return { [SERVICE_HOME_LABEL]: hash };
+}
+
+/** How long one docker call of the sweep (`removeLeftoverServiceContainers`) may take, in ms. */
+const SWEEP_DOCKER_TIMEOUT_MS = 30_000;
+
+export interface LeftoverServiceContainersOptions {
+  /** The docker executable config.yaml names (`dockerBin`). */
+  bin: string;
+  /**
+   * The docker CLI's environment: the agents' without the repos' variables, as for a Run's
+   * service (no GitHub or GitLab credentials, no DOCKER_HOST of a project's own).
+   */
+  env: NodeJS.ProcessEnv;
+  /** The Master's data directory, whose label (`serviceContainerLabels`) its containers have. */
+  home: string;
+  /** Ids of the Runs executing now; read once the containers are listed. */
+  activeRunIds: () => Iterable<string>;
+  /** Ids of the repos trying now (`RepoTrials.trying`); read once the containers are listed. */
+  trying: () => ReadonlySet<string>;
+  /** Aborted when the Master stops: the docker call under way is killed, and no other starts. */
+  signal?: AbortSignal;
+}
+
+/**
+ * Removes the containers of services this Master left behind, having stopped before it removed
+ * them (`leftoverServiceContainers`). docker lists the containers of every state labelled as this
+ * Master's (`serviceContainerLabels`) and named like a service's: `docker ps -a --filter
+ * label=ares1.home=<hash> --filter name=ares1- --format {{.Names}}`, so that another Master's on
+ * the machine are never looked at. The Runs executing and the repos trying are read after the
+ * list, so that a container started meanwhile, not listed, is never taken for a leftover, and a
+ * listed one of a Run that has started executing since stays; they are read again before each
+ * removal, so that a Run's stage round starting its service anew under the same name meanwhile
+ * keeps it. Each leftover is removed with `docker rm -f <name>`: one that cannot be does not stop
+ * the others, and once each has been tried the call rejects naming those left, which the next
+ * sweep tries again.
+ *
+ * Resolves with the names removed. Without the docker executable (`missingProgram`), nothing is
+ * looked at and none is removed: no container can have been started. A docker that does not
+ * answer (no daemon) rejects. Once `signal` aborts, the docker call under way is killed and the
+ * call resolves with what it removed so far, the rest left to the next Master's sweep.
+ */
+export async function removeLeftoverServiceContainers(
+  opts: LeftoverServiceContainersOptions,
+): Promise<string[]> {
+  if (opts.signal?.aborted || missingProgram(opts.bin, opts.env) !== null) return [];
+  const docker = (args: readonly string[]) => dockerOutput(opts, args);
+  let listed: string;
+  try {
+    listed = await docker([
+      'ps',
+      '-a',
+      '--filter',
+      `label=${SERVICE_HOME_LABEL}=${serviceContainerLabels(opts.home)[SERVICE_HOME_LABEL]}`,
+      '--filter',
+      'name=ares1-',
+      '--format',
+      '{{.Names}}',
+    ]);
+  } catch (err) {
+    // Killed as the Master stops: the next Master's sweep looks again.
+    if (opts.signal?.aborted) return [];
+    throw err;
+  }
+  const names = listed
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const leftovers = leftoverServiceContainers(names, opts.activeRunIds(), opts.trying());
+  const removed: string[] = [];
+  const failed: string[] = [];
+  for (const name of leftovers) {
+    if (opts.signal?.aborted) break;
+    // Read again before each: a Run's stage round names its container the same each time it
+    // starts the service, so a Run that went on executing meanwhile may have started it anew.
+    if (leftoverServiceContainers([name], opts.activeRunIds(), opts.trying()).length === 0) {
+      continue;
+    }
+    try {
+      await docker(['rm', '-f', name]);
+      removed.push(name);
+    } catch (err) {
+      if (opts.signal?.aborted) break;
+      // Gone meanwhile, its service having ended (`--rm`): what the sweep was after.
+      if (/no such container/i.test(errorMessage(err))) continue;
+      failed.push(`${name}: ${errorMessage(err).trim()}`);
+    }
+  }
+  if (failed.length > 0) {
+    throw new Error(
+      t({
+        zh: `${failed.length} 个容器没删掉，下次再试：\n${failed.join('\n')}`,
+        en: `${failed.length === 1 ? '1 container was' : `${failed.length} containers were`} not removed and will be tried again next time:\n${failed.join('\n')}`,
+      }),
+    );
+  }
+  return removed;
+}
+
+/**
+ * The standard output of `docker <args>`, in the Master's data directory, with the sweep's
+ * timeout and signal; rejects when docker fails, with what it wrote to standard error.
+ */
+function dockerOutput(
+  opts: Pick<LeftoverServiceContainersOptions, 'bin' | 'env' | 'home' | 'signal'>,
+  args: readonly string[],
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      opts.bin,
+      args,
+      {
+        cwd: opts.home,
+        env: opts.env,
+        timeout: SWEEP_DOCKER_TIMEOUT_MS,
+        signal: opts.signal,
+        encoding: 'utf8',
+      },
+      (err, stdout, stderr) => {
+        if (!err) {
+          resolve(stdout);
+          return;
+        }
+        const said = stderr.trim();
+        reject(new Error(said ? `${said} (docker ${args[0]})` : errorMessage(err)));
+      },
+    );
+  });
 }
 
 /**
