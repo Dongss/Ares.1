@@ -509,6 +509,59 @@ describe('the trial step', () => {
     }
   });
 
+  it("tells what kept the service from running in the repo's image, in both languages", () => {
+    const image = 'node:24';
+    const failure = (how: Partial<RepoTrialService>) =>
+      trialFailure(trial({ status: 'failed', serve, serviceResult: service(how) }));
+    const failures = () => [
+      // Found before anything ran.
+      failure({
+        reason: 'exited',
+        port: null,
+        durationMs: 0,
+        outputTail: '',
+        missingProgram: 'docker',
+        container: { kind: 'docker', image },
+      }),
+      failure({
+        reason: 'exited',
+        exitCode: 125,
+        missingProgram: image,
+        container: { kind: 'image', image },
+      }),
+      failure({
+        reason: 'exited',
+        exitCode: 127,
+        missingProgram: 'pnpm',
+        container: { kind: 'program', image },
+      }),
+    ];
+    const [docker, noImage, noProgram] = failures();
+    for (const f of failures()) expect(f).toMatchObject({ kind: 'serve', command: 'npm run dev' });
+    expect(docker?.reason).toBe('没能运行：本机找不到 docker。');
+    expect(docker?.advice).toContain('服务都要在它的容器里执行');
+    expect(docker?.advice).toContain('bins.docker');
+    expect(noImage?.reason).toBe('没能运行：docker 没能用镜像 node:24 运行容器（退出码 125）。');
+    expect(noImage?.advice).toContain('检查镜像名');
+    expect(noProgram?.reason).toBe('没能运行：镜像 node:24 里找不到 pnpm。');
+    expect(noProgram?.advice).toContain('换一个带有 pnpm 的镜像');
+    // Not this machine's PATH, nor the start command or its port to blame.
+    for (const f of failures()) {
+      expect(JSON.stringify(f)).not.toContain('PATH');
+      expect(f?.advice).not.toContain('回到第 2 步');
+    }
+
+    setLang('en');
+    const [enDocker, enImage, enProgram] = failures();
+    expect(enDocker?.reason).toBe('could not run: docker is not found on this machine.');
+    expect(enDocker?.advice).toContain('and its service run in containers of it');
+    expect(enImage?.reason).toBe(
+      'could not run: docker could not run a container of the image node:24 (exit code 125).',
+    );
+    expect(enProgram?.reason).toBe('could not run: pnpm is not found in the image node:24.');
+    expect(JSON.stringify(failures())).not.toMatch(/[一-鿿]/);
+  });
+
   it('tells the first thing that went wrong: setup, then the service, then verify', () => {
     // The service before a verify command that failed after it.
     const both = trialFailure(serviceFailed({ reason: 'timeout' }, { exitCode: 2 }));

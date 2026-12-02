@@ -600,7 +600,9 @@ function TrialServiceRow({ view }: { view: TrialServiceView }) {
     return (
       <div className="trial-row">
         {title}
-        <div className="hint text-attention">{missingProgramNote(view.missingProgram)}</div>
+        <div className="hint text-attention">
+          {missingProgramNote(view.missingProgram, view.container)}
+        </div>
       </div>
     );
   }

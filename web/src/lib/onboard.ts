@@ -400,7 +400,7 @@ function serviceFailure(trial: Pick<RepoTrial, 'serve' | 'serviceResult'>): Tria
   const { serve, serviceResult: r } = trial;
   if (!serve || !r || r.ok) return null;
   const at = { kind: 'serve' as const, command: serve.command };
-  if (r.missingProgram) return missingProgramFailure(at, r.missingProgram);
+  if (r.missingProgram) return missingProgramFailure(at, r.missingProgram, r.container);
   const step = position('commands');
   switch (r.reason) {
     case 'timeout': {
@@ -450,9 +450,9 @@ function serviceFailure(trial: Pick<RepoTrial, 'serve' | 'serviceResult'>): Tria
 /**
  * A command, or the service's start command, that could not run for want of `program`: the
  * Master's environment is to blame, so the advice is to install it, not to change the command.
- * For a command meant for a container of the repo's image (`container`), what kept it from
- * running there, and what to do about that: docker missing here, an image docker cannot run, or
- * `program` missing from the image.
+ * For a command, or a service, meant for a container of the repo's image (`container`), what
+ * kept it from running there, and what to do about that: docker missing here, an image docker
+ * cannot run, or `program` missing from the image.
  */
 function missingProgramFailure(
   at: Pick<TrialFailure, 'kind' | 'command'>,
@@ -468,8 +468,8 @@ function missingProgramFailure(
           en: `could not run: ${dockerName(program)} is not found on this machine.`,
         }),
         advice: t({
-          zh: `这个仓库登记了镜像 ${container.image}，准备命令和检查命令要在它的容器里执行。这是 Master 运行环境的问题，不是命令写错了：装好 docker，或者在 config.yaml 的 bins.docker 写明它的路径，再试一次，不用改命令。`,
-          en: `This repo registered the image ${container.image}, and its setup and verify commands run in containers of it. That is a problem of the Master's environment, not a wrong command: install docker or set its path as bins.docker in config.yaml, then try again without changing the commands.`,
+          zh: `这个仓库登记了镜像 ${container.image}，准备命令、检查命令和服务都要在它的容器里执行。这是 Master 运行环境的问题，不是命令写错了：装好 docker，或者在 config.yaml 的 bins.docker 写明它的路径，再试一次，不用改命令。`,
+          en: `This repo registered the image ${container.image}, and its setup and verify commands and its service run in containers of it. That is a problem of the Master's environment, not a wrong command: install docker or set its path as bins.docker in config.yaml, then try again without changing the commands.`,
         }),
       };
     case 'image':

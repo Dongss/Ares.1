@@ -468,7 +468,9 @@ export function trialRows(
  * Where a trial's service is: `none`, no start command to try; `waiting` for the setup commands;
  * `starting`, waiting for it to answer; `ready`, it answered (and was stopped); not ready by its
  * timeout (`timeout`), ended before it was (`exited`), or stopped with the Master (`aborted`);
- * `missing`, its start command's program is not found in the environment (`missingProgram`);
+ * `missing`, it could not run for the environment: its start command's program is not found in
+ * the environment (`missingProgram`), or, for a repo that registered an image, what `container`
+ * says kept it from running in a container of it;
  * `skipped`, never started (a setup command failed, or the trial ended before it got there).
  */
 export type TrialServiceState =
@@ -493,8 +495,16 @@ export interface TrialServiceView {
   note: string;
   /** The end of its output, once it answered or was given up on; null before. */
   outputTail: string | null;
-  /** The program its start command could not find (`missing`); null otherwise. */
+  /**
+   * The program its start command could not find (`missing`), or in a container the docker
+   * executable, the image or the program the image lacks; null otherwise.
+   */
   missingProgram: string | null;
+  /**
+   * With `missingProgram`, what kept it from running in a container of the repo's image
+   * (`RepoTrialService.container`); left out for a program missing from this machine.
+   */
+  container?: RepoTrialContainerProblem;
 }
 
 /** The name of a trial's service row, before its start command. */
@@ -529,12 +539,9 @@ export function trialServiceView(
   const r = trial.serviceResult;
   if (r?.missingProgram) {
     return {
-      ...view(
-        'missing',
-        'failed',
-        t({ zh: `找不到 ${r.missingProgram}`, en: `${r.missingProgram} not found` }),
-      ),
+      ...view('missing', 'failed', missingProgramShort(r.missingProgram, r.container)),
       missingProgram: r.missingProgram,
+      ...(r.container ? { container: r.container } : {}),
     };
   }
   if (r?.ok) {
@@ -647,9 +654,9 @@ export function trialRowNote(row: TrialRow): string {
 }
 
 /**
- * What a command's row says when it could not run for the environment (`missingProgram`): its
- * program not found on this machine, or what kept it from running in a container of the repo's
- * image (`container`).
+ * What a command's row, or the service's, says when it could not run for the environment
+ * (`missingProgram`): its program not found on this machine, or what kept it from running in a
+ * container of the repo's image (`container`).
  */
 function missingProgramShort(program: string, container?: RepoTrialContainerProblem): string {
   switch (container?.kind) {
@@ -680,17 +687,17 @@ export function dockerName(bin: string): string {
 }
 
 /**
- * Why a command could not find its program (`missingProgram`): the Master's environment, not
- * the repo, and what to do about it. For a command meant for a container of the repo's image
- * (`container`), what kept it from running there: no docker on this machine, an image docker
- * cannot run, or a program the image lacks.
+ * Why a command, or the service's start command, could not find its program (`missingProgram`):
+ * the Master's environment, not the repo, and what to do about it. For one meant for a container
+ * of the repo's image (`container`), what kept it from running there: no docker on this machine,
+ * an image docker cannot run, or a program the image lacks.
  */
 export function missingProgramNote(program: string, container?: RepoTrialContainerProblem): string {
   switch (container?.kind) {
     case 'docker':
       return t({
-        zh: `本机找不到 ${dockerName(program)}：这个仓库登记了镜像 ${container.image}，准备命令和检查命令要在它的容器里执行。这是 Master 运行环境的问题，不是仓库的问题：装好 docker，或者在 config.yaml 的 bins.docker 写明它的路径，再试一次。Run 遇到这种情况会停下来等环境修好，不返工、不消耗重做次数。`,
-        en: `${dockerName(program)} is not found on this machine: this repo registered the image ${container.image}, and its setup and verify commands run in containers of it. That is a problem of the Master's environment, not of the repo: install docker or set its path as bins.docker in config.yaml, then try again. A Run that meets it waits for the environment to be fixed, without rework or using up a redo.`,
+        zh: `本机找不到 ${dockerName(program)}：这个仓库登记了镜像 ${container.image}，准备命令、检查命令和服务都要在它的容器里执行。这是 Master 运行环境的问题，不是仓库的问题：装好 docker，或者在 config.yaml 的 bins.docker 写明它的路径，再试一次。Run 遇到这种情况会停下来等环境修好，不返工、不消耗重做次数。`,
+        en: `${dockerName(program)} is not found on this machine: this repo registered the image ${container.image}, and its setup and verify commands and its service run in containers of it. That is a problem of the Master's environment, not of the repo: install docker or set its path as bins.docker in config.yaml, then try again. A Run that meets it waits for the environment to be fixed, without rework or using up a redo.`,
       });
     case 'image':
       return t({

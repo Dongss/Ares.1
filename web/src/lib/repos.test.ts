@@ -684,6 +684,66 @@ describe('the service of a trial', () => {
     ).toEqual(['skipped', 'skipped', 'skipped']);
   });
 
+  it("tells what kept it from running in the repo's image, in both languages", () => {
+    const image = 'node:24';
+    const notStarted = service({ exitCode: null, port: null, durationMs: 0, outputTail: '' });
+    const results: RepoTrialService[] = [
+      // Found before anything ran.
+      { ...notStarted, missingProgram: 'docker', container: { kind: 'docker', image } },
+      { ...notStarted, missingProgram: '/opt/bin/docker', container: { kind: 'docker', image } },
+      service({ exitCode: 125, missingProgram: image, container: { kind: 'image', image } }),
+      service({ exitCode: 127, missingProgram: 'pnpm', container: { kind: 'program', image } }),
+    ];
+    const views = () =>
+      results.map((serviceResult) => trialServiceView(trial({ status: 'failed', serviceResult })));
+    for (const [i, view] of views().entries()) {
+      expect(view).toMatchObject({
+        state: 'missing',
+        row: 'failed',
+        missingProgram: results[i]?.missingProgram,
+        container: results[i]?.container,
+      });
+    }
+    /** Each view's note, then the note under it, as the service row shows them. */
+    const notes = () => {
+      const all = views();
+      return [
+        ...all.map((v) => v.note),
+        ...all.map((v) => missingProgramNote(v.missingProgram ?? '', v.container)),
+      ];
+    };
+    expect(notes()).toEqual([
+      '本机找不到 docker',
+      '本机找不到 docker（/opt/bin/docker）',
+      'docker 运行不了镜像 node:24',
+      '镜像里找不到 pnpm',
+      expect.stringContaining('准备命令、检查命令和服务都要在它的容器里执行'),
+      expect.stringContaining('本机找不到 docker（/opt/bin/docker）'),
+      expect.stringContaining('docker 没能用镜像 node:24 运行容器（退出码 125）'),
+      expect.stringContaining('镜像 node:24 里找不到 `pnpm`'),
+    ]);
+    expect(notes().slice(4).join('\n')).not.toContain('PATH');
+    // A program missing from this machine has no container to tell of.
+    const here = trialServiceView(
+      trial({ status: 'failed', serviceResult: { ...notStarted, missingProgram: 'uv' } }),
+    );
+    expect(here).not.toHaveProperty('container');
+    expect(missingProgramNote(here.missingProgram ?? '', here.container)).toContain('PATH');
+
+    setLang('en');
+    expect(notes()).toEqual([
+      'docker not found on this machine',
+      'docker (/opt/bin/docker) not found on this machine',
+      'docker could not run the image node:24',
+      'pnpm not found in the image',
+      expect.stringContaining('setup and verify commands and its service run in containers of it'),
+      expect.stringContaining('docker (/opt/bin/docker) is not found on this machine'),
+      expect.stringContaining('docker could not run a container of the image node:24'),
+      expect.stringContaining('`pnpm` is not found in the image node:24'),
+    ]);
+    expect(notes().join('\n')).not.toMatch(/[一-鿿]/);
+  });
+
   it('is not run after a setup command failed, or when the trial ended before it', () => {
     const failedSetup = [passed('npm ci'), { ...passed('npm run build'), ok: false, exitCode: 2 }];
     for (const status of ['running', 'failed'] as const) {

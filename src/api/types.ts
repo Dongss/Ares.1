@@ -261,8 +261,18 @@ export interface RepoTrialService {
    * environment, as for a command (`RepoTrialResult.missingProgram`): a problem of the Master's
    * environment, not of the repo. Found before anything runs, nothing of the trial runs (and the
    * service is not started); found once it exited, the verify commands still do. null otherwise.
+   * For the service of a repo that registered an image, what `container` says kept it from
+   * running in a container of it.
    */
   missingProgram: string | null;
+  /**
+   * Set with `missingProgram` when the service was to run in a container of the repo's image
+   * (`Repo.container`): what kept it from running there, as for a command
+   * (`RepoTrialResult.container`). `docker`: no docker executable here, found before anything
+   * ran; `image`: docker could not run a container of the image (exit code 125); `program`: the
+   * program its start command runs first is not in the image (exit code 127).
+   */
+  container?: RepoTrialContainerProblem;
 }
 
 /** Where a trial of a repo's commands is: under way, or over with every command passed or not. */
@@ -299,7 +309,7 @@ export interface RepoTrialResult {
   container?: RepoTrialContainerProblem;
 }
 
-/** What kept a trial's command from running in a container of the repo's image. */
+/** What kept a trial's command, or its service, from running in a container of the repo's image. */
 export interface RepoTrialContainerProblem {
   kind: ContainerProblemKind;
   image: string;

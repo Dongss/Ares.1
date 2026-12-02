@@ -3,8 +3,9 @@
 // command stage with `serve: true` starts it, on the commit the target branch is at, so that a
 // human registering a repo finds out whether its checks work and its service comes up before any
 // Run spends money on them. Like a Run's, they get the repo's environment variables and its secret
-// files in their worktree, whose values are masked in the trial's log and results. No Run is
-// created and nothing is saved; only the latest trial of each repo is kept, in memory.
+// files in their worktree, whose values are masked in the trial's log and results, and for a repo
+// that registered an image, the commands and the service run in containers of it, as a Run's do.
+// No Run is created and nothing is saved; only the latest trial of each repo is kept, in memory.
 
 import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
@@ -23,6 +24,7 @@ import type {
 import {
   leftoverTrialWorktrees,
   REPO_SERVE_DEFAULTS,
+  trialServiceContainerName,
   trialWorktreeName,
   trialWorktreeRepo,
 } from '../config/flow.js';
@@ -48,7 +50,12 @@ import {
   firstMissingCommand,
   runCommands,
 } from './commands.js';
-import { type RunningService, serviceEnvironmentProblem, startService } from './serve.js';
+import {
+  type RunningService,
+  serviceContainerLabels,
+  serviceEnvironmentProblem,
+  startService,
+} from './serve.js';
 
 export interface RepoTrialsDeps {
   store: Store;
@@ -91,9 +98,9 @@ export class RepoTrials {
    * In order: the commit the target branch is at is read; when the program some command or the
    * service's start command starts first is not found in the commands' environment
    * (`firstMissingCommand`), nothing runs and that command's result, or the service's, names it;
-   * for a repo that registered an image (`Repo.container`), whose setup and verify commands run
-   * in containers of it, only the docker executable is looked for for those
-   * (`RepoTrialResult.container` then says so).
+   * for a repo that registered an image (`Repo.container`), whose setup and verify commands and
+   * service run in containers of it, only the docker executable is looked for
+   * (`RepoTrialResult.container`, or `RepoTrialService.container`, then says so).
    * Otherwise, with commands to run or a service to try, a
    * worktree of that commit with a detached HEAD is made under worktrees/ (`trialWorktreeName`),
    * the secret files the repo has as the trial starts are written into it as a Run's worktree gets
@@ -101,13 +108,16 @@ export class RepoTrials {
    * and the setup commands run in it. When they all passed, the service is started there as a
    * command stage starts it (`startService`) and, once it answered, stopped at once, its whole
    * process group gone, before the verify commands run: they run whether it answered or not, but
-   * a service that did not makes the trial fail (its result names the program its start command
-   * could not find, as a Run's would block on it), and the Master not able to start it at all ends
-   * the trial with that error. Commands and service run as a Run's do: with the
-   * environment agents get (`prepareAgentEnv`: no GitHub or GitLab credentials) and the variables
-   * the repo has as the trial starts (`readRepoSecrets`), the setup and verify commands in
-   * containers of the repo's image when it registered one, through the docker executable
-   * config.yaml names (`commandContainer`), the service on this machine either way; the commands
+   * a service that did not makes the trial fail (when it failed for the environment, as a Run's
+   * would block on it, its result names the program its start command could not find, or in a
+   * container the docker executable, the image or the program the image lacks), and the Master
+   * not able to start it at all ends the trial with that error. Commands and service run as a
+   * Run's do: with the environment agents get (`prepareAgentEnv`: no GitHub or GitLab
+   * credentials) and the variables the repo has as the trial starts (`readRepoSecrets`); when the
+   * repo registered an image, in containers of it through the docker executable config.yaml
+   * names (`commandContainer`), the variables in the container and not the docker CLI's, the
+   * service's container named after the trial's worktree (`trialServiceContainerName`), labelled
+   * as this Master's (`serviceContainerLabels`) and removed as the service stops; the commands
    * `defaults.command_timeout_minutes` each and each stopping at the first failure, all output in
    * `trial-<repo>.log` under the logs directory (overwritten each time), killed when the Master
    * stops. The values of those variables and what the repo's secret files hold are masked
@@ -232,32 +242,33 @@ export class RepoTrials {
       const repoSecrets = readRepoSecrets(paths, repo.id);
       secrets = repoSecrets.secrets;
       const env = prepareAgentEnv(paths.agentGhConfigDir, repoSecrets.vars);
-      // As a Run's: with an image, the setup and verify commands run in a container of it with
-      // the repo's variables, and the docker CLI without them, so that none of them (a
-      // DOCKER_HOST meant for the project's own tests, say) changes where or how docker runs it.
-      // The service runs on this machine either way, with `env`.
+      // As a Run's: with an image, the setup and verify commands and the service run in
+      // containers of it with the repo's variables, and the docker CLI without them, so that none
+      // of them (a DOCKER_HOST meant for the project's own tests, say) changes where or how docker
+      // runs them. Without one, they all run on this machine with `env`.
       const container = commandContainer(
         repo.container,
         this.deps.config().master.bins,
         repoSecrets.vars,
       );
       const commandEnv = container ? agentEnv(process.env, paths.agentGhConfigDir) : env;
-      const missing = firstMissing(trial, env, commandEnv, container);
-      if (missing?.kind === 'serve') {
-        trial.serviceResult = {
-          ok: false,
-          reason: 'exited',
-          exitCode: null,
-          url: null,
-          port: null,
-          durationMs: 0,
-          outputTail: '',
-          missingProgram: missing.missing,
-        };
-        return;
-      }
+      const missing = firstMissing(trial, commandEnv, container);
       if (missing) {
         const problem = trialContainerProblem(missing.environment?.kind, container?.image);
+        if (missing.kind === 'serve') {
+          trial.serviceResult = {
+            ok: false,
+            reason: 'exited',
+            exitCode: null,
+            url: null,
+            port: null,
+            durationMs: 0,
+            outputTail: '',
+            missingProgram: missing.missing,
+            ...(problem ? { container: problem } : {}),
+          };
+          return;
+        }
         trial.results.push({
           kind: missing.kind,
           command: missing.command,
@@ -273,7 +284,9 @@ export class RepoTrials {
       }
       const { serve } = trial;
       if (trial.setupCommands.length === 0 && trial.verifyCommands.length === 0 && !serve) return;
-      dir = join(paths.worktreesDir, trialWorktreeName(repo.id, randomBytes(4).toString('hex')));
+      // The service's container, when it gets one, is named with the same word.
+      const suffix = randomBytes(4).toString('hex');
+      dir = join(paths.worktreesDir, trialWorktreeName(repo.id, suffix));
       try {
         await addDetachedWorktree(repo.path, dir, trial.sha);
       } catch (err) {
@@ -305,11 +318,23 @@ export class RepoTrials {
       if (setup.every((r) => r.passed) && !signal.aborted) {
         if (serve) {
           const begun = Date.now();
-          // Aborted while it starts, it stops itself and says so (`aborted`).
+          // Aborted while it starts, it stops itself and says so (`aborted`). In a container, the
+          // docker CLI gets the commands' environment, and the container the repo's variables.
           const started = await startService({
             command: serve.command,
             cwd: dir,
-            env,
+            env: commandEnv,
+            ...(container
+              ? {
+                  container: {
+                    image: container.image,
+                    bin: container.bin,
+                    env: container.env,
+                    name: trialServiceContainerName(repo.id, suffix),
+                    labels: serviceContainerLabels(paths.home),
+                  },
+                }
+              : {}),
             secrets,
             logPath: log,
             readyPath: serve.readyPath,
@@ -338,6 +363,10 @@ export class RepoTrials {
               en: `The Master could not start the service: ${started.error ?? ''}`,
             });
           } else {
+            const missingProgram = serviceEnvironmentProblem(started, serve.command, commandEnv);
+            const problem = missingProgram
+              ? trialContainerProblem(started.environment?.kind, started.image)
+              : undefined;
             trial.serviceResult = {
               ok: false,
               reason: started.reason,
@@ -346,7 +375,8 @@ export class RepoTrials {
               port: started.port,
               durationMs,
               outputTail: started.outputTail,
-              missingProgram: serviceEnvironmentProblem(started, serve.command, env),
+              missingProgram,
+              ...(problem ? { container: problem } : {}),
             };
           }
           this.notify(trial);
@@ -441,20 +471,23 @@ async function writeTrialFiles(dir: string, files: RepoFiles, log: string): Prom
 
 /**
  * The first command of the trial that could not find its program, in the order the trial runs
- * them: setup commands, the service's start command (`serve`), verify commands. The service is
- * looked for in `env`, this machine's, where it runs; the setup and verify commands in
- * `commandEnv`, or with `container` only the docker executable they run through
- * (`firstMissingCommand`): this machine's PATH says nothing of the image's.
+ * them: setup commands, the service's start command (`serve`), verify commands. Each is looked
+ * for in `commandEnv`, the one the commands and the service run with; with `container`, only the
+ * docker executable they all run through (`firstMissingCommand`): this machine's PATH says
+ * nothing of the image's.
  */
 function firstMissing(
   trial: RepoTrial,
-  env: NodeJS.ProcessEnv,
   commandEnv: NodeJS.ProcessEnv,
   container: CommandContainer | undefined,
 ): (NonNullable<ReturnType<typeof firstMissingCommand>> & { kind: Kind | 'serve' }) | null {
   const setup = firstMissingCommand(trial.setupCommands, commandEnv, container);
   if (setup) return { kind: 'setup', ...setup };
-  const serve = firstMissingCommand(trial.serve ? [trial.serve.command] : [], env);
+  const serve = firstMissingCommand(
+    trial.serve ? [trial.serve.command] : [],
+    commandEnv,
+    container,
+  );
   if (serve) return { kind: 'serve', ...serve };
   const verify = firstMissingCommand(trial.verifyCommands, commandEnv, container);
   return verify ? { kind: 'verify', ...verify } : null;
@@ -483,8 +516,9 @@ function trialResult(kind: Kind, result: CommandResult, env: NodeJS.ProcessEnv):
 }
 
 /**
- * What kept a command from running in a container of `image` (`RepoTrialResult.container`);
- * undefined for a command of this machine's shell, or one that met no such problem.
+ * What kept a command, or the service, from running in a container of `image`
+ * (`RepoTrialResult.container`, `RepoTrialService.container`); undefined for one of this
+ * machine's shell, or one that met no such problem.
  */
 function trialContainerProblem(
   kind: RepoTrialContainerProblem['kind'] | undefined,

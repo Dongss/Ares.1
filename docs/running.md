@@ -192,7 +192,7 @@ docker run --rm --init --name ares1-<随机 id> --user <uid>:<gid> \
   - `docker`：Master 大约每分钟按当时的 `bins.docker` 找一次 docker，找到了 Run 自己回到队首接着做，Master 重启后也会接着做。
   - `image` 和 `program`：本机看不出镜像什么时候修好了（同名的镜像可能已经重新推送，镜像仓库的登录也可能已经补上），所以 Master 不会自己去查。处理好之后在看板上重试，或者重启 Master（启动时所有因运行环境卡住的 Run 都接着做一遍，仍然不行就再卡住一次）；仓库登记的镜像改了（换成别的或者清除）时，这些 Run 也会自己接着做。
   - 接着做时记一条 `environment.resumed` 事件，`reason` 是 `found`（找到了 docker）、`restart`（Master 重启）或 `image`（仓库登记的镜像改了），数据里带着原来的 `missing`、`container` 和 `image`。
-- 试运行：结果的 `missingProgram` 是上表的 `missing`，另外多一个 `container: { kind, image }`（`kind` 是上表的三种之一）；本机找不到 docker 时什么都不跑。没登记镜像、程序在本机找不到时不带 `container`。仓库页和向导里的试运行结果按这三种情况分开提示。
+- 试运行：结果的 `missingProgram` 是上表的 `missing`，另外多一个 `container: { kind, image }`（`kind` 是上表的三种之一）；本机找不到 docker 时什么都不跑。服务的结果 `serviceResult` 也一样：服务起不来是因为这三种情况之一时，它的 `missingProgram` 和 `container` 照此填写。没登记镜像、程序在本机找不到时不带 `container`。仓库页和向导里的试运行结果按这三种情况分开提示，命令和服务都是。
 - 分叉时自动合并：`github.diverged` 数据里的 `failed` 多了 `container` 和 `image`，和本机找不到程序一样不建 Run，这一对提交之后每轮都再试。同一对提交换了一种环境问题（比如装好 docker 之后镜像又拉不下来）时再记一条、再通知一次。
 
 **限制**

@@ -52,6 +52,7 @@ import {
   repoEnvValueProblem,
   SCOUT_FAILURE_NOTIFY_AFTER,
   SCOUT_GOAL_MAX,
+  trialServiceContainerName,
 } from '../src/config/flow.js';
 import { findTemplate, githubConfigKey, gitlabConfigKey, homePaths } from '../src/config/load.js';
 import {
@@ -80,6 +81,7 @@ import type {
   Scout,
   StageRun,
 } from '../src/store/types.js';
+import { serviceContainerLabels } from '../src/verify/serve.js';
 import {
   envAddRow,
   envFormChanged,
@@ -92,6 +94,7 @@ import {
   secretFileRequest,
   trialRowNote,
   trialRows,
+  trialServiceView,
 } from '../web/src/lib/repos.js';
 import {
   ASSESS_AGENTS_YAML,
@@ -102,6 +105,7 @@ import {
   blockOverBudget,
   done,
   FAKE_DOCKER_MISSING_IMAGE,
+  type FakeDocker,
   FakeGitHub,
   FakeGitLab,
   fakeDocker,
@@ -6250,15 +6254,17 @@ describe('trying a repo’s commands', () => {
 
     /**
      * A harness whose repo registered `image` (IMAGE by default) through PATCH and the variable
-     * TOKEN, config.yaml's bins.docker `docker` (the fake's by default). Returns the fake docker.
+     * TOKEN, config.yaml's bins.docker `docker` (the fake's by default, whose image has PATH
+     * `path`). Returns the fake docker.
      */
     const inContainer = async (opts: {
       image?: string;
       docker?: string;
+      path?: string;
       setupCommands?: string[];
       verifyCommands?: string[];
     }) => {
-      const fake = fakeDocker();
+      const fake = fakeDocker(opts.path === undefined ? {} : { path: opts.path });
       h = await harness({
         setupCommands: opts.setupCommands ?? [],
         verifyCommands: opts.verifyCommands ?? [],
@@ -6281,6 +6287,30 @@ describe('trying a repo’s commands', () => {
         r.missingProgram ? [missingProgramNote(r.missingProgram, r.container)] : [],
       ),
     ];
+
+    /**
+     * The Repos page's texts about a trial's service: its row's note, and the one under it when it
+     * could not run for the environment.
+     */
+    const serviceTexts = (trial: RepoTrial) => {
+      const view = trialServiceView(trial);
+      return [
+        view.note,
+        ...(view.missingProgram ? [missingProgramNote(view.missingProgram, view.container)] : []),
+      ];
+    };
+
+    /** The fake docker's calls, `run` ones as `run <script>`, the others as their arguments. */
+    const callsOf = (docker: FakeDocker) =>
+      docker.calls().map((c) => (c.args[0] === 'run' ? `run ${c.args.at(-1)}` : c.args.join(' ')));
+
+    /** The name of the container of the service of the trial that ran in the worktree `dir`. */
+    const containerOf = (dir: string) => {
+      const prefix = `trial-${(h as Harness).repo.id}-`;
+      const base = dir.slice(dir.lastIndexOf('/') + 1);
+      expect(base.startsWith(prefix)).toBe(true);
+      return trialServiceContainerName((h as Harness).repo.id, base.slice(prefix.length));
+    };
 
     it('runs the setup and verify commands through docker run, the variables only in an env-file', async () => {
       const docker = await inContainer({
@@ -6429,31 +6459,244 @@ describe('trying a repo’s commands', () => {
       expect(docker.calls()).toEqual([]);
     });
 
-    it('starts the service on this machine, looked for in its PATH, the commands in the container', async () => {
+    it('starts the service in a container of the image through docker run -p, removed once it answered', async () => {
       const docker = await inContainer({ setupCommands: ['true'], verifyCommands: ['true'] });
-      // A start command whose program this machine lacks: found before anything runs.
-      await call('POST', '/api/repos/demo/trial', { serve: { command: `${MISSING} serve` } });
-      const missing = await trialOver();
-      expect(missing).toMatchObject({
-        status: 'failed',
-        results: [],
-        serviceResult: { ok: false, missingProgram: MISSING },
-      });
-      expect(docker.calls()).toEqual([]);
-
-      // One this machine has: it runs here, not in the container.
       const out = tmpDir('ares1-trial-serve-');
+      // The fake image's PATH has no node: the server is started by its path.
       const server = [
         `require('fs').writeFileSync(${JSON.stringify(join(out, 'token'))}, process.env.TOKEN ?? '');`,
         "require('http').createServer((req, res) => res.end('ok'))",
-        ".listen(Number(process.env.PORT), '127.0.0.1');",
+        ".listen(Number(process.env.PORT), '127.0.0.1',",
+        "() => console.log('listening on ' + process.env.PORT));",
       ].join(' ');
-      const command = `exec ${JSON.stringify(process.execPath)} -e ${JSON.stringify(server)}`;
-      await call('POST', '/api/repos/demo/trial', { serve: { command } });
+      const command = `echo "token=$TOKEN home=$HOME"; exec ${JSON.stringify(process.execPath)} -e ${JSON.stringify(server)}`;
+      const started = await call('POST', '/api/repos/demo/trial', {
+        serve: { command, readyPath: '/health' },
+      });
+      expect(started.status).toBe(202);
       const over = await trialOver();
-      expect(over).toMatchObject({ status: 'passed', serviceResult: { ok: true } });
+      expect(over).toMatchObject({
+        status: 'passed',
+        error: null,
+        results: [
+          { kind: 'setup', command: 'true', ok: true },
+          { kind: 'verify', command: 'true', ok: true },
+        ],
+        serviceResult: { ok: true, reason: null, exitCode: null, missingProgram: null },
+      });
+      expect(over.serviceResult).not.toHaveProperty('container');
+      const port = over.serviceResult?.port as number;
+      const url = `http://127.0.0.1:${port}`;
+      expect(over.serviceResult?.url).toBe(url);
+
+      const runs = docker.runs();
+      expect(runs.map((r) => r.script)).toEqual(['true', command, 'true']);
+      const [setup, service] = runs;
+      if (!setup || !service?.envFile) throw new Error('no service container with an env-file');
+      // In the worktree the commands ran in, its container named with the same random word.
+      const dir = service.args[service.args.indexOf('-w') + 1] as string;
+      expect(setup.args[setup.args.indexOf('-w') + 1]).toBe(dir);
+      const name = containerOf(dir);
+      expect(name.startsWith('ares1-trial-')).toBe(true);
+      expect(service.name).toBe(name);
+      expect(service.image).toBe(IMAGE);
+      expect(service.args.slice(0, 3)).toEqual(['run', '--rm', '--init']);
+      // Published on the port it got, on 127.0.0.1 only, where it answered.
+      expect(service.publish).toBe(`127.0.0.1:${port}:${port}`);
+      const home = serviceContainerLabels((h as Harness).master.paths.home)['ares1.home'];
+      expect(service.labels).toEqual([`ares1.home=${home}`]);
+      // The repo's variables reach the container through its env-file, never docker's command
+      // line or the docker CLI's environment.
+      expect(service.envFile.content).toContain(`TOKEN=${SECRET}\n`);
+      expect(service.envFile.content).toContain(`PORT=${port}\n`);
+      expect(service.envFile.content).toContain(`ARES1_SERVICE_URL=${url}\n`);
+      expect(JSON.stringify(service.args)).not.toContain(SECRET);
+      expect(service.byName).toEqual({});
+      expect(existsSync(service.envFile.path)).toBe(false);
       expect(readFileSync(join(out, 'token'), 'utf8')).toBe(SECRET);
-      expect(docker.runs().map((r) => r.script)).toEqual(['true', 'true']);
+      // A leftover of its name removed first; the container removed once it answered, before the
+      // verify command ran.
+      expect(callsOf(docker)).toEqual([
+        'run true',
+        `rm -f ${name}`,
+        `run ${command}`,
+        `rm -f ${name}`,
+        'run true',
+      ]);
+      await expect(fetch(url)).rejects.toThrow();
+      expect(over.serviceResult?.outputTail).toContain('token=*** home=/tmp\n');
+      expect(over.serviceResult?.outputTail).toContain(`listening on ${port}`);
+      expect(readFileSync(over.log as string, 'utf8')).not.toContain(SECRET);
+      expect(trialDirs()).toEqual([]);
+      expect(worktrees((h as Harness).repoDir)).toHaveLength(1);
+      expect(serviceTexts(over)).toEqual([expect.stringContaining(`已就绪：${url}`)]);
+    });
+
+    it('starts no service and runs nothing when docker is not found, saying so', async () => {
+      const missing = join(tmpDir('ares1-no-docker-'), 'docker');
+      const docker = await inContainer({ docker: missing, verifyCommands: ['true'] });
+      // Not looked for in this machine's PATH, which has no say over the image's: only docker.
+      await call('POST', '/api/repos/demo/trial', { serve: { command: `${MISSING} serve` } });
+      const over = await trialOver();
+      expect(over).toMatchObject({ status: 'failed', error: null, log: null, results: [] });
+      expect(over.serviceResult).toEqual({
+        ok: false,
+        reason: 'exited',
+        exitCode: null,
+        url: null,
+        port: null,
+        durationMs: 0,
+        outputTail: '',
+        missingProgram: missing,
+        container: { kind: 'docker', image: IMAGE },
+      } satisfies RepoTrialService);
+      expect(docker.calls()).toEqual([]);
+      expect(trialDirs()).toEqual([]);
+      const texts = serviceTexts(over);
+      expect(texts[0]).toBe(`本机找不到 docker（${missing}）`);
+      expect(texts.join('\n')).toContain('bins.docker');
+      expect(texts.join('\n')).toContain('服务都要在它的容器里执行');
+      expect(texts.join('\n')).not.toContain('PATH');
+
+      // With a setup command first, that command says so, and the service is not started.
+      await call('POST', '/api/repos/demo/trial', {
+        setupCommands: ['true'],
+        serve: { command: 'npm start' },
+      });
+      expect(await trialOver()).toMatchObject({
+        status: 'failed',
+        results: [
+          { kind: 'setup', missingProgram: missing, container: { kind: 'docker', image: IMAGE } },
+        ],
+        serviceResult: null,
+      });
+      expect(docker.calls()).toEqual([]);
+    });
+
+    it('says the image is to blame when docker cannot run it (125) or it lacks the start command (127)', async () => {
+      const docker = await inContainer({
+        image: FAKE_DOCKER_MISSING_IMAGE,
+        verifyCommands: ['true'],
+      });
+      await call('POST', '/api/repos/demo/trial', { serve: { command: 'npm start' } });
+      const image = await trialOver();
+      expect(image).toMatchObject({
+        status: 'failed',
+        error: null,
+        serviceResult: {
+          ok: false,
+          reason: 'exited',
+          exitCode: 125,
+          url: null,
+          missingProgram: FAKE_DOCKER_MISSING_IMAGE,
+          container: { kind: 'image', image: FAKE_DOCKER_MISSING_IMAGE },
+        },
+      });
+      expect(image.serviceResult?.outputTail).toContain('pull access denied');
+      // The verify commands still run after a service that did not answer, in the same image.
+      expect(image.results).toMatchObject([
+        { kind: 'verify', command: 'true', exitCode: 125, container: { kind: 'image' } },
+      ]);
+      const [service] = docker.runs();
+      if (!service) throw new Error('no service container');
+      const name = containerOf(service.args[service.args.indexOf('-w') + 1] as string);
+      expect(callsOf(docker)).toEqual([
+        `rm -f ${name}`,
+        'run npm start',
+        `rm -f ${name}`,
+        'run true',
+      ]);
+      const texts = serviceTexts(image);
+      expect(texts[0]).toBe(`docker 运行不了镜像 ${FAKE_DOCKER_MISSING_IMAGE}`);
+      expect(texts.join('\n')).toContain('退出码 125');
+      expect(texts.join('\n')).not.toContain('PATH');
+      expect(trialDirs()).toEqual([]);
+
+      // An image docker runs, without the program the start command runs first: it exited 127
+      // in the container, and a look in the image did not find it.
+      const set = await call('PATCH', '/api/repos/demo', { container: { image: IMAGE } });
+      expect(set.status).toBe(200);
+      await call('POST', '/api/repos/demo/trial', {
+        verifyCommands: [],
+        serve: { command: `${MISSING} serve` },
+      });
+      const program = await trialOver();
+      expect(program).toMatchObject({
+        status: 'failed',
+        error: null,
+        results: [],
+        serviceResult: {
+          ok: false,
+          reason: 'exited',
+          exitCode: 127,
+          missingProgram: MISSING,
+          container: { kind: 'program', image: IMAGE },
+        },
+      });
+      const programTexts = serviceTexts(program);
+      expect(programTexts[0]).toBe(`镜像里找不到 ${MISSING}`);
+      expect(programTexts.join('\n')).toContain(`镜像 ${IMAGE} 里找不到`);
+      expect(programTexts.join('\n')).not.toContain('PATH');
+      expect(trialDirs()).toEqual([]);
+    });
+
+    it("removes the service's container when the Master stops while it starts", async () => {
+      const docker = await inContainer({ verifyCommands: ['true'] });
+      await call('POST', '/api/repos/demo/trial', { serve: { command: 'exec sleep 30' } });
+      await waitFor(() => docker.runs().length > 0, 'the service container');
+      const stopping = h as Harness;
+      await stopping.close();
+      const [service] = docker.runs();
+      if (!service) throw new Error('no service container');
+      const name = containerOf(service.args[service.args.indexOf('-w') + 1] as string);
+      expect(callsOf(docker)).toEqual([`rm -f ${name}`, 'run exec sleep 30', `rm -f ${name}`]);
+      expect(stopping.master.trials.get(stopping.repo.id)).toMatchObject({
+        status: 'failed',
+        error: 'Master 停止了，试运行没有跑完',
+        results: [],
+        serviceResult: { ok: false, reason: 'aborted' },
+      });
+      expect(trialDirs()).toEqual([]);
+    });
+
+    it('says what kept the service from running in the container in English', async () => {
+      const fake = await inContainer({ image: FAKE_DOCKER_MISSING_IMAGE });
+      // After the Master opened, which takes its language from config.yaml.
+      setLang('en');
+      const texts: string[] = [];
+      /** The trial of `command` once over, its JSON, its log and the dashboard's texts kept. */
+      const tried = async (command: string) => {
+        await call('POST', '/api/repos/demo/trial', { serve: { command } });
+        const trial = await trialOver();
+        texts.push(JSON.stringify(trial), ...serviceTexts(trial));
+        if (trial.log) texts.push(readFileSync(trial.log, 'utf8'));
+        return trial;
+      };
+
+      expect((await tried('npm start')).serviceResult).toMatchObject({
+        container: { kind: 'image', image: FAKE_DOCKER_MISSING_IMAGE },
+      });
+      expect(texts.join('\n')).toContain(
+        `docker could not run a container of the image ${FAKE_DOCKER_MISSING_IMAGE}`,
+      );
+
+      expect((await call('PATCH', '/api/repos/demo', { container: { image: IMAGE } })).status).toBe(
+        200,
+      );
+      expect((await tried(`${MISSING} serve`)).serviceResult).toMatchObject({
+        container: { kind: 'program', image: IMAGE },
+      });
+      expect(texts.join('\n')).toContain(`\`${MISSING}\` is not found in the image ${IMAGE}`);
+
+      // docker gone from where bins.docker says.
+      rmSync(fake.bin);
+      expect((await tried('npm start')).serviceResult).toMatchObject({
+        container: { kind: 'docker', image: IMAGE },
+      });
+      expect(texts.join('\n')).toContain(`docker (${fake.bin}) is not found on this machine`);
+      expect(texts.join('\n')).toContain('and its service run in containers of it');
+
+      for (const text of texts) expect(text).not.toMatch(/\p{Script=Han}/u);
     });
 
     it('says what kept the commands from running in the container in English', async () => {
