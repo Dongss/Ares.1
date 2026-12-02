@@ -3,6 +3,7 @@ import type {
   ConfigView,
   DetectedCommands,
   DetectedEnvVars,
+  DetectedImage,
   RepoDetection,
   RepoFile,
   RepoTrial,
@@ -18,6 +19,29 @@ import {
 import { join, t } from '../../../src/i18n.js';
 import type { Repo, RepoServe } from '../../../src/store/types.js';
 import { ApiError, api } from '../lib/api.js';
+import {
+  adoptContainerSuggestion,
+  type ContainerForm,
+  containerClearWarning,
+  containerEditLabel,
+  containerFormBlank,
+  containerFormChanged,
+  containerFormInit,
+  containerFormProblem,
+  containerFormTitle,
+  containerHint,
+  containerImageLabel,
+  containerNoSuggestionNote,
+  containerPatch,
+  containerSaveLabel,
+  containerSaveTryLabel,
+  containerSuggestionAdopted,
+  containerSuggestionAdoptedNote,
+  containerSuggestionLead,
+  containerSummary,
+  containerTrialRunningNote,
+  emptyContainerForm,
+} from '../lib/container.js';
 import { useAction, useReloadOn, useResource, useTick } from '../lib/hooks.js';
 import {
   adoptServeSuggestion,
@@ -118,7 +142,8 @@ import { Badge, Collapsible, ConfirmButton, ErrorBox, Pre } from './ui.js';
 
 // The pieces of the Repos page that its cards and the wizard bringing a new project in share:
 // registering a repo, its commands, its service, trying the commands, where its requirements
-// come from, and its environment variables and secret files.
+// come from, its runtime environment (the container image), and its environment variables and
+// secret files.
 
 /** A repo's commands, one `code` each; 「None」 without any. */
 export function CommandList({ commands }: { commands: string[] }) {
@@ -477,18 +502,24 @@ export function useTrial(repoId: string) {
   };
 }
 
+/** The state of the repo's latest trial and of starting one (`useTrial`). */
+export type TrialState = ReturnType<typeof useTrial>;
+
 /**
  * The trial button and the repo's latest trial: each command's state and the service's, with the
- * end of the output of what failed. `commands`: the commands and service of the edit form to try
- * instead of the saved ones (nothing is saved); omitted on the card, which tries the saved ones.
+ * end of the output of what failed. `trial`: the trial's state, which the caller holds
+ * (`useTrial`) so that something else there can start a trial that shows here, such as the card's
+ * runtime environment form saving and trying. `commands`: the commands and service of the edit
+ * form to try instead of the saved ones (nothing is saved); omitted on the card, which tries the
+ * saved ones.
  */
 export function TrialPanel(props: {
   repo: Repo;
+  trial: TrialState;
   commands?: () => RepoTrialInput;
   disabled?: boolean;
 }) {
-  const { repo } = props;
-  const trial = useTrial(repo.id);
+  const { repo, trial } = props;
   const form = props.commands !== undefined;
   return (
     <div className="trial">
@@ -1052,6 +1083,235 @@ export function SourceSettings(props: {
   );
 }
 
+/** The state of the runtime environment form (`useContainerForm`). */
+export type ContainerFormState = ReturnType<typeof useContainerForm>;
+
+/**
+ * The form that sets or clears the image the repo's commands and service run in, from the one it
+ * registered: what keeps it from being saved (`problem`), whether saving would change anything,
+ * and saving it (PATCH /api/repos/:id with `container` only), after which it starts again from
+ * the image saved. What the Master answers when it refuses shows under the form (`error`).
+ */
+export function useContainerForm(repo: Repo) {
+  const [form, setFormState] = useState<ContainerForm>(() => containerFormInit(repo.container));
+  const action = useAction();
+  const problem = containerFormProblem(form);
+  const changed = containerFormChanged(form, repo.container);
+  /** Changes the box; what the Master said was about the image as it was. */
+  const setForm = (next: ContainerForm) => {
+    setFormState(next);
+    action.clearError();
+  };
+  /** Saves the form; the repo as the Master answers, or undefined when it was not saved. */
+  const save = async (): Promise<RepoView | undefined> => {
+    if (problem !== null) return undefined;
+    const sent = containerPatch(form);
+    const saved = await action.run(() => api.updateRepo(repo.id, sent));
+    if (saved) setFormState(containerFormInit(saved.container));
+    return saved;
+  };
+  return {
+    form,
+    setForm,
+    problem,
+    changed,
+    /** The image the repo registered, which the form started from. */
+    saved: repo.container,
+    save,
+    busy: action.busy,
+    error: action.error,
+  };
+}
+
+/**
+ * The runtime environment boxes: the image the commands and service run in, a button clearing it
+ * (saved cleared, they run in this machine's shell), what keeps it from being saved and what the
+ * Master answered. `suggestion`: the image detecting from the project files suggested, shown with
+ * its basis and a button that puts it in the box (null: detecting suggested none, which it says;
+ * undefined: not detected, or the branch could not be read, which is left unsaid). `branch`: the
+ * target branch detecting read.
+ */
+export function ContainerFields(props: {
+  container: ContainerFormState;
+  suggestion?: DetectedImage | null;
+  branch: string;
+}) {
+  const { container, suggestion } = props;
+  const { form, setForm, problem } = container;
+  const clearWarning = containerClearWarning(form, container.saved);
+  return (
+    <fieldset className="container-fields" disabled={container.busy}>
+      {suggestion && (
+        <ContainerSuggestionBox
+          suggestion={suggestion}
+          adopted={containerSuggestionAdopted(form, suggestion)}
+          onAdopt={() => setForm(adoptContainerSuggestion(suggestion))}
+        />
+      )}
+      {suggestion === null && <p className="hint">{containerNoSuggestionNote(props.branch)}</p>}
+      <label className="field">
+        <span>
+          {containerImageLabel()}
+          {t({ zh: '（可选）', en: ' (optional)' })}
+        </span>
+        <span className="container-row">
+          <input
+            className="mono"
+            value={form.image}
+            onChange={(e) => setForm({ image: e.target.value })}
+            placeholder="node:24"
+            aria-invalid={problem ? true : undefined}
+            autoComplete="off"
+            spellCheck={false}
+          />
+          <button
+            type="button"
+            onClick={() => setForm(emptyContainerForm())}
+            disabled={containerFormBlank(form)}
+          >
+            {t({ zh: '清除', en: 'Clear' })}
+          </button>
+        </span>
+        {problem && <span className="field-problem">{problem}</span>}
+      </label>
+      {clearWarning && <p className="hint text-attention">{clearWarning}</p>}
+      <p className="hint">{containerHint()}</p>
+      <ErrorBox>{container.error}</ErrorBox>
+    </fieldset>
+  );
+}
+
+/**
+ * The image detecting suggested, why, and the button that puts it in the box (not clickable while
+ * the box holds it already).
+ */
+function ContainerSuggestionBox(props: {
+  suggestion: DetectedImage;
+  adopted: boolean;
+  onAdopt: () => void;
+}) {
+  const { suggestion } = props;
+  return (
+    <div className="serve-suggestion">
+      <div className="serve-suggestion-head">
+        <span>{containerSuggestionLead()}</span>
+        <code>{suggestion.image}</code>
+        <button type="button" onClick={props.onAdopt} disabled={props.adopted}>
+          {adoptSuggestionLabel()}
+        </button>
+        {props.adopted && <span className="hint">{containerSuggestionAdoptedNote()}</span>}
+      </div>
+      <p className="hint">{suggestion.basis}</p>
+    </div>
+  );
+}
+
+/**
+ * A repo's runtime environment on its card: the image its commands and service run in, or that
+ * they run in this machine's shell, with the link that opens the form setting, changing or
+ * clearing it. `detection`: what detecting from the project files found (`useRepoDetection`),
+ * whose image the form suggests; `trial`: the card's trial, which saving and trying starts and
+ * shows. `onChanged`: after saving, with the repo as the Master answers, to reload the repos.
+ */
+export function ContainerSetting(props: {
+  repo: RepoView;
+  detection: RepoDetection | undefined;
+  trial: TrialState;
+  onChanged: (repo: RepoView) => void;
+}) {
+  const { repo } = props;
+  const [editing, setEditing] = useState(false);
+  const summary = containerSummary(repo.container);
+  const open = !editing && (
+    <>
+      {' '}
+      <button type="button" className="link" onClick={() => setEditing(true)}>
+        {containerEditLabel(repo.container)}
+      </button>
+    </>
+  );
+  return (
+    <>
+      {summary.image === null ? (
+        <>
+          <span className="muted">{summary.note}</span>
+          {open}
+        </>
+      ) : (
+        <>
+          <span className="commands">
+            <code>{summary.image}</code>
+          </span>
+          {open}
+          <div className="hint">{summary.note}</div>
+        </>
+      )}
+      {editing && (
+        <ContainerEditor
+          repo={repo}
+          detection={props.detection}
+          trial={props.trial}
+          onSaved={(saved) => {
+            setEditing(false);
+            props.onChanged(saved);
+          }}
+          onCancel={() => setEditing(false)}
+        />
+      )}
+    </>
+  );
+}
+
+/**
+ * The card's runtime environment form: saved, or saved and then the saved commands tried in the
+ * environment saved (the card's trial), or cancelled.
+ */
+function ContainerEditor(props: {
+  repo: RepoView;
+  detection: RepoDetection | undefined;
+  trial: TrialState;
+  onSaved: (repo: RepoView) => void;
+  onCancel: () => void;
+}) {
+  const { repo, detection, trial } = props;
+  const container = useContainerForm(repo);
+  const trying = trial.running || trial.busy;
+  const unsaved = container.busy || !container.changed || container.problem !== null;
+  const save = async (andTry: boolean) => {
+    const saved = await container.save();
+    if (!saved) return;
+    // A trial runs what the repo registered as it starts: the environment just saved.
+    if (andTry) void trial.start();
+    props.onSaved(saved);
+  };
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    void save(false);
+  };
+  return (
+    <form className="container-form" onSubmit={submit}>
+      <h3>{containerFormTitle()}</h3>
+      <ContainerFields
+        container={container}
+        suggestion={detection?.image}
+        branch={detection?.branch ?? repo.targetBranch}
+      />
+      <div className="form-actions">
+        <button type="submit" className="btn-primary" disabled={unsaved}>
+          {containerSaveLabel(container.busy)}
+        </button>
+        <button type="button" onClick={() => void save(true)} disabled={unsaved || trying}>
+          {containerSaveTryLabel()}
+        </button>
+        <button type="button" onClick={props.onCancel} disabled={container.busy}>
+          {t({ zh: '取消', en: 'Cancel' })}
+        </button>
+      </div>
+      {trying && container.changed && <p className="hint">{containerTrialRunningNote()}</p>}
+    </form>
+  );
+}
+
 /** The state of the form that edits a repo's environment variables (`useEnvForm`). */
 export type EnvFormState = ReturnType<typeof useEnvForm>;
 
@@ -1105,14 +1365,15 @@ export function useEnvForm(repo: RepoView) {
 }
 
 /**
- * The variables the example env file committed on the repo's target branch lists (`envVars` of
- * GET /api/repos/:id/detect), loaded for the repo and its target branch apart from the list of
- * repos, so that listing them reads no git, and again once a target branch moves
- * (`targetBranchMovedBy`: a merge or a pull, which may have changed the file) or the
- * configuration is reloaded. Null while first loading, without such a file, and when the branch
- * could not be read, which is left unsaid: it only adds suggestions.
+ * What the files committed on the repo's target branch suggest (GET /api/repos/:id/detect), read
+ * once for all that uses it: the variables its example env file lists (`envVars`) and the
+ * container image its devcontainer.json or version files suggest (`image`). Loaded for the repo
+ * and its target branch apart from the list of repos, so that listing them reads no git, and
+ * again once a target branch moves (`targetBranchMovedBy`: a merge or a pull, which may have
+ * changed the files) or the configuration is reloaded. Undefined while first loading and when the
+ * branch could not be read, which is left unsaid: it only adds suggestions.
  */
-export function useSuggestedEnv(repo: Repo): DetectedEnvVars | null {
+export function useRepoDetection(repo: Repo): RepoDetection | undefined {
   const detection = useResource(
     () => api.detectRepo(repo.id),
     `detect:${repo.id}:${repo.targetBranch}`,
@@ -1123,7 +1384,7 @@ export function useSuggestedEnv(repo: Repo): DetectedEnvVars | null {
     (e) => targetBranchMovedBy(e.type) || e.type === 'config.reloaded',
     1000,
   );
-  return detection.data?.envVars ?? null;
+  return detection.data;
 }
 
 /**

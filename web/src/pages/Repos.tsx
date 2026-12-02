@@ -7,6 +7,7 @@ import { OnboardWizard } from '../components/OnboardWizard.js';
 import {
   CommandList,
   CommandsFields,
+  ContainerSetting,
   DetectionNote,
   detectHint,
   EnvVars,
@@ -16,7 +17,9 @@ import {
   ServeView,
   SourceSettings,
   TrialPanel,
-  useSuggestedEnv,
+  type TrialState,
+  useRepoDetection,
+  useTrial,
 } from '../components/RepoForms.js';
 import { Badge, ConfirmButton, Empty, ErrorBox, TemplateProblems } from '../components/ui.js';
 import { api } from '../lib/api.js';
@@ -26,6 +29,7 @@ import {
   repoTemplateGroups,
   repoTemplateProblems,
 } from '../lib/config.js';
+import { containerLabel } from '../lib/container.js';
 import { parseLines, shortSha } from '../lib/format.js';
 import { useAction } from '../lib/hooks.js';
 import { onboardEntryHint } from '../lib/onboard.js';
@@ -95,13 +99,17 @@ function RepoCard(props: {
   const [settingSource, setSettingSource] = useState(false);
   const action = useAction();
   const noVerify = lacksVerify(repo);
-  // Lazily, on the card only: the variables the project's example env file lists.
-  const suggestedEnv = useSuggestedEnv(repo);
+  // Lazily, on the card only, read once: the variables the project's example env file lists and
+  // the image its devcontainer.json or version files suggest.
+  const detection = useRepoDetection(repo);
+  // One trial for the card and its edit form: the runtime environment form starts it too.
+  const trial = useTrial(repo.id);
 
   if (editing) {
     return (
       <EditRepo
         repo={repo}
+        trial={trial}
         onDone={() => {
           setEditing(false);
           onChanged();
@@ -160,9 +168,20 @@ function RepoCard(props: {
           </dd>
         </div>
         <div className="wide">
+          <dt>{containerLabel()}</dt>
+          <dd>
+            <ContainerSetting
+              repo={repo}
+              detection={detection}
+              trial={trial}
+              onChanged={onChanged}
+            />
+          </dd>
+        </div>
+        <div className="wide">
           <dt>{t({ zh: '环境变量', en: 'Environment variables' })}</dt>
           <dd>
-            <EnvVars repo={repo} suggested={suggestedEnv} onChanged={onChanged} />
+            <EnvVars repo={repo} suggested={detection?.envVars ?? null} onChanged={onChanged} />
           </dd>
         </div>
         <div className="wide">
@@ -191,7 +210,7 @@ function RepoCard(props: {
           onCancel={() => setSettingSource(false)}
         />
       )}
-      <TrialPanel repo={repo} />
+      <TrialPanel repo={repo} trial={trial} />
       <div className="form-actions">
         <button type="button" onClick={() => setEditing(true)}>
           {t({ zh: '修改', en: 'Edit' })}
@@ -274,7 +293,13 @@ function OwnTemplates({ repo, config }: { repo: string; config: ConfigView }) {
   );
 }
 
-function EditRepo(props: { repo: Repo; onDone: () => void; onCancel: () => void }) {
+/** `trial`: the card's trial, which the form's trial of its boxes shows in. */
+function EditRepo(props: {
+  repo: Repo;
+  trial: TrialState;
+  onDone: () => void;
+  onCancel: () => void;
+}) {
   const { repo } = props;
   const [targetBranch, setTargetBranch] = useState(repo.targetBranch);
   const [verify, setVerify] = useState(repo.verifyCommands.join('\n'));
@@ -327,6 +352,7 @@ function EditRepo(props: { repo: Repo; onDone: () => void; onCancel: () => void 
       {/* Tries the service of the boxes too: none when they have no start command. */}
       <TrialPanel
         repo={repo}
+        trial={props.trial}
         commands={() => ({
           setupCommands: parseLines(setup),
           verifyCommands: parseLines(verify),

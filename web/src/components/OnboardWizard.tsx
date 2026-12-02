@@ -59,7 +59,7 @@ import {
   SourceSettings,
   TrialResult,
   useEnvForm,
-  useSuggestedEnv,
+  useRepoDetection,
   useTrial,
 } from './RepoForms.js';
 import { Badge, ErrorBox } from './ui.js';
@@ -284,7 +284,7 @@ function SecretsStep(props: {
 }) {
   const { repo } = props;
   const env = useEnvForm(repo);
-  const suggested = useSuggestedEnv(repo);
+  const suggested = useRepoDetection(repo)?.envVars ?? null;
   const next = secretsStepNext({
     envChanged: env.changed,
     registered: repo.env.length > 0 || repo.files.length > 0,

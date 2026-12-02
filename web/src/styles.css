@@ -1475,10 +1475,11 @@ textarea:focus {
   background: none;
 }
 /*
- * The forms in a repo's card that set where its requirements come from, and that add a secret
- * file or replace one's content.
+ * The forms in a repo's card that set where its requirements come from, its runtime environment,
+ * and that add a secret file or replace one's content.
  */
 .source-form,
+.container-form,
 .secret-file-form {
   margin: 12px 0;
   padding: 12px 14px;
@@ -1487,20 +1488,38 @@ textarea:focus {
   background: var(--surface-2);
 }
 .source-form h3,
+.container-form h3,
 .secret-file-form h3 {
   margin: 0 0 10px;
 }
 .source-form .field,
+.container-form .field,
 .secret-file-form .field {
   display: block;
   margin-bottom: 12px;
 }
 .source-fields,
+.container-fields,
 .secret-file-fields {
   border: none;
   margin: 0;
   padding: 0;
   min-width: 0;
+}
+/* The image box and the button clearing it, side by side. */
+.field > .container-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 0;
+  font-weight: normal;
+}
+.container-row > input {
+  flex: 1;
+  min-width: 0;
+}
+.container-row > input[aria-invalid] {
+  border-color: var(--danger);
 }
 .source-group {
   margin: 0 0 12px;
