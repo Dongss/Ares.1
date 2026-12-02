@@ -932,6 +932,42 @@ export async function committedRootFiles(
 }
 
 /**
+ * The content of the files of `paths` (from the repo's root, subdirectories allowed, e.g.
+ * ".devcontainer/devcontainer.json") as committed at `ref`, by path: only those the commit has as
+ * regular files. A symlink is not read, since it may point anywhere, nor a path through one; a
+ * directory, a submodule or a path the commit lacks has no content either. Read from the commit
+ * only: uncommitted changes and untracked files of any worktree play no part. Throws when `ref`
+ * is unknown.
+ */
+export async function committedFileContents(
+  repo: string,
+  ref: string,
+  paths: readonly string[],
+): Promise<Record<string, string>> {
+  const commit = await revParse(repo, ref);
+  const contents: Record<string, string> = {};
+  if (paths.length === 0) return contents;
+  // ls-tree takes its paths literally (no wildcards) and finds a file in a subdirectory without
+  // -r; --full-tree: from the root wherever `repo` is.
+  const out = await gitRaw(repo, ['ls-tree', '-z', '--full-tree', commit, '--', ...paths]);
+  const wanted = new Set(paths);
+  const blobs = new Map<string, string>();
+  for (const record of out.split('\0')) {
+    // "<mode> <type> <object>\t<path>"
+    const tab = record.indexOf('\t');
+    if (tab < 0) continue;
+    const [mode, type, object] = record.slice(0, tab).split(' ');
+    const path = record.slice(tab + 1);
+    if (type !== 'blob' || mode === '120000' || !object || !wanted.has(path)) continue;
+    blobs.set(path, object);
+  }
+  for (const [path, object] of blobs) {
+    contents[path] = await gitRaw(repo, ['cat-file', 'blob', object]);
+  }
+  return contents;
+}
+
+/**
  * Whether anything under `path` (relative to the repo's root) differs between commits `a` and
  * `b`. Throws when either is unknown.
  */

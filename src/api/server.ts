@@ -69,7 +69,12 @@ import {
 import type { Upgrader } from '../upgrade/upgrader.js';
 import { errorMessage, StoppableWork } from '../util.js';
 import type { RepoTrials } from '../verify/trial.js';
-import { DETECT_READ_FILES, detectProjectCommands } from '../workspace/detect.js';
+import {
+  DETECT_READ_FILES,
+  detectContainerImage,
+  detectProjectCommands,
+  IMAGE_READ_FILES,
+} from '../workspace/detect.js';
 import {
   branchExists,
   type CommittedPathConflict,
@@ -77,6 +82,7 @@ import {
   cloneRepo,
   cloneUrlAllowed,
   committedConflictText,
+  committedFileContents,
   committedPathConflict,
   committedRootFiles,
   currentBranch,
@@ -923,13 +929,17 @@ export function createApi(deps: ApiDeps): Hono {
   });
 
   // Setup and verify commands suggested by the files at the root of the repo's target branch, as
-  // committed, and the variables its example env file lists: a worktree's uncommitted changes
-  // play no part. Saves nothing.
+  // committed, the variables its example env file lists, and the container image its
+  // devcontainer.json or version files suggest: a worktree's uncommitted changes play no part.
+  // Saves nothing.
   app.get('/api/repos/:id/detect', async (c) => {
     const repo = store.getRepo(c.req.param('id'));
     let root: CommittedRoot;
+    let imageFiles: Record<string, string>;
     try {
       root = await committedRootFiles(repo.path, repo.targetBranch, DETECT_READ_FILES);
+      // The same commit, even if the branch moved meanwhile.
+      imageFiles = await committedFileContents(repo.path, root.commit, IMAGE_READ_FILES);
     } catch (err) {
       throw new InvalidStateError(
         t({
@@ -942,6 +952,7 @@ export function createApi(deps: ApiDeps): Hono {
       branch: repo.targetBranch,
       commit: root.commit,
       ...detectProjectCommands(root),
+      image: detectContainerImage(imageFiles),
     } satisfies RepoDetection);
   });
 

@@ -208,15 +208,32 @@ export interface DetectedEnvVars {
 }
 
 /**
+ * The container image suggested for a repo's commands (`Repo.container`): the image field of its
+ * devcontainer.json, else the official image of the language its first version file (.nvmrc,
+ * .node-version, .python-version, .tool-versions) names, such as `node:20`.
+ */
+export interface DetectedImage {
+  image: string;
+  /**
+   * For people: which file and field or version it comes from, what was ignored (the other
+   * languages named) and which files said nothing usable, in the Master's language.
+   */
+  basis: string;
+}
+
+/**
  * GET /api/repos/:id/detect: the setup, verify and start commands the files at the root of the
  * repo's target branch suggest, and the variables its example env file lists
- * (`detectProjectCommands`), read from the commit it is at. `basis` and `serve.basis` are in the
- * Master's language.
+ * (`detectProjectCommands`), and the container image its devcontainer.json or version files
+ * suggest (`detectContainerImage`), read from the commit it is at. `basis`, `serve.basis` and
+ * `image.basis` are in the Master's language.
  */
 export interface RepoDetection extends DetectedCommands {
   /** The target branch read, and the commit it was at. */
   branch: string;
   commit: string;
+  /** The container image suggested; null when the files suggest none. */
+  image: DetectedImage | null;
 }
 
 /**

@@ -1171,6 +1171,7 @@ describe('HTTP API', () => {
       verify: ['pnpm build', 'pnpm test', 'go build ./...', 'go vet ./...', 'go test ./...'],
       serve: null,
       envVars: null,
+      image: null,
       basis: [
         expect.stringContaining('Node（pnpm）'),
         'Go：go.mod',
@@ -1210,6 +1211,71 @@ describe('HTTP API', () => {
     expect(basis[0]).not.toMatch(/[一-鿿]/);
     // No example env file: no variables, and no line on them.
     expect((res.json as RepoDetection).envVars).toBeNull();
+    // No devcontainer.json or version file: no image.
+    expect((res.json as RepoDetection).image).toBeNull();
+  });
+
+  it('suggests the image of the devcontainer.json committed on the target branch', async () => {
+    h = await harness();
+    const dir = initRepo();
+    writeFile(
+      join(dir, '.devcontainer', 'devcontainer.json'),
+      [
+        '{',
+        '  // The image the dev container uses.',
+        '  "name": "demo",',
+        '  "image": "mcr.microsoft.com/devcontainers/go:1-1.22-bookworm",',
+        '}',
+        '',
+      ].join('\n'),
+    );
+    writeFile(join(dir, '.nvmrc'), '20\n');
+    git(dir, 'add', '-A');
+    git(dir, 'commit', '-q', '-m', 'devcontainer');
+    // Uncommitted changes in the worktree play no part.
+    writeFile(join(dir, '.devcontainer', 'devcontainer.json'), '{ "image": "golang:1.23" }\n');
+    expect((await call('POST', '/api/repos', { name: 'mine', path: dir })).status).toBe(201);
+
+    const res = await call('GET', '/api/repos/mine/detect');
+    expect(res.status).toBe(200);
+    expect((res.json as RepoDetection).image).toEqual({
+      image: 'mcr.microsoft.com/devcontainers/go:1-1.22-bookworm',
+      basis:
+        '`.devcontainer/devcontainer.json` 的 image 字段是 `mcr.microsoft.com/devcontainers/go:1-1.22-bookworm`，和项目的开发容器用同一个镜像',
+    });
+    // The rest of the detection is as it was.
+    expect(res.json).toMatchObject({ setup: [], verify: [], serve: null, envVars: null });
+
+    setLang('en');
+    const en = (await call('GET', '/api/repos/mine/detect')).json as RepoDetection;
+    expect(en.image?.basis).toMatch(/^The image field of `\.devcontainer\/devcontainer\.json`/);
+    expect(en.image?.basis).not.toMatch(/[一-鿿]/);
+  });
+
+  it('does not read a committed devcontainer.json or version file that is a symlink', async () => {
+    h = await harness();
+    const dir = initRepo();
+    writeFile(join(dir, 'config', 'devcontainer.json'), '{ "image": "golang:1.22" }\n');
+    writeFile(join(dir, 'config', 'nvmrc'), '20\n');
+    symlinkSync('config', join(dir, '.devcontainer'));
+    symlinkSync('config/devcontainer.json', join(dir, '.devcontainer.json'));
+    symlinkSync('config/nvmrc', join(dir, '.nvmrc'));
+    writeFile(join(dir, '.python-version'), '3.12.4\n');
+    git(dir, 'add', '-A');
+    git(dir, 'commit', '-q', '-m', 'linked');
+    expect((await call('POST', '/api/repos', { name: 'mine', path: dir })).status).toBe(201);
+
+    const res = await call('GET', '/api/repos/mine/detect');
+    expect(res.status).toBe(200);
+    // Only the regular .python-version is read.
+    expect((res.json as RepoDetection).image).toEqual({
+      image: 'python:3.12',
+      basis: '`.python-version` 指定 Python `3.12.4`，用 Docker 官方的 `python:3.12` 镜像',
+    });
+
+    git(dir, 'rm', '-q', '.python-version');
+    git(dir, 'commit', '-q', '-m', 'no python');
+    expect(((await call('GET', '/api/repos/mine/detect')).json as RepoDetection).image).toBeNull();
   });
 
   it('lists the variables of the example env file committed on the target branch', async () => {
@@ -1234,6 +1300,7 @@ describe('HTTP API', () => {
       verify: ['go build ./...', 'go vet ./...', 'go test ./...'],
       serve: null,
       envVars: { names: ['DATABASE_URL'], file: '.env.example' },
+      image: null,
       basis: [
         'Go：go.mod',
         '没有建议启动命令：从 go.mod 看不出服务怎么起；项目要起服务时请按实际情况填写',

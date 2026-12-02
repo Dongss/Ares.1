@@ -2,7 +2,14 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { setLang } from '../src/i18n.js';
-import { detectProjectCommands, type ProjectFiles } from '../src/workspace/detect.js';
+import {
+  detectContainerImage,
+  detectProjectCommands,
+  IMAGE_READ_FILES,
+  type ProjectFiles,
+  stripJsonc,
+  VERSION_FILES,
+} from '../src/workspace/detect.js';
 
 afterEach(() => setLang('zh'));
 
@@ -717,6 +724,287 @@ describe('the variables detectProjectCommands reads from an example env file', (
     );
     expect(cases[1]?.basis.at(-1)).toBe(
       'Environment variables: `.env.example` has no variable a repo can register, so no names to suggest; PORT, CI are reserved names, which the Master sets itself or keeps from repos, so not listed',
+    );
+  });
+});
+
+describe('the container image detectContainerImage suggests', () => {
+  const DEVCONTAINER = '.devcontainer/devcontainer.json';
+
+  it('takes the image field of .devcontainer/devcontainer.json before .devcontainer.json', () => {
+    expect(
+      detectContainerImage({
+        [DEVCONTAINER]: '{ "image": "golang:1.22" }',
+        '.devcontainer.json': '{ "image": "rust:1.78" }',
+        '.nvmrc': '20\n',
+      }),
+    ).toEqual({
+      image: 'golang:1.22',
+      basis:
+        '`.devcontainer/devcontainer.json` 的 image 字段是 `golang:1.22`，和项目的开发容器用同一个镜像',
+    });
+    expect(detectContainerImage({ '.devcontainer.json': '{ "image": "rust:1.78" }' })?.image).toBe(
+      'rust:1.78',
+    );
+  });
+
+  it('reads JSON with comments, leaving a // inside a string alone', () => {
+    const text = [
+      '// For format details, see https://aka.ms/devcontainer.json.',
+      '{',
+      '  /* The name',
+      '     shown in VS Code. */',
+      '  "name": "Demo // not a comment /* nor this */",',
+      '  "image": "mcr.microsoft.com/devcontainers/typescript-node:1-20-bookworm", // the image',
+      '  "postCreateCommand": "echo \\"//\\" && npm ci"',
+      '}',
+    ].join('\n');
+    expect(detectContainerImage({ [DEVCONTAINER]: text })?.image).toBe(
+      'mcr.microsoft.com/devcontainers/typescript-node:1-20-bookworm',
+    );
+    expect(JSON.parse(stripJsonc(text))).toEqual({
+      name: 'Demo // not a comment /* nor this */',
+      image: 'mcr.microsoft.com/devcontainers/typescript-node:1-20-bookworm',
+      postCreateCommand: 'echo "//" && npm ci',
+    });
+    // A byte order mark and Windows line ends too.
+    expect(
+      detectContainerImage({ [DEVCONTAINER]: '\uFEFF{\r\n"image": "node:22" // x\r\n}' }),
+    ).toMatchObject({ image: 'node:22' });
+  });
+
+  it('allows trailing commas, after a comment too', () => {
+    const text = `{
+  "image": "python:3.12",
+  "features": { "ghcr.io/devcontainers/features/node:1": {}, },
+  "forwardPorts": [3000, 8000,],
+  "customizations": {}, // last
+}`;
+    expect(detectContainerImage({ [DEVCONTAINER]: text })?.image).toBe('python:3.12');
+    // A comma in a string is no trailing comma.
+    expect(JSON.parse(stripJsonc('{ "a": "x,}", }'))).toEqual({ a: 'x,}' });
+  });
+
+  it('suggests nothing from a devcontainer built from a Dockerfile, and goes on', () => {
+    const built = '{ "build": { "dockerfile": "Dockerfile" } }';
+    expect(detectContainerImage({ [DEVCONTAINER]: built })).toBeNull();
+    expect(detectContainerImage({ [DEVCONTAINER]: '{ "dockerFile": "Dockerfile" }' })).toBeNull();
+    expect(
+      detectContainerImage({ [DEVCONTAINER]: '{ "dockerComposeFile": "compose.yaml" }' }),
+    ).toBeNull();
+    expect(detectContainerImage({ [DEVCONTAINER]: built, '.nvmrc': 'v20.11.0\n' })).toEqual({
+      image: 'node:20',
+      basis:
+        '`.nvmrc` 指定 Node `v20.11.0`，用 Docker 官方的 `node:20` 镜像；没有用的：`.devcontainer/devcontainer.json` 用 Dockerfile 构建镜像，没有 image 字段',
+    });
+    // The other devcontainer file comes next.
+    expect(
+      detectContainerImage({ [DEVCONTAINER]: built, '.devcontainer.json': '{"image":"node:22"}' }),
+    ).toMatchObject({ image: 'node:22' });
+  });
+
+  it('suggests nothing from a devcontainer.json it cannot parse or without an image', () => {
+    for (const text of [
+      '{ "image": "node:20" ',
+      '{ "image": node:20 }',
+      '"node:20"',
+      '["node:20"]',
+      '',
+      '{ "name": "demo" }',
+      '{ "image": 20 }',
+      '{ "image": "  " }',
+    ]) {
+      expect(detectContainerImage({ [DEVCONTAINER]: text })).toBeNull();
+    }
+    expect(
+      detectContainerImage({ [DEVCONTAINER]: '{ "image": ', '.python-version': '3.12\n' })?.basis,
+    ).toContain('没有用的：`.devcontainer/devcontainer.json` 解析不了');
+  });
+
+  it('suggests nothing from an image with a variable in it', () => {
+    // A devcontainer variable, which only the dev container tools fill in.
+    const text = `{ "image": "mcr.microsoft.com/devcontainers/base:\${localEnv:VARIANT}" }`;
+    expect(detectContainerImage({ [DEVCONTAINER]: text })).toBeNull();
+    expect(detectContainerImage({ [DEVCONTAINER]: text, '.nvmrc': '22' })).toMatchObject({
+      image: 'node:22',
+      basis: expect.stringContaining('里有变量'),
+    });
+  });
+
+  it('suggests no image that cannot be registered', () => {
+    for (const image of ['--privileged', 'node 20', `node:${'2'.repeat(600)}`]) {
+      const text = JSON.stringify({ image });
+      expect(detectContainerImage({ [DEVCONTAINER]: text })).toBeNull();
+      expect(detectContainerImage({ [DEVCONTAINER]: text, '.nvmrc': '20' })).toMatchObject({
+        image: 'node:20',
+        basis: expect.stringContaining('的 image 字段不能登记：'),
+      });
+    }
+    // Nor one a version file would make too long.
+    expect(detectContainerImage({ '.nvmrc': `${'2'.repeat(600)}\n` })).toBeNull();
+  });
+
+  it('takes the major version of .nvmrc and .node-version', () => {
+    for (const version of ['20', 'v20', '20.11.0', 'v20.11.0', '20.x', '  20.11.1  ']) {
+      expect(detectContainerImage({ '.nvmrc': `${version}\n` })?.image).toBe('node:20');
+      expect(detectContainerImage({ '.node-version': version })?.image).toBe('node:20');
+    }
+    expect(detectContainerImage({ '.nvmrc': '# the LTS\n\n22.1.0 # current\n' })).toEqual({
+      image: 'node:22',
+      basis: '`.nvmrc` 指定 Node `22.1.0`，用 Docker 官方的 `node:22` 镜像',
+    });
+    // .nvmrc first.
+    expect(detectContainerImage({ '.nvmrc': '18', '.node-version': '18' })?.basis).toMatch(
+      /^`\.nvmrc`/,
+    );
+  });
+
+  it('takes the major and minor version of .python-version', () => {
+    for (const version of ['3.12', '3.12.4', '3.13.0rc1', '3.12.4\n3.11.9\n']) {
+      expect(detectContainerImage({ '.python-version': version })?.image).toMatch(
+        /^python:3\.1[23]$/,
+      );
+    }
+    expect(detectContainerImage({ '.python-version': '3.12.4\n3.11.9\n' })?.image).toBe(
+      'python:3.12',
+    );
+    expect(detectContainerImage({ '.python-version': '3' })).toBeNull();
+  });
+
+  it('takes nodejs, python, golang and rust from .tool-versions in its line order', () => {
+    const cases: [string, string][] = [
+      ['nodejs 20.11.0', 'node:20'],
+      ['python 3.12.4 2.7.18', 'python:3.12'],
+      ['golang 1.22.3', 'golang:1.22'],
+      ['rust 1.78.0', 'rust:1.78'],
+    ];
+    for (const [line, image] of cases) {
+      expect(detectContainerImage({ '.tool-versions': `${line}\n` })?.image).toBe(image);
+    }
+    expect(
+      detectContainerImage({
+        '.tool-versions': '# tools\nterraform 1.7.0\nruby 3.3.0\ngolang 1.22.3 # go\n',
+      }),
+    ).toEqual({
+      image: 'golang:1.22',
+      basis: '`.tool-versions` 的 golang 指定 Go `1.22.3`，用 Docker 官方的 `golang:1.22` 镜像',
+    });
+    // Tools it does not know, a line without a version and versions it cannot make an image of.
+    expect(
+      detectContainerImage({ '.tool-versions': 'java 21\nnodejs\nrust stable\ngolang 1\n' }),
+    ).toBeNull();
+  });
+
+  it('skips what names no exact version, such as lts/*, system or pypy', () => {
+    for (const [file, text] of [
+      ['.nvmrc', 'lts/*'],
+      ['.nvmrc', 'lts/iron'],
+      ['.nvmrc', 'node'],
+      ['.node-version', 'stable'],
+      ['.nvmrc', '>=18'],
+      ['.nvmrc', ''],
+      ['.python-version', 'system'],
+      ['.python-version', 'pypy3.10-7.3.12'],
+      ['.python-version', '3.12-dev'],
+      ['.tool-versions', 'nodejs lts\npython system\n'],
+    ] as const) {
+      expect(detectContainerImage({ [file]: text })).toBeNull();
+    }
+    expect(detectContainerImage({ '.nvmrc': 'lts/*\n', '.python-version': '3.12\n' })).toEqual({
+      image: 'python:3.12',
+      basis:
+        '`.python-version` 指定 Python `3.12`，用 Docker 官方的 `python:3.12` 镜像；没有用的：`.nvmrc` 的 `lts/*` 推不出具体的 Node 版本',
+    });
+  });
+
+  it('suggests only the first language named, and says the others were ignored', () => {
+    expect(
+      detectContainerImage({
+        '.nvmrc': '20\n',
+        '.node-version': '20.11.0\n',
+        '.python-version': '3.12\n',
+        '.tool-versions': 'nodejs 20.11.0\npython 3.12.4\ngolang 1.22.3\nnodejs 18.0.0\n',
+      }),
+    ).toEqual({
+      image: 'node:20',
+      basis:
+        '`.nvmrc` 指定 Node `20`，用 Docker 官方的 `node:20` 镜像；`python:3.12`（`.python-version`）、`golang:1.22`（`.tool-versions` 的 golang）、`node:18`（`.tool-versions` 的 nodejs）被忽略了：只建议排在最前面的一个，项目要几种工具链时请换成都装好了的镜像',
+    });
+    // The devcontainer's image is the project's own: nothing is said of the version files.
+    expect(
+      detectContainerImage({ [DEVCONTAINER]: '{"image":"node:20"}', '.python-version': '3.12' })
+        ?.basis,
+    ).not.toContain('python');
+  });
+
+  it('suggests nothing without any of its files', () => {
+    expect(detectContainerImage({})).toBeNull();
+    expect(detectContainerImage({ 'package.json': '{}', '.env.example': 'A=1' })).toBeNull();
+    expect(IMAGE_READ_FILES).toEqual([
+      '.devcontainer/devcontainer.json',
+      '.devcontainer.json',
+      '.nvmrc',
+      '.node-version',
+      '.python-version',
+      '.tool-versions',
+    ]);
+  });
+
+  it('gives the image of every row of the version files table in docs/examples/README.md', () => {
+    const readme = readFileSync(join(import.meta.dirname, '../docs/examples/README.md'), 'utf8');
+    let rows = 0;
+    for (const line of readme.split('\n')) {
+      const cells = /^\s*\| (`\.[^|]+) \| `([^`]+)` \| `([^`]+)` \|$/.exec(line);
+      if (!cells?.[1]) continue;
+      const files = [...cells[1].matchAll(/`([^`]+)`/g)].map((m) => m[1] as string);
+      for (const file of files) {
+        expect(VERSION_FILES).toContain(file);
+        expect(detectContainerImage({ [file]: `${cells[2]}\n` })?.image, line).toBe(cells[3]);
+        rows++;
+      }
+    }
+    expect(rows).toBe(7);
+  });
+
+  it('writes the basis in English with no Chinese left', () => {
+    setLang('en');
+    const cases = [
+      detectContainerImage({ [DEVCONTAINER]: '{"image":"node:20"}' }),
+      detectContainerImage({
+        [DEVCONTAINER]: '{ "build": {} }',
+        '.devcontainer.json': `{ "image": "a:\${x}" }`,
+        '.nvmrc': 'lts/*',
+        '.node-version': '',
+        '.python-version': 'system',
+        '.tool-versions': 'golang 1.22.3\npython 3.12.1\nrust 1.78.0\n',
+      }),
+      detectContainerImage({ [DEVCONTAINER]: '{', '.nvmrc': '20' }),
+      detectContainerImage({ [DEVCONTAINER]: '{"dockerComposeFile":"x"}', '.nvmrc': '20' }),
+      detectContainerImage({ [DEVCONTAINER]: '{"name":"x"}', '.nvmrc': '20' }),
+      detectContainerImage({ [DEVCONTAINER]: '{"image":"-x"}', '.nvmrc': '20' }),
+      detectContainerImage({ '.tool-versions': 'nodejs 20\npython 3.12\n' }),
+    ];
+    for (const found of cases) {
+      expect(found).not.toBeNull();
+      expect(found?.basis).not.toMatch(/[一-鿿]/);
+    }
+    expect(cases[0]?.basis).toBe(
+      "The image field of `.devcontainer/devcontainer.json` is `node:20`, the image of the project's dev container",
+    );
+    expect(cases[1]).toEqual({
+      image: 'golang:1.22',
+      basis: [
+        "The golang line of `.tool-versions` asks for Go `1.22.3`, so Docker's official `golang:1.22` image",
+        '`python:3.12` (the python line of `.tool-versions`), `rust:1.78` (the rust line of `.tool-versions`) were ignored, as only the first is suggested: if the project needs several toolchains, pick an image that has them all',
+        'not used: `.devcontainer/devcontainer.json` builds its image from a Dockerfile and has no image field',
+        `the image field \`a:\${x}\` of \`.devcontainer.json\` has a variable in it`,
+        "`.nvmrc`'s `lts/*` names no exact Node version",
+        '`.node-version` is empty',
+        "`.python-version`'s `system` names no exact Python version",
+      ].join('; '),
+    });
+    expect(cases[6]?.basis).toContain(
+      '`python:3.12` (the python line of `.tool-versions`) was ignored',
     );
   });
 });

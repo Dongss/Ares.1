@@ -187,6 +187,7 @@ describe('detecting commands on the edit form', () => {
     setup,
     serve,
     envVars: null,
+    image: null,
     basis: ['Go：go.mod'],
   });
 

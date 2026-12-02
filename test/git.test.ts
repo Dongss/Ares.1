@@ -21,6 +21,7 @@ import {
   cloneUrlAllowed,
   commitAll,
   commitTime,
+  committedFileContents,
   committedPathConflict,
   committedYamlFiles,
   conflictedFiles,
@@ -165,6 +166,56 @@ describe('git workspace', () => {
       { file: 'new.yaml', source: 'id: new\n' },
     ]);
     await expect(committedYamlFiles(repo, 'nope', dir)).rejects.toThrow();
+  });
+
+  it('reads files by path as committed, in subdirectories too, never through a symlink', async () => {
+    const repo = initRepo();
+    writeFile(join(repo, '.devcontainer', 'devcontainer.json'), '{ "image": "node:20" }\n');
+    writeFile(join(repo, '.nvmrc'), 'v20.11.0\n');
+    writeFile(join(repo, 'config', 'python-version'), '3.12\n');
+    symlinkSync('config/python-version', join(repo, '.python-version'));
+    symlinkSync('config', join(repo, 'linked'));
+    writeFile(join(repo, 'dir', 'file'), 'x\n');
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-q', '-m', 'files');
+    const committed = {
+      '.devcontainer/devcontainer.json': '{ "image": "node:20" }\n',
+      '.nvmrc': 'v20.11.0\n',
+    };
+    const paths = [
+      '.devcontainer/devcontainer.json',
+      '.nvmrc',
+      // A symlink, a path through a symlinked directory, a directory, a path the commit lacks,
+      // and one that would match others as a wildcard: none has content.
+      '.python-version',
+      'linked/python-version',
+      'dir',
+      'missing.json',
+      '*.json',
+      '.devcontainer/*',
+    ];
+    expect(await committedFileContents(repo, 'main', paths)).toEqual(committed);
+    expect(await committedFileContents(repo, 'main', [])).toEqual({});
+
+    // Uncommitted changes and untracked files play no part, and paths are from the root
+    // wherever git runs.
+    writeFile(join(repo, '.nvmrc'), '22\n');
+    writeFile(join(repo, '.devcontainer.json'), '{}\n');
+    const before = await revParse(repo, 'main');
+    expect(await committedFileContents(repo, 'main', [...paths, '.devcontainer.json'])).toEqual(
+      committed,
+    );
+    expect(await committedFileContents(join(repo, '.devcontainer'), 'main', paths)).toEqual(
+      committed,
+    );
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-q', '-m', 'change');
+    expect(await committedFileContents(repo, before, paths)).toEqual(committed);
+    expect(await committedFileContents(repo, 'main', ['.nvmrc', '.devcontainer.json'])).toEqual({
+      '.nvmrc': '22\n',
+      '.devcontainer.json': '{}\n',
+    });
+    await expect(committedFileContents(repo, 'nope', paths)).rejects.toThrow();
   });
 
   it('tells whether a directory differs between two commits', async () => {

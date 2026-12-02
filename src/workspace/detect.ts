@@ -6,17 +6,29 @@
 // Nothing for Go, Rust or a Makefile, whose files do not say how the service starts.
 // And the names of the environment variables the project's example env file (.env.example and
 // the like) lists, for people to register; never their values.
-// The rules follow the table of docs/examples/README.md ("在看板上登记仓库"), the one place they
+// And a container image for the repo's commands (`detectContainerImage`): the image field of its
+// devcontainer.json (.devcontainer/devcontainer.json, else .devcontainer.json; JSON with comments
+// and trailing commas, nothing from one built from a Dockerfile or with a variable in its image),
+// else the official image of the first language its version files name (.nvmrc, .node-version,
+// .python-version, .tool-versions): node:<major>, python:<major.minor>, golang:<major.minor>,
+// rust:<major.minor>; nothing from an alias such as lts/*, and nothing that does not pass
+// `containerImageProblem`.
+// The rules follow the tables of docs/examples/README.md ("在看板上登记仓库"), the one place they
 // are written for people; change both together.
 //
 // Keep this file pure logic, importing no Node module (fs, child_process, path, ...) and nothing
-// that does: the caller reads the files (`committedRootFiles` in src/workspace/git.ts), so the
-// rules are tested on plain objects, and they stay free to be shared with the dashboard, which
-// cannot bundle Node modules. The type the API returns, `DetectedCommands`, lives in
-// src/api/types.ts, which the dashboard imports.
+// that does: the caller reads the files (`committedRootFiles` and `committedFileContents` in
+// src/workspace/git.ts), so the rules are tested on plain objects, and they stay free to be
+// shared with the dashboard, which cannot bundle Node modules. The types the API returns,
+// `DetectedCommands` and `DetectedImage`, live in src/api/types.ts, which the dashboard imports.
 
-import type { DetectedCommands, DetectedEnvVars } from '../api/types.js';
-import { isEnvName, isReservedEnvName, repoEnvNameProblem } from '../config/flow.js';
+import type { DetectedCommands, DetectedEnvVars, DetectedImage } from '../api/types.js';
+import {
+  containerImageProblem,
+  isEnvName,
+  isReservedEnvName,
+  repoEnvNameProblem,
+} from '../config/flow.js';
 import { join, t } from '../i18n.js';
 
 /**
@@ -649,4 +661,307 @@ function closesQuote(text: string, quote: string): boolean {
     if (text[i] === quote) return true;
   }
   return false;
+}
+
+// ---- Container image -------------------------------------------------------------------------
+
+/** The devcontainer files whose image field is suggested, in the order looked for. */
+export const DEVCONTAINER_FILES = ['.devcontainer/devcontainer.json', '.devcontainer.json'];
+
+/** The version files at the root whose languages are suggested, in the order looked for. */
+export const VERSION_FILES = ['.nvmrc', '.node-version', '.python-version', '.tool-versions'];
+
+/**
+ * The files `detectContainerImage` reads, from the repo's root: the caller reads those committed
+ * as regular files (`committedFileContents` in src/workspace/git.ts).
+ */
+export const IMAGE_READ_FILES: readonly string[] = [...DEVCONTAINER_FILES, ...VERSION_FILES];
+
+type Language = 'node' | 'python' | 'golang' | 'rust';
+
+/** An image a version file names, and where. */
+interface VersionImage {
+  image: string;
+  /** For people: the file, and the line of .tool-versions (`.tool-versions` 的 golang). */
+  source: string;
+  /** The version as written. */
+  version: string;
+  language: Language;
+}
+
+/** The languages .tool-versions has, by the name asdf and mise give them. */
+const TOOL_LANGUAGES: Readonly<Record<string, Language>> = {
+  nodejs: 'node',
+  python: 'python',
+  golang: 'golang',
+  rust: 'rust',
+};
+
+/** Language names for the basis, the same in every language. */
+const LANGUAGE_NAMES: Readonly<Record<Language, string>> = {
+  node: 'Node',
+  python: 'Python',
+  golang: 'Go',
+  rust: 'Rust',
+};
+
+/**
+ * The container image the files of `IMAGE_READ_FILES` (`contents`: by path, only those there as
+ * regular files) suggest for a repo's commands, and the basis for people; null when they suggest
+ * none. First the image field of .devcontainer/devcontainer.json, then of .devcontainer.json:
+ * read as JSON with comments (JSONC) and trailing commas; nothing from a file that does not
+ * parse, has no image (a devcontainer built from a Dockerfile, `build` / `dockerFile`), or one
+ * with a variable (`${…}`). Then the official image of the language the version files name, in
+ * the order .nvmrc, .node-version, .python-version, .tool-versions (its lines in order):
+ * node:<major>, python:<major.minor>, golang:<major.minor>, rust:<major.minor>, skipping what
+ * names no exact version (`lts/*`, `system`, `pypy3.10`). One image only: the first; the basis
+ * says which others were ignored, and why the files there suggested nothing. Any image suggested
+ * passes `containerImageProblem`.
+ */
+export function detectContainerImage(
+  contents: Readonly<Record<string, string>>,
+): DetectedImage | null {
+  // What was there but suggests nothing, for the basis of an image suggested from a later file.
+  const skipped: string[] = [];
+  for (const file of DEVCONTAINER_FILES) {
+    const text = contents[file];
+    if (text === undefined) continue;
+    const found = devcontainerImage(file, text);
+    if ('image' in found) {
+      return {
+        image: found.image,
+        basis: withSkipped(
+          t({
+            zh: `${code(file)} 的 image 字段是 ${code(found.image)}，和项目的开发容器用同一个镜像`,
+            en: `The image field of ${code(file)} is ${code(found.image)}, the image of the project's dev container`,
+          }),
+          skipped,
+        ),
+      };
+    }
+    skipped.push(found.skipped);
+  }
+
+  const named: VersionImage[] = [];
+  for (const file of VERSION_FILES) {
+    const text = contents[file];
+    if (text === undefined) continue;
+    const found = file === '.tool-versions' ? toolVersions(text) : versionFile(file, text);
+    named.push(...found.named);
+    skipped.push(...found.skipped);
+  }
+  const [chosen, ...rest] = named;
+  if (chosen === undefined) return null;
+  const others: VersionImage[] = [];
+  for (const other of rest) {
+    if (other.image !== chosen.image && !others.some((o) => o.image === other.image)) {
+      others.push(other);
+    }
+  }
+  const lead = t({
+    zh: `${chosen.source} 指定 ${LANGUAGE_NAMES[chosen.language]} ${code(chosen.version)}，用 Docker 官方的 ${code(chosen.image)} 镜像`,
+    en: `${upperFirst(chosen.source)} asks for ${LANGUAGE_NAMES[chosen.language]} ${code(chosen.version)}, so Docker's official ${code(chosen.image)} image`,
+  });
+  const listed = others.map((o) => `${code(o.image)}（${o.source}）`);
+  const listedEn = others.map((o) => `${code(o.image)} (${o.source})`);
+  const ignored =
+    others.length === 0
+      ? ''
+      : t({
+          zh: `；${join(listed)}被忽略了：只建议排在最前面的一个，项目要几种工具链时请换成都装好了的镜像`,
+          en: `; ${join(listedEn)} ${others.length === 1 ? 'was' : 'were'} ignored, as only the first is suggested: if the project needs several toolchains, pick an image that has them all`,
+        });
+  return { image: chosen.image, basis: withSkipped(`${lead}${ignored}`, skipped) };
+}
+
+function upperFirst(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+/** `basis` and, when some files suggested nothing, why. */
+function withSkipped(basis: string, skipped: string[]): string {
+  if (skipped.length === 0) return basis;
+  return t({
+    zh: `${basis}；没有用的：${skipped.join('；')}`,
+    en: `${basis}; not used: ${skipped.join('; ')}`,
+  });
+}
+
+/** The image field of a devcontainer file, else why it suggests none. */
+function devcontainerImage(file: string, text: string): { image: string } | { skipped: string } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stripJsonc(text));
+  } catch {
+    parsed = undefined;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {
+      skipped: t({ zh: `${code(file)} 解析不了`, en: `${code(file)} could not be parsed` }),
+    };
+  }
+  const fields = parsed as Record<string, unknown>;
+  const image = typeof fields.image === 'string' ? fields.image.trim() : undefined;
+  if (image === undefined || image === '') {
+    const built = 'build' in fields || 'dockerFile' in fields || 'dockerfile' in fields;
+    const compose = 'dockerComposeFile' in fields;
+    return {
+      skipped: built
+        ? t({
+            zh: `${code(file)} 用 Dockerfile 构建镜像，没有 image 字段`,
+            en: `${code(file)} builds its image from a Dockerfile and has no image field`,
+          })
+        : compose
+          ? t({
+              zh: `${code(file)} 用 Docker Compose，没有 image 字段`,
+              en: `${code(file)} uses Docker Compose and has no image field`,
+            })
+          : t({ zh: `${code(file)} 没有 image 字段`, en: `${code(file)} has no image field` }),
+    };
+  }
+  if (image.includes('${')) {
+    return {
+      skipped: t({
+        zh: `${code(file)} 的 image 字段 ${code(image)} 里有变量`,
+        en: `the image field ${code(image)} of ${code(file)} has a variable in it`,
+      }),
+    };
+  }
+  const problem = containerImageProblem(image);
+  if (problem !== null) {
+    return {
+      skipped: t({
+        zh: `${code(file)} 的 image 字段不能登记：${problem}`,
+        en: `the image field of ${code(file)} cannot be registered: ${problem}`,
+      }),
+    };
+  }
+  return { image };
+}
+
+/**
+ * JSON with comments (`//` to the end of the line, `/* … *\/`) and trailing commas, as VS Code
+ * writes devcontainer.json, made plain JSON: the comments become blanks and the commas before a
+ * `}` or `]` go. Strings are copied as they are, so a `//` in one (a URL) stays. A byte order
+ * mark is dropped.
+ */
+export function stripJsonc(text: string): string {
+  const out: string[] = [];
+  // Where in `out` the last character that is not whitespace is, to drop a trailing comma.
+  let last = -1;
+  let i = text.startsWith('﻿') ? 1 : 0;
+  while (i < text.length) {
+    const c = text[i] as string;
+    if (c === '"') {
+      let end = i + 1;
+      while (end < text.length && text[end] !== '"') end += text[end] === '\\' ? 2 : 1;
+      out.push(text.slice(i, end + 1));
+      last = out.length - 1;
+      i = end + 1;
+      continue;
+    }
+    if (c === '/' && text[i + 1] === '/') {
+      const end = text.indexOf('\n', i);
+      i = end < 0 ? text.length : end;
+      continue;
+    }
+    if (c === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      out.push(' ');
+      i = end < 0 ? text.length : end + 2;
+      continue;
+    }
+    if ((c === '}' || c === ']') && last >= 0 && out[last] === ',') out[last] = ' ';
+    out.push(c);
+    if (!/\s/.test(c)) last = out.length - 1;
+    i++;
+  }
+  return out.join('');
+}
+
+/** The lines of a version file that say something: `#` comments and blank lines left out. */
+function versionLines(text: string): string[] {
+  return text
+    .replace(/^﻿/, '')
+    .split(/\r?\n/)
+    .map((line) => line.replace(/#.*/, '').trim())
+    .filter((line) => line !== '');
+}
+
+/** The image of .nvmrc, .node-version or .python-version: its first version. */
+function versionFile(file: string, text: string): { named: VersionImage[]; skipped: string[] } {
+  const language: Language = file === '.python-version' ? 'python' : 'node';
+  // pyenv lists several versions, the first the one used; the others are fallbacks.
+  const version = versionLines(text)[0]?.split(/\s+/)[0];
+  if (version === undefined) {
+    return {
+      named: [],
+      skipped: [t({ zh: `${code(file)} 是空的`, en: `${code(file)} is empty` })],
+    };
+  }
+  return versionImage(language, version, code(file));
+}
+
+/** The images of the lines of .tool-versions for the languages known, in the file's order. */
+function toolVersions(text: string): { named: VersionImage[]; skipped: string[] } {
+  const named: VersionImage[] = [];
+  const skipped: string[] = [];
+  for (const line of versionLines(text)) {
+    const [tool = '', version] = line.split(/\s+/);
+    const language = Object.hasOwn(TOOL_LANGUAGES, tool) ? TOOL_LANGUAGES[tool] : undefined;
+    if (language === undefined || version === undefined) continue;
+    const found = versionImage(
+      language,
+      version,
+      t({
+        zh: `${code('.tool-versions')} 的 ${tool}`,
+        en: `the ${tool} line of ${code('.tool-versions')}`,
+      }),
+    );
+    named.push(...found.named);
+    skipped.push(...found.skipped);
+  }
+  return { named, skipped };
+}
+
+/**
+ * The official image of `language` at `version`, its major version for Node and its major and
+ * minor ones for the others; else why there is none: the version names no exact one (an alias
+ * such as `lts/*`, `system`, another implementation such as `pypy3.10`), or the image would not
+ * pass `containerImageProblem`.
+ */
+function versionImage(
+  language: Language,
+  version: string,
+  source: string,
+): { named: VersionImage[]; skipped: string[] } {
+  const tag = versionTag(language, version);
+  const image = tag === undefined ? undefined : `${language}:${tag}`;
+  if (image === undefined || containerImageProblem(image) !== null) {
+    return {
+      named: [],
+      skipped: [
+        t({
+          zh: `${source} 的 ${code(version)} 推不出具体的 ${LANGUAGE_NAMES[language]} 版本`,
+          en: `${source}'s ${code(version)} names no exact ${LANGUAGE_NAMES[language]} version`,
+        }),
+      ],
+    };
+  }
+  return { named: [{ image, source, version, language }], skipped: [] };
+}
+
+/** The tag of the language's official image for `version`, if it names an exact one. */
+function versionTag(language: Language, version: string): string | undefined {
+  if (language === 'node') {
+    // 20, v20.11.0, 20.x
+    return /^v?(\d+)(?:\.(?:\d+|x|\*))*$/i.exec(version)?.[1];
+  }
+  // 3.12, 3.12.1, 3.13.0rc1 for Python; 1.22.3 for Go and Rust.
+  const pattern =
+    language === 'python'
+      ? /^(\d+)\.(\d+)(?:\.\d+)?(?:(?:a|b|rc)\d+)?$/
+      : /^v?(\d+)\.(\d+)(?:\.\d+)?$/;
+  const match = pattern.exec(version);
+  return match ? `${match[1]}.${match[2]}` : undefined;
 }
