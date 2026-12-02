@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { createWriteStream, lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import {
   ASKPASS_VARS,
@@ -37,13 +37,16 @@ export const AGENT_GITLAB_TOKEN = 'ares1-agent-no-gitlab-access';
  * - gh's config directory is `ghConfigDir`, meant to be an empty directory: gh has no login;
  * - GitLab tokens are dropped and GITLAB_TOKEN is an invalid one, which glab takes over its
  *   stored login;
- * - git has no credential helper (keychain, gh) or askpass program and never prompts.
+ * - git has no credential helper (keychain, gh) or askpass program and never prompts;
+ * - `binDir`, when given, comes first in PATH: the Run's directory holding `ares1-run`
+ *   (`src/verify/run-script.ts`), for the agents of a repo that registered an image.
  * Everything else stays as it is, PATH, HOME and the agent CLIs' own logins included.
  */
 export function agentEnv(
   base: NodeJS.ProcessEnv,
   ghConfigDir: string,
   repoEnv: Readonly<Record<string, string>> = {},
+  binDir?: string,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base };
   for (const [name, value] of Object.entries(repoEnv)) {
@@ -72,20 +75,24 @@ export function agentEnv(
   env[`GIT_CONFIG_KEY_${n}`] = 'credential.helper';
   env[`GIT_CONFIG_VALUE_${n}`] = '';
   env.GIT_CONFIG_COUNT = String(n + 1);
+  // PATH is reserved, so no repo variable set it; an empty one would end in an empty entry,
+  // which shells take for the current directory.
+  if (binDir !== undefined) env.PATH = env.PATH ? `${binDir}${delimiter}${env.PATH}` : binDir;
   return env;
 }
 
 /**
  * `agentEnv` of the Master's environment and the repo's variables (`repoEnv`, none by default),
  * with `ghConfigDir` emptied first: whatever an earlier agent wrote there (a gh login, say) does
- * not reach the next one.
+ * not reach the next one. `binDir` first in PATH when given (`agentEnv`).
  */
 export function prepareAgentEnv(
   ghConfigDir: string,
   repoEnv: Readonly<Record<string, string>> = {},
+  binDir?: string,
 ): NodeJS.ProcessEnv {
   emptyDir(ghConfigDir);
-  return agentEnv(process.env, ghConfigDir, repoEnv);
+  return agentEnv(process.env, ghConfigDir, repoEnv, binDir);
 }
 
 /** Makes `dir` an empty directory. A symlink put in its place is removed, never followed. */

@@ -438,6 +438,48 @@ export function userArgs(): string[] {
 }
 
 /**
+ * `docker run`'s arguments up to the image, which they end with; what the container runs goes
+ * after. A container removed once it ends (`--rm`), with an init process that reaps its children
+ * and passes signals on (`--init`), named `name`, with `labels` (`--label name=value`), run as
+ * this machine's user (`userArgs`), `mount` mounted at its own path, in `workdir`, on the network
+ * of the container `network` when it is given (`--network container:<network>`), its port `port`
+ * published on the same port of 127.0.0.1 only when it is given, its variables given by
+ * `envArgs`. The Master's commands (`runCommand`), its services (`startService`) and the agents'
+ * `ares1-run` (`src/verify/run-script.ts`) run their containers alike.
+ */
+export function dockerRunArgs(opts: {
+  name: string;
+  mount: string;
+  workdir: string;
+  envArgs: readonly string[];
+  image: string;
+  labels?: Readonly<Record<string, string>>;
+  network?: string;
+  port?: number;
+}): string[] {
+  return [
+    'run',
+    '--rm',
+    '--init',
+    '--name',
+    opts.name,
+    ...Object.entries(opts.labels ?? {}).flatMap(([name, value]) => [
+      '--label',
+      `${name}=${value}`,
+    ]),
+    ...userArgs(),
+    '-v',
+    `${opts.mount}:${opts.mount}`,
+    '-w',
+    opts.workdir,
+    ...(opts.network ? ['--network', `container:${opts.network}`] : []),
+    ...(opts.port !== undefined ? ['-p', `127.0.0.1:${opts.port}:${opts.port}`] : []),
+    ...opts.envArgs,
+    opts.image,
+  ];
+}
+
+/**
  * `docker run` of `script` in a container of `container.image` named `ares1-<id>`, `cwd`
  * mounted at its own path and the working directory, with `envArgs`, on the network of the
  * container `container.network` when it is set; the docker CLI with `env`, in a process group of
@@ -459,19 +501,14 @@ async function dockerRun(
   const name = newId('ares1');
   const dir = resolvePath(cwd);
   const args = [
-    'run',
-    '--rm',
-    '--init',
-    '--name',
-    name,
-    ...userArgs(),
-    '-v',
-    `${dir}:${dir}`,
-    '-w',
-    dir,
-    ...(container.network ? ['--network', `container:${container.network}`] : []),
-    ...(opts.envArgs ?? []),
-    container.image,
+    ...dockerRunArgs({
+      name,
+      mount: dir,
+      workdir: dir,
+      envArgs: opts.envArgs ?? [],
+      image: container.image,
+      network: container.network,
+    }),
     '/bin/sh',
     '-c',
     script,
@@ -500,6 +537,36 @@ export async function removeContainer(
   env: NodeJS.ProcessEnv,
 ): Promise<void> {
   await runGroup(bin, ['rm', '-f', name], cwd, env, {
+    timeoutMs: CONTAINER_REMOVE_TIMEOUT_MS,
+    onOutput: () => {},
+  });
+}
+
+/**
+ * Removes (`docker rm -f`) every container, running or not, whose name has `part` in it
+ * (`docker ps -a --filter name=<part>`, which matches anywhere in the name), through the docker
+ * executable `bin` with `env`; each docker call with a timeout of its own. Whether there were
+ * any, or docker could be reached at all, is not told: there is nothing to do about either.
+ */
+export async function removeContainersNamed(
+  bin: string,
+  part: string,
+  env: NodeJS.ProcessEnv,
+): Promise<void> {
+  // Any directory that is there will do: nothing is run in it.
+  const cwd = tmpdir();
+  let listed = '';
+  const ps = await runGroup(bin, ['ps', '-aq', '--filter', `name=${part}`], cwd, env, {
+    timeoutMs: CONTAINER_REMOVE_TIMEOUT_MS,
+    onOutput: (text) => {
+      listed += text;
+    },
+  });
+  if (ps.error || ps.exitCode !== 0) return;
+  // Container ids only: a warning docker printed on stderr is no container.
+  const ids = listed.split(/\s+/).filter((word) => /^[0-9a-f]{12,64}$/.test(word));
+  if (ids.length === 0) return;
+  await runGroup(bin, ['rm', '-f', ...ids], cwd, env, {
     timeoutMs: CONTAINER_REMOVE_TIMEOUT_MS,
     onOutput: () => {},
   });

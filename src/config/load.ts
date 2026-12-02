@@ -54,6 +54,12 @@ export interface HomePaths {
   /** gh's config directory for agents and their commands: kept empty, so gh has no login. */
   agentGhConfigDir: string;
   /**
+   * Where the agents of a repo that registered an image get `ares1-run` and its env-file
+   * (`src/verify/run-script.ts`): a directory for each Run, apart from its worktree, there only
+   * while such an agent of the Run runs.
+   */
+  agentRunDir: string;
+  /**
    * Each repo's environment variables, one file per repo (`config/repo-env.ts`). Readable by
    * the owner only, and apart from config.yaml and the database: the dashboard shows the one
    * and a rolled-back upgrade rolls back the other.
@@ -74,6 +80,7 @@ export function homePaths(home: string): HomePaths {
     logsDir: join(dataDir, 'logs'),
     artifactsDir: join(dataDir, 'artifacts'),
     agentGhConfigDir: join(dataDir, 'agent-gh-config'),
+    agentRunDir: join(dataDir, 'agent-run'),
     secretsDir: join(home, 'secrets'),
   };
 }

@@ -54,6 +54,11 @@ export interface RepoEnvironment {
   names: readonly string[];
   /** The paths, relative to the repo's root, of the secret files written into its worktree. */
   files: readonly string[];
+  /**
+   * The image the repo registered as its runtime environment, in whose containers the agent runs
+   * the project's commands with `ares1-run` (`src/verify/run-script.ts`); absent without one.
+   */
+  image?: string;
 }
 
 /** How much of each earlier failure's error goes into a prompt. */
@@ -246,6 +251,62 @@ ${listed}
 - Do not delete or modify the secret files; they never go into a commit.
 - When the work needs a new environment variable or secret file, do not make one up: say in summary what a human should register on the dashboard (the variable's name or the file's path, and what it is for).
 ${leak}
+`,
+  });
+}
+
+/** `command` as the one argument of `ares1-run` on a shell's command line, quoted. */
+function runCommandExample(command: string): string {
+  return `ares1-run '${command.replaceAll("'", `'\\''`)}'`;
+}
+
+/**
+ * How an agent that works on the code (`task`) or checks it (`review`, `acceptance`) runs the
+ * project's commands when its repo registered an image (`RepoEnvironment.image`): through
+ * `ares1-run`, in a container of it as the Master runs its checks, which its environment has first
+ * in PATH (`src/verify/run-script.ts`). `example`: one of the project's commands to show it with;
+ * `service`: an acceptance's service, which runs in a container of its own (`startService`), out
+ * of the reach of `ares1-run`'s, and is reached through the port published on this machine.
+ * '' without an image, so the prompt stays as it was.
+ */
+function runEnvironmentSection(
+  env: RepoEnvironment | undefined,
+  opts: { example?: string; service?: boolean } = {},
+): string {
+  const image = env?.image;
+  if (!image) return '';
+  const example = opts.example
+    ? t({
+        zh: `，比如 \`${runCommandExample(opts.example)}\``,
+        en: `, e.g. \`${runCommandExample(opts.example)}\``,
+      })
+    : '';
+  const service = opts.service
+    ? t({
+        zh: '- 服务在它自己的容器里运行，端口映射到了本机的 127.0.0.1；`ares1-run` 起的是另一个容器，那里的 127.0.0.1 是容器自己：访问服务（比如 `curl "$ARES1_SERVICE_URL"`）直接在本机进行，不要经过 `ares1-run`。\n',
+        en: '- The service runs in a container of its own, its port published on this machine\'s 127.0.0.1; `ares1-run` starts another container, where 127.0.0.1 is that container itself: reach the service (with `curl "$ARES1_SERVICE_URL"`, say) directly on this machine, not through `ares1-run`.\n',
+      })
+    : '';
+  return t({
+    zh: `## 仓库的运行环境
+
+这个仓库登记了容器镜像 \`${image}\` 作为运行环境：Master 的准备命令和检查命令都在这个镜像的容器里运行。本机可能没有项目要的工具链，或者版本和镜像里的不同。
+
+- 项目的命令（安装依赖、构建、测试、lint、运行项目的脚本等）要通过 \`ares1-run <命令>\` 在仓库的运行环境里执行${example}；不要直接在本机运行，本机的结果可能和 Master 的检查对不上。
+- \`ares1-run\` 用 \`docker run\` 在镜像 \`${image}\` 的容器里运行命令：工作目录挂在容器里同样的路径上，在工作目录的子目录里调用时命令也在那个子目录里运行；仓库登记的环境变量照样带进容器，容器里的 HOME 是 /tmp。
+- 只给一个参数时按 shell 命令行执行，可以用 \`&&\`、\`|\` 和重定向，整条命令要用引号括起来：\`ares1-run 'npm ci && npm test'\`；给多个参数时按程序和它的参数直接执行。
+- 容器里只有工作目录：git 命令，以及要用到工作目录以外文件的命令，直接在本机运行，不要经过 \`ares1-run\`。
+${service}
+`,
+    en: `## The repository's runtime environment
+
+This repository registers the container image \`${image}\` as its runtime environment: the Master runs its setup and verify commands in containers of this image. This machine may lack the toolchain the project needs, or have other versions of it than the image.
+
+- Run the project's commands (installing dependencies, building, testing, linting, running its scripts and so on) in the repository's runtime environment with \`ares1-run <command>\`${example}; do not run them directly on this machine, where the results may not match the Master's checks.
+- \`ares1-run\` runs the command in a container of the image \`${image}\` with \`docker run\`: the working directory is mounted at the same path in the container, and when you call it from a subdirectory of the working directory, the command runs in that subdirectory; the environment variables the repository registers go into the container too, and HOME is /tmp there.
+- Given one argument, it runs it as a shell command line, so \`&&\`, \`|\` and redirects work; quote the whole line: \`ares1-run 'npm ci && npm test'\`. Given several arguments, it runs them as a program and its arguments.
+- Only the working directory is in the container: run git, and anything that needs files outside the working directory, directly on this machine, not through \`ares1-run\`.
+${service}
 `,
   });
 }
@@ -485,7 +546,12 @@ export function taskPrompt(
         en: `## The previous attempt did not pass\n\n${feedback}\n\n`,
       })
     : '';
-  const rest = `${stepSection(step)}${inputsSection(ctx.inputs)}${earlierAttemptsSection(ctx.earlierAttempts, 'task')}${stageFeedback}${mergeSection(merge)}${lastFeedback}${repoEnvironmentSection(ctx.repoEnvironment, 'task')}`;
+  // An agent that may not run commands has no use for ares1-run.
+  const runEnvironment =
+    permission === 'safe'
+      ? ''
+      : runEnvironmentSection(ctx.repoEnvironment, { example: ctx.verifyCommands[0] });
+  const rest = `${stepSection(step)}${inputsSection(ctx.inputs)}${earlierAttemptsSection(ctx.earlierAttempts, 'task')}${stageFeedback}${mergeSection(merge)}${lastFeedback}${repoEnvironmentSection(ctx.repoEnvironment, 'task')}${runEnvironment}`;
   return t({
     zh: `你是${brandName()}调度的开发 Agent，正在仓库的一个独立工作目录（git worktree）中工作。
 
@@ -779,7 +845,7 @@ export function reviewPrompt(
         en: `## Additional notes\n\n${ctx.stageFeedback}\n\n`,
       })
     : '';
-  const rest = `${previousReviewSection(previousReview)}${checks}${inputsSection(ctx.inputs)}${notes}${repoEnvironmentSection(ctx.repoEnvironment, 'review')}`;
+  const rest = `${previousReviewSection(previousReview)}${checks}${inputsSection(ctx.inputs)}${notes}${repoEnvironmentSection(ctx.repoEnvironment, 'review')}${runEnvironmentSection(ctx.repoEnvironment)}`;
   return t({
     zh: `你是${brandName()}调度的代码评审 Agent。请评审当前分支相对基线 commit ${baseCommit} 的全部改动（可以运行 \`git diff ${baseCommit}...HEAD\` 查看），判断改动是否达成目标、是否存在缺陷。
 
@@ -955,7 +1021,7 @@ export function acceptancePrompt(
       })
     : '';
   const serviceSection = acceptanceServiceSection(service, ctx.stage.serve === true);
-  const rest = `${previousAcceptanceSection(previous)}${inputsSection(ctx.inputs)}${notes}${repoEnvironmentSection(ctx.repoEnvironment, 'acceptance')}`;
+  const rest = `${previousAcceptanceSection(previous)}${inputsSection(ctx.inputs)}${notes}${repoEnvironmentSection(ctx.repoEnvironment, 'acceptance')}${runEnvironmentSection(ctx.repoEnvironment, { service: service !== null })}`;
   return t({
     zh: `你是${brandName()}调度的验收 Agent。当前分支相对基线 commit ${baseCommit} 做了改动（可以运行 \`git diff ${baseCommit}...HEAD\` 查看）。请像使用者一样实际操作这些改动做出来的产品，逐条核对目标里的验收标准是否达成，每条都给出证据。
 

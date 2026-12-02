@@ -32,11 +32,11 @@ import {
   commandMissing,
   DOCKER_FAILED,
   dockerMissingText,
+  dockerRunArgs,
   type EnvFile,
   missingInImage,
   missingProgram,
   removeContainer,
-  userArgs,
   writeEnvFile,
 } from './commands.js';
 
@@ -368,10 +368,10 @@ function dockerOutput(
 }
 
 /**
- * `docker run`'s arguments for a service in `container`: in the foreground, removed when it ends
- * (`--rm`), an init that passes signals on, its name and labels, this machine's user, `cwd`
- * mounted at its own path and the working directory, its port `port` published on the same port
- * of 127.0.0.1 only, the variables of `envArgs`, and the start command with /bin/sh.
+ * `docker run`'s arguments for a service in `container`, as the commands' containers are started
+ * (`dockerRunArgs`), in the foreground: its name and labels, `cwd` mounted at its own path and the
+ * working directory, its port `port` published on the same port of 127.0.0.1 only, the variables
+ * of `envArgs`, and the start command with /bin/sh.
  */
 function serviceRunArgs(
   container: ServiceContainer,
@@ -382,21 +382,15 @@ function serviceRunArgs(
 ): string[] {
   const dir = resolvePath(cwd);
   return [
-    'run',
-    '--rm',
-    '--init',
-    '--name',
-    container.name,
-    ...Object.entries(container.labels).flatMap(([name, value]) => ['--label', `${name}=${value}`]),
-    ...userArgs(),
-    '-v',
-    `${dir}:${dir}`,
-    '-w',
-    dir,
-    '-p',
-    `127.0.0.1:${port}:${port}`,
-    ...envArgs,
-    container.image,
+    ...dockerRunArgs({
+      name: container.name,
+      labels: container.labels,
+      mount: dir,
+      workdir: dir,
+      port,
+      envArgs,
+      image: container.image,
+    }),
     '/bin/sh',
     '-c',
     command,
