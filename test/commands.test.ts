@@ -405,6 +405,8 @@ describe('runCommand in a container', () => {
     const docker = fakeDocker();
     const dir = tmpDir();
     const network = 'ares1-serve-run-0123456789-stage-0123456789';
+    // The service's container, running.
+    docker.addContainer(network);
     const command = 'echo ok';
     const joined = await runCommand(
       command,
@@ -436,6 +438,22 @@ describe('runCommand in a container', () => {
       command,
     ]);
 
+    // With the service's container gone (`--rm` once it ended), docker exits 125, which the
+    // command alone cannot tell from an image docker cannot run.
+    const gone = fakeDocker();
+    const orphan = await runCommand(
+      command,
+      dir,
+      opts(dir, { container: { ...container(gone), network } }),
+    );
+    expect(orphan).toMatchObject({
+      passed: false,
+      exitCode: 125,
+      environment: { kind: 'image', missing: 'node:24' },
+    });
+    expect(orphan.outputTail).toContain(`No such container: ${network}.`);
+    expect(gone.runs()).toHaveLength(1);
+
     // Without one, the arguments are those of any command.
     const alone = fakeDocker();
     await runCommand(command, dir, opts(dir, { container: container(alone) }));
@@ -443,6 +461,7 @@ describe('runCommand in a container', () => {
 
     // A 127 is looked into in a container of the image alone, on docker's default network.
     const missing = fakeDocker();
+    missing.addContainer(network);
     const result = await runCommand(
       'ares1-no-such-tool --check',
       dir,

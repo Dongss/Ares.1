@@ -87,17 +87,25 @@ function alive(pid: number): boolean {
 /**
  * A worktree with `server.mjs`: an HTTP server on 127.0.0.1:$PORT answering every request with
  * $STATUS (default 200) and a body naming its port and the service variables it got. It prints
- * a line when it starts and when it listens, waits $DELAY_MS before listening, and ignores
- * SIGTERM when $IGNORE_TERM is set.
+ * a line when it starts and when it listens, waits $DELAY_MS before listening, ignores SIGTERM
+ * when $IGNORE_TERM is set, and exits by itself with 4 once the file $EXIT_ON names appears.
  */
 function worktree(): string {
   const dir = tmpDir('ares1-serve-');
   dirs.push(dir);
   writeFile(
     join(dir, 'server.mjs'),
-    `import { createServer } from 'node:http';
+    `import { existsSync } from 'node:fs';
+import { createServer } from 'node:http';
 const status = Number(process.env.STATUS ?? 200);
 if (process.env.IGNORE_TERM) process.on('SIGTERM', () => console.log('ignoring SIGTERM'));
+if (process.env.EXIT_ON) {
+  setInterval(() => {
+    if (!existsSync(process.env.EXIT_ON)) return;
+    console.log('exiting by itself');
+    process.exit(4);
+  }, 20);
+}
 console.log('server starting');
 setTimeout(() => {
   createServer((req, res) => {
@@ -570,6 +578,50 @@ describe('startService in a container', () => {
     expect(log).not.toContain('--env-file');
     expect(log).toMatch(/\[ready after \d+ms at http:\/\/127\.0\.0\.1:\d+\]\n/);
     expect(log).toMatch(/\[stopped, (signal SIGTERM|exit \d+)\]\n$/);
+  });
+
+  it('tells whether the service ended by itself before stop, waiting for it when asked', async () => {
+    const dir = worktree();
+    const gate = join(dir, 'exit-now');
+    const docker = fakeDocker();
+    const service = ready(
+      await start(dir, { container: inContainer(docker, { env: { EXIT_ON: gate } }) }),
+    );
+    // Running: none at once, and none after waiting the time given.
+    expect(await service.exited()).toBeNull();
+    const before = Date.now();
+    expect(await service.exited(200)).toBeNull();
+    expect(Date.now() - before).toBeGreaterThanOrEqual(190);
+
+    // It ends by itself while one waits: how, as soon as it has, its container gone (`--rm`).
+    const waiting = service.exited(10_000);
+    writeFile(gate, '');
+    expect(await waiting).toEqual({ exitCode: 4, signal: null });
+    expect(docker.containers()).toEqual([]);
+    // Ended already: at once, without waiting.
+    const again = Date.now();
+    expect(await service.exited(10_000)).toEqual({ exitCode: 4, signal: null });
+    expect(Date.now() - again).toBeLessThan(1000);
+    expect(service.outputTail()).toContain('exiting by itself');
+
+    // Once stopped, the end is the stop's.
+    await service.stop();
+    expect(await service.exited()).toBeNull();
+  });
+
+  it("does not take a stop's end for the service's own", async () => {
+    const dir = worktree();
+    const docker = fakeDocker();
+    const service = ready(await start(dir, { container: inContainer(docker) }));
+    // Stopped while one waits: null, without waiting out the time given.
+    const waiting = service.exited(10_000);
+    const before = Date.now();
+    await service.stop();
+    expect(await waiting).toBeNull();
+    expect(Date.now() - before).toBeLessThan(5000);
+    expect(await service.exited()).toBeNull();
+    expect(await service.exited(100)).toBeNull();
+    expect(callsOf(docker)).toEqual([`rm -f ${NAME}`, `run ${NODE} server.mjs`, `rm -f ${NAME}`]);
   });
 
   it('removes the container when it times out, the wait is aborted, it exits early or its log cannot be written', async () => {

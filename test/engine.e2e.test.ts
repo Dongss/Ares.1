@@ -1126,7 +1126,8 @@ describe('engine: command stages', () => {
  * starts a `sleep` in its process group, which must go with it, and appends what it is and got
  * to `services.txt` in the directory given (its pid is the group's id when the start command
  * `exec`s it). The worktree's `mode.txt`, as the coder wrote it, can make it fail: `exit` exits
- * with 1 at once, `never` stays up without ever listening.
+ * with 1 at once, `never` stays up without ever listening. Listening, it exits by itself with 4,
+ * as a crash would, once `exit-now` appears in the directory given.
  */
 const SERVICE_SCRIPT = `import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
@@ -1157,6 +1158,11 @@ if (mode === 'never') {
     console.log('request ' + req.url);
     res.end('hello from ' + port + req.url);
   }).listen(port, '127.0.0.1', () => console.log('listening on ' + port));
+  setInterval(() => {
+    if (!existsSync(join(out, 'exit-now'))) return;
+    console.error('crash: the service exits by itself');
+    process.exit(4);
+  }, 20);
 }
 `;
 
@@ -4311,6 +4317,160 @@ describe("engine: commands in a container of the repo's image", () => {
         'run echo "boom: the service cannot start" >&2; exit 3',
         `rm -f ${name}`,
       ]);
+    });
+
+    /**
+     * `commandOnFail` running `first` then `second` against the service: back to coding on
+     * failure, one rollback allowed.
+     */
+    const serveCommands = (first: string, second: string) =>
+      commandOnFail(first)
+        .replace(
+          `commands: [${JSON.stringify(first)}]`,
+          () => `commands: [${JSON.stringify(first)}, ${JSON.stringify(second)}]`,
+        )
+        .replace('    kind: command\n', '    kind: command\n    serve: true\n');
+
+    /**
+     * A Run whose E2E stage's service exits by itself between its two commands the first time:
+     * the first command has it exit (`exit-now`) and waits until its container is gone from the
+     * fake docker's list, so that the second, the client, cannot join its network. The next
+     * round the first command does nothing, and the client reaches the service. Returns once the
+     * Run completed, with the first round of E2E and its service's container.
+     */
+    const exitsBetweenCommands = async (config = '') => {
+      const s = serviceScripts();
+      const once = join(s.dir, 'once');
+      const exitNow = join(s.dir, 'exit-now');
+      const goOn = join(s.dir, 'go-on');
+      const first = `if [ ! -f ${once} ]; then touch ${once} ${exitNow}; while [ ! -f ${goOn} ]; do sleep 0.02; done; fi`;
+      const docker = await inContainer({
+        verifyCommands: [],
+        workflow: serveCommands(first, s.client()),
+        config,
+      });
+      setServe(s.startCommand);
+      const run = (h as Harness).run();
+      await waitFor(() => existsSync(exitNow), 'the first command');
+      const e2e = stageRun(run.id, 'e2e');
+      const name = serviceContainerName(run.id, e2e.id);
+      await waitFor(() => !docker.containers().includes(name), "the service's container to go");
+      // Before the next round starts the service again.
+      rmSync(exitNow);
+      writeFile(goOn, '');
+      const completed = await (h as Harness).waitStatus(run.id, 'completed');
+      return { s, docker, run: completed, first, name, e2e: stageRun(run.id, 'e2e') };
+    };
+
+    it('goes back to on_fail, not blocking on the image, when the service exits between commands and the next cannot join its network', async () => {
+      const { s, docker, run, first, name, e2e } = await exitsBetweenCommands();
+      expect(run.blocked).toBeNull();
+      expect(types(run.id)).not.toContain('run.blocked');
+      expect(e2e).toMatchObject({ status: 'failed', failReason: 'check' });
+      const feedback = e2e.failFeedback ?? '';
+      expect(feedback).toContain(
+        `服务在阶段中途退出了：启动命令 \`${s.startCommand}\` 起的服务（退出码 4）在这一阶段的命令跑完之前就结束了`,
+      );
+      expect(feedback).toContain(
+        `之后的检查命令 \`${s.client()}\` 要加入服务容器的网络，因为容器已经不在而没能运行（docker 退出码 125）`,
+      );
+      expect(feedback).toContain('crash: the service exits by itself');
+      expect(feedback).toMatch(/服务输出末尾：\n```\n/);
+      expect(feedback).not.toContain(IMAGE);
+
+      // Each command's result, and the service's exit as a failed check.
+      const checks = store()
+        .listChecks(run.id)
+        .filter((c) => c.stageRunId === e2e.id);
+      expect(checks.map((c) => [c.name, c.passed])).toEqual([
+        [first, true],
+        [s.client(), false],
+        [`服务中途退出：${s.startCommand}`, false],
+      ]);
+      expect(checks[1]?.detail).toContain(`No such container: ${name}.`);
+      expect(checks[2]?.detail).toBe(feedback);
+
+      // Back to coding with that feedback, counted as the one rollback allowed.
+      expect(
+        store()
+          .listEvents(run.id)
+          .filter((e) => e.type === 'stage.rollback')
+          .map((e) => e.data),
+      ).toEqual([{ from: 'e2e', to: 'implement' }]);
+      const coder = (h as Harness).fake.calls.filter((c) => c.model === 'coder');
+      expect(coder).toHaveLength(2);
+      expect(coder[1]?.prompt).toContain('服务在阶段中途退出了');
+      expect(coder[1]?.prompt).toContain('crash: the service exits by itself');
+
+      // The client tried to join the gone container; the container was removed all the same.
+      const client = docker.runs().find((r) => r.script === s.client());
+      expect(client?.network).toBe(`container:${name}`);
+      expect(callsOf(docker).slice(0, 5)).toEqual([
+        `rm -f ${name}`,
+        `run ${s.startCommand}`,
+        `run ${first}`,
+        `run ${s.client()}`,
+        `rm -f ${name}`,
+      ]);
+      // The next round's service answered the client.
+      const rounds = store()
+        .listStageRuns(run.id)
+        .filter((sr) => sr.stageId === 'e2e');
+      expect(rounds.map((sr) => sr.status)).toEqual(['failed', 'passed']);
+      expect(s.answers()).toHaveLength(1);
+      expect(s.services().every(serviceGone)).toBe(true);
+    });
+
+    it('says the service exited in English', async () => {
+      setLang('en');
+      try {
+        const { s, run, e2e } = await exitsBetweenCommands('language: en\n');
+        expect(run.blocked).toBeNull();
+        expect(e2e).toMatchObject({ status: 'failed', failReason: 'check' });
+        const feedback = e2e.failFeedback ?? '';
+        expect(feedback).toContain(
+          `The service exited during the stage: the service its start command \`${s.startCommand}\` started ended (exit code 4)`,
+        );
+        expect(feedback).toContain(`(docker exit code 125)`);
+        expect(feedback).toMatch(/End of the service's output:\n```\n/);
+        expect(feedback).not.toMatch(/[一-鿿]/);
+        const names = store()
+          .listChecks(run.id)
+          .filter((c) => c.stageRunId === e2e.id)
+          .map((c) => c.name);
+        expect(names).toContain(`The service exited: ${s.startCommand}`);
+      } finally {
+        setLang('zh');
+      }
+    });
+
+    it('still blocks on the image for a 125 while the service runs', async () => {
+      const s = serviceScripts();
+      const docker = await inContainer({
+        verifyCommands: [],
+        workflow: serveCommands('exit 125', s.client()),
+      });
+      setServe(s.startCommand);
+      const run = (h as Harness).run();
+      const blocked = await (h as Harness).waitStatus(run.id, 'blocked');
+      const e2e = stageRun(run.id, 'e2e');
+      expect(blocked.blocked).toMatchObject({
+        kind: 'environment',
+        container: 'image',
+        missing: IMAGE,
+        image: IMAGE,
+        stageRunId: e2e.id,
+      });
+      expect(e2e.status).toBe('executing');
+      expect(types(run.id)).not.toContain('stage.rollback');
+      const name = serviceContainerName(run.id, e2e.id);
+      expect(callsOf(docker)).toEqual([
+        `rm -f ${name}`,
+        `run ${s.startCommand}`,
+        'run exit 125',
+        `rm -f ${name}`,
+      ]);
+      expect(s.services().every(serviceGone)).toBe(true);
     });
 
     it("starts the service in the container when the Master's node is gone", async () => {

@@ -145,7 +145,10 @@ export interface FakeDockerRun {
  * code; the image `FAKE_DOCKER_MISSING_IMAGE` fails with 125 and `FAKE_DOCKER_NO_SHELL_IMAGE`
  * with 127, as docker does. A service's container (`-p 127.0.0.1:P:P`) listens on this machine:
  * the `PORT` of its env-file is P, so it is at 127.0.0.1:P as the published port would be. It
- * runs in the docker CLI's process group, so stopping that stops it too.
+ * runs in the docker CLI's process group, so stopping that stops it too. A `run` with `--network
+ * container:<name>` whose container is not on its list (below) fails as docker's does, with 125
+ * and `No such container: <name>.`, once the call is recorded: a service's container is on it
+ * while the service runs, and goes with `--rm` when it ends by itself.
  *
  * It keeps a list of containers, one file each: a named container (`--name`) is on it while its
  * `run` runs, with its `--label`s, and stays when the docker CLI is killed, as docker's would;
@@ -268,6 +271,14 @@ fs.appendFileSync(LOG, JSON.stringify(call) + '\\n');
 if (image === MISSING) {
   process.stderr.write("Unable to find image '" + image + "' locally\\ndocker: Error response from daemon: pull access denied for " + image + '\\n');
   process.exit(125);
+}
+const network = flags['--network'];
+if (network && network.startsWith('container:')) {
+  const joined = network.slice('container:'.length);
+  if (!fs.existsSync(path.join(LIST, joined))) {
+    process.stderr.write('docker: Error response from daemon: No such container: ' + joined + '.\\n');
+    process.exit(125);
+  }
 }
 if (image === NO_SHELL) {
   process.stderr.write('docker: Error response from daemon: failed to create task: exec: "/bin/sh": stat /bin/sh: no such file or directory\\n');

@@ -119,10 +119,31 @@ export interface RunningService {
    */
   stop(): Promise<void>;
   /**
+   * How the service ended by itself, before `stop` was called: a crash, or a start command that
+   * ran to its end. For a caller that must tell a failure its work met from the service having
+   * gone meanwhile: in a container, `--rm` removes it as it ends, and a command joining its
+   * network (`CommandContainer.network`) then exits 125 as if the image could not run. Resolves
+   * at once with how it ended when it already has; while it runs, waits up to `waitMs` (default
+   * 0) for it to end, and resolves with how it did, or null when it is still running. It has
+   * ended once its output is closed (the docker CLI's, in a container), which may come a while
+   * after its container is gone. An end `stop` brings is not the service's own: once `stop` was
+   * called, null.
+   */
+  exited(waitMs?: number): Promise<ServiceExit | null>;
+  /**
    * End of the service's output so far, as long as a failure's `outputTail`; after `stop`
    * resolved, up to its last line.
    */
   outputTail(): string;
+}
+
+/**
+ * How a running service ended by itself (`RunningService.exited`): its exit code, or the signal
+ * that ended it, `exitCode` then null.
+ */
+export interface ServiceExit {
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
 }
 
 /** A service that did not become ready; its process group, and its container, are already gone. */
@@ -708,6 +729,15 @@ export async function startService(opts: ServiceOptions): Promise<ServiceResult>
     if (endedNow() || opts.signal?.aborted) continue;
     if (answered && child.pid !== undefined) {
       log(`\n[ready after ${Date.now() - started}ms at ${url}]\n`);
+      // Read through a function: `stop` sets it while this waits.
+      const stopped = () => stopping !== null;
+      const exited = async (waitMs = 0): Promise<ServiceExit | null> => {
+        if (!stopped() && !endedNow() && waitMs > 0) await pause(waitMs, endedPromise);
+        const settled = endedNow();
+        // Once `stop` was called, also while this waited, its end is the stop's.
+        if (stopped() || !settled) return null;
+        return { exitCode: settled.exitCode, signal: leaderExit?.signal ?? null };
+      };
       return {
         ok: true,
         port,
@@ -716,6 +746,7 @@ export async function startService(opts: ServiceOptions): Promise<ServiceResult>
         pid: child.pid,
         container: container?.name ?? null,
         stop: () => stop('stopped'),
+        exited,
         outputTail: () => outputTail(output),
       };
     }
@@ -776,5 +807,31 @@ export function formatServiceFailure(result: ServiceFailure, command: string): s
   return t({
     zh: `服务没有就绪：启动命令 \`${command}\`（${why}）。输出末尾：${output}`,
     en: `The service did not become ready: start command \`${command}\` (${why}). End of the output:${output}`,
+  });
+}
+
+/**
+ * A stage's service in a container that ended by itself while the stage's commands ran
+ * (`RunningService.exited`), as agents and the dashboard read it: the service the start command
+ * `command` started exited (`exit`), so the verify command `failed`, whose container was to join
+ * the service's container's network, could not (docker's 125: `--rm` had removed it). Then the
+ * end of the service's output (`outputTail`) after a line ending in 「输出末尾：」 / "output:", as
+ * `formatCommandFailure` writes it.
+ */
+export function formatServiceExited(
+  exit: ServiceExit,
+  command: string,
+  failed: string,
+  outputTail: string,
+): string {
+  const how = exit.signal
+    ? t({ zh: `信号 ${exit.signal}`, en: `signal ${exit.signal}` })
+    : exit.exitCode !== null
+      ? t({ zh: `退出码 ${exit.exitCode}`, en: `exit code ${exit.exitCode}` })
+      : null;
+  const output = `\n\`\`\`\n${outputTail}\n\`\`\``;
+  return t({
+    zh: `服务在阶段中途退出了：启动命令 \`${command}\` 起的服务${how ? `（${how}）` : ''}在这一阶段的命令跑完之前就结束了，容器随之删掉。之后的检查命令 \`${failed}\` 要加入服务容器的网络，因为容器已经不在而没能运行（docker 退出码 ${DOCKER_FAILED}）。这不是镜像的问题，要查的是服务为什么退出。服务输出末尾：${output}`,
+    en: `The service exited during the stage: the service its start command \`${command}\` started ended${how ? ` (${how})` : ''} before the stage's commands were done, and its container went with it. The verify command \`${failed}\` after that was to join the service container's network, and could not run without the container (docker exit code ${DOCKER_FAILED}). That is no problem of the image: what to look into is why the service exited. End of the service's output:${output}`,
   });
 }

@@ -114,6 +114,7 @@ import {
   type CommandOptions,
   type CommandResult,
   commandContainer,
+  DOCKER_FAILED,
   dockerBin,
   environmentProblem,
   firstMissingCommand,
@@ -122,9 +123,11 @@ import {
   runCommands,
 } from '../verify/commands.js';
 import {
+  formatServiceExited,
   formatServiceFailure,
   type RunningService,
   type ServiceEnv,
+  type ServiceExit,
   type ServiceFailure,
   serviceContainerLabels,
   serviceEnvironmentProblem,
@@ -508,6 +511,56 @@ function environmentBlock(
     return { missing, container: failed.environment.kind, image: failed.image };
   }
   return { missing };
+}
+
+/**
+ * How long a command stage waits, after a command joining its service's container's network
+ * exited 125, to learn whether the service ended by itself (`serviceExitedUnder`): the service's
+ * docker CLI may close its output a while after its `--rm` container is gone, which is what made
+ * the command fail.
+ */
+const SERVICE_EXIT_WAIT_MS = 3000;
+
+/**
+ * A command stage's command results (`Engine.executeCommandStage`), and `serviceExited`: when the
+ * last one failed because the stage's service in a container ended by itself while they ran
+ * (`serviceExitedUnder`), how it ended and the end of its output then; null otherwise.
+ */
+interface StageCommands {
+  results: CommandResult[];
+  serviceExited: { exit: ServiceExit; outputTail: string } | null;
+}
+
+/**
+ * A command stage's `results` as run against `service` (`Engine.withStageService`), told apart
+ * from a failure of the image before the service is stopped. A command joining the network of a
+ * service's container (`CommandContainer.network`) exits 125 also when the service ended by
+ * itself meanwhile, a crash say, its container gone with it (`--rm`), which `runInContainer`
+ * cannot tell from an image docker cannot run. When the last result is such a 125 and the
+ * service has ended by itself, or does within `SERVICE_EXIT_WAIT_MS`, it is the code's failure:
+ * the result loses its `environment`, and `serviceExited` says how the service ended. Without a
+ * service in a container, with the service still running, or otherwise, the results as they are.
+ */
+async function serviceExitedUnder(
+  service: RunningService | null,
+  results: CommandResult[],
+): Promise<StageCommands> {
+  const last = results.at(-1);
+  if (
+    !service?.container ||
+    !last ||
+    last.passed ||
+    last.environment?.kind !== 'image' ||
+    last.exitCode !== DOCKER_FAILED
+  ) {
+    return { results, serviceExited: null };
+  }
+  const exit = await service.exited(SERVICE_EXIT_WAIT_MS);
+  if (!exit) return { results, serviceExited: null };
+  return {
+    results: [...results.slice(0, -1), { ...last, environment: undefined }],
+    serviceExited: { exit, outputTail: service.outputTail() },
+  };
 }
 
 /**
@@ -4249,10 +4302,16 @@ export class Engine {
    * answers, each command gets its `PORT` and `ARES1_SERVICE_URL`, and however the commands end
    * the service is gone before anything else happens to the worktree. When the repo registered an
    * image, the service runs in a container of it, and each command's container joins its network
-   * (`commandEnv`), where the same address reaches it. A service that does not become ready fails
-   * the stage like a failed command, and its commands do not run (`serviceNotReady`). A repo that
-   * registers no start command gets `stage.no_service`, and the commands run without a service. A
-   * stage with nothing to run starts none.
+   * (`commandEnv`), where the same address reaches it. Its container goes as the service ends
+   * (`--rm`), so a service that exits by itself while the commands run leaves the next command a
+   * network it cannot join, and docker exits 125 for it as for an image it cannot run: when the
+   * service has ended by itself, that is the code's failure (`serviceExitedUnder`), and the stage
+   * fails like a failed command, with the service's exit and the end of its output as feedback
+   * (`formatServiceExited`) and a failed check saying the service exited; with the service still
+   * running, the Run blocks on the image as for any 125. A service that does not become ready
+   * fails the stage like a failed command, and its commands do not run (`serviceNotReady`). A
+   * repo that registers no start command gets `stage.no_service`, and the commands run without a
+   * service. A stage with nothing to run starts none.
    */
   private async executeCommandStage(
     run: Run,
@@ -4278,14 +4337,16 @@ export class Engine {
     const runEnv = this.runEnv(run);
     const { env } = runEnv;
     // Stopped once the commands end, before their work is discarded below.
-    const served = await this.withStageService(run, sr, eff, runEnv, signal, (service) =>
-      runCommands(commands, workdir, {
+    const served = await this.withStageService(run, sr, eff, runEnv, signal, async (service) => {
+      const results = await runCommands(commands, workdir, {
         timeoutMs: this.commandTimeoutMs(),
         logPath: join(this.runLogDir(run.id), `command-${sr.id}.log`),
         ...this.commandEnv(runEnv, service),
         signal,
-      }),
-    );
+      });
+      // Here, before the service is stopped: after, it never says it ended by itself.
+      return serviceExitedUnder(service, results);
+    });
     // Also when interrupted: the commands run again later from the same commit.
     const discarded = await this.discardStageWork(run, before);
     if (discarded) {
@@ -4300,7 +4361,8 @@ export class Engine {
     if (served.kind === 'not_ready') {
       return this.serviceNotReady(run, sr, served.command, served.failure, env);
     }
-    const results: CommandResult[] = served.kind === 'ran' ? served.value : [];
+    const { results, serviceExited }: StageCommands =
+      served.kind === 'ran' ? served.value : { results: [], serviceExited: null };
     const failed = results.find((r) => !r.passed);
     // Not the code's failure: the stage stays executing and runs its commands again later.
     const missing = environmentBlock(failed, env);
@@ -4311,10 +4373,30 @@ export class Engine {
     this.store.tx(() => {
       this.recordStageChecks(run, sr, results);
       if (failed) {
+        const command = repo.serve?.command ?? '';
+        const feedback = serviceExited
+          ? formatServiceExited(
+              serviceExited.exit,
+              command,
+              failed.command,
+              serviceExited.outputTail,
+            )
+          : formatCommandFailure(failed);
+        if (serviceExited) {
+          this.store.addCheck({
+            runId: run.id,
+            stageRunId: sr.id,
+            attemptId: null,
+            kind: 'command',
+            name: t({ zh: `服务中途退出：${command}`, en: `The service exited: ${command}` }),
+            passed: false,
+            detail: feedback,
+          });
+        }
         this.store.updateStageRun(sr.id, {
           status: 'failed',
           failReason: 'check',
-          failFeedback: formatCommandFailure(failed),
+          failFeedback: feedback,
           endedAt: nowIso(),
         });
         this.store.event(run.id, 'stage.failed', { stageId: sr.stageId, reason: 'check' });
@@ -4345,7 +4427,9 @@ export class Engine {
    * (`serviceContainerName`, labelled as this Master's, `serviceContainerLabels`), its port
    * published on the same port of 127.0.0.1 here, so that `ARES1_SERVICE_URL` reaches it from an
    * agent on this machine as from a command's container that joins its network; the container is
-   * removed as the service stops.
+   * removed as the service stops. A service that ends by itself while `body` runs takes its
+   * container with it (`--rm`): `body` asks it whether it did (`RunningService.exited`) before
+   * returning, since once stopped it no longer tells (a command stage's `serviceExitedUnder`).
    */
   private async withStageService<T>(
     run: Run,
