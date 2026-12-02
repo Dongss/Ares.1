@@ -110,8 +110,8 @@ src/
                       docs/examples/README.md)
   verify/commands.ts  run check and setup commands, in this machine's shell or a container of the
                       repo's image; tell a missing program, docker or image from a failing command
-  verify/serve.ts     a command stage's service: a free port, the repo's start command in its own
-                      process group, the wait until it answers, stopping the whole group
+  verify/serve.ts     a stage's service: a free port, the start command in its own process group or a
+                      container of the repo's image, the wait, the stop; the sweep of leftover ones
   verify/trial.ts     trial runs of a repo's setup and verify commands and of its service from the
                       dashboard, kept in memory, and the sweep of the worktrees they leave behind
   api/

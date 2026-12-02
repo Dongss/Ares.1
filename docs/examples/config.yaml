@@ -21,7 +21,7 @@ bins:
   # Master 自己用的 gh（GitHub）和 glab（GitLab）也可以在这里写路径，键是 gh、glab
   # gh: /opt/homebrew/bin/gh
   # glab: /opt/homebrew/bin/glab
-  # 登记了容器镜像的仓库，命令经 docker 在镜像的容器里运行（见 docs/running.md 的「运行环境（容器镜像）」）；
+  # 登记了容器镜像的仓库，命令和服务经 docker 在镜像的容器里运行（见 docs/running.md 的「运行环境（容器镜像）」）；
   # docker 不在 PATH 上时在这里写它的路径，键是 docker
   # docker: /usr/local/bin/docker
 
