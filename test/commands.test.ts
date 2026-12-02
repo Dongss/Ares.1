@@ -401,6 +401,62 @@ describe('runCommand in a container', () => {
     expect(log).toMatch(/\n\[exit 0\]\n$/);
   });
 
+  it("joins a service container's network when given one, the look in the image never", async () => {
+    const docker = fakeDocker();
+    const dir = tmpDir();
+    const network = 'ares1-serve-run-0123456789-stage-0123456789';
+    const command = 'echo ok';
+    const joined = await runCommand(
+      command,
+      dir,
+      opts(dir, { container: { ...container(docker, { TOKEN: 'x' }), network } }),
+    );
+    expect(joined.passed).toBe(true);
+    const [run] = docker.runs();
+    if (!run?.envFile) throw new Error('no env-file');
+    expect(run.args).toEqual([
+      'run',
+      '--rm',
+      '--init',
+      '--name',
+      run.name,
+      '--user',
+      user,
+      '-v',
+      `${dir}:${dir}`,
+      '-w',
+      dir,
+      '--network',
+      `container:${network}`,
+      '--env-file',
+      run.envFile.path,
+      'node:24',
+      '/bin/sh',
+      '-c',
+      command,
+    ]);
+
+    // Without one, the arguments are those of any command.
+    const alone = fakeDocker();
+    await runCommand(command, dir, opts(dir, { container: container(alone) }));
+    expect(alone.runs()[0]?.args).not.toContain('--network');
+
+    // A 127 is looked into in a container of the image alone, on docker's default network.
+    const missing = fakeDocker();
+    const result = await runCommand(
+      'ares1-no-such-tool --check',
+      dir,
+      opts(dir, { container: { ...container(missing), network } }),
+    );
+    expect(result.environment).toEqual({ kind: 'program', missing: 'ares1-no-such-tool' });
+    const runs = missing.runs();
+    expect(runs).toHaveLength(2);
+    expect(runs[0]?.args).toContain(`container:${network}`);
+    expect(runs[1]?.script).toBe("command -v 'ares1-no-such-tool' >/dev/null || exit 3");
+    expect(runs[1]?.args).not.toContain('--network');
+    expect(runs[1]?.args).not.toContain(`container:${network}`);
+  });
+
   it('finds docker by name in PATH, each of the commands in a container of its own', async () => {
     const docker = fakeDocker();
     const dir = tmpDir();

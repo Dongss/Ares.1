@@ -48,15 +48,19 @@ import {
   roomUnderMaxRuns,
   runsAgent,
   runsNoCommands,
+  SERVICE_CONTAINER_PREFIX,
   scoutBackoff,
   scoutFailureStreak,
   scoutLimitWait,
+  serviceContainerName,
   sourcePollMinutes,
   splitUnfinishedRuns,
   stageAgentIds,
+  TRIAL_SERVICE_CONTAINER_PREFIX,
   TRIAL_WORKTREE_PREFIX,
   templateSplits,
   touchesOverlap,
+  trialServiceContainerName,
   trialWorktreeName,
   trialWorktreeRepo,
   unmetDependencies,
@@ -3772,6 +3776,37 @@ describe('trial worktrees', () => {
       'trial-',
     ]);
     expect(leftoverTrialWorktrees(['run-x', 'scouts'], new Set())).toEqual([]);
+  });
+});
+
+describe('service containers', () => {
+  it("names a Run's after the Run and the stage round, a trial's after the repo and its word", () => {
+    expect(serviceContainerName('run-0123456789', 'stage-abcdef0123')).toBe(
+      'ares1-serve-run-0123456789-stage-abcdef0123',
+    );
+    expect(serviceContainerName('run-0123456789', 'stage-abcdef0123')).toMatch(
+      new RegExp(`^${SERVICE_CONTAINER_PREFIX}`),
+    );
+    expect(trialServiceContainerName('repo-0123456789', 'beef0123')).toBe(
+      'ares1-trial-repo-0123456789-beef0123',
+    );
+    expect(trialServiceContainerName('repo-0123456789', 'beef0123')).toMatch(
+      new RegExp(`^${TRIAL_SERVICE_CONTAINER_PREFIX}`),
+    );
+    // The trial's container and worktree share the word.
+    expect(trialServiceContainerName('repo-0123456789', 'beef0123').slice('ares1-'.length)).toBe(
+      trialWorktreeName('repo-0123456789', 'beef0123'),
+    );
+  });
+
+  it("never takes a command's container (ares1-<hex>) for a service's", () => {
+    // Commands' containers are named newId('ares1'): ares1- and ten hex digits.
+    for (const name of ['ares1-0123456789', 'ares1-abcdefabcd', 'ares1-5e7e0aaaaa']) {
+      expect(name.startsWith(SERVICE_CONTAINER_PREFIX)).toBe(false);
+      expect(name.startsWith(TRIAL_SERVICE_CONTAINER_PREFIX)).toBe(false);
+    }
+    expect(SERVICE_CONTAINER_PREFIX.startsWith(TRIAL_SERVICE_CONTAINER_PREFIX)).toBe(false);
+    expect(TRIAL_SERVICE_CONTAINER_PREFIX.startsWith(SERVICE_CONTAINER_PREFIX)).toBe(false);
   });
 });
 

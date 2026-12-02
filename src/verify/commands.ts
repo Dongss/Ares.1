@@ -72,6 +72,15 @@ export interface CommandContainer {
    * has its own.
    */
   env: Record<string, string>;
+  /**
+   * The name of a running container whose network the command's container joins
+   * (`--network container:<network>`): the service a stage started in a container of the repo's
+   * image. Then 127.0.0.1:P in the command's container is the service, as it is on this machine
+   * through the port docker publishes, so the same ARES1_SERVICE_URL reaches it from both.
+   * Unset, the container gets docker's default network. The look for a missing program in the
+   * image (`missingInImage`) never joins it.
+   */
+  network?: string;
 }
 
 export interface CommandOptions {
@@ -120,13 +129,13 @@ export function commandContainer(
  * The variables every command gets besides its environment. NO_COLOR as well: tools using
  * tinyrainbow (vitest) treat any FORCE_COLOR, even "0", as "on".
  */
-const COMMAND_ENV = { CI: '1', FORCE_COLOR: '0', NO_COLOR: '1' } as const;
+export const COMMAND_ENV = { CI: '1', FORCE_COLOR: '0', NO_COLOR: '1' } as const;
 
 /**
  * HOME of a command in a container: one any user can write to, since the command runs as this
  * machine's user (`--user`), whom the image does not know.
  */
-const CONTAINER_HOME = '/tmp';
+export const CONTAINER_HOME = '/tmp';
 
 /**
  * The longest line of an env-file written, in bytes: docker reads the file a line at a time and
@@ -144,7 +153,7 @@ const PROBE_TIMEOUT_MS = 60_000;
 const PROBE_NOT_FOUND = 3;
 
 /** The exit code of `docker run` when docker itself failed: it ran no container. */
-const DOCKER_FAILED = 125;
+export const DOCKER_FAILED = 125;
 
 /** How a process run in a group of its own (`runGroup`) ended. */
 interface GroupEnd {
@@ -291,7 +300,8 @@ export async function runCommand(
 /**
  * Run `command` in a container of `container.image` instead of this machine's shell:
  * `docker run --rm --init --name ares1-<id> --user <uid>:<gid> -v <cwd>:<cwd> -w <cwd>
- * --env-file <file> <image> /bin/sh -c <command>`. Only `cwd` is mounted, at its own path. The
+ * [--network container:<network>] --env-file <file> <image> /bin/sh -c <command>`, the network
+ * only with `container.network`. Only `cwd` is mounted, at its own path. The
  * docker CLI runs with `opts.env`, in a process group of its own; the command gets
  * `container.env` and the variables every command gets (`COMMAND_ENV`, HOME), through an
  * env-file of a directory of its own in the system's temporary directory, never the mounted one,
@@ -362,14 +372,18 @@ async function runInContainer(
     return result(ran.exitCode, false, { kind: 'image', missing: container.image });
   }
   if (ran.exitCode === COMMAND_NOT_FOUND && !opts.signal?.aborted) {
-    const missing = await missingInImage(container, command, cwd, opts);
+    const missing = await missingInImage(container, command, cwd, {
+      env: opts.env,
+      timeoutMs: opts.timeoutMs,
+      signal: opts.signal,
+    });
     return result(ran.exitCode, false, missing ? { kind: 'program', missing } : undefined);
   }
   return result(ran.exitCode, false);
 }
 
 /** Why there is no running a command in a container without docker, and what to do. */
-function dockerMissingText(container: CommandContainer): string {
+export function dockerMissingText(container: Pick<CommandContainer, 'bin' | 'image'>): string {
   return t({
     zh: `找不到 docker（${container.bin}）：这个仓库登记了镜像 ${container.image}，命令要在它的容器里执行，本机需要装好 docker，或者在 config.yaml 的 bins.docker 写明 docker 的路径。\n`,
     en: `docker (${container.bin}) was not found: this repo registered the image ${container.image}, so its commands run in containers of it, which needs docker installed on this machine, or its path set as bins.docker in config.yaml.\n`,
@@ -377,7 +391,7 @@ function dockerMissingText(container: CommandContainer): string {
 }
 
 /** An env-file written for a container (`writeEnvFile`). */
-interface EnvFile {
+export interface EnvFile {
   /** The directory holding it, removed with it. */
   dir: string;
   /** docker's arguments taking the variables: the file's, and those passed by name. */
@@ -393,7 +407,7 @@ interface EnvFile {
  * instead, its value in the docker CLI's environment. A name that is not a variable's (validated
  * long before) is left out, as it could not be one line of the file.
  */
-function writeEnvFile(vars: Readonly<Record<string, string>>): EnvFile {
+export function writeEnvFile(vars: Readonly<Record<string, string>>): EnvFile {
   const lines: string[] = [];
   const byName: Record<string, string> = {};
   for (const [name, value] of Object.entries(vars)) {
@@ -418,19 +432,20 @@ function writeEnvFile(vars: Readonly<Record<string, string>>): EnvFile {
 }
 
 /** docker's `--user` for this machine's user, so that files the container writes are theirs. */
-function userArgs(): string[] {
+export function userArgs(): string[] {
   if (typeof process.getuid !== 'function' || typeof process.getgid !== 'function') return [];
   return ['--user', `${process.getuid()}:${process.getgid()}`];
 }
 
 /**
  * `docker run` of `script` in a container of `container.image` named `ares1-<id>`, `cwd`
- * mounted at its own path and the working directory, with `envArgs`; the docker CLI with
- * `env`, in a process group of its own. When it is killed (the timeout, `signal`), the
- * container is removed by name (`removeContainer`) before this returns.
+ * mounted at its own path and the working directory, with `envArgs`, on the network of the
+ * container `container.network` when it is set; the docker CLI with `env`, in a process group of
+ * its own. When it is killed (the timeout, `signal`), the container is removed by name
+ * (`removeContainer`) before this returns.
  */
 async function dockerRun(
-  container: CommandContainer,
+  container: Pick<CommandContainer, 'image' | 'bin' | 'network'>,
   script: string,
   cwd: string,
   env: NodeJS.ProcessEnv,
@@ -454,6 +469,7 @@ async function dockerRun(
     `${dir}:${dir}`,
     '-w',
     dir,
+    ...(container.network ? ['--network', `container:${container.network}`] : []),
     ...(opts.envArgs ?? []),
     container.image,
     '/bin/sh',
@@ -477,7 +493,7 @@ async function dockerRun(
  * `docker rm -f <name>`: removes the container a killed docker CLI left running, with a timeout
  * of its own. Whether it was there to remove is not told.
  */
-async function removeContainer(
+export async function removeContainer(
   bin: string,
   name: string,
   cwd: string,
@@ -500,20 +516,23 @@ function shellWord(word: string): string {
  * find it, or /bin/sh, when the image has none (docker exits 127 for the probe too). null when
  * both are there (the 127 came from inside the program, which the code can fix), when the
  * program cannot be told or is a relative path (a file of the worktree: the code's), or when the
- * probe could not tell.
+ * probe could not tell. The probe's container gets none of the command's variables and joins no
+ * other container's network (`container.network`): it only looks at the image. `opts.env` is the
+ * docker CLI's environment; the probe takes `opts.timeoutMs` at most and ends with `opts.signal`.
  */
-async function missingInImage(
-  container: CommandContainer,
+export async function missingInImage(
+  container: Pick<CommandContainer, 'image' | 'bin'>,
   command: string,
   cwd: string,
-  opts: CommandOptions,
+  opts: { env: NodeJS.ProcessEnv; timeoutMs: number; signal?: AbortSignal },
 ): Promise<string | null> {
   const first = firstProgram(command);
   const program = first && !(first.includes('/') && !isAbsolute(first)) ? first : null;
   const script = program
     ? `command -v ${shellWord(program)} >/dev/null || exit ${PROBE_NOT_FOUND}`
     : ':';
-  const probe = await dockerRun(container, script, cwd, opts.env, {
+  const image = { image: container.image, bin: container.bin };
+  const probe = await dockerRun(image, script, cwd, opts.env, {
     timeoutMs: Math.min(PROBE_TIMEOUT_MS, opts.timeoutMs),
     signal: opts.signal,
     onOutput: () => {},

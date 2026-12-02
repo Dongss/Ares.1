@@ -250,6 +250,11 @@ const FAKE_DOCKER_VALUE_FLAGS: ReadonlySet<string> = new Set([
   '--env-file',
   '--env',
   '-e',
+  '-p',
+  '--publish',
+  '--label',
+  '-l',
+  '--network',
 ]);
 
 /** A fake ssh for git that never answers; see `hangingSsh`. */

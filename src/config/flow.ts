@@ -1774,6 +1774,34 @@ export function leftoverTrialWorktrees(
   });
 }
 
+/**
+ * How the containers of the services a Run's stages start (`serve: true`) in the repo's image
+ * are named, before the Run's and the stage round's ids (`serviceContainerName`). A command's own
+ * container is named `ares1-<random id>`, a word of hex digits, which never starts like this or
+ * like `TRIAL_SERVICE_CONTAINER_PREFIX`: a look for services' containers by name never takes a
+ * command's.
+ */
+export const SERVICE_CONTAINER_PREFIX = 'ares1-serve-';
+
+/**
+ * How the containers of the services trial runs start in the repo's image are named, before the
+ * repo's id and the trial's random word (`trialServiceContainerName`).
+ */
+export const TRIAL_SERVICE_CONTAINER_PREFIX = 'ares1-trial-';
+
+/** The container name of the service the stage round `stageRunId` of the Run `runId` starts. */
+export function serviceContainerName(runId: string, stageRunId: string): string {
+  return `${SERVICE_CONTAINER_PREFIX}${runId}-${stageRunId}`;
+}
+
+/**
+ * The container name of the service a trial of the repo `repoId` starts; `suffix` is the random
+ * word its worktree is named with too (`trialWorktreeName`), which tells one trial from another.
+ */
+export function trialServiceContainerName(repoId: string, suffix: string): string {
+  return `${TRIAL_SERVICE_CONTAINER_PREFIX}${repoId}-${suffix}`;
+}
+
 function stripUndefined<T extends object>(obj: T | undefined): Partial<T> {
   if (!obj) return {};
   return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined)) as Partial<T>;
