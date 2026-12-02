@@ -92,9 +92,11 @@ import {
   missingProgramNote,
   secretFileFormProblems,
   secretFileRequest,
+  trialEnvironmentProblem,
   trialRowNote,
   trialRows,
   trialServiceView,
+  trialWhere,
 } from '../web/src/lib/repos.js';
 import {
   ASSESS_AGENTS_YAML,
@@ -5514,6 +5516,8 @@ describe('trying a repo’s commands', () => {
       repoId: h.repo.id,
       status: 'running',
       branch: 'main',
+      // No image registered: this machine's shell.
+      image: null,
       setupCommands: ['true'],
       verifyCommands: ['true', 'test -f README.md'],
       endedAt: null,
@@ -5525,6 +5529,7 @@ describe('trying a repo’s commands', () => {
       status: 'passed',
       branch: 'main',
       sha: git(h.repoDir, 'rev-parse', 'main'),
+      image: null,
       error: null,
       results: [
         { kind: 'setup', command: 'true', ok: true, exitCode: 0, missingProgram: null },
@@ -6384,9 +6389,13 @@ describe('trying a repo’s commands', () => {
         setupCommands: ['test -n "$TOKEN"'],
         verifyCommands: ['test "$HOME" = /tmp && test -f README.md', 'echo "token=$TOKEN"'],
       });
-      expect((await call('POST', '/api/repos/demo/trial')).status).toBe(202);
+      const started = await call('POST', '/api/repos/demo/trial');
+      expect(started.status).toBe(202);
+      expect(started.json).toMatchObject({ status: 'running', image: IMAGE });
       const over = await trialOver();
-      expect(over).toMatchObject({ status: 'passed', error: null });
+      expect(over).toMatchObject({ status: 'passed', error: null, image: IMAGE });
+      expect(trialWhere(over)).toBe(`在镜像 ${IMAGE} 的容器里运行`);
+      expect(trialEnvironmentProblem(over)).toBeNull();
       expect(over.results.map((r) => [r.kind, r.ok, r.missingProgram, r.container])).toEqual([
         ['setup', true, null, undefined],
         ['verify', true, null, undefined],
@@ -6430,6 +6439,14 @@ describe('trying a repo’s commands', () => {
       expect(log).not.toContain(SECRET);
       // Nothing is saved: the image stays as registered.
       expect((h as Harness).master.store.getRepo('demo').container).toEqual({ image: IMAGE });
+
+      // The image cleared, the next trial runs in this machine's shell and says so.
+      expect((await call('PATCH', '/api/repos/demo', { container: null })).status).toBe(200);
+      await call('POST', '/api/repos/demo/trial', { setupCommands: [], verifyCommands: ['true'] });
+      const here = await trialOver();
+      expect(here).toMatchObject({ status: 'passed', image: null });
+      expect(trialWhere(here)).toBe('在本机的 shell 里运行');
+      expect(docker.runs()).toHaveLength(3);
     });
 
     it("looks for the commands' programs in the image, not in this machine's PATH", async () => {
@@ -6456,6 +6473,8 @@ describe('trying a repo’s commands', () => {
       expect(texts).toContain(`镜像里找不到 ${MISSING}`);
       expect(texts.join('\n')).toContain(`镜像 ${IMAGE} 里找不到`);
       expect(texts.join('\n')).not.toContain('PATH');
+      // Docker and the image are fine: the row says what the image lacks, no note is set apart.
+      expect(trialEnvironmentProblem(over)).toBeNull();
     });
 
     it('says the image is to blame when docker cannot run it (exit code 125)', async () => {
@@ -6486,6 +6505,12 @@ describe('trying a repo’s commands', () => {
       expect(texts).toContain(`docker 运行不了镜像 ${FAKE_DOCKER_MISSING_IMAGE}`);
       expect(texts).toContain('退出码 125');
       expect(texts).not.toContain('PATH');
+      // The dashboard says where it ran, and sets the image's problem apart from the commands.
+      expect(over.image).toBe(FAKE_DOCKER_MISSING_IMAGE);
+      expect(trialWhere(over)).toBe(`在镜像 ${FAKE_DOCKER_MISSING_IMAGE} 的容器里运行`);
+      expect(trialEnvironmentProblem(over)).toContain(
+        `运行环境的问题，不是命令写错了：docker 运行不了镜像 ${FAKE_DOCKER_MISSING_IMAGE}`,
+      );
     });
 
     it('runs nothing when docker is not found, saying so', async () => {
@@ -6517,6 +6542,11 @@ describe('trying a repo’s commands', () => {
       const texts = dashboardTexts(over).join('\n');
       expect(texts).toContain(`本机找不到 docker（${missing}）`);
       expect(texts).toContain('bins.docker');
+      // Nothing ran, but the trial was to run in the image, and the dashboard says why it did not.
+      expect(over.image).toBe(IMAGE);
+      const note = trialEnvironmentProblem(over);
+      expect(note).toContain(`运行环境的问题，不是命令写错了：本机找不到 docker（${missing}）`);
+      expect(note).toContain('bins.docker');
 
       // Without setup commands, the first verify command says so.
       await call('POST', '/api/repos/demo/trial', { setupCommands: [] });

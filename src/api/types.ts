@@ -343,6 +343,11 @@ export interface RepoTrial {
   /** The target branch tried, and the commit it was at; null when it could not be read. */
   branch: string;
   sha: string | null;
+  /**
+   * The image whose containers the commands and the service run in: the one the repo registered
+   * (`Repo.container`) as the trial started. null: they run in this machine's shell.
+   */
+  image: string | null;
   startedAt: string;
   endedAt: string | null;
   /** The commands tried: the request's, or the registered ones. */

@@ -718,6 +718,53 @@ export function missingProgramNote(program: string, container?: RepoTrialContain
 }
 
 /**
+ * Where a trial's commands and service run, said at the top of its result: in containers of the
+ * image the repo registered as it started (`RepoTrial.image`), or in this machine's shell.
+ */
+export function trialWhere(trial: Pick<RepoTrial, 'image'>): string {
+  return trial.image === null
+    ? t({ zh: '在本机的 shell 里运行', en: "Runs in this machine's shell" })
+    : t({
+        zh: `在镜像 ${trial.image} 的容器里运行`,
+        en: `Runs in containers of the image ${trial.image}`,
+      });
+}
+
+/**
+ * The note set apart at the top of a trial's result when what kept a command, or the service,
+ * from running was the environment of the repo's image rather than the command: no docker on
+ * this machine (`docker`), or an image docker could not run (`image`: it could not be pulled,
+ * say). The first such problem in the order the trial goes, setup commands, service, verify
+ * commands, as each row's own note (`missingProgramShort` / `missingProgramNote`) classifies it;
+ * null when the trial met neither. A program missing from the image is left to its row.
+ */
+export function trialEnvironmentProblem(
+  trial: Pick<RepoTrial, 'results' | 'serviceResult'>,
+): string | null {
+  const ran = [
+    ...trial.results.filter((r) => r.kind === 'setup'),
+    ...(trial.serviceResult ? [trial.serviceResult] : []),
+    ...trial.results.filter((r) => r.kind === 'verify'),
+  ];
+  for (const r of ran) {
+    const container = r.missingProgram ? r.container : undefined;
+    switch (container?.kind) {
+      case 'docker':
+        return t({
+          zh: `运行环境的问题，不是命令写错了：本机找不到 ${dockerName(r.missingProgram ?? '')}，没法在镜像 ${container.image} 的容器里执行，所以什么都没有运行。装好 docker，或者在 config.yaml 的 bins.docker 写明它的路径，再试一次，不用改命令。`,
+          en: `A problem of the environment, not a wrong command: ${dockerName(r.missingProgram ?? '')} is not found on this machine, so nothing could run in containers of the image ${container.image}. Install docker or set its path as bins.docker in config.yaml, then try again without changing the commands.`,
+        });
+      case 'image':
+        return t({
+          zh: `运行环境的问题，不是命令写错了：docker 运行不了镜像 ${container.image}（退出码 125），比如拉不到这个镜像。检查镜像名对不对、网络和镜像仓库的登录，以及 docker 服务有没有在运行，处理好之后再试一次，不用改命令。`,
+          en: `A problem of the environment, not a wrong command: docker could not run the image ${container.image} (exit code 125); it could not be pulled, say. Check the image's name, the network and the login to its registry, and whether the docker service is running, then try again without changing the commands.`,
+        });
+    }
+  }
+  return null;
+}
+
+/**
  * The line under a trial's badge: the commit tried, and when it started or how long it took
  * (`now` for a trial under way).
  */

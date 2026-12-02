@@ -75,6 +75,7 @@ import {
   serveSummary,
   serveTimeoutHint,
   targetBranchPlaceholder,
+  trialEnvironmentProblem,
   trialHint,
   trialLabel,
   trialMentionsUnset,
@@ -86,6 +87,7 @@ import {
   trialStatusBadge,
   trialSummary,
   trialUnsetHint,
+  trialWhere,
 } from './repos.js';
 
 afterEach(() => setLang('zh'));
@@ -300,6 +302,7 @@ describe('a trial of the commands', () => {
     status: 'running',
     branch: 'main',
     sha: '0123456789abcdef',
+    image: null,
     startedAt: '2026-11-27T10:00:00.000Z',
     endedAt: null,
     setupCommands: ['npm ci'],
@@ -488,6 +491,114 @@ describe('a trial of the commands', () => {
       expect.stringContaining('`pnpm` is not found in the image node:24'),
     ]);
     expect(notes().join('\n')).not.toMatch(/[一-鿿]/);
+  });
+
+  it('says where the trial runs: in containers of the image, or this machine’s shell', () => {
+    expect(trialWhere(trial())).toBe('在本机的 shell 里运行');
+    expect(trialWhere(trial({ image: 'node:24' }))).toBe('在镜像 node:24 的容器里运行');
+
+    setLang('en');
+    expect(trialWhere(trial())).toBe("Runs in this machine's shell");
+    expect(trialWhere(trial({ image: 'node:24' }))).toBe('Runs in containers of the image node:24');
+  });
+
+  it('sets apart what the environment kept from running: no docker, an image docker cannot run', () => {
+    const image = 'ghcr.io/acme/tools:1';
+    const docker = (program: string) =>
+      result('setup', 'npm ci', {
+        ok: false,
+        exitCode: null,
+        missingProgram: program,
+        container: { kind: 'docker', image },
+      });
+    const pull = (kind: 'setup' | 'verify', command: string) =>
+      result(kind, command, {
+        ok: false,
+        exitCode: 125,
+        missingProgram: image,
+        container: { kind: 'image', image },
+      });
+    const service = (extra: Partial<RepoTrialService>): RepoTrialService => ({
+      ok: false,
+      reason: 'exited',
+      exitCode: 125,
+      url: null,
+      port: 4000,
+      durationMs: 300,
+      outputTail: '',
+      missingProgram: image,
+      container: { kind: 'image', image },
+      ...extra,
+    });
+    const failed = (extra: Partial<RepoTrial>) => trial({ status: 'failed', image, ...extra });
+
+    const noDocker = failed({ results: [docker('docker')] });
+    const noDockerAt = failed({ results: [docker('/opt/bin/docker')] });
+    const noPull = failed({ results: [pull('setup', 'npm ci')] });
+    const noServicePull = failed({
+      setupCommands: [],
+      serve: { command: 'npm start', readyPath: '/', readyTimeoutSeconds: 30 },
+      serviceResult: service({}),
+      results: [pull('verify', 'npm test')],
+    });
+    const texts = () => [
+      trialEnvironmentProblem(noDocker),
+      trialEnvironmentProblem(noDockerAt),
+      trialEnvironmentProblem(noPull),
+      trialEnvironmentProblem(noServicePull),
+    ];
+    const [dockerNote, dockerAtNote, pullNote, servicePullNote] = texts();
+    expect(dockerNote).toContain('运行环境的问题，不是命令写错了：本机找不到 docker，');
+    expect(dockerNote).toContain(`镜像 ${image} 的容器`);
+    expect(dockerNote).toContain('bins.docker');
+    expect(dockerAtNote).toContain('本机找不到 docker（/opt/bin/docker）');
+    expect(pullNote).toContain(`运行环境的问题，不是命令写错了：docker 运行不了镜像 ${image}`);
+    expect(pullNote).toContain('退出码 125');
+    expect(pullNote).toContain('拉不到');
+    // The service's and a verify command's are one problem, said once.
+    expect(servicePullNote).toBe(pullNote);
+    // Each row keeps its own note as well, classified the same way.
+    expect(trialRows(noPull).map(trialRowNote)[0]).toBe(`docker 运行不了镜像 ${image}`);
+    expect(trialRows(noDocker).map(trialRowNote)[0]).toBe('本机找不到 docker');
+    expect(trialServiceView(noServicePull).note).toBe(`docker 运行不了镜像 ${image}`);
+
+    // Not the environment's: no note. A program the image lacks is left to its row, as is one
+    // missing from this machine's PATH, a failing command, or a service that did not answer.
+    const none = [
+      trial(),
+      trial({ status: 'passed', image, results: [result('setup', 'npm ci')] }),
+      failed({
+        results: [
+          result('setup', 'npm ci', {
+            ok: false,
+            exitCode: 127,
+            missingProgram: 'pnpm',
+            container: { kind: 'program', image },
+          }),
+        ],
+      }),
+      trial({
+        status: 'failed',
+        results: [result('setup', 'npm ci', { ok: false, exitCode: null, missingProgram: 'npm' })],
+      }),
+      failed({ results: [result('verify', 'npm test', { ok: false, exitCode: 1 })] }),
+      failed({
+        serve: { command: 'npm start', readyPath: '/', readyTimeoutSeconds: 30 },
+        serviceResult: service({ reason: 'timeout', exitCode: null, missingProgram: null }),
+      }),
+    ];
+    expect(none.map(trialEnvironmentProblem)).toEqual(none.map(() => null));
+
+    setLang('en');
+    const [enDocker, enDockerAt, enPull, enServicePull] = texts();
+    expect(enDocker).toContain(
+      'A problem of the environment, not a wrong command: docker is not found on this machine',
+    );
+    expect(enDocker).toContain('bins.docker');
+    expect(enDockerAt).toContain('docker (/opt/bin/docker) is not found on this machine');
+    expect(enPull).toContain(`docker could not run the image ${image} (exit code 125)`);
+    expect(enServicePull).toBe(enPull);
+    expect(texts().join('\n')).not.toMatch(/[一-鿿]/);
   });
 
   it('runs no verify command while the service is still to start or starting', () => {

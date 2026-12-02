@@ -56,6 +56,7 @@ function trial(extra: Partial<RepoTrial> = {}): RepoTrial {
     status: 'passed',
     branch: 'main',
     sha: 'abcdef1234567890',
+    image: null,
     startedAt: '2026-11-27T10:00:00.000Z',
     endedAt: '2026-11-27T10:00:42.000Z',
     ...saved,

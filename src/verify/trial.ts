@@ -98,8 +98,9 @@ export class RepoTrials {
    * In order: the commit the target branch is at is read; when the program some command or the
    * service's start command starts first is not found in the commands' environment
    * (`firstMissingCommand`), nothing runs and that command's result, or the service's, names it;
-   * for a repo that registered an image (`Repo.container`), whose setup and verify commands and
-   * service run in containers of it, only the docker executable is looked for
+   * for a repo that registered an image (`Repo.container`, which the trial names as `image`),
+   * whose setup and verify commands and service run in containers of it, only the docker
+   * executable is looked for
    * (`RepoTrialResult.container`, or `RepoTrialService.container`, then says so).
    * Otherwise, with commands to run or a service to try, a
    * worktree of that commit with a detached HEAD is made under worktrees/ (`trialWorktreeName`),
@@ -147,6 +148,8 @@ export class RepoTrials {
       status: 'running',
       branch: repo.targetBranch,
       sha: null,
+      // The same `repo.container` `execute` runs them in.
+      image: repo.container?.image ?? null,
       startedAt: nowIso(),
       endedAt: null,
       setupCommands: [...(input.setupCommands ?? repo.setupCommands)],

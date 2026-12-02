@@ -1328,6 +1328,18 @@ textarea:focus {
 .trial-row {
   padding: 2px 0;
 }
+.trial-where {
+  margin: 4px 0;
+}
+/* What the environment of the repo's image kept from running: no docker, an image docker cannot run. */
+.trial-environment {
+  margin: 6px 0;
+  padding: 8px 12px;
+  border-radius: 6px;
+  border-left: 3px solid var(--attention);
+  background: var(--attention-bg);
+  color: var(--attention);
+}
 .trial-running .check-icon {
   color: var(--active);
 }

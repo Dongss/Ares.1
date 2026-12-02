@@ -78,6 +78,7 @@ import {
   type TrialRowState,
   type TrialServiceView,
   targetBranchPlaceholder,
+  trialEnvironmentProblem,
   trialHint,
   trialLabel,
   trialMentionsUnset,
@@ -89,6 +90,7 @@ import {
   trialStatusBadge,
   trialSummary,
   trialUnsetHint,
+  trialWhere,
   verifyHint,
   verifyLabel,
 } from '../lib/repos.js';
@@ -507,9 +509,11 @@ export function TrialPanel(props: {
 }
 
 /**
- * A trial as it goes or went: the setup commands, the service (started once they all passed and
- * stopped once it answered), then the verify commands. Without a start command there is no
- * service row: most repos need no service, and a row saying so on every trial is noise. When it
+ * A trial as it goes or went: where it runs (in containers of the repo's image or this machine's
+ * shell), set apart under it what the environment kept from running (`trialEnvironmentProblem`),
+ * then the setup commands, the service (started once they all passed and stopped once it
+ * answered), then the verify commands. Without a start command there is no service row: most
+ * repos need no service, and a row saying so on every trial is noise. When it
  * failed with output that speaks of something not set (`trialMentionsUnset`), a hint under it
  * says where the repo's variables and secret files are filled in: `unsetHint`, else the card.
  */
@@ -525,6 +529,7 @@ export function TrialResult({
   const badge = trialStatusBadge(trial.status);
   const rows = trialRows(trial);
   const service = trialServiceView(trial);
+  const environment = trialEnvironmentProblem(trial);
   const commandRows = (kind: TrialRow['kind']) =>
     rows
       .filter((row) => row.kind === kind)
@@ -543,6 +548,8 @@ export function TrialResult({
         <Badge tone={badge.tone}>{badge.label}</Badge>
         <span className="hint">{trialSummary(trial, now)}</span>
       </div>
+      <p className="hint trial-where">{trialWhere(trial)}</p>
+      {environment && <p className="trial-environment">{environment}</p>}
       <ErrorBox>{trial.error}</ErrorBox>
       {rows.length === 0 && service.state === 'none' ? (
         <p className="hint">{trialNothingNote()}</p>
