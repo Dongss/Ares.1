@@ -5,7 +5,13 @@ import type {
   RepoTrialResult,
 } from '../../../src/api/types.js';
 import { t } from '../../../src/i18n.js';
-import type { Repo, RepoServe } from '../../../src/store/types.js';
+import type { Repo, RepoContainer, RepoServe } from '../../../src/store/types.js';
+import {
+  type ContainerForm,
+  containerFormBlank,
+  containerFormChanged,
+  containerLabel,
+} from './container.js';
 import { parseLines } from './format.js';
 import { GITHUB, hostLabel, type IssueHost, issuesUrl, newIssueUrl } from './issues.js';
 import { dockerName, lacksVerify, type TrialRow, trialRows } from './repos.js';
@@ -13,10 +19,18 @@ import { href } from './router.js';
 
 // The wizard of the Repos page that brings a new project in, step by step: which step it is at,
 // where it may go from there, and what each step says. The steps call the APIs the Repos page's
-// cards use (registering, detecting, trying the commands, setting the requirements' source).
+// cards use (registering, detecting, setting the runtime environment, trying the commands,
+// setting the requirements' source).
 
 /** The wizard's steps, in order. */
-export const ONBOARD_STEPS = ['register', 'commands', 'secrets', 'trial', 'source'] as const;
+export const ONBOARD_STEPS = [
+  'register',
+  'commands',
+  'secrets',
+  'runtime',
+  'trial',
+  'source',
+] as const;
 export type OnboardStep = (typeof ONBOARD_STEPS)[number];
 /** Where the wizard is: a step, or the page after the last one. */
 export type OnboardAt = OnboardStep | 'done';
@@ -75,6 +89,8 @@ export function onboardStepTitle(step: OnboardStep): string {
       return t({ zh: '检查命令', en: 'Commands' });
     case 'secrets':
       return t({ zh: '环境变量和私密文件', en: 'Variables and secret files' });
+    case 'runtime':
+      return containerLabel();
     case 'trial':
       return t({ zh: '试运行', en: 'Trial run' });
     case 'source':
@@ -109,10 +125,15 @@ export function onboardStepSummary(step: OnboardStep): string {
         zh: '项目跑测试或者起服务要 API key、数据库地址之类的环境变量，或者要不提交的文件（.env、config/local.json、服务账号的 JSON 凭据）时，在这里填：变量一行一个名字和值，私密文件填路径和内容。值和内容保存在 Master 的数据目录里，看板之后只看得到名字和路径；Run 和试运行都用得上它们，私密文件永远不进 Master 的提交。不需要的话跳过。',
         en: "If the project needs environment variables such as API keys or database addresses, or files kept out of its commits (.env, config/local.json, a service account's JSON key), to run its tests or start its service, fill them in here: a name and a value per variable, a path and a content per secret file. The values and contents are kept in the Master's data directory, and the dashboard shows only the names and paths afterwards; Runs and trials get them, and secret files never go into the Master's commits. Skip this if the project needs none.",
       });
+    case 'runtime':
+      return t({
+        zh: '可选。项目的工具链特殊（要特定版本的 Node、Python，或者本机没装的编译器、数据库客户端）时，选一个容器镜像：准备命令、检查命令和服务就在它的容器里运行，本机要装好 docker。Master 会按目标分支上提交的 .devcontainer/devcontainer.json、.nvmrc、.python-version、.tool-versions 等文件给出建议，点「采用建议」填进去。不需要就跳过，命令和服务在本机的 shell 里运行。',
+        en: "Optional. If the project's toolchain is unusual (a particular version of Node or Python, or a compiler or database client this machine lacks), choose a container image: the setup and verify commands and the service then run in containers of it, and this machine needs docker. The Master suggests one from the .devcontainer/devcontainer.json, .nvmrc, .python-version, .tool-versions and the like committed on the target branch; choose Use the suggestion to fill it in. Skip this if the project needs none, and the commands and the service run in this machine's shell.",
+      });
     case 'trial':
       return t({
-        zh: '在目标分支当前的提交上，用 Run 的环境（带着上一步填的环境变量和私密文件）依次跑一遍准备命令、起服务（填了启动命令的话，就绪后马上停掉）、跑检查命令，不建 Run。没通过时写明是哪条命令或者服务、为什么，可以回到前面的步骤改了再试；也可以跳过。',
-        en: 'Runs the setup commands, starts the service if there is a start command (stopping it once it is ready) and runs the verify commands, once, on the commit the target branch is at, in the environment Runs use (with the variables and secret files of the step before), without creating a Run. When something fails, it says which command, or the service, and why; go back to change things and try again, or skip it.',
+        zh: '在目标分支当前的提交上，用 Run 的环境（带着前面填的环境变量和私密文件，登记了镜像的话在它的容器里）依次跑一遍准备命令、起服务（填了启动命令的话，就绪后马上停掉）、跑检查命令，不建 Run。没通过时写明是哪条命令或者服务、为什么，可以回到前面的步骤改了再试；也可以跳过。',
+        en: 'Runs the setup commands, starts the service if there is a start command (stopping it once it is ready) and runs the verify commands, once, on the commit the target branch is at, in the environment Runs use (with the variables and secret files filled in before, and in containers of the image if one is registered), without creating a Run. When something fails, it says which command, or the service, and why; go back to change things and try again, or skip it.',
       });
     case 'source':
       return t({
@@ -170,8 +191,8 @@ export function onboardMarkLabel(mark: OnboardMark): string {
 /** What the Repos page says by its button that opens the wizard. */
 export function onboardEntryHint(): string {
   return t({
-    zh: '第一次接入一个项目？「接入新项目」按顺序带你登记仓库、填好检查命令和（要的话）服务启动命令、填项目要的环境变量和私密文件（要的话）、试运行一遍、设置需求从哪来，最后告诉你怎么开始。',
-    en: 'Bringing a project in for the first time? "Bring in a new project" takes you through registering the repo, filling in its verify commands and, if it needs one, its service start command, the environment variables and secret files it needs if any, trying them and setting where requirements come from, then tells you how to start.',
+    zh: '第一次接入一个项目？「接入新项目」按顺序带你登记仓库、填好检查命令和（要的话）服务启动命令、填项目要的环境变量和私密文件（要的话）、选运行环境（工具链特殊的话，命令在镜像的容器里运行）、试运行一遍、设置需求从哪来，最后告诉你怎么开始。',
+    en: 'Bringing a project in for the first time? "Bring in a new project" takes you through registering the repo, filling in its verify commands and, if it needs one, its service start command, the environment variables and secret files it needs if any, its runtime environment if its toolchain is unusual (the commands then run in containers of an image), trying them and setting where requirements come from, then tells you how to start.',
   });
 }
 
@@ -182,8 +203,8 @@ export function onboardEntryHint(): string {
 export function onboardCloseNote(at: OnboardAt): string | null {
   if (at === 'register' || at === 'done') return null;
   return t({
-    zh: '仓库已经登记好了：现在关掉向导不会撤销，之后可以在仓库卡片上接着设置（「修改」、环境变量和私密文件、「试运行」和需求来源后面的「设置」）。',
-    en: 'The repo is registered: closing the wizard now does not undo that, and the rest can be set on its card later (Edit, its environment variables and secret files, Try the commands, and Set by its requirements).',
+    zh: '仓库已经登记好了：现在关掉向导不会撤销，之后可以在仓库卡片上接着设置（「修改」、运行环境、环境变量和私密文件、「试运行」和需求来源后面的「设置」）。',
+    en: 'The repo is registered: closing the wizard now does not undo that, and the rest can be set on its card later (Edit, its runtime environment, its environment variables and secret files, Try the commands, and Set by its requirements).',
   });
 }
 
@@ -245,20 +266,55 @@ export function secretsStepNext(input: {
   };
 }
 
+/** What the button that leaves the runtime environment step does. */
+export interface RuntimeStepNext {
+  /** It saves the form first: the image box differs from the image the repo registered. */
+  saves: boolean;
+  /** How the step ends: done once the repo has an image (saved or registered), else skipped. */
+  end: OnboardEnd;
+  label: string;
+}
+
+/**
+ * The button that leaves the runtime environment step, by the form as typed and the image the
+ * repo registered (`saved`): it saves an image typed and goes on, clears the one registered and
+ * goes on (the commands back in this machine's shell, so the step counts as skipped), goes on with
+ * the one registered, or skips the step.
+ */
+export function runtimeStepNext(form: ContainerForm, saved: RepoContainer | null): RuntimeStepNext {
+  if (containerFormChanged(form, saved)) {
+    if (containerFormBlank(form)) {
+      return {
+        saves: true,
+        end: 'skipped',
+        label: t({ zh: '清除镜像，下一步', en: 'Clear the image and go on' }),
+      };
+    }
+    return { saves: true, end: 'done', label: t({ zh: '保存，下一步', en: 'Save and go on' }) };
+  }
+  if (saved) return { saves: false, end: 'done', label: t({ zh: '下一步', en: 'Next' }) };
+  return {
+    saves: false,
+    end: 'skipped',
+    label: t({ zh: '不需要，跳过', en: 'None needed, skip' }),
+  };
+}
+
 /**
  * How the trial of the commands and service saved in the wizard went, by the repo's latest trial:
  * `none` when there is none, or it is over and tried other commands or another service (from
- * before they were changed, or from the edit form). One under way counts whatever it tries, since
- * no other can start meanwhile.
+ * before they were changed, or from the edit form), or ran in another environment (an image
+ * registered, changed or cleared since). One under way counts whatever it tries, since no other
+ * can start meanwhile.
  */
 export type TrialOutcome = 'none' | 'running' | 'passed' | 'failed';
 
 export function trialOutcome(
   trial:
-    | Pick<RepoTrial, 'status' | 'setupCommands' | 'verifyCommands' | 'serve'>
+    | Pick<RepoTrial, 'status' | 'setupCommands' | 'verifyCommands' | 'serve' | 'image'>
     | null
     | undefined,
-  saved: Pick<Repo, 'setupCommands' | 'verifyCommands' | 'serve'>,
+  saved: Pick<Repo, 'setupCommands' | 'verifyCommands' | 'serve' | 'container'>,
 ): TrialOutcome {
   if (!trial) return 'none';
   if (trial.status === 'running') return 'running';
@@ -267,6 +323,7 @@ export function trialOutcome(
   if (!same(trial.setupCommands, saved.setupCommands)) return 'none';
   if (!same(trial.verifyCommands, saved.verifyCommands)) return 'none';
   if (!sameServe(trial.serve, saved.serve)) return 'none';
+  if (trial.image !== (saved.container?.image ?? null)) return 'none';
   return trial.status;
 }
 
@@ -292,8 +349,15 @@ export interface TrialStepView {
   skipWarning: string | null;
 }
 
-/** `busy`: a request to start a trial is under way. */
-export function trialStepView(outcome: TrialOutcome, busy: boolean): TrialStepView {
+/**
+ * `busy`: a request to start a trial is under way. `failure`: why the trial failed
+ * (`trialFailure`), whose step to go back to tells a problem of the runtime environment apart.
+ */
+export function trialStepView(
+  outcome: TrialOutcome,
+  busy: boolean,
+  failure: Pick<TrialFailure, 'back'> | null = null,
+): TrialStepView {
   const startLabel =
     outcome === 'running' || busy
       ? t({ zh: '试运行中…', en: 'Trying…' })
@@ -305,17 +369,18 @@ export function trialStepView(outcome: TrialOutcome, busy: boolean): TrialStepVi
     startLabel,
     canStart: !busy && outcome !== 'running',
     canContinue: passed,
-    note: trialStepNote(outcome),
+    note: trialStepNote(outcome, failure?.back === 'runtime'),
     skipWarning: passed ? null : skipTrialWarning(),
   };
 }
 
-function trialStepNote(outcome: TrialOutcome): string {
+/** `environment`: the trial failed for a problem of the runtime environment. */
+function trialStepNote(outcome: TrialOutcome, environment: boolean): string {
   switch (outcome) {
     case 'none':
       return t({
-        zh: '还没试过刚保存的命令和服务。试运行通过了才能进入下一步，也可以跳过。',
-        en: 'The commands and service just saved have not been tried yet. The next step opens once they pass; you can also skip it.',
+        zh: '还没在现在的运行环境里试过刚保存的命令和服务。试运行通过了才能进入下一步，也可以跳过。',
+        en: 'The commands and service just saved have not been tried in the runtime environment saved yet. The next step opens once they pass; you can also skip it.',
       });
     case 'running':
       return t({
@@ -330,9 +395,16 @@ function trialStepNote(outcome: TrialOutcome): string {
     case 'failed': {
       const commands = position('commands');
       const secrets = position('secrets');
+      const runtime = position('runtime');
+      if (environment) {
+        return t({
+          zh: `是运行环境的问题，不是命令写错了，不用改命令：照上面说的处理好（比如在本机装好 docker 或者缺的程序）再试一次，或者回到第 ${runtime} 步换一个运行环境（换一个镜像，或者清除镜像改在本机的 shell 里运行）。`,
+          en: `A problem of the runtime environment, not of the commands, so leave them as they are: sort it out as said above (install docker or the missing program on this machine, say) and try again, or go back to step ${runtime} for another runtime environment (another image, or none to run in this machine's shell).`,
+        });
+      }
       return t({
-        zh: `改好再试：命令或者服务设置写错了就回到第 ${commands} 步改；缺环境变量或者私密文件就回到第 ${secrets} 步补；是 Master 运行环境或目标分支的问题，修好后直接再试一次。`,
-        en: `Fix it and try again: go back to step ${commands} if a command or the service settings are wrong, or to step ${secrets} if an environment variable or a secret file is missing; if it is the Master's environment or the target branch, fix that and just try again.`,
+        zh: `改好再试：命令或者服务设置写错了就回到第 ${commands} 步改；缺环境变量或者私密文件就回到第 ${secrets} 步补；镜像不合适就回到第 ${runtime} 步换；是 Master 运行环境或目标分支的问题，修好后直接再试一次。`,
+        en: `Fix it and try again: go back to step ${commands} if a command or the service settings are wrong, to step ${secrets} if an environment variable or a secret file is missing, or to step ${runtime} if the image does not suit; if it is the Master's environment or the target branch, fix that and just try again.`,
       });
     }
   }
@@ -361,6 +433,13 @@ export interface TrialFailure {
   reason: string;
   /** What to do about it. */
   advice: string;
+  /**
+   * The step the advice sends back to with a button of its own: the runtime environment, when
+   * what kept the command or the service from running was this machine's environment or the
+   * repo's image (no docker, an image docker could not run, a program missing). null otherwise:
+   * the trial step's own buttons go back to the commands and the variables.
+   */
+  back: OnboardStep | null;
 }
 
 /**
@@ -392,6 +471,7 @@ export function trialFailure(
       zh: '这不是哪条命令的问题（比如目标分支读不到）。处理好之后再试一次。',
       en: 'No command is to blame (the target branch could not be read, say). Sort that out and try again.',
     }),
+    back: null,
   };
 }
 
@@ -399,7 +479,7 @@ export function trialFailure(
 function serviceFailure(trial: Pick<RepoTrial, 'serve' | 'serviceResult'>): TrialFailure | null {
   const { serve, serviceResult: r } = trial;
   if (!serve || !r || r.ok) return null;
-  const at = { kind: 'serve' as const, command: serve.command };
+  const at = { kind: 'serve' as const, command: serve.command, back: null };
   if (r.missingProgram) return missingProgramFailure(at, r.missingProgram, r.container);
   const step = position('commands');
   switch (r.reason) {
@@ -449,70 +529,74 @@ function serviceFailure(trial: Pick<RepoTrial, 'serve' | 'serviceResult'>): Tria
 
 /**
  * A command, or the service's start command, that could not run for want of `program`: the
- * Master's environment is to blame, so the advice is to install it, not to change the command.
+ * Master's environment is to blame, so the advice is to install it, not to change the command,
+ * or to go back to the runtime environment step for an image that has it.
  * For a command, or a service, meant for a container of the repo's image (`container`), what
- * kept it from running there, and what to do about that: docker missing here, an image docker
- * cannot run, or `program` missing from the image.
+ * kept it from running there, and what to do about that: docker missing here (install it, or
+ * clear the image), an image docker cannot run (see to it, or change the image), or `program`
+ * missing from the image (change the image).
  */
 function missingProgramFailure(
   at: Pick<TrialFailure, 'kind' | 'command'>,
   program: string,
   container?: RepoTrialContainerProblem,
 ): TrialFailure {
+  const step = position('runtime');
+  const where = { kind: at.kind, command: at.command, back: 'runtime' as const };
   switch (container?.kind) {
     case 'docker':
       return {
-        ...at,
+        ...where,
         reason: t({
           zh: `没能运行：本机找不到 ${dockerName(program)}。`,
           en: `could not run: ${dockerName(program)} is not found on this machine.`,
         }),
         advice: t({
-          zh: `这个仓库登记了镜像 ${container.image}，准备命令、检查命令和服务都要在它的容器里执行。这是 Master 运行环境的问题，不是命令写错了：装好 docker，或者在 config.yaml 的 bins.docker 写明它的路径，再试一次，不用改命令。`,
-          en: `This repo registered the image ${container.image}, and its setup and verify commands and its service run in containers of it. That is a problem of the Master's environment, not a wrong command: install docker or set its path as bins.docker in config.yaml, then try again without changing the commands.`,
+          zh: `这个仓库登记了镜像 ${container.image}，准备命令、检查命令和服务都要在它的容器里执行。这是 Master 运行环境的问题，不是命令写错了：在本机装好 docker，或者在 config.yaml 的 bins.docker 写明它的路径，再试一次，不用改命令；不想用容器的话，回到第 ${step} 步清除镜像，命令和服务就在本机的 shell 里运行。`,
+          en: `This repo registered the image ${container.image}, and its setup and verify commands and its service run in containers of it. That is a problem of the Master's environment, not a wrong command: install docker on this machine or set its path as bins.docker in config.yaml, then try again without changing the commands. To do without containers, go back to step ${step} and clear the image, so that the commands and the service run in this machine's shell.`,
         }),
       };
     case 'image':
       return {
-        ...at,
+        ...where,
         reason: t({
           zh: `没能运行：docker 没能用镜像 ${container.image} 运行容器（退出码 125）。`,
           en: `could not run: docker could not run a container of the image ${container.image} (exit code 125).`,
         }),
         advice: t({
-          zh: '这是运行环境的问题，不是命令写错了：检查镜像名对不对、网络和镜像仓库的登录，以及 docker 服务有没有在运行，处理好之后再试一次，不用改命令。',
-          en: "That is a problem of the environment, not a wrong command: check the image's name, the network and the login to its registry, and whether the docker service is running, then try again without changing the commands.",
+          zh: `这是运行环境的问题，不是命令写错了：检查网络和镜像仓库的登录，以及 docker 服务有没有在运行，处理好之后再试一次，不用改命令；镜像名写错了或者要换一个，回到第 ${step} 步检查镜像名、改好再试。`,
+          en: `That is a problem of the environment, not a wrong command: check the network, the login to the image's registry and whether the docker service is running, then try again without changing the commands. If the image's name is wrong or another image is wanted, go back to step ${step}, check the image's name and change it, then try again.`,
         }),
       };
     case 'program':
       return {
-        ...at,
+        ...where,
         reason: t({
           zh: `没能运行：镜像 ${container.image} 里找不到 ${program}。`,
           en: `could not run: ${program} is not found in the image ${container.image}.`,
         }),
         advice: t({
-          zh: `这是运行环境的问题，不是命令写错了：换一个带有 ${program} 的镜像，或者在镜像里装上它，再试一次。`,
-          en: `That is a problem of the environment, not a wrong command: use an image that has ${program}, or install it in the image, then try again.`,
+          zh: `这是运行环境的问题，不是命令写错了：回到第 ${step} 步换一个带有 ${program} 的镜像，或者在镜像里装上它，再试一次。`,
+          en: `That is a problem of the environment, not a wrong command: go back to step ${step} and use an image that has ${program}, or install it in the image, then try again.`,
         }),
       };
   }
   return {
-    ...at,
+    ...where,
     reason: t({
       zh: `没能运行：运行环境里找不到 ${program}。`,
       en: `could not run: ${program} is not found in the environment.`,
     }),
     advice: t({
-      zh: `这是 Master 运行环境的问题，不是命令写错了：装好 ${program}，或者让 Master 的 PATH 里能找到它（比如换 Node 版本后重启 Master），再试一次，不用改命令。`,
-      en: `That is a problem of the Master's environment, not a wrong command: install ${program} or make the Master's PATH find it (restart the Master after switching Node versions, say), then try again without changing the commands.`,
+      zh: `这是 Master 运行环境的问题，不是命令写错了：装好 ${program}，或者让 Master 的 PATH 里能找到它（比如换 Node 版本后重启 Master），再试一次，不用改命令；也可以回到第 ${step} 步选一个带有 ${program} 的镜像，让命令在它的容器里运行。`,
+      en: `That is a problem of the Master's environment, not a wrong command: install ${program} or make the Master's PATH find it (restart the Master after switching Node versions, say), then try again without changing the commands. Or go back to step ${step} and choose an image that has ${program}, for the commands to run in containers of it.`,
     }),
   };
 }
 
 /** Why a command of the trial did not pass: its row, and its result. */
 function commandFailure(row: TrialRow, r: RepoTrialResult): TrialFailure {
-  const at = { kind: row.kind, command: row.command };
+  const at = { kind: row.kind, command: row.command, back: null };
   if (r.missingProgram) return missingProgramFailure(at, r.missingProgram, r.container);
   const step = position('commands');
   if (r.timedOut) {

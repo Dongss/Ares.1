@@ -4,6 +4,7 @@ import { t } from '../../../src/i18n.js';
 import type { Repo } from '../../../src/store/types.js';
 import { api } from '../lib/api.js';
 import { repoSourceOf } from '../lib/config.js';
+import { containerLabel, containerSaveLabel, containerSummary } from '../lib/container.js';
 import { parseLines } from '../lib/format.js';
 import { useAction } from '../lib/hooks.js';
 import {
@@ -25,6 +26,7 @@ import {
   onboardStepNumber,
   onboardStepSummary,
   onboardSteps,
+  runtimeStepNext,
   secretsStepNext,
   sourceStepNote,
   trialFailure,
@@ -49,6 +51,7 @@ import { href } from '../lib/router.js';
 import {
   CommandList,
   CommandsFields,
+  ContainerFields,
   DetectionNote,
   detectHint,
   EnvFields,
@@ -58,6 +61,7 @@ import {
   ServeView,
   SourceSettings,
   TrialResult,
+  useContainerForm,
   useEnvForm,
   useRepoDetection,
   useTrial,
@@ -66,9 +70,10 @@ import { Badge, ErrorBox } from './ui.js';
 
 /**
  * The Repos page's wizard that brings a new project in: register the repo, fill in and save its
- * commands and service, the environment variables and secret files it needs, try them, set where
- * its requirements come from, then what to do next. Each step saves as it goes, through the same
- * APIs as the repo cards; closing it halfway undoes nothing.
+ * commands and service, the environment variables and secret files it needs, the image its
+ * commands run in if its toolchain needs one, try them, set where its requirements come from,
+ * then what to do next. Each step saves as it goes, through the same APIs as the repo cards;
+ * closing it halfway undoes nothing.
  * `config`: the configuration in use (reloaded by the app after `onChanged`).
  */
 export function OnboardWizard(props: {
@@ -155,6 +160,16 @@ export function OnboardWizard(props: {
       )}
       {repo && state.at === 'secrets' && (
         <SecretsStep
+          repo={repo}
+          onChanged={(updated) => {
+            setRepo(updated);
+            props.onChanged();
+          }}
+          onNext={next}
+        />
+      )}
+      {repo && state.at === 'runtime' && (
+        <RuntimeStep
           repo={repo}
           onChanged={(updated) => {
             setRepo(updated);
@@ -330,10 +345,55 @@ function SecretsStep(props: {
 }
 
 /**
+ * The runtime environment step: the repo card's form, with the image detecting from the project
+ * files suggests as the step opens (when detecting fails there is no suggestion, and the step
+ * goes on all the same). It can be skipped; leaving it saves the image typed, or clears the one
+ * registered, first.
+ */
+function RuntimeStep(props: {
+  repo: RepoView;
+  onChanged: (repo: RepoView) => void;
+  onNext: (how?: OnboardEnd) => void;
+}) {
+  const { repo } = props;
+  const container = useContainerForm(repo);
+  const detection = useRepoDetection(repo);
+  const next = runtimeStepNext(container.form, repo.container);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (next.saves) {
+      const saved = await container.save();
+      if (!saved) return;
+      props.onChanged(saved);
+    }
+    props.onNext(next.end);
+  };
+  return (
+    <form className="form" onSubmit={submit}>
+      <ContainerFields
+        container={container}
+        suggestion={detection?.image}
+        branch={detection?.branch ?? repo.targetBranch}
+      />
+      <div className="form-actions">
+        <button
+          type="submit"
+          className="btn-primary"
+          disabled={container.busy || (next.saves && container.problem !== null)}
+        >
+          {container.busy ? containerSaveLabel(true) : next.label}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+/**
  * The trial step: tries the commands and the service saved in the commands step, with the
- * variables and secret files of the step before it. On it goes once they pass; when they fail it
- * says which command (or the service) and why, and goes back to change them; it can be skipped,
- * with what that risks.
+ * variables and secret files and in the runtime environment of the steps before it. On it goes
+ * once they pass; when they fail it says which command (or the service) and why, and goes back
+ * to change them (to the runtime environment step when that is what kept them from running); it
+ * can be skipped, with what that risks.
  */
 function TrialStep(props: {
   repo: RepoView;
@@ -343,9 +403,10 @@ function TrialStep(props: {
   const { repo } = props;
   const trial = useTrial(repo.id);
   const outcome = trialOutcome(trial.trial, repo);
-  const view = trialStepView(outcome, trial.busy);
   const shown = outcome === 'none' ? null : trial.trial;
   const failure = shown && outcome === 'failed' ? trialFailure(shown) : null;
+  const view = trialStepView(outcome, trial.busy, failure);
+  const runtime = containerSummary(repo.container);
   const none = <span className="muted">{t({ zh: '无', en: 'None' })}</span>;
   return (
     <div className="onboard-trial">
@@ -398,6 +459,21 @@ function TrialStep(props: {
             )}
           </dd>
         </div>
+        <div className="wide">
+          <dt>{containerLabel()}</dt>
+          <dd>
+            {runtime.image === null ? (
+              <span className="muted">{runtime.note}</span>
+            ) : (
+              <>
+                <span className="commands">
+                  <code>{runtime.image}</code>
+                </span>
+                <div className="hint">{runtime.note}</div>
+              </>
+            )}
+          </dd>
+        </div>
       </dl>
       <div className="detect-row">
         <button
@@ -441,7 +517,15 @@ function TrialStep(props: {
               failure.reason
             )}
           </p>
-          <p>{failure.advice}</p>
+          <p>
+            {failure.advice}
+            {failure.back && (
+              <>
+                {' '}
+                <BackButton step={failure.back} onBack={props.onBack} />
+              </>
+            )}
+          </p>
         </div>
       )}
       <p className="hint">{view.note}</p>
@@ -464,6 +548,12 @@ function TrialStep(props: {
           {t({
             zh: `回到第 ${onboardStepNumber('secrets')} 步补环境变量和私密文件`,
             en: `Back to step ${onboardStepNumber('secrets')} for variables and secret files`,
+          })}
+        </button>
+        <button type="button" onClick={() => props.onBack('runtime')}>
+          {t({
+            zh: `回到第 ${onboardStepNumber('runtime')} 步换运行环境`,
+            en: `Back to step ${onboardStepNumber('runtime')} for the runtime environment`,
           })}
         </button>
         {view.skipWarning && (

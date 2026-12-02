@@ -1286,6 +1286,10 @@ textarea:focus {
 .onboard-reminders li {
   margin: 3px 0;
 }
+/* The trial step's buttons going on, back to each step before it, or skipping: they may wrap. */
+.onboard-trial .form-actions {
+  flex-wrap: wrap;
+}
 .repo-head {
   display: flex;
   flex-wrap: wrap;

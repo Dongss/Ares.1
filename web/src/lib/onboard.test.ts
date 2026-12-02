@@ -7,7 +7,7 @@ import type {
 } from '../../../src/api/types.js';
 import { REPO_SOURCE_DEFAULTS } from '../../../src/config/flow.js';
 import { setLang } from '../../../src/i18n.js';
-import type { RepoServe } from '../../../src/store/types.js';
+import type { RepoContainer, RepoServe } from '../../../src/store/types.js';
 import {
   backToStepLabel,
   commandsWarning,
@@ -29,6 +29,7 @@ import {
   onboardStepSummary,
   onboardSteps,
   onboardStepTitle,
+  runtimeStepNext,
   secretsStepNext,
   skipTrialWarning,
   sourceStepNote,
@@ -46,9 +47,11 @@ const saved = {
   setupCommands: ['npm ci'],
   verifyCommands: ['npm run build', 'npm test'],
   serve: null as RepoServe | null,
+  container: null as RepoContainer | null,
 };
 const serve: RepoServe = { command: 'npm run dev', readyPath: '/health', readyTimeoutSeconds: 30 };
 const savedWithServe = { ...saved, serve };
+const savedWithImage = { ...saved, container: { image: 'node:24' } };
 
 function trial(extra: Partial<RepoTrial> = {}): RepoTrial {
   return {
@@ -59,7 +62,8 @@ function trial(extra: Partial<RepoTrial> = {}): RepoTrial {
     image: null,
     startedAt: '2026-11-27T10:00:00.000Z',
     endedAt: '2026-11-27T10:00:42.000Z',
-    ...saved,
+    setupCommands: saved.setupCommands,
+    verifyCommands: saved.verifyCommands,
     serve: null,
     results: [],
     serviceResult: null,
@@ -163,56 +167,85 @@ function walk(...ends: ('done' | 'skipped')[]): OnboardState {
 }
 
 describe('the steps', () => {
-  it('go register, commands, secrets, trial, source, then the last page', () => {
-    expect(ONBOARD_STEPS).toEqual(['register', 'commands', 'secrets', 'trial', 'source']);
+  it('go register, commands, secrets, runtime, trial, source, then the last page', () => {
+    expect(ONBOARD_STEPS).toEqual([
+      'register',
+      'commands',
+      'secrets',
+      'runtime',
+      'trial',
+      'source',
+    ]);
     let state = onboardStart();
     const visited = [state.at];
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < 6; i++) {
       state = onboardNext(state);
       visited.push(state.at);
     }
-    expect(visited).toEqual(['register', 'commands', 'secrets', 'trial', 'source', 'done']);
+    expect(visited).toEqual([
+      'register',
+      'commands',
+      'secrets',
+      'runtime',
+      'trial',
+      'source',
+      'done',
+    ]);
     expect(onboardNext(state)).toBe(state);
   });
 
   it('remember how each step ended', () => {
-    const state = walk('done', 'done', 'skipped', 'skipped', 'skipped');
+    const state = walk('done', 'done', 'skipped', 'skipped', 'skipped', 'skipped');
     expect(state.at).toBe('done');
     expect(state.ended).toEqual({
       register: 'done',
       commands: 'done',
       secrets: 'skipped',
+      runtime: 'skipped',
       trial: 'skipped',
       source: 'skipped',
     });
   });
 
   it('go back to a step passed, never to registering', () => {
-    const atTrial = walk('done', 'done', 'done');
+    const atTrial = walk('done', 'done', 'done', 'skipped');
     expect(atTrial.at).toBe('trial');
     expect(onboardCanGoBack(atTrial, 'register')).toBe(false);
     expect(onboardCanGoBack(atTrial, 'commands')).toBe(true);
     expect(onboardCanGoBack(atTrial, 'secrets')).toBe(true);
+    // Skipped, the runtime environment step can be gone back to like any other.
+    expect(onboardCanGoBack(atTrial, 'runtime')).toBe(true);
     expect(onboardCanGoBack(atTrial, 'trial')).toBe(false);
     expect(onboardCanGoBack(atTrial, 'source')).toBe(false);
     expect(onboardBack(atTrial, 'register')).toBe(atTrial);
     expect(onboardBack(atTrial, 'source')).toBe(atTrial);
     expect(onboardBack(atTrial, 'commands').at).toBe('commands');
     expect(onboardBack(atTrial, 'secrets').at).toBe('secrets');
+    expect(onboardBack(atTrial, 'runtime').at).toBe('runtime');
 
-    const done = walk('done', 'done', 'done', 'done', 'done');
+    const done = walk('done', 'done', 'done', 'done', 'done', 'done');
     expect(onboardCanGoBack(done, 'source')).toBe(true);
     expect(onboardCanGoBack(done, 'trial')).toBe(true);
     expect(onboardCanGoBack(onboardStart(), 'commands')).toBe(false);
   });
 
   it('go forward again one by one after going back, ending each step again', () => {
-    const done = walk('done', 'done', 'done', 'done', 'done');
-    let state = onboardBack(done, 'commands');
+    const done = walk('done', 'done', 'done', 'skipped', 'done', 'done');
+    let state = onboardBack(done, 'runtime');
+    expect(state.at).toBe('runtime');
+    // The mark of the last time stays until the step ends again.
+    expect(state.ended.runtime).toBe('skipped');
+    state = onboardNext(state);
+    expect(state.at).toBe('trial');
+    expect(state.ended.runtime).toBe('done');
+
+    state = onboardBack(done, 'commands');
     expect(state.at).toBe('commands');
     state = onboardNext(state);
     expect(state.at).toBe('secrets');
     state = onboardNext(state);
+    expect(state.at).toBe('runtime');
+    state = onboardNext(state, 'skipped');
     expect(state.at).toBe('trial');
     state = onboardNext(state, 'skipped');
     expect(state.at).toBe('source');
@@ -221,15 +254,17 @@ describe('the steps', () => {
 
   it('mark the steps passed, the current one and those ahead', () => {
     const marks = (s: OnboardState) => onboardSteps(s).map((i) => i.mark);
-    expect(marks(onboardStart())).toEqual(['current', 'todo', 'todo', 'todo', 'todo']);
-    expect(marks(walk('done', 'done', 'skipped', 'skipped'))).toEqual([
+    expect(marks(onboardStart())).toEqual(['current', 'todo', 'todo', 'todo', 'todo', 'todo']);
+    expect(marks(walk('done', 'done', 'skipped', 'skipped', 'skipped'))).toEqual([
       'done',
       'done',
+      'skipped',
       'skipped',
       'skipped',
       'current',
     ]);
-    expect(marks(walk('done', 'done', 'done', 'skipped', 'done'))).toEqual([
+    expect(marks(walk('done', 'done', 'done', 'done', 'skipped', 'done'))).toEqual([
+      'done',
       'done',
       'done',
       'done',
@@ -237,15 +272,16 @@ describe('the steps', () => {
       'done',
     ]);
     // Steps passed before going back are ahead again.
-    const back = onboardBack(walk('done', 'done', 'done', 'done', 'done'), 'commands');
-    expect(marks(back)).toEqual(['done', 'current', 'todo', 'todo', 'todo']);
-    const items = onboardSteps(walk('done', 'done', 'done', 'done'));
-    expect(items.map((i) => i.n)).toEqual([1, 2, 3, 4, 5]);
-    expect(items.map((i) => i.canGoBack)).toEqual([false, true, true, true, false]);
+    const back = onboardBack(walk('done', 'done', 'done', 'done', 'done', 'done'), 'commands');
+    expect(marks(back)).toEqual(['done', 'current', 'todo', 'todo', 'todo', 'todo']);
+    const items = onboardSteps(walk('done', 'done', 'done', 'done', 'done'));
+    expect(items.map((i) => i.n)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(items.map((i) => i.canGoBack)).toEqual([false, true, true, true, true, false]);
     expect(items.map((i) => i.title)).toEqual([
       '登记仓库',
       '检查命令',
       '环境变量和私密文件',
+      '运行环境',
       '试运行',
       '需求来源',
     ]);
@@ -254,17 +290,43 @@ describe('the steps', () => {
   it('say what each step is', () => {
     expect(onboardStepHeading('register')).toBe('第 1 步：登记仓库');
     expect(onboardStepHeading('secrets')).toBe('第 3 步：环境变量和私密文件');
-    expect(onboardStepHeading('source')).toBe('第 5 步：需求来源');
+    expect(onboardStepHeading('runtime')).toBe('第 4 步：运行环境');
+    expect(onboardStepHeading('trial')).toBe('第 5 步：试运行');
+    expect(onboardStepHeading('source')).toBe('第 6 步：需求来源');
     expect(backToStepLabel('commands')).toBe('回到第 2 步');
     expect(backToStepLabel('secrets')).toBe('回到第 3 步');
-    expect(ONBOARD_STEPS.map(onboardStepNumber)).toEqual([1, 2, 3, 4, 5]);
+    expect(backToStepLabel('runtime')).toBe('回到第 4 步');
+    expect(ONBOARD_STEPS.map(onboardStepNumber)).toEqual([1, 2, 3, 4, 5, 6]);
     for (const step of ONBOARD_STEPS) expect(onboardStepSummary(step)).not.toBe('');
     expect(onboardStepSummary('secrets')).toContain('跳过');
     expect(onboardStepSummary('secrets')).toContain('只看得到名字和路径');
     expect(onboardStepSummary('trial')).toContain('不建 Run');
     expect(onboardStepSummary('trial')).toContain('环境变量和私密文件');
+    expect(onboardStepSummary('trial')).toContain('镜像');
     expect(onboardStepSummary('source')).toContain('ares1:ready');
     expect(onboardEntryHint()).toContain('环境变量和私密文件');
+  });
+
+  it('speak of the runtime environment as optional, suggested from the project files', () => {
+    const summary = onboardStepSummary('runtime');
+    expect(summary).toContain('可选');
+    expect(summary).toContain('镜像');
+    expect(summary).toContain('devcontainer.json');
+    expect(summary).toContain('.nvmrc');
+    expect(summary).toContain('采用建议');
+    expect(summary).toContain('跳过');
+    expect(summary).toContain('本机的 shell');
+    expect(onboardEntryHint()).toContain('运行环境');
+    expect(onboardCloseNote('runtime')).toContain('运行环境');
+
+    setLang('en');
+    const en = onboardStepSummary('runtime');
+    expect(en).toContain('Optional');
+    expect(en).toContain('devcontainer.json');
+    expect(en).toContain("this machine's shell");
+    expect(onboardStepTitle('runtime')).toBe('Runtime environment');
+    expect(onboardEntryHint()).toContain('runtime environment');
+    expect(onboardCloseNote('runtime')).toContain('runtime environment');
   });
 
   it('speak of the start command where the commands are filled in and tried', () => {
@@ -278,7 +340,7 @@ describe('the steps', () => {
   it('say that closing keeps the repo once it is registered', () => {
     expect(onboardCloseNote('register')).toBeNull();
     expect(onboardCloseNote('done')).toBeNull();
-    for (const at of ['commands', 'secrets', 'trial', 'source'] as const) {
+    for (const at of ['commands', 'secrets', 'runtime', 'trial', 'source'] as const) {
       expect(onboardCloseNote(at)).toContain('不会撤销');
     }
   });
@@ -306,6 +368,53 @@ describe('the variables and secret files step', () => {
       end: 'skipped',
       label: '不需要，跳过',
     });
+  });
+});
+
+describe('the runtime environment step', () => {
+  const node24: RepoContainer = { image: 'node:24' };
+
+  it('is skipped while the repo has no image and none is typed', () => {
+    for (const image of ['', '  ']) {
+      expect(runtimeStepNext({ image }, null)).toEqual({
+        saves: false,
+        end: 'skipped',
+        label: '不需要，跳过',
+      });
+    }
+  });
+
+  it('saves an image typed first, then counts as done', () => {
+    const saving = { saves: true, end: 'done', label: '保存，下一步' };
+    expect(runtimeStepNext({ image: 'node:24' }, null)).toEqual(saving);
+    // Another image than the one registered.
+    expect(runtimeStepNext({ image: 'python:3.12' }, node24)).toEqual(saving);
+  });
+
+  it('goes on with the image the repo has already, as typed or with blanks around it', () => {
+    for (const image of ['node:24', ' node:24 ']) {
+      expect(runtimeStepNext({ image }, node24)).toEqual({
+        saves: false,
+        end: 'done',
+        label: '下一步',
+      });
+    }
+  });
+
+  it('clears the image registered when the box is emptied, then counts as skipped', () => {
+    expect(runtimeStepNext({ image: '' }, node24)).toEqual({
+      saves: true,
+      end: 'skipped',
+      label: '清除镜像，下一步',
+    });
+  });
+
+  it('labels its button in English without Chinese', () => {
+    setLang('en');
+    expect(runtimeStepNext({ image: '' }, null).label).toBe('None needed, skip');
+    expect(runtimeStepNext({ image: 'node:24' }, null).label).toBe('Save and go on');
+    expect(runtimeStepNext({ image: 'node:24' }, node24).label).toBe('Next');
+    expect(runtimeStepNext({ image: '' }, node24).label).toBe('Clear the image and go on');
   });
 });
 
@@ -363,6 +472,22 @@ describe('the trial step', () => {
     expect(trialOutcome(trial({ status: 'running' }), savedWithServe)).toBe('running');
   });
 
+  it('counts the latest trial only when it ran in the image the repo has now', () => {
+    expect(trialOutcome(trial({ image: 'node:24' }), savedWithImage)).toBe('passed');
+    expect(trialOutcome(trial({ status: 'failed', image: 'node:24' }), savedWithImage)).toBe(
+      'failed',
+    );
+    // In this machine's shell before an image was registered, in an image cleared since, or in
+    // another image.
+    expect(trialOutcome(trial(), savedWithImage)).toBe('none');
+    expect(trialOutcome(trial({ image: 'node:24' }), saved)).toBe('none');
+    expect(trialOutcome(trial({ image: 'node:22' }), savedWithImage)).toBe('none');
+    // One under way blocks another, whatever it runs in.
+    expect(trialOutcome(trial({ status: 'running', image: 'node:22' }), savedWithImage)).toBe(
+      'running',
+    );
+  });
+
   it('goes on only once the trial passed, and can be skipped otherwise', () => {
     const none = trialStepView('none', false);
     expect(none).toMatchObject({ startLabel: '试运行', canStart: true, canContinue: false });
@@ -376,13 +501,83 @@ describe('the trial step', () => {
     expect(failed).toMatchObject({ startLabel: '再试一次', canStart: true, canContinue: false });
     expect(failed.note).toContain('回到第 2 步');
     expect(failed.note).toContain('回到第 3 步补');
+    expect(failed.note).toContain('回到第 4 步换');
     expect(failed.skipWarning).not.toBeNull();
+    // A command to blame: the same.
+    expect(trialStepView('failed', false, { back: null }).note).toBe(failed.note);
 
     const passed = trialStepView('passed', false);
     expect(passed).toMatchObject({ startLabel: '再试一次', canStart: true, canContinue: true });
     expect(passed.skipWarning).toBeNull();
 
     expect(trialStepView('none', true)).toMatchObject({ startLabel: '试运行中…', canStart: false });
+    expect(trialStepView('none', false).note).toContain('运行环境');
+  });
+
+  it('sends a problem of the runtime environment back to its step, not to the commands', () => {
+    const image = 'node:24';
+    const failures = [
+      failedAt({ exitCode: null, missingProgram: 'docker', container: { kind: 'docker', image } }),
+      failedAt({ exitCode: 125, missingProgram: image, container: { kind: 'image', image } }),
+      failedAt({ exitCode: 127, missingProgram: 'npm', container: { kind: 'program', image } }),
+      // Missing from this machine, with no image: an image that has it is a way out too.
+      failedAt({ exitCode: null, missingProgram: 'node' }),
+      trial({
+        status: 'failed',
+        serve,
+        serviceResult: service({
+          reason: 'exited',
+          exitCode: 125,
+          missingProgram: image,
+          container: { kind: 'image', image },
+        }),
+      }),
+    ].map(trialFailure);
+    for (const failure of failures) {
+      expect(failure?.back).toBe('runtime');
+      expect(failure?.advice).toContain('回到第 4 步');
+      expect(failure?.advice).not.toContain('回到第 2 步');
+      const note = trialStepView('failed', false, failure).note;
+      expect(note).toContain('运行环境的问题');
+      expect(note).toContain('不用改命令');
+      expect(note).toContain('回到第 4 步');
+      expect(note).not.toContain('回到第 2 步');
+    }
+    const [docker, noImage, noProgram, local] = failures;
+    expect(docker?.advice).toContain('在本机装好 docker');
+    expect(docker?.advice).toContain('回到第 4 步清除镜像');
+    expect(noImage?.advice).toContain('回到第 4 步检查镜像名');
+    expect(noProgram?.advice).toContain('回到第 4 步换一个带有 npm 的镜像');
+    expect(local?.advice).toContain('装好 node');
+    expect(local?.advice).toContain('回到第 4 步选一个带有 node 的镜像');
+
+    // Commands and services to blame keep to the commands step.
+    for (const failure of [
+      trialFailure(failedAt({ exitCode: 2 })),
+      trialFailure(failedAt({ exitCode: null, timedOut: true })),
+      trialFailure(serviceFailed({ reason: 'timeout' })),
+      trialFailure(serviceFailed({ reason: 'exited', exitCode: 1 })),
+      trialFailure(trial({ status: 'failed', error: '读不到目标分支 main' })),
+    ]) {
+      expect(failure?.back).toBeNull();
+      expect(failure?.advice).not.toContain('回到第 4 步');
+    }
+
+    setLang('en');
+    const en = [
+      failedAt({ exitCode: null, missingProgram: 'docker', container: { kind: 'docker', image } }),
+      failedAt({ exitCode: 125, missingProgram: image, container: { kind: 'image', image } }),
+      failedAt({ exitCode: 127, missingProgram: 'npm', container: { kind: 'program', image } }),
+      failedAt({ exitCode: null, missingProgram: 'node' }),
+    ].map(trialFailure);
+    expect(en[0]?.advice).toContain('go back to step 4 and clear the image');
+    expect(en[1]?.advice).toContain('go back to step 4');
+    expect(en[2]?.advice).toContain('go back to step 4 and use an image that has npm');
+    expect(en[3]?.advice).toContain('go back to step 4 and choose an image that has node');
+    const note = trialStepView('failed', false, en[0] ?? null).note;
+    expect(note).toContain('A problem of the runtime environment');
+    expect(note).toContain('go back to step 4');
+    expect(JSON.stringify([...en, note])).not.toMatch(CJK);
   });
 
   it('says which command failed and why', () => {
@@ -628,7 +823,7 @@ describe('the last page', () => {
     // No scout: going back to choose one.
     expect(steps[2]).toMatchObject({ link: null, back: 'source' });
     expect(steps[2]?.text).toContain('侦察 Agent');
-    expect(steps[2]?.text).toContain('回到第 5 步');
+    expect(steps[2]?.text).toContain('回到第 6 步');
   });
 
   it('sends GitHub repos without issues_repo to the Issues page', () => {
@@ -706,15 +901,36 @@ describe('in English', () => {
         texts.push(secretsStepNext({ envChanged, registered }).label);
       }
     }
+    for (const image of ['', 'node:24', 'python:3.12']) {
+      for (const container of [null, { image: 'node:24' }]) {
+        texts.push(runtimeStepNext({ image }, container).label);
+      }
+    }
     for (const outcome of ['none', 'running', 'passed', 'failed'] as const) {
       const view = trialStepView(outcome, false);
       texts.push(view.startLabel, view.note, view.skipWarning ?? '');
     }
+    texts.push(trialStepView('failed', false, { back: 'runtime' }).note);
     const failures = [
       failedAt({ exitCode: 2 }),
       failedAt({ exitCode: null, timedOut: true }),
       failedAt({ exitCode: null }),
       failedAt({ exitCode: null, missingProgram: 'node' }),
+      failedAt({
+        exitCode: null,
+        missingProgram: 'docker',
+        container: { kind: 'docker', image: 'node:24' },
+      }),
+      failedAt({
+        exitCode: 125,
+        missingProgram: 'node:24',
+        container: { kind: 'image', image: 'node:24' },
+      }),
+      failedAt({
+        exitCode: 127,
+        missingProgram: 'npm',
+        container: { kind: 'program', image: 'node:24' },
+      }),
       trial({ status: 'failed', error: 'cannot read the target branch main' }),
       trial({ status: 'failed' }),
       serviceFailed({ reason: 'timeout' }),
@@ -745,7 +961,8 @@ describe('in English', () => {
     for (const text of texts) expect(text).not.toMatch(CJK);
 
     expect(onboardStepHeading('secrets')).toBe('Step 3: Variables and secret files');
-    expect(onboardStepHeading('trial')).toBe('Step 4: Trial run');
+    expect(onboardStepHeading('runtime')).toBe('Step 4: Runtime environment');
+    expect(onboardStepHeading('trial')).toBe('Step 5: Trial run');
     expect(trialFailure(failedAt({ exitCode: 2 }))?.reason).toBe('failed with exit code 2.');
     expect(trialFailure(serviceFailed({ reason: 'timeout' }))?.reason).toBe(
       'timed out: the service was not ready within 30 seconds.',
