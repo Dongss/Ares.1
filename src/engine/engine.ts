@@ -46,6 +46,7 @@ import {
   requirementSource,
   roomUnderMaxRuns,
   runPlatform,
+  serviceContainerName,
   stageAgentIds,
   waitsForMaxRuns,
 } from '../config/flow.js';
@@ -125,6 +126,7 @@ import {
   type RunningService,
   type ServiceEnv,
   type ServiceFailure,
+  serviceContainerLabels,
   serviceEnvironmentProblem,
   startService,
 } from '../verify/serve.js';
@@ -474,10 +476,10 @@ interface RunEnv {
   env: NodeJS.ProcessEnv;
   secrets: string[];
   /**
-   * The container the Run's commands (setup, verify, a command stage's, a merge's checks) run in
-   * when its repo registered an image (`Repo.container`), with the repo's variables
-   * (`commandContainer`); undefined for this machine's /bin/sh with `env`. The service and the
-   * agents run on this machine either way, with `env`.
+   * The container the Run's commands (setup, verify, a command stage's, a merge's checks) and a
+   * stage's service run in when its repo registered an image (`Repo.container`), with the repo's
+   * variables (`commandContainer`); undefined for this machine's /bin/sh with `env`. The agents
+   * run on this machine either way, with `env`.
    */
   container?: CommandContainer;
 }
@@ -504,6 +506,25 @@ function environmentBlock(
   if (!missing) return null;
   if (failed.environment && failed.image !== undefined) {
     return { missing, container: failed.environment.kind, image: failed.image };
+  }
+  return { missing };
+}
+
+/**
+ * What a stage's service that did not become ready lacked, when it failed for the environment
+ * rather than for the code (`serviceEnvironmentProblem`): in a container of the repo's image, the
+ * docker executable, the image, or the program its start command runs first, as found when it
+ * started; on this machine, that program in `env`'s PATH. null otherwise.
+ */
+function serviceEnvironmentBlock(
+  failure: ServiceFailure,
+  command: string,
+  env: NodeJS.ProcessEnv,
+): EnvironmentBlock | null {
+  const missing = serviceEnvironmentProblem(failure, command, env);
+  if (!missing) return null;
+  if (failure.environment && failure.image !== undefined) {
+    return { missing, container: failure.environment.kind, image: failure.image };
   }
   return { missing };
 }
@@ -536,11 +557,11 @@ function environmentMessage(
 }
 
 /**
- * Why a Run whose commands were to run in a container of its repo's image is blocked
- * (`Engine.blockOnEnvironment`), and what to do: what kept `command` (`which`, as the message
- * names it) from running there (`block.container`). `incomplete`: the agent reported its task
- * incomplete and `command` was not run, which only the docker executable missing does
- * (`firstMissingCommand`).
+ * Why a Run whose commands, or a stage's service, were to run in a container of its repo's image
+ * is blocked (`Engine.blockOnEnvironment`), and what to do: what kept `command` (`which`, as the
+ * message names it: a setup, verify or start command) from running there (`block.container`).
+ * `incomplete`: the agent reported its task incomplete and `command` was not run, which only the
+ * docker executable missing does (`firstMissingCommand`).
  */
 function containerBlockMessage(
   block: EnvironmentBlock & { container: ContainerProblemKind },
@@ -4226,10 +4247,12 @@ export class Engine {
    *
    * With `serve: true`, the commands run against the repo's service (`withStageService`): once it
    * answers, each command gets its `PORT` and `ARES1_SERVICE_URL`, and however the commands end
-   * the service is gone before anything else happens to the worktree. A service that does not
-   * become ready fails the stage like a failed command, and its commands do not run
-   * (`serviceNotReady`). A repo that registers no start command gets `stage.no_service`, and the
-   * commands run without a service. A stage with nothing to run starts none.
+   * the service is gone before anything else happens to the worktree. When the repo registered an
+   * image, the service runs in a container of it, and each command's container joins its network
+   * (`commandEnv`), where the same address reaches it. A service that does not become ready fails
+   * the stage like a failed command, and its commands do not run (`serviceNotReady`). A repo that
+   * registers no start command gets `stage.no_service`, and the commands run without a service. A
+   * stage with nothing to run starts none.
    */
   private async executeCommandStage(
     run: Run,
@@ -4248,9 +4271,8 @@ export class Engine {
       else this.passStage(run, sr);
       return;
     }
-    // A container's commands need no node of this machine's; a service, which runs here, may.
-    const servesHere = eff.def.serve === true && repo.serve !== null;
-    if ((!repo.container || servesHere) && this.blockOnMissingNode(run, sr.id)) return;
+    // A container's commands, and its service, need no node of this machine's.
+    if (!repo.container && this.blockOnMissingNode(run, sr.id)) return;
     const before = await revParse(workdir, 'HEAD');
     this.checkAbort(signal);
     const runEnv = this.runEnv(run);
@@ -4260,7 +4282,7 @@ export class Engine {
       runCommands(commands, workdir, {
         timeoutMs: this.commandTimeoutMs(),
         logPath: join(this.runLogDir(run.id), `command-${sr.id}.log`),
-        ...this.commandEnv(runEnv, service?.env),
+        ...this.commandEnv(runEnv, service),
         signal,
       }),
     );
@@ -4318,7 +4340,12 @@ export class Engine {
    * `serve: true` `body` runs without a service; a repo that registers no start command also gets
    * `stage.no_service`. Stopped before `body` could start: `aborted`. The service runs with the
    * environment of the Run's commands (`Engine.runEnv`), its repo's variables in it, whose values
-   * and the repo's secret files' contents are masked in its log and output.
+   * and the repo's secret files' contents are masked in its log and output. When the repo
+   * registered an image, it runs where the Run's commands do: in a container of it
+   * (`serviceContainerName`, labelled as this Master's, `serviceContainerLabels`), its port
+   * published on the same port of 127.0.0.1 here, so that `ARES1_SERVICE_URL` reaches it from an
+   * agent on this machine as from a command's container that joins its network; the container is
+   * removed as the service stops.
    */
   private async withStageService<T>(
     run: Run,
@@ -4338,12 +4365,26 @@ export class Engine {
       return signal.aborted ? { kind: 'aborted' } : { kind: 'ran', value: await body(null) };
     }
     let service: RunningService | null = null;
+    // In a container, the docker CLI gets the environment it gets for the commands, without the
+    // repo's variables, which go to the service in the container.
+    const { container } = runEnv;
     try {
       // Aborted while it starts, it stops itself and says so (`aborted`).
       const started = await startService({
         command: serve.command,
         cwd: this.workdir(run),
-        env: runEnv.env,
+        env: container ? this.dockerCliEnv() : runEnv.env,
+        ...(container
+          ? {
+              container: {
+                image: container.image,
+                bin: container.bin,
+                env: container.env,
+                name: serviceContainerName(run.id, sr.id),
+                labels: serviceContainerLabels(this.deps.paths.home),
+              },
+            }
+          : {}),
         secrets: runEnv.secrets,
         logPath: this.serveLogPath(run.id, sr.id),
         readyPath: serve.readyPath,
@@ -4369,15 +4410,17 @@ export class Engine {
 
   /**
    * A stage's service that did not become ready (`withStageService`), recorded as a failed check
-   * named after its start command. When the shell could not find the program the start command
-   * runs (`serviceEnvironmentProblem`), the Run blocks on the environment and the stage stays
-   * executing, to start the service again later. Otherwise (the Master could not start it, too)
-   * the stage fails like a failed command: the
-   * rollback goes to `failTarget` with why and the end of the service's output as feedback,
-   * counted toward max_loops. `task`: an acceptance's, whose agent did not run; it is cancelled
-   * with the stage round, as the round's agent never will. Either way `stage.service_not_ready`
-   * records it, so that the dashboard tells which start a round ended with when it started its
-   * service more than once.
+   * named after its start command. When it failed for the environment rather than for the code
+   * (`serviceEnvironmentBlock`): on this machine, the shell could not find the program the start
+   * command runs (in `env`'s PATH); in a container of the repo's image, no docker executable, an
+   * image docker could not run, or that program not in the image; the Run blocks on the
+   * environment and the stage stays executing, to start the service again later. Otherwise (the
+   * Master could not start it, too) the stage fails like a failed command: the rollback goes to
+   * `failTarget` with why and the end of the service's output as feedback, counted toward
+   * max_loops. `task`: an acceptance's, whose agent did not run; it is cancelled with the stage
+   * round, as the round's agent never will. Either way `stage.service_not_ready` records it, so
+   * that the dashboard tells which start a round ended with when it started its service more than
+   * once.
    */
   private serviceNotReady(
     run: Run,
@@ -4388,7 +4431,7 @@ export class Engine {
     task?: Task,
   ): void {
     const feedback = formatServiceFailure(result, command);
-    const missing = serviceEnvironmentProblem(result, command, env);
+    const block = serviceEnvironmentBlock(result, command, env);
     this.store.tx(() => {
       this.store.event(run.id, 'stage.service_not_ready', {
         stageId: sr.stageId,
@@ -4405,9 +4448,8 @@ export class Engine {
         passed: false,
         detail: feedback,
       });
-      if (missing) {
-        // The service runs on this machine, whatever image the repo's commands run in.
-        this.blockOnEnvironment(run, command, { missing }, 'serve', sr.id);
+      if (block) {
+        this.blockOnEnvironment(run, command, block, 'serve', sr.id);
         return;
       }
       if (task) this.store.updateTask(task.id, { status: 'cancelled' });
@@ -5626,8 +5668,8 @@ export class Engine {
    * the work back or failing the Run: the agents cannot change the Master's environment, and a
    * redo would fail the same way. Whatever stage or task it was in stays where it is, to run the
    * commands (or the task's agent) again once the Run goes on (`checkEnvironment`, `start`, or a
-   * retry by hand). Commands meant for a container of the repo's image (`block.container`) say
-   * what kept them from running there instead (`containerBlockMessage`).
+   * retry by hand). Commands, or a service, meant for a container of the repo's image
+   * (`block.container`) say what kept them from running there instead (`containerBlockMessage`).
    */
   private blockOnEnvironment(
     run: Run,
@@ -5846,8 +5888,9 @@ export class Engine {
    * (`prepareAgentEnv`). `secrets`: the values of those variables and what the repo's secret
    * files hold (`readRepoSecrets`), which a command or service given `env` may print, masked in
    * its log and in what is stored of its output. When the repo registered an image, `container`:
-   * its commands run in a container of it with those variables, through the docker executable
-   * config.yaml names now (`commandContainer`); run them with `commandEnv`.
+   * its commands, and a stage's service, run in a container of it with those variables, through
+   * the docker executable config.yaml names now (`commandContainer`); run the commands with
+   * `commandEnv`, the service with `withStageService`.
    */
   private runEnv(run: Pick<Run, 'repoId'>): RunEnv {
     const { vars, secrets } = readRepoSecrets(this.deps.paths, run.repoId);
@@ -5859,23 +5902,39 @@ export class Engine {
 
   /**
    * The environment, values to mask and container of the Run's commands for `runCommands`, from
-   * `runEnv`, with a stage's service's `PORT` and `ARES1_SERVICE_URL` (`service`) over them. On
-   * this machine, `runEnv.env`. In a container, the container gets the repo's variables and the
-   * service's, and the docker CLI the agents' environment without the repo's variables, so
-   * that none of them (a DOCKER_HOST meant for the project's own tests, say) changes where or
-   * how docker runs the container.
+   * `runEnv`, with a stage's service's `PORT` and `ARES1_SERVICE_URL` (`service.env`) over them.
+   * On this machine, `runEnv.env`. In a container, the container gets the repo's variables and
+   * the service's, and the docker CLI `dockerCliEnv`. A service in a container of its own
+   * (`service.container`) has each command's container join its network, where 127.0.0.1 is the
+   * service's as it is here through the port docker publishes: the same address reaches it.
    */
   private commandEnv(
     runEnv: RunEnv,
-    service?: ServiceEnv,
+    service?: Pick<RunningService, 'env' | 'container'> | null,
   ): Pick<CommandOptions, 'env' | 'secrets' | 'container'> {
     const { env, secrets, container } = runEnv;
-    if (!container) return { env: service ? { ...env, ...service } : env, secrets };
+    if (!container) return { env: service ? { ...env, ...service.env } : env, secrets };
     return {
-      env: agentEnvOf(process.env, this.deps.paths.agentGhConfigDir),
+      env: this.dockerCliEnv(),
       secrets,
-      container: service ? { ...container, env: { ...container.env, ...service } } : container,
+      container: service
+        ? {
+            ...container,
+            env: { ...container.env, ...service.env },
+            ...(service.container ? { network: service.container } : {}),
+          }
+        : container,
     };
+  }
+
+  /**
+   * The environment of the docker CLI that runs a Run's commands or service in a container of its
+   * repo's image: the agents' (no GitHub or GitLab credentials) without the repo's variables, so
+   * that none of them (a DOCKER_HOST meant for the project's own tests, say) changes where or how
+   * docker runs the container. The repo's variables go to the container itself.
+   */
+  private dockerCliEnv(): NodeJS.ProcessEnv {
+    return agentEnvOf(process.env, this.deps.paths.agentGhConfigDir);
   }
 
   /**

@@ -119,6 +119,8 @@ export interface FakeDockerRun {
   publish: string | null;
   /** Each `--label` / `-l`, as given (`name=value`). */
   labels: string[];
+  /** `--network`, e.g. `container:<name>`; null without one. */
+  network: string | null;
 }
 
 /**
@@ -222,6 +224,7 @@ process.exit(ran.status ?? 1);
   const parseRun = (args: string[]): FakeDockerRun => {
     let name = '';
     let publish: string | null = null;
+    let network: string | null = null;
     const labels: string[] = [];
     let i = 1;
     while (i < args.length && (args[i] as string).startsWith('-')) {
@@ -234,10 +237,11 @@ process.exit(ran.status ?? 1);
       if (flag === '--name') name = value;
       else if (flag === '-p' || flag === '--publish') publish = value;
       else if (flag === '--label' || flag === '-l') labels.push(value);
+      else if (flag === '--network') network = value;
       i += 2;
     }
     // The command after the image: /bin/sh -c <script>.
-    return { name, image: args[i] ?? '', script: args[i + 3] ?? '', publish, labels };
+    return { name, image: args[i] ?? '', script: args[i + 3] ?? '', publish, labels, network };
   };
   return {
     bin,

@@ -22,6 +22,7 @@ import {
   RATE_LIMIT_WAIT,
   REDO_BACKOFF_MAX_HOURS,
   rateLimitDelayMs,
+  serviceContainerName,
 } from '../src/config/flow.js';
 import { repoEnvFile, saveRepoFiles, writeRepoEnv } from '../src/config/repo-env.js';
 import {
@@ -38,6 +39,7 @@ import { setLang } from '../src/i18n.js';
 import { noticeFor } from '../src/notify/notice.js';
 import { NotFoundError } from '../src/store/store.js';
 import type { BlockInfo, Run, StageRun, Task } from '../src/store/types.js';
+import { serviceContainerLabels } from '../src/verify/serve.js';
 import {
   ASSESS_AGENTS_YAML,
   ASSESS_WORKFLOW_YAML,
@@ -4022,30 +4024,349 @@ describe("engine: commands in a container of the repo's image", () => {
     expect(setupLog).not.toContain('--env-file');
   });
 
-  it("runs a command stage's commands in the container with the service's address, the service on this machine", async () => {
-    const service = serviceScripts();
-    const docker = await inContainer({
-      workflow: withCommandStage(
-        `    serve: true\n    verify:\n      commands: ['test -n "$ARES1_SERVICE_URL" && test -n "$PORT"']\n`,
-      ),
+  describe('with serve: true', () => {
+    const stageRun = (runId: string, stageId: string) =>
+      store()
+        .listStageRuns(runId)
+        .find((sr) => sr.stageId === stageId) as StageRun;
+    /** TEST_WORKFLOW_YAML with an E2E command stage running `command` against the service. */
+    const serveStage = (command: string) =>
+      withCommandStage(
+        `    serve: true\n    verify:\n      commands: [${JSON.stringify(command)}]\n`,
+      );
+    /** The fake docker's calls in short: `run <script>`, or the arguments (`rm -f <name>`). */
+    const callsOf = (docker: FakeDocker) =>
+      docker
+        .calls()
+        .map((call) => (call.args[0] === 'run' ? `run ${call.args.at(-1)}` : call.args.join(' ')));
+    /** GET `url` on a connection of its own: the status and the body. */
+    const httpGet = (url: string) =>
+      new Promise<{ status: number; body: string }>((resolve, reject) => {
+        get(url, { agent: false }, (res) => {
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => {
+            body += chunk;
+          });
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+        }).on('error', reject);
+      });
+    /**
+     * Whether neither the service SERVICE_SCRIPT recorded nor the `sleep` it started is left. In
+     * the fake docker's container it leads no group (the docker CLI does), so `groupGone` would
+     * say nothing.
+     */
+    const serviceGone = (service: ServiceSeen) =>
+      [service.pgid, service.child].every((pid) => {
+        if (pid === null) return true;
+        try {
+          process.kill(pid, 0);
+          return false;
+        } catch (err) {
+          return (err as NodeJS.ErrnoException).code === 'ESRCH';
+        }
+      });
+
+    it("starts a command stage's service in the container, its port published here, and runs the commands in its network", async () => {
+      const s = serviceScripts();
+      const docker = await inContainer({ workflow: serveStage(s.client()) });
+      setServe(s.startCommand, { readyPath: '/health' });
+      const run = (h as Harness).run();
+      await (h as Harness).waitStatus(run.id, 'waiting_approval');
+      const e2e = stageRun(run.id, 'e2e');
+      expect(e2e.status).toBe('passed');
+      const name = serviceContainerName(run.id, e2e.id);
+      const [service] = s.services() as [ServiceSeen];
+      const { port } = service;
+      const url = `http://127.0.0.1:${port}`;
+
+      // docker run -p, the same port inside and here, labelled as this Master's.
+      const serving = docker.runs().find((r) => r.name === name);
+      expect(serving).toMatchObject({
+        image: IMAGE,
+        script: s.startCommand,
+        publish: `127.0.0.1:${port}:${port}`,
+        network: null,
+      });
+      const home = serviceContainerLabels((h as Harness).master.paths.home);
+      expect(serving?.labels).toEqual([`ares1.home=${home['ares1.home']}`]);
+      expect(serving?.envFile?.content).toContain(`PORT=${port}\n`);
+      expect(serving?.envFile?.content).toContain(`ARES1_SERVICE_URL=${url}\n`);
+      expect(serving?.envFile?.content).toContain(`TOKEN=${SECRET}\n`);
+      expect(JSON.stringify(serving?.args)).not.toContain(SECRET);
+      expect(service.url).toBe(url);
+
+      // The command, in a container of its own that joins the service's, reached it at that address.
+      const client = docker.runs().find((r) => r.script === s.client());
+      expect(client).toMatchObject({ image: IMAGE, network: `container:${name}`, publish: null });
+      expect(client?.envFile?.content).toContain(`ARES1_SERVICE_URL=${url}\n`);
+      expect(client?.envFile?.content).toContain(`PORT=${port}\n`);
+      expect(s.answers()).toEqual([
+        { port: String(port), status: 200, body: `hello from ${port}/hello` },
+      ]);
+      // The coding stage's checks joined no network and got no service.
+      const verify = docker.runs().find((r) => r.script === 'grep -q ok feature.txt');
+      expect(verify?.network).toBeNull();
+      expect(verify?.envFile?.content).not.toContain('PORT=');
+
+      // A container of that name left behind went first, and the service's once the commands ended.
+      expect(callsOf(docker)).toEqual([
+        'run grep -q ok feature.txt',
+        `rm -f ${name}`,
+        `run ${s.startCommand}`,
+        `run ${s.client()}`,
+        `rm -f ${name}`,
+      ]);
+      expect(serviceGone(service)).toBe(true);
+      const log = readFileSync(serveLog(run.id, e2e.id), 'utf8');
+      expect(log).toContain(`$ ${s.startCommand}`);
+      expect(log.indexOf('request /health')).toBeGreaterThan(-1);
+      expect(log.indexOf('request /health')).toBeLessThan(log.indexOf('request /hello'));
+      expect(
+        store()
+          .listEvents(run.id)
+          .filter((e) => e.type === 'stage.service_ready')
+          .map((e) => e.data),
+      ).toEqual([{ stageId: 'e2e', stageRunId: e2e.id, url }]);
     });
-    setServe(service.startCommand);
-    const run = (h as Harness).run();
-    await (h as Harness).waitStatus(run.id, 'waiting_approval');
-    const [started] = service.services();
-    expect(started?.port).toBeGreaterThan(0);
-    const e2e = docker.runs().find((r) => r.script.includes('ARES1_SERVICE_URL'));
-    expect(e2e?.image).toBe(IMAGE);
-    expect(e2e?.envFile?.content).toContain(`PORT=${started?.port}\n`);
-    expect(e2e?.envFile?.content).toContain(`ARES1_SERVICE_URL=${started?.url}\n`);
-    expect(e2e?.envFile?.content).toContain(`TOKEN=${SECRET}\n`);
-    // The coding stage's checks ran in the container too, without a service.
-    const verify = docker.runs().find((r) => r.script === 'grep -q ok feature.txt');
-    expect(verify?.envFile?.content).not.toContain('PORT=');
-    const e2eStage = store()
-      .listStageRuns(run.id)
-      .find((sr) => sr.stageId === 'e2e');
-    expect(e2eStage?.status).toBe('passed');
+
+    it("starts an acceptance stage's service in the container, which its agent here reaches at $ARES1_SERVICE_URL", async () => {
+      const s = serviceScripts();
+      const docker = await inContainer({
+        agents: ACCEPT_AGENTS_YAML,
+        workflow: acceptWorkflow('    serve: true\n'),
+      });
+      let answer: { status: number; body: string } | null = null;
+      (h as Harness).scripts.acceptor = async (ctx) => {
+        answer = await httpGet(`${ctx.input.env?.ARES1_SERVICE_URL}/hello`);
+        return acceptance();
+      };
+      setServe(s.startCommand);
+      const run = (h as Harness).run();
+      await (h as Harness).waitStatus(run.id, 'completed');
+      const accept = stageRun(run.id, 'accept');
+      expect(accept.status).toBe('passed');
+      const name = serviceContainerName(run.id, accept.id);
+      const [service] = s.services() as [ServiceSeen];
+      const { port } = service;
+      expect(answer).toEqual({ status: 200, body: `hello from ${port}/hello` });
+      const [call] = (h as Harness).fake.calls.filter((c) => c.model === 'acceptor');
+      expect(call?.env?.ARES1_SERVICE_URL).toBe(`http://127.0.0.1:${port}`);
+      expect(call?.env?.PORT).toBe(String(port));
+      expect(docker.runs().find((r) => r.name === name)?.publish).toBe(`127.0.0.1:${port}:${port}`);
+      expect(callsOf(docker)).toEqual([
+        'run grep -q ok feature.txt',
+        `rm -f ${name}`,
+        `run ${s.startCommand}`,
+        `rm -f ${name}`,
+      ]);
+      expect(serviceGone(service)).toBe(true);
+    });
+
+    it.each(['pause', 'cancel', 'stop'] as const)(
+      "removes the service's container after a %s while its commands run",
+      async (how) => {
+        const s = serviceScripts();
+        const docker = await inContainer({ workflow: serveStage(`${s.client()} && sleep 30`) });
+        const t = h as Harness;
+        setServe(s.startCommand);
+        const run = t.run();
+        await waitFor(() => s.answers().length === 1, 'the command to reach the service');
+        const name = serviceContainerName(run.id, stageRun(run.id, 'e2e').id);
+        const service = s.services()[0] as ServiceSeen;
+        expect(serviceGone(service)).toBe(false);
+        expect(callsOf(docker).filter((c) => c === `rm -f ${name}`)).toHaveLength(1);
+        if (how === 'pause') {
+          expect((await t.master.engine.pause(run.id)).status).toBe('paused');
+        } else if (how === 'cancel') {
+          expect((await t.master.engine.cancel(run.id)).status).toBe('cancelled');
+        } else {
+          await t.close();
+          h = undefined;
+        }
+        // Once it returns: the service is gone, and so is its container.
+        expect(serviceGone(service)).toBe(true);
+        expect(callsOf(docker).slice(-1)).toEqual([`rm -f ${name}`]);
+        expect(callsOf(docker).filter((c) => c === `rm -f ${name}`)).toHaveLength(2);
+      },
+    );
+
+    it('blocks on the environment without a rollback when docker is not found, and starts the service once it is', async () => {
+      const s = serviceScripts();
+      const docker = fakeDocker();
+      const at = notYet();
+      await inContainer({
+        fake: docker,
+        docker: at,
+        verifyCommands: [],
+        workflow: serveStage(s.client()),
+      });
+      setServe(s.startCommand);
+      const { engine } = (h as Harness).master;
+      const run = (h as Harness).run();
+      const blocked = await (h as Harness).waitStatus(run.id, 'blocked');
+      const e2e = stageRun(run.id, 'e2e');
+      expect(blocked.blocked).toMatchObject({
+        kind: 'environment',
+        container: 'docker',
+        missing: at,
+        image: IMAGE,
+        stageRunId: e2e.id,
+      });
+      expect(blocked.blocked?.message).toContain(
+        `本机找不到 docker（${at}）：这个仓库登记了镜像 ${IMAGE}，服务启动命令 \`${s.startCommand}\`要在它的容器里执行，没有 docker 就没法运行。`,
+      );
+      expect(e2e.status).toBe('executing');
+      expect(types(run.id)).not.toContain('stage.rollback');
+      expect(types(run.id)).toContain('stage.service_not_ready');
+      expect(docker.calls()).toEqual([]);
+      expect(s.services()).toEqual([]);
+
+      installDocker(docker, at);
+      expect(engine.checkEnvironment()).toEqual([run.id]);
+      await (h as Harness).waitStatus(run.id, 'waiting_approval');
+      expect(stageRun(run.id, 'e2e')).toMatchObject({ id: e2e.id, status: 'passed' });
+      expect(s.answers()).toHaveLength(1);
+      expect((h as Harness).fake.calls.map((c) => c.model)).toEqual(['coder', 'reviewer']);
+    });
+
+    it('blocks on the environment without a rollback when docker cannot run the image, and goes on once the image changes', async () => {
+      const s = serviceScripts();
+      const docker = await inContainer({
+        image: FAKE_DOCKER_MISSING_IMAGE,
+        verifyCommands: [],
+        workflow: serveStage(s.client()),
+      });
+      setServe(s.startCommand);
+      const { engine } = (h as Harness).master;
+      const run = (h as Harness).run();
+      const blocked = await (h as Harness).waitStatus(run.id, 'blocked');
+      const e2e = stageRun(run.id, 'e2e');
+      expect(blocked.blocked).toMatchObject({
+        kind: 'environment',
+        container: 'image',
+        missing: FAKE_DOCKER_MISSING_IMAGE,
+        image: FAKE_DOCKER_MISSING_IMAGE,
+        stageRunId: e2e.id,
+      });
+      expect(blocked.blocked?.message).toContain(
+        `docker 没能用镜像 ${FAKE_DOCKER_MISSING_IMAGE} 运行容器（退出码 125），服务启动命令 \`${s.startCommand}\`没有运行`,
+      );
+      expect(e2e.status).toBe('executing');
+      expect(types(run.id)).not.toContain('stage.rollback');
+      const name = serviceContainerName(run.id, e2e.id);
+      // Removed after docker gave up too, whatever it left.
+      expect(callsOf(docker)).toEqual([`rm -f ${name}`, `run ${s.startCommand}`, `rm -f ${name}`]);
+
+      store().updateRepo((h as Harness).repo.id, { container: { image: IMAGE } });
+      expect(engine.checkEnvironment()).toEqual([run.id]);
+      await (h as Harness).waitStatus(run.id, 'waiting_approval');
+      expect(stageRun(run.id, 'e2e')).toMatchObject({ id: e2e.id, status: 'passed' });
+      expect(s.answers()).toHaveLength(1);
+    });
+
+    it("blocks on the environment when the image lacks the start command's program", async () => {
+      const s = serviceScripts();
+      await inContainer({ verifyCommands: [], workflow: serveStage(s.client()) });
+      setServe(`${MISSING} --port "$PORT"`);
+      const run = (h as Harness).run();
+      const blocked = await (h as Harness).waitStatus(run.id, 'blocked');
+      expect(blocked.blocked).toMatchObject({
+        kind: 'environment',
+        container: 'program',
+        missing: MISSING,
+        image: IMAGE,
+      });
+      expect(blocked.blocked?.message).toContain(
+        `镜像 ${IMAGE} 里找不到 \`${MISSING}\`：服务启动命令 \`${MISSING} --port "$PORT"\`在容器里的退出码是 127`,
+      );
+      expect(stageRun(run.id, 'e2e').status).toBe('executing');
+      expect(types(run.id)).not.toContain('stage.rollback');
+    });
+
+    it('still goes back to on_fail when the service in the container exits for the code', async () => {
+      const s = serviceScripts();
+      const docker = await inContainer({
+        verifyCommands: [],
+        // Back to coding on failure, one rollback allowed.
+        workflow: commandOnFail(s.client()).replace(
+          '    kind: command\n',
+          '    kind: command\n    serve: true\n',
+        ),
+      });
+      setServe('echo "boom: the service cannot start" >&2; exit 3');
+      const run = (h as Harness).run();
+      await (h as Harness).waitStatus(run.id, 'failed');
+      const e2e = stageRun(run.id, 'e2e');
+      expect(e2e).toMatchObject({ status: 'failed', failReason: 'check' });
+      expect(e2e.failFeedback).toContain('进程提前退出，退出码 3');
+      expect(e2e.failFeedback).toContain('boom: the service cannot start');
+      expect(types(run.id)).toContain('stage.rollback');
+      expect(types(run.id)).not.toContain('run.blocked');
+      // Each round's container removed after it exited.
+      const name = serviceContainerName(run.id, e2e.id);
+      expect(callsOf(docker).slice(0, 3)).toEqual([
+        `rm -f ${name}`,
+        'run echo "boom: the service cannot start" >&2; exit 3',
+        `rm -f ${name}`,
+      ]);
+    });
+
+    it("starts the service in the container when the Master's node is gone", async () => {
+      const s = serviceScripts();
+      const docker = await inContainer({
+        workflow: serveStage(s.client()),
+        master: { nodeMissing: () => true },
+      });
+      setServe(s.startCommand);
+      const run = (h as Harness).run();
+      await (h as Harness).waitStatus(run.id, 'waiting_approval');
+      const name = serviceContainerName(run.id, stageRun(run.id, 'e2e').id);
+      expect(docker.runs().find((r) => r.name === name)?.script).toBe(s.startCommand);
+      expect(s.answers()).toHaveLength(1);
+      expect(types(run.id)).not.toContain('run.blocked');
+    });
+
+    it('says so in English', async () => {
+      setLang('en');
+      try {
+        const s = serviceScripts();
+        const docker = fakeDocker();
+        const at = notYet();
+        await inContainer({
+          fake: docker,
+          docker: at,
+          verifyCommands: [],
+          workflow: serveStage(s.client()),
+          config: 'language: en\n',
+        });
+        setServe(s.startCommand);
+        const { engine } = (h as Harness).master;
+        const run = (h as Harness).run();
+        const noDocker = await (h as Harness).waitStatus(run.id, 'blocked');
+        expect(noDocker.blocked?.message).toContain(
+          `docker (${at}) is not found on this machine: this repo registered the image ${IMAGE}, and the service's start command \`${s.startCommand}\` runs in a container of it, which takes docker.`,
+        );
+        expect(noDocker.blocked?.message).not.toMatch(/[一-鿿]/);
+
+        installDocker(docker, at);
+        store().updateRepo((h as Harness).repo.id, {
+          container: { image: FAKE_DOCKER_MISSING_IMAGE },
+        });
+        expect(engine.checkEnvironment()).toEqual([run.id]);
+        await waitFor(
+          () => store().getRun(run.id).blocked?.container === 'image',
+          'the block on the image',
+        );
+        const noImage = store().getRun(run.id).blocked?.message ?? '';
+        expect(noImage).toContain(
+          `docker could not run a container of the image ${FAKE_DOCKER_MISSING_IMAGE} (exit code 125), so the service's start command \`${s.startCommand}\` did not run`,
+        );
+        expect(noImage).not.toMatch(/[一-鿿]/);
+      } finally {
+        setLang('zh');
+      }
+    });
   });
 
   it('blocks on the environment without a rework when docker cannot run the image, and goes on once the image changes', async () => {
