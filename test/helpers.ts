@@ -115,6 +115,10 @@ export interface FakeDockerRun {
   image: string;
   /** The script after `/bin/sh -c`. */
   script: string;
+  /** `-p` / `--publish`, e.g. `127.0.0.1:4000:4000`; null without one. */
+  publish: string | null;
+  /** Each `--label` / `-l`, as given (`name=value`). */
+  labels: string[];
 }
 
 /**
@@ -124,7 +128,10 @@ export interface FakeDockerRun {
  * `-w`, with only the variables of `--env-file` and `--env` (a bare NAME from its own
  * environment) and PATH `path` (the image's; default `/usr/bin:/bin`), and exits with its exit
  * code; the image `FAKE_DOCKER_MISSING_IMAGE` fails with 125 and `FAKE_DOCKER_NO_SHELL_IMAGE`
- * with 127, as docker does. `rm -f` and anything else exit 0.
+ * with 127, as docker does. A service's container (`-p 127.0.0.1:P:P`) listens on this machine:
+ * the `PORT` of its env-file is P, so it is at 127.0.0.1:P as the published port would be. It
+ * runs in the docker CLI's process group, so stopping that stops it too. `rm -f` and anything
+ * else exit 0.
  */
 export function fakeDocker(opts: { path?: string } = {}): FakeDocker {
   const dir = tmpDir('ares1-docker-');
@@ -214,6 +221,8 @@ process.exit(ran.status ?? 1);
   /** `docker run`'s arguments read as the fake reads them: options, the image, its command. */
   const parseRun = (args: string[]): FakeDockerRun => {
     let name = '';
+    let publish: string | null = null;
+    const labels: string[] = [];
     let i = 1;
     while (i < args.length && (args[i] as string).startsWith('-')) {
       const flag = args[i] as string;
@@ -221,11 +230,14 @@ process.exit(ran.status ?? 1);
         i += 1;
         continue;
       }
-      if (flag === '--name') name = args[i + 1] ?? '';
+      const value = args[i + 1] ?? '';
+      if (flag === '--name') name = value;
+      else if (flag === '-p' || flag === '--publish') publish = value;
+      else if (flag === '--label' || flag === '-l') labels.push(value);
       i += 2;
     }
     // The command after the image: /bin/sh -c <script>.
-    return { name, image: args[i] ?? '', script: args[i + 3] ?? '' };
+    return { name, image: args[i] ?? '', script: args[i + 3] ?? '', publish, labels };
   };
   return {
     bin,

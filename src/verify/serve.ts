@@ -4,18 +4,58 @@
  * waits until the service answers over HTTP, and hands the stage's commands its address. Once
  * they are over the whole group is stopped, and the stop waits until none of it is left, so the
  * next round (or Run) never finds the old service on a port or in the worktree.
+ *
+ * A repo that registered a container image gets its service in a container of it instead: the
+ * docker CLI runs in the foreground in that process group, docker publishing the container's port
+ * on the same port of 127.0.0.1 here, and the container is removed (`docker rm -f`) once the
+ * group is stopped.
  */
 import { type ChildProcessByStdio, spawn } from 'node:child_process';
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { appendFileSync, mkdirSync, rmSync } from 'node:fs';
 import { request } from 'node:http';
 import { createServer } from 'node:net';
-import { dirname } from 'node:path';
+import { dirname, resolve as resolvePath } from 'node:path';
 import type { Readable } from 'node:stream';
 import { stopProcessGroup } from '../adapters/process.js';
 import { maskSecrets, secretStream } from '../github/redact.js';
 import { t } from '../i18n.js';
 import { errorMessage, tail } from '../util.js';
-import { COMMAND_NOT_FOUND, commandMissing } from './commands.js';
+import {
+  COMMAND_ENV,
+  COMMAND_NOT_FOUND,
+  CONTAINER_HOME,
+  type CommandContainer,
+  type ContainerProblem,
+  commandMissing,
+  DOCKER_FAILED,
+  dockerMissingText,
+  type EnvFile,
+  missingInImage,
+  missingProgram,
+  removeContainer,
+  userArgs,
+  writeEnvFile,
+} from './commands.js';
+
+/**
+ * A container of the repo's image the service runs in instead of this machine's /bin/sh: the
+ * image, the docker executable and the repo's variables of the commands' container
+ * (`commandContainer`), with a name and labels of its own.
+ */
+export interface ServiceContainer extends Omit<CommandContainer, 'network'> {
+  /**
+   * The container's name (`serviceContainerName`, `trialServiceContainerName`): it is removed by
+   * it, a container of that name left behind before it starts too, and the stage's commands join
+   * its network by it.
+   */
+  name: string;
+  /**
+   * docker labels it gets (`--label name=value`), such as the Master's own
+   * (`serviceContainerLabels`), which tell a leftover container of this Master from another's.
+   */
+  labels: Readonly<Record<string, string>>;
+}
 
 export interface ServiceOptions {
   /** The repo's start command, run with `/bin/sh -c`. */
@@ -25,9 +65,13 @@ export interface ServiceOptions {
   /**
    * The service's environment, before `PORT` and `ARES1_SERVICE_URL` are added. It runs code the
    * agents wrote, so the engine passes `prepareAgentEnv` (see `src/adapters/process.ts`): no
-   * GitHub or GitLab credentials.
+   * GitHub or GitLab credentials. With `container`, the environment of the docker CLI, which
+   * needs this machine's PATH, HOME and DOCKER_* variables; the service itself gets
+   * `container.env`.
    */
   env: NodeJS.ProcessEnv;
+  /** Run the service in a container of this image instead of this machine's /bin/sh. */
+  container?: ServiceContainer;
   /**
    * Values masked (`maskSecrets`) in its log and output tails: the values of the repo's
    * environment variables in `env`, which the service may print.
@@ -64,9 +108,12 @@ export interface RunningService {
   env: ServiceEnv;
   /** The group leader's pid, which is also the process group's id. */
   pid: number;
+  /** The name of the container it runs in (`ServiceOptions.container`); null on this machine. */
+  container: string | null;
   /**
    * Stops the whole process group, SIGTERM and then SIGKILL after the grace period, and resolves
-   * once no process of it is left. Calling it again waits for the same stop.
+   * once no process of it is left, and its container (`container`) is removed. Calling it again
+   * waits for the same stop.
    */
   stop(): Promise<void>;
   /**
@@ -76,11 +123,12 @@ export interface RunningService {
   outputTail(): string;
 }
 
-/** A service that did not become ready; its process group is already gone. */
+/** A service that did not become ready; its process group, and its container, are already gone. */
 export interface ServiceFailure {
   ok: false;
   /**
-   * `exited`: the start command ended (or could not be started) before the service answered;
+   * `exited`: the start command ended (or could not be started) before the service answered, in
+   * a container: the docker CLI ended, or was not found;
    * `timeout`: it did not answer within `readyTimeoutMs`; `aborted`: the signal aborted the wait;
    * `error`: the Master could not start it or watch it start, as it got no free port or could
    * not write its log (`error` says why).
@@ -96,6 +144,19 @@ export interface ServiceFailure {
   readyTimeoutMs: number;
   /** Why the Master could not start it or watch it start (`error`); null otherwise. */
   error: string | null;
+  /**
+   * The image of the container it ran in, or was to run in (`ServiceOptions.container`);
+   * undefined when it ran in this machine's /bin/sh.
+   */
+  image?: string;
+  /**
+   * Why it did not start for the environment rather than for the code, found only for a service
+   * meant for a container (`image` set), as for a command (`CommandResult.environment`): no
+   * docker executable, so nothing started (`docker`); `docker run` exited 125 before the service
+   * answered (`image`); or it exited 127 and the program the start command runs first, or
+   * /bin/sh, is not in the image (`program`).
+   */
+  environment?: ContainerProblem;
 }
 
 export type ServiceResult = RunningService | ServiceFailure;
@@ -117,6 +178,72 @@ const PORT_TRIES = 20;
 
 /** Ports of the services started here and not stopped yet. */
 const held = new Set<number>();
+
+/** The label naming the data directory of the Master a service's container belongs to. */
+export const SERVICE_HOME_LABEL = 'ares1.home';
+
+/**
+ * The labels of the containers this Master's services run in (`ServiceContainer.labels`): its
+ * data directory `home`, as the first 16 hex digits of its absolute path's SHA-256, so that a
+ * look for leftover containers can leave those of another Master on the machine alone (`npm run
+ * dev` next to the stable copy), without the path, which names the system user, on docker's side.
+ */
+export function serviceContainerLabels(home: string): Record<string, string> {
+  const hash = createHash('sha256').update(resolvePath(home)).digest('hex').slice(0, 16);
+  return { [SERVICE_HOME_LABEL]: hash };
+}
+
+/**
+ * `docker run`'s arguments for a service in `container`: in the foreground, removed when it ends
+ * (`--rm`), an init that passes signals on, its name and labels, this machine's user, `cwd`
+ * mounted at its own path and the working directory, its port `port` published on the same port
+ * of 127.0.0.1 only, the variables of `envArgs`, and the start command with /bin/sh.
+ */
+function serviceRunArgs(
+  container: ServiceContainer,
+  command: string,
+  cwd: string,
+  port: number,
+  envArgs: readonly string[],
+): string[] {
+  const dir = resolvePath(cwd);
+  return [
+    'run',
+    '--rm',
+    '--init',
+    '--name',
+    container.name,
+    ...Object.entries(container.labels).flatMap(([name, value]) => ['--label', `${name}=${value}`]),
+    ...userArgs(),
+    '-v',
+    `${dir}:${dir}`,
+    '-w',
+    dir,
+    '-p',
+    `127.0.0.1:${port}:${port}`,
+    ...envArgs,
+    container.image,
+    '/bin/sh',
+    '-c',
+    command,
+  ];
+}
+
+/**
+ * Removes a service's container by name (`removeContainer`), whether or not it is there, never
+ * rejecting: `startService` never rejects, and its `stop` neither.
+ */
+async function removeServiceContainer(
+  container: ServiceContainer,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): Promise<void> {
+  try {
+    await removeContainer(container.bin, container.name, cwd, env);
+  } catch {
+    // spawn refused its arguments, which the `docker run` of the same name would have too.
+  }
+}
 
 /** A port on 127.0.0.1 that nothing listens on: the one the system gives for port 0. */
 export function freePort(): Promise<number> {
@@ -208,9 +335,25 @@ function pause(ms: number, early: Promise<unknown>, signal?: AbortSignal): Promi
  *
  * `secrets` are masked in the log before it is written, a value cut between two pieces of the
  * output too (`secretStream`), and in every output tail before it is cut.
+ *
+ * With `container`, the command runs in a container of its image instead: `docker run --rm
+ * --init --name <name> --label <name=value>… --user <uid>:<gid> -v <cwd>:<cwd> -w <cwd>
+ * -p 127.0.0.1:<port>:<port> --env-file <file> <image> /bin/sh -c <command>`, the docker CLI
+ * with `env` in that process group, in the foreground. The container listens on the same port as
+ * the one published here, so `PORT` and `ARES1_SERVICE_URL` are the same inside and out, and
+ * the readiness requests go to this machine's port. The service gets `container.env`, `PORT`,
+ * `ARES1_SERVICE_URL`, the variables every command gets (`COMMAND_ENV`) and a HOME it can write
+ * to, through an env-file (`writeEnvFile`) removed when it stops: no value is on docker's
+ * command line. A container of the same name, left behind by a Master that did not get to remove
+ * it, is removed first: `docker run` would exit 125 for the name, as if the image could not run.
+ * However the service ends, its container is removed (`docker rm -f`) once its group is gone, and
+ * before `stop` (or the failure) resolves: a killed docker CLI leaves it running. A failure for
+ * the environment is told in `environment` (`ContainerProblem`); without a docker executable
+ * nothing starts.
  */
 export async function startService(opts: ServiceOptions): Promise<ServiceResult> {
   const secrets = opts.secrets ?? [];
+  const { container } = opts;
   const outputTail = (output: string) => tail(maskSecrets(output, secrets), OUTPUT_TAIL);
   const given = (
     port: number,
@@ -218,6 +361,7 @@ export async function startService(opts: ServiceOptions): Promise<ServiceResult>
     exitCode: number | null,
     output: string,
     error: string | null = null,
+    environment?: ContainerProblem,
   ): ServiceFailure => ({
     ok: false,
     reason,
@@ -226,6 +370,8 @@ export async function startService(opts: ServiceOptions): Promise<ServiceResult>
     outputTail: outputTail(output),
     readyTimeoutMs: opts.readyTimeoutMs,
     error,
+    ...(container ? { image: container.image } : {}),
+    ...(environment ? { environment } : {}),
   });
   // Without its log's first line or a port of its own, nothing is started.
   let port: number;
@@ -262,29 +408,67 @@ export async function startService(opts: ServiceOptions): Promise<ServiceResult>
     exitCode: number | null,
     output: string,
     error: string | null = null,
+    environment?: ContainerProblem,
   ): ServiceFailure => {
     held.delete(port);
-    return given(port, reason, exitCode, output, error);
+    return given(port, reason, exitCode, output, error, environment);
   };
   if (opts.signal?.aborted) {
     log('[aborted, not started]\n');
     return fail('aborted', null, '');
   }
 
+  // The service's variables in a container: written to a file docker reads, never its arguments.
+  let envFile: EnvFile | null = null;
+  const removeEnvFile = () => {
+    if (!envFile) return;
+    try {
+      rmSync(envFile.dir, { recursive: true, force: true });
+    } catch {
+      // A directory of the system's temporary directory that cannot go: nothing reads it again.
+    }
+  };
+  if (container) {
+    if (missingProgram(container.bin, opts.env) !== null) {
+      const text = dockerMissingText(container);
+      log(`${text}[not started]\n`);
+      return fail('exited', null, text, null, { kind: 'docker', missing: container.bin });
+    }
+    await removeServiceContainer(container, opts.cwd, opts.env);
+    if (opts.signal?.aborted) {
+      log('[aborted, not started]\n');
+      return fail('aborted', null, '');
+    }
+    try {
+      envFile = writeEnvFile({ ...container.env, ...env, ...COMMAND_ENV, HOME: CONTAINER_HOME });
+    } catch (err) {
+      const message = errorMessage(err);
+      log(`${maskSecrets(message, secrets)}\n[not started]\n`);
+      return fail('error', null, '', message);
+    }
+  }
+
   const started = Date.now();
   let child: ChildProcessByStdio<null, Readable, Readable>;
   try {
-    child = spawn('/bin/sh', ['-c', opts.command], {
+    const [bin, args, childEnv] =
+      container && envFile
+        ? [
+            container.bin,
+            serviceRunArgs(container, opts.command, opts.cwd, port, envFile.args),
+            { ...opts.env, ...envFile.byName },
+          ]
+        : ['/bin/sh', ['-c', opts.command], { ...opts.env, ...env, ...COMMAND_ENV }];
+    child = spawn(bin, args, {
       cwd: opts.cwd,
-      // NO_COLOR as well: tools using tinyrainbow (vitest) treat any FORCE_COLOR, even "0", as
-      // "on".
-      env: { ...opts.env, ...env, CI: '1', FORCE_COLOR: '0', NO_COLOR: '1' },
+      env: childEnv,
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
   } catch (err) {
     // An argument spawn refuses before starting anything, e.g. a NUL byte in the command, which
     // it quotes.
+    removeEnvFile();
     const message = errorMessage(err);
     log(`${maskSecrets(message, secrets)}\n[not started]\n`);
     return fail('exited', null, message);
@@ -303,6 +487,8 @@ export async function startService(opts: ServiceOptions): Promise<ServiceResult>
   child.on('exit', (code, signal) => {
     leaderExit = { code, signal };
   });
+  // Why the command (the docker CLI in a container's case) could not be started, e.g. ENOENT.
+  let spawnError: NodeJS.ErrnoException | null = null;
   // 'close', not 'exit': a shell that starts the server in the background and exits is still
   // the service while the server holds its output open.
   let ended: { exitCode: number | null } | null = null;
@@ -314,17 +500,50 @@ export async function startService(opts: ServiceOptions): Promise<ServiceResult>
       resolve();
     });
     child.on('error', (err) => {
+      spawnError ??= err;
       onData(Buffer.from(`${err.message}\n`));
       ended ??= { exitCode: null };
       resolve();
     });
   });
 
+  /**
+   * Why a service meant for a container that exited with `exitCode` before it was ready did not
+   * start for the environment, as `runInContainer` tells it for a command: the docker executable
+   * could not be started and is not found, docker exited 125, or a 127 for a program (or /bin/sh)
+   * the image lacks (`missingInImage`, a look in a container of the image).
+   */
+  const containerProblem = async (
+    exitCode: number | null,
+  ): Promise<ContainerProblem | undefined> => {
+    if (!container) return undefined;
+    const code = spawnError?.code;
+    if ((code === 'ENOENT' || code === 'EACCES') && missingProgram(container.bin, opts.env)) {
+      return { kind: 'docker', missing: container.bin };
+    }
+    if (exitCode === DOCKER_FAILED) return { kind: 'image', missing: container.image };
+    if (exitCode !== COMMAND_NOT_FOUND || opts.signal?.aborted) return undefined;
+    try {
+      const missing = await missingInImage(container, opts.command, opts.cwd, {
+        env: opts.env,
+        timeoutMs: opts.readyTimeoutMs,
+        signal: opts.signal,
+      });
+      return missing ? { kind: 'program', missing } : undefined;
+    } catch {
+      // spawn refused the look's arguments: it cannot tell.
+      return undefined;
+    }
+  };
+
   let stopping: Promise<void> | null = null;
   const stop = (why: string): Promise<void> => {
     stopping ??= (async () => {
       if (child.pid !== undefined) await stopProcessGroup(child.pid, opts.killGraceMs);
       await pause(DRAIN_MS, endedPromise);
+      // Killed, the docker CLI leaves its container running; ended, `--rm` may not be done yet.
+      if (container) await removeServiceContainer(container, opts.cwd, opts.env);
+      removeEnvFile();
       held.delete(port);
       const how = !leaderExit
         ? 'not started'
@@ -351,7 +570,8 @@ export async function startService(opts: ServiceOptions): Promise<ServiceResult>
     const settled = endedNow();
     if (settled) {
       await stop('exited before ready');
-      return fail('exited', settled.exitCode, output);
+      const environment = await containerProblem(settled.exitCode);
+      return fail('exited', settled.exitCode, output, null, environment);
     }
     const answered = await probe(readyUrl, opts.signal);
     // The command may have ended or the wait been aborted meanwhile, an answer coming from the
@@ -365,6 +585,7 @@ export async function startService(opts: ServiceOptions): Promise<ServiceResult>
         url,
         env,
         pid: child.pid,
+        container: container?.name ?? null,
         stop: () => stop('stopped'),
         outputTail: () => outputTail(output),
       };
@@ -381,13 +602,17 @@ export async function startService(opts: ServiceOptions): Promise<ServiceResult>
 /**
  * The program the start command of a service that did not become ready could not find
  * (`commandMissing`), when it exited as a shell that could not find it does: a problem of the
- * Master's environment, not of the repo. null otherwise.
+ * Master's environment, not of the repo. null otherwise. A service meant for a container
+ * (`ServiceFailure.image`) is judged by what was found as it started (`environment`): this
+ * machine's PATH has nothing to do with the image's. Its `missing` then names the docker
+ * executable, the image or the program not found in it.
  */
 export function serviceEnvironmentProblem(
   result: ServiceFailure,
   command: string,
   env: NodeJS.ProcessEnv,
 ): string | null {
+  if (result.image !== undefined) return result.environment?.missing ?? null;
   if (result.reason !== 'exited' || result.exitCode !== COMMAND_NOT_FOUND) return null;
   return commandMissing(command, env);
 }

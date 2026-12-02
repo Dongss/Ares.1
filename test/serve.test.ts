@@ -1,17 +1,29 @@
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { setLang } from '../src/i18n.js';
 import {
   formatServiceFailure,
   freePort,
+  type ServiceContainer,
   type ServiceFailure,
   type ServiceOptions,
   type ServiceResult,
+  serviceContainerLabels,
+  serviceEnvironmentProblem,
   startService,
 } from '../src/verify/serve.js';
-import { tmpDir, writeFile } from './helpers.js';
+import {
+  FAKE_DOCKER_MISSING_IMAGE,
+  FAKE_DOCKER_NO_SHELL_IMAGE,
+  type FakeDocker,
+  type FakeDockerCall,
+  fakeDocker,
+  tmpDir,
+  waitFor,
+  writeFile,
+} from './helpers.js';
 
 // These tests start real processes through /bin/sh and rely on POSIX process groups
 // (macOS and Linux).
@@ -155,6 +167,7 @@ describe('startService', () => {
     const dir = worktree();
     const service = ready(await start(dir, { readyPath: '/health', env: { ...process.env } }));
 
+    expect(service.container).toBeNull();
     expect(service.url).toBe(`http://127.0.0.1:${service.port}`);
     expect(service.env).toEqual({
       PORT: String(service.port),
@@ -278,6 +291,12 @@ describe('startService', () => {
     const result = failed(await start(dir, { command: 'ares1-no-such-program --serve' }));
     expect(result.reason).toBe('exited');
     expect(result.exitCode).toBe(127);
+    // On this machine, what is missing is looked up in its PATH.
+    expect(result.image).toBeUndefined();
+    expect(result.environment).toBeUndefined();
+    expect(serviceEnvironmentProblem(result, 'ares1-no-such-program --serve', process.env)).toBe(
+      'ares1-no-such-program',
+    );
   });
 
   it('fails when the start command cannot be started at all', async () => {
@@ -421,6 +440,248 @@ describe('startService', () => {
     expect(first.port).not.toBe(second.port);
     expect(await (await fetch(first.url)).text()).toContain(`port=${first.port} `);
     expect(await (await fetch(second.url)).text()).toContain(`port=${second.port} `);
+  });
+});
+
+describe('serviceContainerLabels', () => {
+  it("names the Master's data directory by a hash of its absolute path, not the path", () => {
+    const labels = serviceContainerLabels('/Users/someone/.ares1');
+    expect(Object.keys(labels)).toEqual(['ares1.home']);
+    expect(labels['ares1.home']).toMatch(/^[0-9a-f]{16}$/);
+    expect(JSON.stringify(labels)).not.toContain('someone');
+    // The same directory however it is written; another directory, another label.
+    expect(serviceContainerLabels('/Users/someone/x/../.ares1/')).toEqual(labels);
+    expect(serviceContainerLabels('/Users/someone/.ares1-dev')).not.toEqual(labels);
+  });
+});
+
+describe('startService in a container', () => {
+  const user = `${process.getuid?.()}:${process.getgid?.()}`;
+  const labels = serviceContainerLabels('/tmp/ares1-test-home');
+  const label = `ares1.home=${labels['ares1.home']}`;
+  const NAME = 'ares1-serve-run-0123456789-stage-0123456789';
+
+  function inContainer(docker: FakeDocker, over: Partial<ServiceContainer> = {}): ServiceContainer {
+    return { image: 'node:24', bin: docker.bin, env: {}, name: NAME, labels, ...over };
+  }
+
+  /** The variables of an env-file the fake docker read. */
+  function envFileVars(call: FakeDockerCall): Record<string, string> {
+    if (!call.envFile) throw new Error('no env-file');
+    const vars: Record<string, string> = {};
+    for (const line of call.envFile.content.split('\n')) {
+      const at = line.indexOf('=');
+      if (at > 0) vars[line.slice(0, at)] = line.slice(at + 1);
+    }
+    return vars;
+  }
+
+  /** The fake docker's calls, `run` ones as `run <script>`, the others as their arguments. */
+  function callsOf(docker: FakeDocker): string[] {
+    return docker
+      .calls()
+      .map((call) => (call.args[0] === 'run' ? `run ${call.args.at(-1)}` : call.args.join(' ')));
+  }
+
+  it('starts it with docker run, its port published on the same port here, and removes the container on stop', async () => {
+    const docker = fakeDocker();
+    const dir = worktree();
+    const token = 'sk-container-0123456789';
+    const command = `echo "token=$TOKEN host=$HOST_ONLY home=$HOME"; exec ${NODE} server.mjs`;
+    const service = ready(
+      await start(dir, {
+        command,
+        readyPath: '/health',
+        env: { ...process.env, HOST_ONLY: 'host-only' },
+        secrets: [token],
+        container: inContainer(docker, { env: { TOKEN: token } }),
+      }),
+    );
+
+    expect(service.container).toBe(NAME);
+    const { port, url } = service;
+    expect(url).toBe(`http://127.0.0.1:${port}`);
+    expect(service.env).toEqual({ PORT: String(port), ARES1_SERVICE_URL: url });
+    // The service answers at this machine's port, which the container's PORT is.
+    const body = await (await fetch(`${url}/x`)).text();
+    expect(body).toBe(`port=${port} url=${url} ci=1 path=/x`);
+
+    // A container of the same name left behind is removed before it starts.
+    expect(callsOf(docker)).toEqual([`rm -f ${NAME}`, `run ${command}`]);
+    const [run] = docker.runs();
+    if (!run?.envFile) throw new Error('no env-file');
+    expect(run.args).toEqual([
+      'run',
+      '--rm',
+      '--init',
+      '--name',
+      NAME,
+      '--label',
+      label,
+      '--user',
+      user,
+      '-v',
+      `${dir}:${dir}`,
+      '-w',
+      dir,
+      '-p',
+      `127.0.0.1:${port}:${port}`,
+      '--env-file',
+      run.envFile.path,
+      'node:24',
+      '/bin/sh',
+      '-c',
+      command,
+    ]);
+    expect(run.publish).toBe(`127.0.0.1:${port}:${port}`);
+    expect(run.labels).toEqual([label]);
+    // Only the repo's variables, the service's and those of every command: none of this
+    // machine's, and no value on docker's command line.
+    expect(envFileVars(run)).toEqual({
+      TOKEN: token,
+      PORT: String(port),
+      ARES1_SERVICE_URL: url,
+      CI: '1',
+      FORCE_COLOR: '0',
+      NO_COLOR: '1',
+      HOME: '/tmp',
+    });
+    expect(run.envFile.mode).toBe(0o600);
+    expect(run.args.join(' ')).not.toContain(token);
+    expect(run.cli.PATH).toBe(process.env.PATH);
+    expect(existsSync(run.envFile.path)).toBe(true);
+
+    await service.stop();
+    // The container is removed before the stop resolves, the env-file with it.
+    expect(callsOf(docker)).toEqual([`rm -f ${NAME}`, `run ${command}`, `rm -f ${NAME}`]);
+    expect(existsSync(dirname(run.envFile.path))).toBe(false);
+    expect(groupGone(service.pid)).toBe(true);
+    await expect(fetch(url)).rejects.toThrow();
+
+    expect(service.outputTail()).toBe(
+      'token=*** host= home=/tmp\nserver starting\nserver listening\n',
+    );
+    const log = readFileSync(join(dir, 'logs', 'serve.log'), 'utf8');
+    expect(log.startsWith(`$ ${command}\n`)).toBe(true);
+    expect(log).not.toContain(token);
+    expect(log).not.toContain('--env-file');
+    expect(log).toMatch(/\[ready after \d+ms at http:\/\/127\.0\.0\.1:\d+\]\n/);
+    expect(log).toMatch(/\[stopped, (signal SIGTERM|exit \d+)\]\n$/);
+  });
+
+  it('removes the container when it times out, the wait is aborted, it exits early or its log cannot be written', async () => {
+    const dir = worktree();
+    const removed = async (
+      opts: Partial<ServiceOptions>,
+      reason: ServiceFailure['reason'],
+      docker = fakeDocker(),
+    ): Promise<ServiceFailure> => {
+      const result = failed(await start(dir, { ...opts, container: inContainer(docker) }));
+      expect(result.reason).toBe(reason);
+      expect(result.image).toBe('node:24');
+      expect(result.environment).toBeUndefined();
+      expect(serviceEnvironmentProblem(result, opts.command ?? '', process.env)).toBeNull();
+      const calls = callsOf(docker);
+      expect(calls).toEqual([`rm -f ${NAME}`, `run ${opts.command}`, `rm -f ${NAME}`]);
+      const envFile = docker.runs()[0]?.envFile;
+      if (!envFile) throw new Error('no env-file');
+      expect(existsSync(dirname(envFile.path))).toBe(false);
+      return result;
+    };
+
+    await removed({ command: 'exec sleep 30', readyTimeoutMs: 500 }, 'timeout');
+
+    // Aborted once its container runs.
+    const docker = fakeDocker();
+    const controller = new AbortController();
+    void waitFor(() => docker.runs().length > 0, 'docker run').then(() => controller.abort());
+    await removed({ command: 'exec sleep 30', signal: controller.signal }, 'aborted', docker);
+
+    const exited = await removed({ command: 'echo boom; exit 3' }, 'exited');
+    expect(exited.exitCode).toBe(3);
+    expect(exited.outputTail).toContain('boom');
+
+    const log = JSON.stringify(join(dir, 'logs', 'unwritable.log'));
+    const unwritable = await removed(
+      {
+        command: `rm ${log} && mkdir ${log} && echo after; exec sleep 30`,
+        logPath: join(dir, 'logs', 'unwritable.log'),
+      },
+      'error',
+    );
+    expect(unwritable.error).toContain('EISDIR');
+  });
+
+  it('starts nothing without docker, which is the environment', async () => {
+    const dir = worktree();
+    const docker = fakeDocker();
+    const bin = 'ares1-no-such-docker';
+    const result = failed(
+      await start(dir, {
+        command: 'echo started > started',
+        container: inContainer(docker, { bin }),
+      }),
+    );
+    expect(result).toMatchObject({
+      reason: 'exited',
+      exitCode: null,
+      image: 'node:24',
+      environment: { kind: 'docker', missing: bin },
+    });
+    expect(result.outputTail).toContain(bin);
+    expect(serviceEnvironmentProblem(result, 'echo started > started', process.env)).toBe(bin);
+    expect(docker.calls()).toEqual([]);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(existsSync(join(dir, 'started'))).toBe(false);
+    expect(readFileSync(join(dir, 'logs', 'serve.log'), 'utf8')).toMatch(/\[not started\]\n$/);
+  });
+
+  it('tells an image docker cannot run (125) and a program the image lacks (127) from a failing service', async () => {
+    const dir = worktree();
+    const start127 = async (docker: FakeDocker, command: string, image = 'node:24') => {
+      const result = failed(
+        await start(dir, { command, container: inContainer(docker, { image }) }),
+      );
+      expect(result.reason).toBe('exited');
+      expect(result.image).toBe(image);
+      return result;
+    };
+
+    const pull = fakeDocker();
+    const image = await start127(pull, 'npm start', FAKE_DOCKER_MISSING_IMAGE);
+    expect(image.exitCode).toBe(125);
+    expect(image.environment).toEqual({ kind: 'image', missing: FAKE_DOCKER_MISSING_IMAGE });
+    expect(serviceEnvironmentProblem(image, 'npm start', process.env)).toBe(
+      FAKE_DOCKER_MISSING_IMAGE,
+    );
+    expect(callsOf(pull)).toEqual([`rm -f ${NAME}`, 'run npm start', `rm -f ${NAME}`]);
+
+    const shell = fakeDocker();
+    const noShell = await start127(shell, 'npm start', FAKE_DOCKER_NO_SHELL_IMAGE);
+    expect(noShell.exitCode).toBe(127);
+    expect(noShell.environment).toEqual({ kind: 'program', missing: '/bin/sh' });
+
+    // A program this machine has, but the image does not: the image's PATH is what counts.
+    const bare = fakeDocker({ path: tmpDir('ares1-empty-path-') });
+    const missing = await start127(bare, 'sh -c "exec sleep 30"');
+    expect(missing.exitCode).toBe(127);
+    expect(missing.environment).toEqual({ kind: 'program', missing: 'sh' });
+    expect(serviceEnvironmentProblem(missing, 'sh -c "exec sleep 30"', process.env)).toBe('sh');
+    // The service's container is gone before the look in the image, which gets one of its own.
+    const calls = callsOf(bare);
+    expect(calls.slice(0, 3)).toEqual([
+      `rm -f ${NAME}`,
+      'run sh -c "exec sleep 30"',
+      `rm -f ${NAME}`,
+    ]);
+    expect(calls[3]).toBe("run command -v 'sh' >/dev/null || exit 3");
+    expect(bare.runs()[1]?.name).not.toBe(NAME);
+
+    // A 127 from inside a program the image has is the service's.
+    const inside = await start127(fakeDocker(), 'sh -c "exit 127"');
+    expect(inside.exitCode).toBe(127);
+    expect(inside.environment).toBeUndefined();
+    expect(serviceEnvironmentProblem(inside, 'sh -c "exit 127"', process.env)).toBeNull();
   });
 });
 
