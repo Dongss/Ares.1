@@ -22,6 +22,8 @@ import type {
 } from '../api/types.js';
 import {
   type AgentSelection,
+  type AgentWaitKind,
+  agentWaitEvent,
   type Backoff,
   backoffMs,
   type ChangeRequestTerms,
@@ -35,6 +37,7 @@ import {
   type LeftoverWorkspaceReason,
   leftoverWorkspaces,
   levelRank,
+  outcomesInARow,
   plansStage,
   RATE_LIMIT_WAIT,
   type RateLimitWait,
@@ -48,6 +51,7 @@ import {
   runPlatform,
   serviceContainerName,
   stageAgentIds,
+  UNREACHABLE_WAIT,
   waitsForMaxRuns,
 } from '../config/flow.js';
 import {
@@ -231,6 +235,11 @@ export interface EngineDeps {
   agentRetryBackoff?: Backoff;
   /** How long a Run waits for its rate-limited agent's quota; default `RATE_LIMIT_WAIT`. */
   rateLimitWait?: RateLimitWait;
+  /**
+   * How long a Run waits for its agent's API after the agent could not reach it; default
+   * `UNREACHABLE_WAIT`.
+   */
+  unreachableWait?: Backoff;
   /**
    * How often a Run blocked on uncommitted changes on its target branch looks again whether they
    * are gone; default `DIRTY_TARGET_CHECK_MS`.
@@ -756,9 +765,9 @@ export class Engine {
   /** `checkEnvironment({ all: true })` could not run yet (the work switch was off). */
   private envAllPending = false;
   /**
-   * Queued Runs whose agent was out of quota or rate-limited, by Run id: `kick` passes them by
-   * until `until` (epoch ms). `start` reads them back from the Runs' events (`recordedLimitWait`),
-   * so they hold across Master restarts.
+   * Queued Runs whose agent was out of quota or rate-limited, or could not reach its API, by Run
+   * id: `kick` passes them by until `until` (epoch ms). `start` reads them back from the Runs'
+   * events (`recordedLimitWait`), so they hold across Master restarts.
    */
   private readonly limitWaits = new Map<string, RunLimitWait>();
   /** Wakes `kick` when the first wait in `limitWaits` ends. */
@@ -786,12 +795,14 @@ export class Engine {
   private readonly now: () => number;
   private readonly backoff: Backoff;
   private readonly limitWait: RateLimitWait;
+  private readonly unreachableWait: Backoff;
 
   constructor(private readonly deps: EngineDeps) {
     this.store = deps.store;
     this.now = deps.now ?? Date.now;
     this.backoff = deps.agentRetryBackoff ?? AGENT_RETRY_BACKOFF;
     this.limitWait = deps.rateLimitWait ?? RATE_LIMIT_WAIT;
+    this.unreachableWait = deps.unreachableWait ?? UNREACHABLE_WAIT;
   }
 
   private get cfg(): LoadedConfig {
@@ -804,7 +815,7 @@ export class Engine {
 
   /**
    * Recover Runs that were executing when the Master stopped and the waits of queued Runs for
-   * their agent's quota, then start scheduling.
+   * their agent's quota or API, then start scheduling.
    */
   async start(): Promise<void> {
     // What `ares1-run` an agent of the last Master had is left only when that Master did not get
@@ -838,9 +849,10 @@ export class Engine {
   }
 
   /**
-   * Queued Runs whose agent was out of quota or rate-limited when the last Master stopped wait on
-   * until the time they were given, as if it had not stopped: trying again earlier would most
-   * likely hit the limit again.
+   * Queued Runs whose agent was out of quota or rate-limited, or could not reach its API, when the
+   * last Master stopped wait on until the time they were given, as if it had not stopped: trying
+   * again earlier would most likely hit the limit again, and an API that did not answer is given
+   * the time its backoff gave it. The wait keeps when it began, for the dashboard.
    */
   private restoreLimitWaits(): void {
     const now = this.now();
@@ -1106,20 +1118,27 @@ export class Engine {
   }
 
   /**
-   * A queued Run waiting for its agent's quota to come back: the agent and when the Run goes on
-   * (then also waiting for room in its repo's execution slot if `concurrency.per_repo` other Runs
-   * of the repo execute, and in the total if `concurrency.max_runs` Runs execute). null when it
-   * does not wait (any more).
+   * A queued Run waiting in place for its agent: for its quota to come back (`rate_limited`) or
+   * for its API to answer again (`unreachable`); the agent, when the Run goes on (then also
+   * waiting for room in its repo's execution slot if `concurrency.per_repo` other Runs of the repo
+   * execute, and in the total if `concurrency.max_runs` Runs execute), since when it has been
+   * waiting, and the CLI's latest error. null when it does not wait (any more).
    */
   rateLimited(run: Run): RateLimitedWait | null {
     const wait = this.limitWaits.get(run.id);
     if (!wait || wait.until <= this.now() || run.status !== 'queued') return null;
-    return { agentId: wait.agentId, retryAt: new Date(wait.until).toISOString() };
+    return {
+      kind: wait.kind,
+      agentId: wait.agentId,
+      retryAt: new Date(wait.until).toISOString(),
+      since: wait.since,
+      error: wait.error,
+    };
   }
 
   /**
    * Whether the queued Run waits for room under `concurrency.max_runs` (`waitsForMaxRuns`): that
-   * many Runs execute across every repo, and it is not waiting for its agent's quota.
+   * many Runs execute across every repo, and it is not waiting for its agent's quota or API.
    */
   waitingForMaxRuns(run: Run): boolean {
     return waitsForMaxRuns(
@@ -4043,8 +4062,8 @@ export class Engine {
    * a row (counted apart from reworks). Then, by `on_agent_error`: `switch_agent` hands the task
    * to another agent, which gets as many retries; `human` blocks the Run for a human; when
    * nothing is left to try (`retry` and `switch_agent`), the Run ends as failed instead of
-   * waiting for a human. An agent out of quota or rate-limited is none of these: see
-   * `waitForQuota`.
+   * waiting for a human. An agent out of quota or rate-limited, or that could not reach its API,
+   * is none of these: see `waitForAgent`.
    */
   private async agentError(
     run: Run,
@@ -4054,7 +4073,9 @@ export class Engine {
     result: AgentResult,
     signal: AbortSignal,
   ): Promise<void> {
-    if (result.errorKind === 'rate_limited') return this.waitForQuota(run, task, attempt, result);
+    if (result.errorKind === 'rate_limited' || result.errorKind === 'unreachable') {
+      return this.waitForAgent(run, task, attempt, result, result.errorKind);
+    }
     const error =
       result.error ?? t({ zh: `执行状态：${result.status}`, en: `Status: ${result.status}` });
     this.store.updateAttempt(attempt.id, { outcome: 'agent_error' });
@@ -4144,61 +4165,74 @@ export class Engine {
   }
 
   /**
-   * The agent is out of quota or rate-limited. That passes on its own: no retry is used up, no
-   * other agent takes over, nobody is asked. The task goes back to pending with the same agent
-   * and feedback (a rework resumes the session of the attempt that hit the limit, which knows
-   * what it did so far; the worktree keeps its changes, as after an agent error), and the Run
-   * goes back to the head of the queue, no longer counting as executing until the quota is
-   * expected back (`rateLimitDelayMs`); other Runs go on meanwhile. The wait is in
-   * `limitWaits`, and its `task.rate_limited` event keeps it across a Master restart
-   * (`restoreLimitWaits`).
+   * The agent is out of quota or rate-limited (`rate_limited`), or could not reach its API
+   * (`unreachable`: the network refused or dropped the request, or the API was overloaded). Both
+   * pass on their own and say nothing about the requirement or the code: no retry is used up, no
+   * other agent takes over, nobody is asked, and the Run does not fail, so its issue or proposal
+   * keeps its attempts. The task goes back to pending with the same agent and feedback (a rework
+   * resumes the session of the attempt that stopped, which knows what it did so far; the worktree
+   * keeps its changes, as after an agent error), and the Run goes back to the head of the queue,
+   * no longer counting as executing until it is tried again; other Runs go on meanwhile. A limit
+   * waits until the quota is expected back (`rateLimitDelayMs`); an unreachable API by the
+   * backoff of `UNREACHABLE_WAIT` over the times in a row the task's agent could not reach it, as
+   * long as it takes. The wait is in `limitWaits`, and its `task.rate_limited` or
+   * `task.unreachable` event keeps it across a Master restart (`restoreLimitWaits`), with when the
+   * series of waits began (`since`) and the CLI's error.
    */
-  private waitForQuota(run: Run, task: Task, attempt: Attempt, result: AgentResult): void {
-    this.store.updateAttempt(attempt.id, { outcome: 'rate_limited' });
+  private waitForAgent(
+    run: Run,
+    task: Task,
+    attempt: Attempt,
+    result: AgentResult,
+    kind: AgentWaitKind,
+  ): void {
     const now = this.now();
-    const resetAt = result.retryAt ? Date.parse(result.retryAt) : Number.NaN;
-    const delayMs = rateLimitDelayMs(
-      this.limitWait,
-      now,
-      Number.isNaN(resetAt) ? undefined : resetAt,
-      this.limitsInARow(task),
-    );
-    const until = now + delayMs;
-    this.store.tx(() => {
+    const error = result.error ?? null;
+    const wait = this.store.tx((): RunLimitWait => {
+      this.store.updateAttempt(attempt.id, { outcome: kind });
+      // The attempts of the task in a row that hit the same, this one included.
+      const series = outcomesInARow(this.store.listAttempts(task.id), kind);
+      const since = series.since ?? attempt.startedAt;
+      let delayMs: number;
+      let resetAt: { resetAt: string | null } | undefined;
+      if (kind === 'rate_limited') {
+        const reset = result.retryAt ? Date.parse(result.retryAt) : Number.NaN;
+        delayMs = rateLimitDelayMs(
+          this.limitWait,
+          now,
+          Number.isNaN(reset) ? undefined : reset,
+          series.count,
+        );
+        // The CLI's own reset time, when it gave one.
+        resetAt = { resetAt: result.retryAt ?? null };
+      } else {
+        delayMs = backoffMs(this.unreachableWait, series.count);
+      }
+      const until = now + delayMs;
       this.store.updateTask(task.id, { status: 'pending' });
-      this.store.event(run.id, 'task.rate_limited', {
+      this.store.event(run.id, agentWaitEvent(kind), {
         taskId: task.id,
         agentId: attempt.agentId,
-        // When the Run goes on; the CLI's own reset time, when it gave one, is `resetAt`.
+        // When the Run goes on.
         retryAt: new Date(until).toISOString(),
         delayMs,
-        resetAt: result.retryAt ?? null,
-        error: result.error ?? null,
+        ...resetAt,
+        since,
+        error,
       });
       this.setStatus(run.id, 'queued', { queuePos: this.store.queueHead() });
+      return { kind, agentId: attempt.agentId, until, since, error };
     });
-    this.limitWaits.set(run.id, { agentId: attempt.agentId, until });
-  }
-
-  /**
-   * How many times in a row the task's agent hit a limit, counting the attempt just made: its
-   * attempts from the latest back while they were rate-limited.
-   */
-  private limitsInARow(task: Task): number {
-    let limits = 0;
-    for (const a of this.store.listAttempts(task.id).reverse()) {
-      if (a.outcome !== 'rate_limited') break;
-      limits++;
-    }
-    return limits;
+    this.limitWaits.set(run.id, wait);
   }
 
   /**
    * How many times in a row the task's agent has errored, counting the attempt just made: its
    * attempts from the latest back while they are errors of this agent since a human last retried
    * the Run. An attempt that ran to the end (passed or sent back for rework), was stopped, or was
-   * made by another agent starts the count again. Attempts that hit a quota or rate limit are
-   * passed over: they neither count nor start the count again.
+   * made by another agent starts the count again. Attempts that hit a quota or rate limit, or
+   * could not reach the agent's API, are passed over: they neither count nor start the count
+   * again.
    */
   private errorsInARow(run: Run, task: Task): number {
     const events = this.store.listEvents(run.id);
@@ -4210,7 +4244,7 @@ export class Engine {
     );
     let errors = 0;
     for (const a of this.store.listAttempts(task.id).reverse()) {
-      if (a.outcome === 'rate_limited') continue;
+      if (a.outcome === 'rate_limited' || a.outcome === 'unreachable') continue;
       if (a.outcome !== 'agent_error' || a.agentId !== task.agentId || !since.has(a.id)) break;
       errors++;
     }

@@ -391,6 +391,33 @@ describe('runDigest', () => {
     expect(digest(h)).toContain('  编码第 1 轮：执行 2 次，返工原因：额度用尽或被限流 ×1');
   });
 
+  it('counts executions whose agent could not reach its API', async () => {
+    h = await harness({
+      workflow: IMPLEMENT_ONLY,
+      master: { unreachableWait: { firstMs: 5, maxMs: 5 } },
+    });
+    let calls = 0;
+    h.scripts.coder = (ctx) => {
+      calls++;
+      if (calls <= 2) return { status: 'failed', error: 'fetch failed', errorKind: 'unreachable' };
+      writeFile(join(ctx.input.workdir, 'feature.txt'), 'ok\n');
+      return done();
+    };
+    const run = h.run();
+    await h.waitStatus(run.id, 'completed');
+
+    expect(digest(h)).toContain('  编码第 1 轮：执行 3 次，返工原因：连不上 API ×2');
+    setLang('en');
+    try {
+      // The stage's name is the template's own.
+      expect(digest(h)).toContain(
+        ' round 1: 3 executions, reworked because of: could not reach its API ×2',
+      );
+    } finally {
+      setLang('zh');
+    }
+  });
+
   it('tells apart the three kinds of bad results and counts each', async () => {
     h = await harness({ workflow: IMPLEMENT_ONLY.replace('max_retries: 3', 'max_retries: 5') });
     let calls = 0;

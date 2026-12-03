@@ -2192,13 +2192,52 @@ agents:
     const detail = await call('GET', `/api/runs/${id}`);
     expect(detail.json.run).toMatchObject({ status: 'queued', blocked: null });
     expect(detail.json.rateLimited).toEqual({
+      kind: 'rate_limited',
       agentId: 'coder',
       retryAt: h.master.store.listEvents(id).find((e) => e.type === 'task.rate_limited')?.data
         .retryAt,
+      since: h.master.store.listRunAttempts(id)[0]?.startedAt,
+      error: '额度用尽或被限流',
     });
     expect(detail.json.attempts.map((a: Attempt) => a.outcome)).toEqual(['rate_limited']);
 
     expect((await call('POST', `/api/runs/${id}/cancel`)).json.status).toBe('cancelled');
+    expect((await call('GET', `/api/runs/${id}`)).json.rateLimited).toBeNull();
+  });
+
+  it('says what a run waiting for its agent API waits for, since when, until when and the error', async () => {
+    h = await harness({ master: { unreachableWait: { firstMs: 600_000, maxMs: 600_000 } } });
+    const error = 'API Error: Connection error. (ECONNREFUSED)';
+    h.scripts.coder = () => ({ status: 'failed', error, errorKind: 'unreachable' });
+    const { id } = h.run('g');
+    await waitFor(
+      () => h?.master.store.listEvents(id).some((e) => e.type === 'task.unreachable') === true,
+      'the API outage',
+    );
+    await h.waitStatus(id, 'queued');
+    const detail = await call('GET', `/api/runs/${id}`);
+    expect(detail.json.run).toMatchObject({ status: 'queued', blocked: null, error: null });
+    const [attempt] = h.master.store.listRunAttempts(id);
+    expect(detail.json.rateLimited).toEqual({
+      kind: 'unreachable',
+      agentId: 'coder',
+      retryAt: h.master.store.listEvents(id).find((e) => e.type === 'task.unreachable')?.data
+        .retryAt,
+      since: attempt?.startedAt,
+      error,
+    });
+    expect(detail.json.waitingForMaxRuns).toBe(false);
+    expect(detail.json.attempts.map((a: Attempt) => a.outcome)).toEqual(['unreachable']);
+    // Not an error of the agent on the Agents page.
+    const agents = (await call('GET', '/api/agents')).json as AgentSummary[];
+    expect(agents.find((a) => a.id === 'coder')?.runs).toMatchObject({
+      attempts: 1,
+      passed: 0,
+      rework: 0,
+      agentError: 0,
+    });
+
+    expect((await call('POST', `/api/runs/${id}/pause`)).json.status).toBe('paused');
     expect((await call('GET', `/api/runs/${id}`)).json.rateLimited).toBeNull();
   });
 

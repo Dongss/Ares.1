@@ -119,6 +119,8 @@ export interface MasterOptions {
   agentRetryBackoff?: Backoff;
   /** How long a Run waits for its rate-limited agent's quota (tests shorten it). */
   rateLimitWait?: RateLimitWait;
+  /** How long a Run waits for its agent's API after it could not reach it (tests shorten it). */
+  unreachableWait?: Backoff;
   /**
    * How often a Run blocked on uncommitted changes on its target branch looks again whether they
    * are gone (tests shorten it).
@@ -372,6 +374,7 @@ export class Master {
       now: opts.now,
       agentRetryBackoff: opts.agentRetryBackoff,
       rateLimitWait: opts.rateLimitWait,
+      unreachableWait: opts.unreachableWait,
       dirtyTargetCheckMs: opts.dirtyTargetCheckMs,
       nodeMissing,
     });

@@ -73,6 +73,7 @@ export const ATTEMPT_OUTCOME: Record<AttemptOutcome, { label: string; tone: Tone
   rework: badge('需返工', 'Needs rework', 'attention'),
   agent_error: badge('Agent 出错', 'Agent error', 'danger'),
   rate_limited: badge('额度用尽', 'Out of quota', 'attention'),
+  unreachable: badge('连不上 API', 'API unreachable', 'attention'),
 };
 
 export {

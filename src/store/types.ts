@@ -773,10 +773,12 @@ export interface Task {
 
 /**
  * What came of an attempt: passed, sent back for rework, the agent errored (timeouts included),
- * or the agent was out of quota / rate-limited, after which the task runs again once the quota
- * is back (not an error).
+ * the agent was out of quota / rate-limited (`rate_limited`), after which the task runs again
+ * once the quota is back, or the agent could not reach its API (`unreachable`: the network
+ * refused or dropped the request, or the API was overloaded), after which the task runs again
+ * with a backoff until the API answers. Neither of the last two is an error of the agent.
  */
-export type AttemptOutcome = 'passed' | 'rework' | 'agent_error' | 'rate_limited';
+export type AttemptOutcome = 'passed' | 'rework' | 'agent_error' | 'rate_limited' | 'unreachable';
 
 export interface Attempt {
   id: string;

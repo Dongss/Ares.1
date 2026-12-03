@@ -438,16 +438,19 @@ export interface RunDetail {
   /** Whether `workspace.branch` still exists; it goes together with the worktree. */
   branchExists: boolean;
   /**
-   * The Run is queued because its agent was out of quota or rate-limited, and goes on at
-   * `retryAt` (ISO; then also waiting for room if `concurrency.per_repo` other Runs of the repo
-   * execute, or `concurrency.max_runs` in all). null when it is not waiting for a quota. The wait holds across a Master restart:
-   * the new Master restores it from the Run's recorded `task.rate_limited` event.
+   * The Run is queued because its agent was out of quota or rate-limited (`kind: rate_limited`),
+   * or could not reach its API (`kind: unreachable`), and tries the same task again at `retryAt`
+   * (ISO; then also waiting for room if `concurrency.per_repo` other Runs of the repo execute, or
+   * `concurrency.max_runs` in all), with since when it has been waiting and the CLI's latest
+   * error. null when it is not waiting for its agent. The wait holds across a Master restart: the
+   * new Master restores it from the Run's recorded `task.rate_limited` or `task.unreachable`
+   * event.
    */
   rateLimited: RateLimitedWait | null;
   /**
    * The Run is queued and waits for room under config.yaml's `concurrency.max_runs`: that many
    * Runs execute across every repo (`waitsForMaxRuns` in src/config/flow.ts). false when no limit
-   * is set, the total is not reached, or the Run waits for its agent's quota (`rateLimited`).
+   * is set, the total is not reached, or the Run waits for its agent (`rateLimited`).
    */
   waitingForMaxRuns: boolean;
   /**
@@ -519,10 +522,28 @@ export interface StageServiceView {
   logTruncated: boolean;
 }
 
-/** A Run waiting for its agent's quota: which agent hit the limit and when the Run goes on. */
+/**
+ * A queued Run waiting in place for its agent, using up no attempt: what for, which agent, when
+ * the Run goes on, since when it has been waiting and the CLI's latest error.
+ */
 export interface RateLimitedWait {
+  /**
+   * `rate_limited`: the agent is out of quota or rate-limited, and the Run goes on once the quota
+   * is expected back. `unreachable`: the agent could not reach its API (the network refused or
+   * dropped the request, or the API was overloaded), and the Run tries again with a backoff
+   * (`UNREACHABLE_WAIT` in src/config/flow.ts) until it answers.
+   */
+  kind: 'rate_limited' | 'unreachable';
   agentId: string;
+  /** When the Run tries the same task again (ISO). */
   retryAt: string;
+  /**
+   * When the wait began (ISO): the start of the first of the task's attempts in a row that hit
+   * the same.
+   */
+  since: string;
+  /** The CLI's error of the latest such attempt, as it gave it; null when it gave none. */
+  error: string | null;
 }
 
 /**

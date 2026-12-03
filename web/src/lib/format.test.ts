@@ -3,6 +3,7 @@ import { setLang } from '../../../src/i18n.js';
 import {
   ACCEPTANCE_RESULT,
   ACCEPTANCE_VERDICT,
+  ATTEMPT_OUTCOME,
   agentOptionLabel,
   attemptAgentLabel,
   FAIL_REASON,
@@ -436,6 +437,20 @@ describe('format helpers in English', () => {
         .map((s) => s.label)
         .join(' '),
     ).not.toMatch(/[\u4e00-\u9fff]/);
+  });
+
+  it('labels every attempt outcome, an unreachable API as a wait rather than an error', () => {
+    expect(ATTEMPT_OUTCOME.unreachable).toMatchObject({
+      label: '连不上 API',
+      tone: 'attention',
+    });
+    setLang('en');
+    expect(ATTEMPT_OUTCOME.unreachable.label).toBe('API unreachable');
+    expect(
+      Object.values(ATTEMPT_OUTCOME)
+        .map((s) => s.label)
+        .join(' '),
+    ).not.toMatch(/[一-鿿]/);
   });
 
   it('names every reason a stage round failed, in the language in use', () => {

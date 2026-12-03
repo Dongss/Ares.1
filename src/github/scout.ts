@@ -898,6 +898,9 @@ function reworkReasons(attempt: Attempt, failedChecks: CheckResult[]): string[] 
   if (attempt.outcome === 'rate_limited') {
     return [t({ zh: '额度用尽或被限流', en: 'out of quota or rate-limited' })];
   }
+  if (attempt.outcome === 'unreachable') {
+    return [t({ zh: '连不上 API', en: 'could not reach its API' })];
+  }
   const reasons = failedChecks.map((c) =>
     c.kind === 'command'
       ? t({ zh: `\`${c.name}\` 未通过`, en: `\`${c.name}\` failed` })
@@ -909,8 +912,8 @@ function reworkReasons(attempt: Attempt, failedChecks: CheckResult[]): string[] 
 
 /**
  * Executions within one stage round, or one step of it, when some of them had to be redone:
- * rework inside a stage (failed verify commands, bad output, agent errors, quota or rate limits)
- * never shows up in the stage rounds. The operations denied in them follow, one per line, so the
+ * rework inside a stage (failed verify commands, bad output, agent errors, quota or rate limits,
+ * an agent that could not reach its API) never shows up in the stage rounds. The operations denied in them follow, one per line, so the
  * scout can tell what was refused. `indent` is the indent of the line.
  */
 function reworkLines(
@@ -922,7 +925,12 @@ function reworkLines(
   const counts = new Map<string, number>();
   const denied = new Set<string>();
   for (const a of attempts) {
-    if (a.outcome !== 'rework' && a.outcome !== 'agent_error' && a.outcome !== 'rate_limited') {
+    if (
+      a.outcome !== 'rework' &&
+      a.outcome !== 'agent_error' &&
+      a.outcome !== 'rate_limited' &&
+      a.outcome !== 'unreachable'
+    ) {
       continue;
     }
     const checks = failedChecks.get(a.id) ?? [];

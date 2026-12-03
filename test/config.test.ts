@@ -5,6 +5,7 @@ import { defaultConfigYaml } from '../src/config/defaults.js';
 import {
   attemptsAllowed,
   authorDecides,
+  backoffMs,
   budgetPauses,
   childReady,
   chooseStageAgent,
@@ -30,6 +31,7 @@ import {
   MAX_ITERATION_CHILDREN,
   MAX_TOUCHES,
   normalizeTouches,
+  outcomesInARow,
   plansStage,
   proposalAwaitingRedo,
   proposalEditable,
@@ -64,6 +66,7 @@ import {
   trialServiceContainerName,
   trialWorktreeName,
   trialWorktreeRepo,
+  UNREACHABLE_WAIT,
   unmetDependencies,
   waitsForMaxRuns,
 } from '../src/config/flow.js';
@@ -98,6 +101,7 @@ import { setLang } from '../src/i18n.js';
 import { BUILTIN_CLIS, BUILTIN_READ_ONLY_CLIS } from '../src/master.js';
 import {
   type AssessmentEntry,
+  type Attempt,
   type BlockKind,
   DIFFICULTIES,
   type Difficulty,
@@ -4422,44 +4426,156 @@ describe('scoutLimitWait', () => {
   });
 });
 
+describe('UNREACHABLE_WAIT', () => {
+  it('waits 1, 2, 4, 8 minutes, then every 15, without end', () => {
+    expect([1, 2, 3, 4, 5, 6, 100].map((n) => backoffMs(UNREACHABLE_WAIT, n))).toEqual([
+      60_000, 120_000, 240_000, 480_000, 900_000, 900_000, 900_000,
+    ]);
+  });
+});
+
+describe('outcomesInARow', () => {
+  const at = (minute: number) => `2026-11-20T10:${String(minute).padStart(2, '0')}:00.000Z`;
+  const attempt = (outcome: Attempt['outcome'], minute: number) => ({
+    outcome,
+    startedAt: at(minute),
+  });
+
+  it('counts the latest attempts in a row that ended the same, and when the first started', () => {
+    const attempts = [
+      attempt('unreachable', 0),
+      attempt('passed', 1),
+      attempt('unreachable', 2),
+      attempt('unreachable', 3),
+      attempt('unreachable', 5),
+    ];
+    expect(outcomesInARow(attempts, 'unreachable')).toEqual({ count: 3, since: at(2) });
+    expect(outcomesInARow(attempts, 'rate_limited')).toEqual({ count: 0, since: null });
+  });
+
+  it('another outcome, a stopped attempt or a limit ends the series', () => {
+    expect(
+      outcomesInARow(
+        [attempt('unreachable', 0), attempt('rate_limited', 1), attempt('unreachable', 2)],
+        'unreachable',
+      ),
+    ).toEqual({ count: 1, since: at(2) });
+    expect(
+      outcomesInARow(
+        [attempt('rate_limited', 0), attempt(null, 1), attempt('rate_limited', 2)],
+        'rate_limited',
+      ),
+    ).toEqual({ count: 1, since: at(2) });
+    expect(outcomesInARow([], 'unreachable')).toEqual({ count: 0, since: null });
+  });
+});
+
 describe('recordedLimitWait', () => {
   const now = Date.parse('2026-11-20T10:00:00.000Z');
   const retryAt = '2026-11-20T12:01:00.000Z';
+  const since = '2026-11-20T09:00:00.000Z';
   const queued = { status: 'queued' as const };
   const limited = (data: Record<string, unknown> = {}) => ({
     type: 'task.rate_limited',
-    data: { taskId: 'task_1', agentId: 'coder', retryAt, delayMs: 1, resetAt: null, ...data },
+    data: {
+      taskId: 'task_1',
+      agentId: 'coder',
+      retryAt,
+      delayMs: 1,
+      resetAt: null,
+      since,
+      error: 'You have hit your limit',
+      ...data,
+    },
+  });
+  const unreachable = (data: Record<string, unknown> = {}) => ({
+    type: 'task.unreachable',
+    data: {
+      taskId: 'task_1',
+      agentId: 'coder',
+      retryAt,
+      delayMs: 1,
+      since,
+      error: 'API Error: Connection error.',
+      ...data,
+    },
   });
   const status = (s: string) => ({ type: 'run.status', data: { status: s } });
   const other = (type: string) => ({ type, data: {} });
-  /** As waitForQuota leaves them: the limit, then the Run queued in the same transaction. */
+  /** As waitForAgent leaves them: the limit, then the Run queued in the same transaction. */
   const waiting = [status('running'), other('attempt.started'), limited(), status('queued')];
-  const attempts = [
-    { taskId: 'task_0', outcome: 'passed' as const },
-    { taskId: 'task_1', outcome: 'rate_limited' as const },
-  ];
+  const attempt = (taskId: string, outcome: Attempt['outcome'], startedAt = since) => ({
+    taskId,
+    outcome,
+    startedAt,
+  });
+  const attempts = [attempt('task_0', 'passed'), attempt('task_1', 'rate_limited')];
 
-  it('gives back the agent and the time the Run goes on', () => {
+  it('gives back what for, the agent, the time the Run goes on, since when and the error', () => {
     expect(recordedLimitWait(queued, waiting, attempts, now)).toEqual({
+      kind: 'rate_limited',
       agentId: 'coder',
       until: Date.parse(retryAt),
+      since,
+      error: 'You have hit your limit',
     });
     // Events that do not touch the Run's status leave the wait as it was.
     const later = [...waiting, other('issue.commented')];
     expect(recordedLimitWait(queued, later, attempts, now)?.until).toBe(Date.parse(retryAt));
   });
 
-  it('only the latest limit counts', () => {
+  it('gives back a wait for an unreachable API the same way', () => {
+    const events = [status('running'), unreachable(), status('queued')];
+    const failed = [attempt('task_0', 'passed'), attempt('task_1', 'unreachable')];
+    expect(recordedLimitWait(queued, events, failed, now)).toEqual({
+      kind: 'unreachable',
+      agentId: 'coder',
+      until: Date.parse(retryAt),
+      since,
+      error: 'API Error: Connection error.',
+    });
+    expect(
+      recordedLimitWait(queued, [unreachable({ error: null }), status('queued')], failed, now)
+        ?.error,
+    ).toBeNull();
+  });
+
+  it('only the latest of either kind counts, and its task must still have ended that way', () => {
     const again = [
       ...waiting,
       status('running'),
       limited({ agentId: 'coder2', retryAt: '2026-11-20T11:00:00.000Z' }),
       status('queued'),
     ];
-    expect(recordedLimitWait(queued, again, attempts, now)).toEqual({
+    expect(recordedLimitWait(queued, again, attempts, now)).toMatchObject({
+      kind: 'rate_limited',
       agentId: 'coder2',
       until: Date.parse('2026-11-20T11:00:00.000Z'),
     });
+
+    // A limit, then the API unreachable on the next try: the newer event is the wait.
+    const then = [...waiting, status('running'), unreachable(), status('queued')];
+    const both = [...attempts, attempt('task_1', 'unreachable')];
+    expect(recordedLimitWait(queued, then, both, now)?.kind).toBe('unreachable');
+    // The event says unreachable, the task's latest attempt hit a limit: no wait.
+    expect(recordedLimitWait(queued, then, attempts, now)).toBeNull();
+    // And the other way round.
+    const back = [...then, status('running'), limited(), status('queued')];
+    expect(recordedLimitWait(queued, back, both, now)).toBeNull();
+    expect(
+      recordedLimitWait(queued, back, [...both, attempt('task_1', 'rate_limited')], now)?.kind,
+    ).toBe('rate_limited');
+  });
+
+  it('an event recorded before it had `since` waits since the first of the attempts in a row', () => {
+    const { since: _, ...old } = limited().data;
+    const events = [{ type: 'task.rate_limited', data: old }, status('queued')];
+    const series = [
+      attempt('task_1', 'passed', '2026-11-20T08:00:00.000Z'),
+      attempt('task_1', 'rate_limited', '2026-11-20T08:30:00.000Z'),
+      attempt('task_1', 'rate_limited', '2026-11-20T09:30:00.000Z'),
+    ];
+    expect(recordedLimitWait(queued, events, series, now)?.since).toBe('2026-11-20T08:30:00.000Z');
   });
 
   it('no wait once anything changed the Run status after the limit', () => {
@@ -4478,10 +4594,10 @@ describe('recordedLimitWait', () => {
   it('no wait without a limit, past its time, or once the task got further', () => {
     expect(recordedLimitWait(queued, [status('queued')], attempts, now)).toBeNull();
     expect(recordedLimitWait(queued, waiting, attempts, Date.parse(retryAt))).toBeNull();
-    const passed = [...attempts, { taskId: 'task_1', outcome: 'passed' as const }];
+    const passed = [...attempts, attempt('task_1', 'passed')];
     expect(recordedLimitWait(queued, waiting, passed, now)).toBeNull();
     expect(recordedLimitWait(queued, waiting, [], now)).toBeNull();
-    // Not as waitForQuota writes it: without the queued status after the limit.
+    // Not as waitForAgent writes it: without the queued status after the limit.
     expect(recordedLimitWait(queued, [limited()], attempts, now)).toBeNull();
     for (const data of [{ retryAt: 'not a time' }, { retryAt: null }, { agentId: 1 }]) {
       expect(

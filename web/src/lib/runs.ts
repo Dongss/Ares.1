@@ -681,7 +681,10 @@ export function replyDeadlineOf(detail: Pick<RunDetail, 'run' | 'stageRuns'>): n
 }
 
 /** 「Agent coder 额度用尽或被限流，预计 14:05:00 继续」: why a queued Run waits, and until when. */
-export function rateLimitText(wait: RateLimitedWait, now = new Date()): string {
+export function rateLimitText(
+  wait: Pick<RateLimitedWait, 'agentId' | 'retryAt'>,
+  now = new Date(),
+): string {
   const at = formatTime(wait.retryAt, now);
   return t({
     zh: `Agent ${wait.agentId} 额度用尽或被限流，预计 ${at} 继续`,

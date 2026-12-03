@@ -6,9 +6,8 @@
 // automatically, how long the automatic scout backs off and which Runs it waits for, after how
 // many failed scouts in a row a human is notified, how long a failed Run of an issue or a local
 // proposal waits before it is redone (and whether a step of an iteration still is), how long a
-// Run or a scout waits for an agent that is out of
-// quota or rate-limited,
-// how long the raw output of agents is kept, which worktrees of failed or cancelled Runs of
+// Run or a scout waits for an agent that is out of quota or rate-limited, and how long a Run
+// waits for an agent that could not reach its API, how long the raw output of agents is kept, which worktrees of failed or cancelled Runs of
 // issues are left over for the Master to remove, where a repo's requirements come from (GitHub,
 // GitLab or the local backlog) and how often that source is polled, whether a repo delivers
 // through pull requests (GitHub's) or merge requests (GitLab's) and what each is called, which
@@ -26,6 +25,7 @@ import { replyDeadline } from '../engine/discussion.js';
 import { t } from '../i18n.js';
 import {
   type Attempt,
+  type AttemptOutcome,
   type Difficulty,
   type EventRow,
   FINISHED_RUN_STATUSES,
@@ -1078,8 +1078,8 @@ export function roomUnderMaxRuns(executing: number, maxRuns: number | null | und
 
 /**
  * Whether a queued Run waits for room under `concurrency.max_runs`: that many Runs execute across
- * every repo (`roomUnderMaxRuns`). A Run waiting for its agent's quota (`rateLimited`) waits for
- * that first, so it is not said to wait for this. The Run may wait for room in its own repo
+ * every repo (`roomUnderMaxRuns`). A Run waiting for its agent's quota or API (`rateLimited`)
+ * waits for that first, so it is not said to wait for this. The Run may wait for room in its own repo
  * (`concurrency.per_repo`) as well.
  */
 export function waitsForMaxRuns(
@@ -1382,43 +1382,108 @@ export function rateLimitDelayMs(
   return backoffMs(wait, inARow);
 }
 
-/** A queued Run waiting for its agent's quota: the agent, and when the Run goes on (epoch ms). */
-export interface RunLimitWait {
-  agentId: string;
-  until: number;
+/**
+ * How long a Run waits when its agent could not reach its API (the network refused or dropped
+ * the request, or the API was overloaded): 1, 2, 4, 8 minutes, then every 15, for as long as it
+ * takes. Such an outage says nothing about the requirement or the code, and may last hours; the
+ * Run tries the same task again at these times until the API answers, using up nothing.
+ */
+export const UNREACHABLE_WAIT: Backoff = { firstMs: 60_000, maxMs: 900_000 };
+
+/**
+ * What a queued Run waits for in place, with no attempt used up: its agent's quota
+ * (`rate_limited`), or its agent's API to answer again (`unreachable`). Each is the outcome of the
+ * attempt that started the wait, and names its event (`task.rate_limited`, `task.unreachable`).
+ */
+export type AgentWaitKind = Extract<AttemptOutcome, 'rate_limited' | 'unreachable'>;
+
+/** The event a Run records when its agent starts a wait of this kind. */
+export function agentWaitEvent(kind: AgentWaitKind): `task.${AgentWaitKind}` {
+  return `task.${kind}`;
 }
 
 /**
- * The wait for its agent's quota a queued Run is in, as its events record it: read back when the
- * Master starts, so that a restart does not try the agent again before the quota is back. The
- * Run's latest `task.rate_limited` holds while
+ * The latest attempts of a task in a row that ended with `outcome` (`attempts`: the task's,
+ * oldest first): how many, and when the first of them started (null when none did). An attempt
+ * that ended any other way, was stopped or interrupted ends the series. How many limits or
+ * unreachable APIs in a row a Run's wait backs off by, and since when it waits.
+ */
+export function outcomesInARow(
+  attempts: readonly Pick<Attempt, 'outcome' | 'startedAt'>[],
+  outcome: AttemptOutcome,
+): { count: number; since: string | null } {
+  let count = 0;
+  let since: string | null = null;
+  for (let i = attempts.length - 1; i >= 0; i--) {
+    const a = attempts[i];
+    if (a?.outcome !== outcome) break;
+    count++;
+    since = a.startedAt;
+  }
+  return { count, since };
+}
+
+/**
+ * A queued Run waiting in place for its agent: what for (`kind`), the agent, when the Run goes on
+ * (epoch ms), since when it has been waiting (ISO: the start of the first attempt of its task in
+ * a row that hit the same), and the CLI's error of the latest one (null when it gave none).
+ */
+export interface RunLimitWait {
+  kind: AgentWaitKind;
+  agentId: string;
+  until: number;
+  since: string;
+  error: string | null;
+}
+
+/**
+ * The wait for its agent a queued Run is in, as its events record it: read back when the Master
+ * starts, so that a restart does not try the agent again before the quota is back, nor sooner
+ * than the backoff for an unreachable API. The Run's latest `task.rate_limited` or
+ * `task.unreachable`, whichever is newer, holds while
  * - the Run is still queued, and the only `run.status` after that event is the `queued` written
  *   with it: whatever lifts the wait (a pause and resume, a cancel, a retry, the Run starting
  *   again, its recovery after a restart while it ran) changes the Run's status;
- * - the latest attempt of the event's task still hit the limit;
+ * - the latest attempt of the event's task still ended the way the event says (its outcome is
+ *   the event's kind);
  * - its `retryAt` (the CLI's reset time plus the margin, or the backoff) is still ahead of `now`.
- * `events`: the Run's, oldest first; `attempts`: the Run's, oldest first. null: no wait.
+ * `since` is the event's; an event recorded before it had one gets the start of the attempts in
+ * a row that hit the same (`outcomesInARow`). `events`: the Run's, oldest first; `attempts`: the
+ * Run's, oldest first. null: no wait.
  */
 export function recordedLimitWait(
   run: Pick<Run, 'status'>,
   events: readonly Pick<EventRow, 'type' | 'data'>[],
-  attempts: readonly Pick<Attempt, 'taskId' | 'outcome'>[],
+  attempts: readonly Pick<Attempt, 'taskId' | 'outcome' | 'startedAt'>[],
   now: number,
 ): RunLimitWait | null {
   if (run.status !== 'queued') return null;
-  const at = events.findLastIndex((e) => e.type === 'task.rate_limited');
-  const limited = events[at];
-  if (!limited) return null;
+  const at = events.findLastIndex(
+    (e) => e.type === agentWaitEvent('rate_limited') || e.type === agentWaitEvent('unreachable'),
+  );
+  const waited = events[at];
+  if (!waited) return null;
+  const kind: AgentWaitKind =
+    waited.type === agentWaitEvent('rate_limited') ? 'rate_limited' : 'unreachable';
   const statuses = events.slice(at + 1).filter((e) => e.type === 'run.status');
   if (statuses.length !== 1 || statuses[0]?.data.status !== 'queued') return null;
-  const { taskId, agentId, retryAt } = limited.data;
+  const { taskId, agentId, retryAt, since, error } = waited.data;
   if (typeof taskId !== 'string' || typeof agentId !== 'string' || typeof retryAt !== 'string') {
     return null;
   }
-  if (attempts.findLast((a) => a.taskId === taskId)?.outcome !== 'rate_limited') return null;
+  const ofTask = attempts.filter((a) => a.taskId === taskId);
+  const latest = ofTask.at(-1);
+  if (latest?.outcome !== kind) return null;
   const until = Date.parse(retryAt);
   if (Number.isNaN(until) || until <= now) return null;
-  return { agentId, until };
+  return {
+    kind,
+    agentId,
+    until,
+    since:
+      typeof since === 'string' ? since : (outcomesInARow(ofTask, kind).since ?? latest.startedAt),
+    error: typeof error === 'string' ? error : null,
+  };
 }
 
 export interface ScoutLimitWait {

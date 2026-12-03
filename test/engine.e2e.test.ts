@@ -5999,6 +5999,7 @@ stages:
       'passed',
     ]);
     const events = eventData(run.id, 'task.rate_limited');
+    const [first] = h.master.store.listAttempts(task.id);
     expect(events).toEqual([
       {
         taskId: task.id,
@@ -6006,6 +6007,7 @@ stages:
         retryAt: expect.any(String),
         delayMs: 50,
         resetAt: null,
+        since: first?.startedAt,
         error: '额度用尽或被限流',
       },
     ]);
@@ -6059,8 +6061,11 @@ stages:
     expect(waiting.blocked).toBeNull();
     const wait = h.master.engine.rateLimited(waiting);
     expect(wait).toEqual({
+      kind: 'rate_limited',
       agentId: 'coder',
       retryAt: eventData(first.id, 'task.rate_limited')[0]?.retryAt,
+      since: h.master.store.listRunAttempts(first.id)[0]?.startedAt,
+      error: '额度用尽或被限流',
     });
     expect(Date.parse(wait?.retryAt as string) - Date.now()).toBeGreaterThan(500_000);
 
@@ -6135,10 +6140,13 @@ stages:
         master: { ...master, now: () => now },
       });
       h.scripts.coder = writeFeature;
-      // The dashboard still shows when it goes on.
+      // The dashboard still shows when it goes on, since when it waits and why.
       expect(h.master.engine.rateLimited(h.master.store.getRun(run.id))).toEqual({
+        kind: 'rate_limited',
         agentId: 'coder',
         retryAt,
+        since: h.master.store.listRunAttempts(run.id)[0]?.startedAt,
+        error: '额度用尽或被限流',
       });
       await new Promise((resolve) => setTimeout(resolve, 100));
       expect(h.fake.calls).toEqual([]);
@@ -6167,6 +6175,290 @@ stages:
       await first.close();
 
       h = await harness({ workflow: WORKFLOW, home: first.home, repoDir: first.repoDir, master });
+      h.scripts.coder = writeFeature;
+      expect(h.master.engine.rateLimited(h.master.store.getRun(run.id))).toBeNull();
+      h.master.engine.setWorking(true);
+      await h.waitStatus(run.id, 'completed');
+      expect(h.fake.calls.map((c) => c.model)).toEqual(['coder']);
+    });
+  });
+});
+
+describe('engine: agent API unreachable', () => {
+  const eventData = (runId: string, type: string) =>
+    (h as Harness).master.store
+      .listEvents(runId)
+      .filter((e) => e.type === type)
+      .map((e) => e.data);
+  /** Only a coding stage, where an agent error would hand the task to coder2 at once. */
+  const WORKFLOW = `
+id: dev
+defaults:
+  escalate: { max_retries: 0, on_agent_error: switch_agent }
+stages:
+  - id: implement
+    agent: coder
+`;
+  const BLOCKED =
+    "API Error: Request blocked before it reached Anthropic's API (HTTP 403) · the network this request came from isn't allowed";
+  const unreachable = (error = BLOCKED): FakeOutcome => ({
+    status: 'failed',
+    error,
+    errorKind: 'unreachable',
+  });
+  const writeFeature = (ctx: FakeContext): FakeOutcome => {
+    writeFile(join(ctx.input.workdir, 'feature.txt'), 'ok\n');
+    return done();
+  };
+  /** A wait long enough that nothing tries again unless the test makes it. */
+  const LONG = { unreachableWait: { firstMs: 600_000, maxMs: 600_000 } };
+
+  it('waits and tries the same task again, using up no retry and switching no agent, then completes', async () => {
+    h = await harness({
+      workflow: WORKFLOW,
+      master: { unreachableWait: { firstMs: 10, maxMs: 25 } },
+    });
+    let calls = 0;
+    h.scripts.coder = (ctx) => (++calls <= 4 ? unreachable() : writeFeature(ctx));
+    h.scripts.coder2 = () => {
+      throw new Error('coder2 should not run');
+    };
+    const run = h.run();
+    const completed = await h.waitStatus(run.id, 'completed');
+    expect(h.fake.calls.map((c) => c.model)).toEqual(['coder', 'coder', 'coder', 'coder', 'coder']);
+    const task = h.master.store.listRunTasks(run.id)[0] as Task;
+    expect(task.retries).toBe(0);
+    expect(task.agentId).toBe('coder');
+    const attempts = h.master.store.listAttempts(task.id);
+    expect(attempts.map((a) => a.outcome)).toEqual([
+      'unreachable',
+      'unreachable',
+      'unreachable',
+      'unreachable',
+      'passed',
+    ]);
+    // 10, 20, then at most 25 ms; each wait since the first attempt that could not reach the API.
+    const since = attempts[0]?.startedAt;
+    const events = eventData(run.id, 'task.unreachable');
+    expect(events.map((d) => d.delayMs)).toEqual([10, 20, 25, 25]);
+    expect(events[0]).toEqual({
+      taskId: task.id,
+      agentId: 'coder',
+      retryAt: expect.any(String),
+      delayMs: 10,
+      since,
+      error: BLOCKED,
+    });
+    expect(events.map((d) => d.since)).toEqual([since, since, since, since]);
+    // Waited in the queue: no retry after an error, no other agent, nothing for a human.
+    expect(eventData(run.id, 'task.retry_after_error')).toEqual([]);
+    expect(eventData(run.id, 'task.agent_switched')).toEqual([]);
+    expect(eventData(run.id, 'task.rate_limited')).toEqual([]);
+    expect(eventData(run.id, 'run.blocked')).toEqual([]);
+    expect(eventData(run.id, 'run.status').map((d) => d.status)).toEqual([
+      'running',
+      'queued',
+      'running',
+      'queued',
+      'running',
+      'queued',
+      'running',
+      'queued',
+      'running',
+      'completed',
+    ]);
+    expect(completed.blocked).toBeNull();
+    expect(completed.error).toBeNull();
+    expect(h.master.engine.rateLimited(completed)).toBeNull();
+  });
+
+  it('neither counts as an agent error nor starts the count again; a new series waits from the start', async () => {
+    h = await harness({
+      workflow: WORKFLOW.replace(
+        'max_retries: 0, on_agent_error: switch_agent',
+        'max_retries: 1, on_agent_error: retry',
+      ),
+      master: { unreachableWait: { firstMs: 10, maxMs: 25 } },
+    });
+    const outcomes: FakeOutcome[] = [
+      unreachable(),
+      { status: 'failed', error: 'boom 1' },
+      unreachable(),
+      unreachable(),
+      { status: 'failed', error: 'boom 2' },
+    ];
+    let calls = 0;
+    h.scripts.coder = () => outcomes[calls++] ?? done();
+    const run = h.run();
+    const failed = await h.waitStatus(run.id, 'failed');
+    expect(calls).toBe(5);
+    expect(eventData(run.id, 'task.unreachable').map((d) => d.delayMs)).toEqual([10, 10, 20]);
+    // boom 1 used the one retry; the unreachable API after it did not give another.
+    expect(eventData(run.id, 'task.retry_after_error').map((d) => d.error)).toEqual(['boom 1']);
+    expect(failed.error).toContain('boom 2');
+    // The second series waits since its own first attempt.
+    const attempts = h.master.store.listRunAttempts(run.id);
+    expect(eventData(run.id, 'task.unreachable').map((d) => d.since)).toEqual([
+      attempts[0]?.startedAt,
+      attempts[2]?.startedAt,
+      attempts[2]?.startedAt,
+    ]);
+  });
+
+  it('waits in the queue, not executing, while other Runs go on; pausing and resuming tries again at once', async () => {
+    h = await harness({ workflow: WORKFLOW, master: LONG });
+    let reachable = false;
+    h.scripts.coder = (ctx) =>
+      ctx.input.prompt.includes('第一个') && !reachable ? unreachable() : writeFeature(ctx);
+    const first = h.run('第一个');
+    await waitFor(() => eventData(first.id, 'task.unreachable').length === 1, 'the API outage');
+    const waiting = await h.waitStatus(first.id, 'queued');
+    await waitFor(() => h?.master.engine.activeRunIds.length === 0, 'the engine to be idle');
+    expect(waiting.blocked).toBeNull();
+    const wait = h.master.engine.rateLimited(waiting);
+    expect(wait).toEqual({
+      kind: 'unreachable',
+      agentId: 'coder',
+      retryAt: eventData(first.id, 'task.unreachable')[0]?.retryAt,
+      since: h.master.store.listRunAttempts(first.id)[0]?.startedAt,
+      error: BLOCKED,
+    });
+    expect(Date.parse(wait?.retryAt as string) - Date.now()).toBeGreaterThan(500_000);
+    expect(h.master.engine.waitingForMaxRuns(waiting)).toBe(false);
+
+    // Another Run goes ahead meanwhile; the waiting one stays in the queue.
+    const second = h.run('第二个');
+    await h.waitStatus(second.id, 'completed');
+    expect(h.master.store.getRun(first.id).status).toBe('queued');
+
+    reachable = true;
+    expect((await h.master.engine.pause(first.id)).status).toBe('paused');
+    expect(h.master.engine.rateLimited(h.master.store.getRun(first.id))).toBeNull();
+    h.master.engine.resume(first.id);
+    const completed = await h.waitStatus(first.id, 'completed');
+    expect(h.fake.calls.map((c) => c.prompt.includes('第一个'))).toEqual([true, false, true]);
+    expect(completed.error).toBeNull();
+    expect(eventData(first.id, 'task.agent_switched')).toEqual([]);
+  });
+
+  it('a Run cancelled while it waits ends there and tries no more', async () => {
+    h = await harness({ workflow: WORKFLOW, master: LONG });
+    h.scripts.coder = () => unreachable();
+    const run = h.run();
+    await waitFor(() => eventData(run.id, 'task.unreachable').length === 1, 'the API outage');
+    await h.waitStatus(run.id, 'queued');
+    expect((await h.master.engine.cancel(run.id)).status).toBe('cancelled');
+    expect(h.master.engine.rateLimited(h.master.store.getRun(run.id))).toBeNull();
+    h.master.engine.kick();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(h.fake.calls).toHaveLength(1);
+    expect(h.master.store.getRun(run.id).status).toBe('cancelled');
+  });
+
+  it("keeps an issue's Run going: no failure, the issue stays at its first attempt", async () => {
+    const gh = new FakeGitHub();
+    h = await harness({
+      config: 'github:\n  repos:\n    demo:\n      template: dev\n',
+      github: gh,
+      workflow: WORKFLOW,
+      master: { unreachableWait: { firstMs: 10, maxMs: 10 } },
+    });
+    let calls = 0;
+    h.scripts.coder = (ctx) => (++calls <= 3 ? unreachable() : writeFeature(ctx));
+    gh.add({ title: '加 feature', body: '写 feature.txt', labels: [LABELS.ready] });
+    await h.master.issues.poll();
+    const [run] = h.master.store.listRuns().filter((r) => r.issue?.number === 1);
+    expect(run).toBeDefined();
+    const completed = await h.waitStatus((run as Run).id, 'completed');
+    expect(calls).toBe(4);
+    expect(completed.issue?.attempt).toBe(1);
+    await h.master.issues.sync();
+    expect(h.master.store.listRuns().filter((r) => r.issue?.number === 1)).toHaveLength(1);
+    expect(gh.get(1).labels).not.toContain(LABELS.failed);
+  });
+
+  describe('across a Master restart', () => {
+    /** A Run whose agent could not reach its API, waiting in the queue for ten minutes. */
+    async function waitingRun(): Promise<{ first: Harness; run: Run }> {
+      const first = await harness({ workflow: WORKFLOW, master: LONG });
+      h = first;
+      first.scripts.coder = () => unreachable();
+      const run = first.run();
+      await waitFor(() => eventData(run.id, 'task.unreachable').length === 1, 'the API outage');
+      await first.waitStatus(run.id, 'queued');
+      await waitFor(() => first.master.engine.activeRunIds.length === 0, 'the engine to be idle');
+      return { first, run };
+    }
+
+    it('waits on until the time it was given, since when it began, then goes on', async () => {
+      const { first, run } = await waitingRun();
+      const [event] = eventData(run.id, 'task.unreachable');
+      const retryAt = event?.retryAt as string;
+      const since = first.master.store.listRunAttempts(run.id)[0]?.startedAt;
+      expect(event?.since).toBe(since);
+      await first.close();
+
+      let now = Date.now();
+      h = await harness({
+        workflow: WORKFLOW,
+        home: first.home,
+        repoDir: first.repoDir,
+        master: { ...LONG, now: () => now },
+      });
+      let reachable = false;
+      h.scripts.coder = (ctx) => (reachable ? writeFeature(ctx) : unreachable());
+      // The dashboard still shows what it waits for, since when and until when.
+      expect(h.master.engine.rateLimited(h.master.store.getRun(run.id))).toEqual({
+        kind: 'unreachable',
+        agentId: 'coder',
+        retryAt,
+        since,
+        error: BLOCKED,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(h.fake.calls).toEqual([]);
+      expect(h.master.store.getRun(run.id).status).toBe('queued');
+
+      // Not before its time.
+      now = Date.parse(retryAt) - 1000;
+      h.master.engine.kick();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(h.fake.calls).toEqual([]);
+
+      // Still unreachable after the restart: the same series, waiting since its first attempt.
+      now = Date.parse(retryAt) + 1000;
+      h.master.engine.kick();
+      await waitFor(
+        () => eventData(run.id, 'task.unreachable').length === 2,
+        'the second API outage',
+      );
+      const second = eventData(run.id, 'task.unreachable')[1];
+      expect(second?.since).toBe(since);
+      expect(h.master.engine.rateLimited(h.master.store.getRun(run.id))?.since).toBe(since);
+
+      reachable = true;
+      now = Date.parse(second?.retryAt as string) + 1000;
+      h.master.engine.kick();
+      const completed = await h.waitStatus(run.id, 'completed');
+      expect(h.fake.calls.map((c) => c.model)).toEqual(['coder', 'coder']);
+      expect(h.master.engine.rateLimited(completed)).toBeNull();
+      expect(eventData(run.id, 'task.agent_switched')).toEqual([]);
+    });
+
+    it('no longer waits once the Run was paused and resumed', async () => {
+      const { first, run } = await waitingRun();
+      // With the work switch off the resumed Run stays in the queue until the restart.
+      first.master.engine.setWorking(false);
+      expect((await first.master.engine.pause(run.id)).status).toBe('paused');
+      expect(first.master.engine.resume(run.id).status).toBe('queued');
+      await first.close();
+
+      h = await harness({
+        workflow: WORKFLOW,
+        home: first.home,
+        repoDir: first.repoDir,
+        master: LONG,
+      });
       h.scripts.coder = writeFeature;
       expect(h.master.engine.rateLimited(h.master.store.getRun(run.id))).toBeNull();
       h.master.engine.setWorking(true);
