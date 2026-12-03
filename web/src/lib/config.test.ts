@@ -446,7 +446,7 @@ describe('where a repo gets its requirements', () => {
         issuesRepo: 'grp/sub/lab',
         settings: hosted,
       },
-      local: { source: 'backlog', settings },
+      local: { source: 'backlog', settings: { ...settings, push: false, remote: 'origin' } },
     },
   };
 

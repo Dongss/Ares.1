@@ -670,11 +670,14 @@ API：
 | `max_risk`、`max_size`、`max_per_day` | `auto_accept.*` | `max_per_day` 留空表示不限 |
 | `auto_merge`、`max_run_attempts` | 同名 | |
 | `daily_budget_usd` | `daily_budget_usd` | 留空表示不限 |
-| `push`、`deliver` | 同名 | 只有 GitHub、GitLab 有；`deliver` 在 GitHub 上是 `push` 或 `pr`，在 GitLab 上是 `push` 或 `mr` |
+| `push` | `push` | GitHub、GitLab：合并后把目标分支推送到 GitHub、GitLab；本地提案池：合并后推送到 git 远端，每轮先从它拉取、快进 |
+| `remote` | `remote` | 只有本地提案池有，勾上 `push` 才显示：本机仓库的 git 远端名（`git remote` 列出的），留空就是 `origin` |
+| `deliver` | `deliver` | 只有 GitHub、GitLab 有；在 GitHub 上是 `push` 或 `pr`，在 GitLab 上是 `push` 或 `mr` |
 
-- 只把和默认值不同的项写进文件（默认值：`auto_accept.max_risk: none`、`auto_accept.max_size: L`、`auto_merge: false`、`max_run_attempts: 3`、`scout.auto: true`、`scout.interval_minutes: 0`、`scout.max_proposals: 5`、`push: false`、`deliver: push`），留空的数字也不写，`config.yaml` 保持简洁；效果和写上默认值一样。
+- 只把和默认值不同的项写进文件（默认值：`auto_accept.max_risk: none`、`auto_accept.max_size: L`、`auto_merge: false`、`max_run_attempts: 3`、`scout.auto: true`、`scout.interval_minutes: 0`、`scout.max_proposals: 5`、`push: false`、`deliver: push`、`remote: origin`），留空的数字和留空的 `remote` 也不写，`config.yaml` 保持简洁；效果和写上默认值一样。
 - 换平台时表单里填过的其他项都留着，换回来还在；只是保存时只带选定平台有的字段。
-- 有些问题在发出去之前就能看出来，表单上用提醒色逐条列出，并且「保存」按钮不能点：选了 GitLab 却没填 `issues_repo`、`deliver` 选了 `pr` / `mr` 却没勾 `push`、没有模板可选、已经设置的侦察 Agent 不能只读运行或已不存在。
+- 本地提案池取消勾选 `push` 时 `remote` 输入框隐藏，条目里原来的 `remote` 照样写回文件，再勾上时还在；这时填的不是合法远端名的不写。
+- 有些问题在发出去之前就能看出来，表单上用提醒色逐条列出，并且「保存」按钮不能点：选了 GitLab 却没填 `issues_repo`、`deliver` 选了 `pr` / `mr` 却没勾 `push`、本地提案池勾了 `push` 而 `remote` 不是合法的 git 远端名（只能有英文字母、数字和 `.` `_` `-`，不能以 `-` 或 `.` 开头等，和 `config.yaml` 的校验一样）、没有模板可选、已经设置的侦察 Agent 不能只读运行或已不存在。本机仓库有没有这个远端要 Master 查，保存时才知道。
 - 保存成功后表单收起，仓库列表和配置都重新读取，「需求来源」一行显示新的来源。
 - Master 拒绝时（400）表单不收起，`problems` 逐条列在表单上；配置当前就加载不了（409）时显示 Master 给的原因，先去「配置」页看是哪里出错、手动改好。
 
@@ -701,7 +704,7 @@ API 是 `PUT /api/repos/:id/source`（`:id` 是仓库的 id 或名字），请�
   - 三种来源都有：`template`（必填）、`scout`、`auto_accept`、`auto_merge`、`max_run_attempts`、`daily_budget_usd`。`scout` 是 `{ agent, auto?, interval_minutes?, max_proposals? }`，传 `null` 或不传就是不侦察；`auto_accept` 是 `{ max_risk?, max_size?, max_per_day? }`。
   - `github` 另有 `issues_repo`（可选，`owner/name`）、`push`、`deliver`（`push` 或 `pr`）。
   - `gitlab` 另有 `issues_repo`（必填，`group/name` 或 `group/subgroup/name`）、`push`、`deliver`（`push` 或 `mr`）。
-  - `backlog` 没有 `issues_repo`、`push`、`deliver`。
+  - `backlog` 另有 `push`、`remote`（git 远端名，校验和 `config.yaml` 一样），没有 `issues_repo`、`deliver`。
   - `none` 只有 `platform`。
 - 每个字段的校验（取值范围、格式）和 `config.yaml` 里的一样，报错文字也一样。
 - 请求体是这个仓库条目的全部内容：只写带了的字段，没带的不写进文件，由 schema 补默认值，和手改时不写一样；条目里原来有、这次没带的字段删掉。
@@ -717,7 +720,7 @@ Master 这样改写 `config.yaml`：
 换上去之前，Master 把改好的文件按加载规则完整加载一遍（用现在的 `agents.yaml`、数据目录的 `workflows/` 和各仓库自带的模板），有下面这些问题时返回 400，`config.yaml` 不变：
 
 - 整个 `config.yaml` 校验不通过。
-- 这个仓库在 `github.repos`、`gitlab.repos`、`backlog.repos` 任何一处下有错：模板不存在（仓库自带的模板也算，见「仓库自带的流程模板」），侦察用的 Agent 不存在或没启用，`deliver: pr` / `deliver: mr` 没有 `push: true`，`gitlab` 少了 `issues_repo` 等。
+- 这个仓库在 `github.repos`、`gitlab.repos`、`backlog.repos` 任何一处下有错：模板不存在（仓库自带的模板也算，见「仓库自带的流程模板」），侦察用的 Agent 不存在或没启用，`deliver: pr` / `deliver: mr` 没有 `push: true`，`gitlab` 少了 `issues_repo`，本地提案池 `push: true` 而本机仓库没有 `remote` 这个远端等。
 - 侦察用的 Agent 不能以只读方式运行（它的 CLI 不支持只读，比如 cursor-agent）：手改时这样的配置能加载，侦察时才失败，这里提前拦下。
 
 只拦这个仓库的问题；别的仓库或文件里原来就有的错误和警告不拦，照旧显示在「配置」页上。
@@ -1251,7 +1254,7 @@ GitLab 仓库按作者对项目的权限判断：Developer 及以上（Developer
 
 - `GET /api/gitlab`：GitLab 一侧的状态，格式和 `GET /api/github` 相同：`platform` 是 `gitlab`，`host` 是 `gitlab.host`（GitHub 的 `platform` 是 `github`，`host` 为 `null`），`enabled` 表示 `config.yaml` 有 `gitlab` 一节，`account` 是 `gitlab.account`，`pollMinutes` 是 `gitlab.poll_minutes`，`lastPollAt`、`lastError` 是这一侧上一轮检查的时间和最近一次失败，`repos` 按 `gitlab.repos` 的顺序列出每个仓库（`issuesRepo` 是 `issues_repo`，`deliver` 是 `push` 或 `mr`，其余字段和 `GET /api/github` 的一样）。
 - `POST /api/gitlab/poll`：马上检查一轮 GitLab，不等下一轮；返回检查后的状态，格式同上。
-- `GET /api/config` 的 `repoSources` 按仓库名给出需求来源：`{ source: 'github', issuesRepo, settings }`（`issuesRepo` 没写时为 `null`）、`{ source: 'gitlab', host, issuesRepo, settings }` 或 `{ source: 'backlog', settings }`；同一个仓库名出现在多个来源时取第一个（github → gitlab → backlog），不在其中的仓库没有需求来源。`settings` 是这个仓库在生效来源里的条目，按加载后的值给出（没写的项已经补上默认值），字段名和 `config.yaml` 一样：`template`、`scout`（`{ agent, auto, interval_minutes, max_proposals }`，不侦察时为 `null`）、`auto_accept`（`{ max_risk, max_size, max_per_day }`，`max_per_day` 没写时为 `null`）、`auto_merge`、`max_run_attempts`、`daily_budget_usd`（没写时为 `null`）；github 和 gitlab 的还有 `push`、`deliver`。看板「仓库」页的设置表单从它预填。条目有错误（比如模板不存在）时也照样给出，错误在 `errors` 里。
+- `GET /api/config` 的 `repoSources` 按仓库名给出需求来源：`{ source: 'github', issuesRepo, settings }`（`issuesRepo` 没写时为 `null`）、`{ source: 'gitlab', host, issuesRepo, settings }` 或 `{ source: 'backlog', settings }`；同一个仓库名出现在多个来源时取第一个（github → gitlab → backlog），不在其中的仓库没有需求来源。`settings` 是这个仓库在生效来源里的条目，按加载后的值给出（没写的项已经补上默认值），字段名和 `config.yaml` 一样：`template`、`scout`（`{ agent, auto, interval_minutes, max_proposals }`，不侦察时为 `null`）、`auto_accept`（`{ max_risk, max_size, max_per_day }`，`max_per_day` 没写时为 `null`）、`auto_merge`、`max_run_attempts`、`daily_budget_usd`（没写时为 `null`）；github 和 gitlab 的还有 `push`、`deliver`，backlog 的还有 `push`、`remote`。看板「仓库」页的设置表单从它预填。条目有错误（比如模板不存在）时也照样给出，错误在 `errors` 里。
 - `POST /api/scouts`：手动侦察，`gitlab.repos` 里的仓库在 GitLab 上建 issue（见「本地提案池的 API」）。
 - 从 GitLab issue 建的 Run，`issue` 里多一个 `platform: 'gitlab'`，`repo` 是项目路径；`deliver: mr` 的 Run，`pr` 是它的 MR（`{ number, url }`，`number` 是 MR 在项目里的编号，也就是 `!N` 里的 N）。GitLab 的迭代 `source` 是 `gitlab`（GitHub 的是 `github`，本地提案池的是 `local`）。
 

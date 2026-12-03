@@ -49,6 +49,7 @@ import {
 import {
   type AgentConfig,
   AutoAcceptSchema,
+  BacklogRepoSchema,
   GitHubRepoSchema,
   GitLabRepoSchema,
   ProposalSourceSchema,
@@ -89,11 +90,12 @@ const sourceFields = {
 
 const github = GitHubRepoSchema.shape;
 const gitlab = GitLabRepoSchema.shape;
+const backlog = BacklogRepoSchema.shape;
 
 /**
  * Body of PUT /api/repos/:id/source (`RepoSourceInput`). Each platform takes only its own fields:
- * the local backlog has no issues_repo, push or deliver, `none` has nothing else, and deliver is
- * `pr` on GitHub and `mr` on GitLab only.
+ * the local backlog has no issues_repo or deliver, and only it has remote (the git remote its
+ * push goes to); `none` has nothing else, and deliver is `pr` on GitHub and `mr` on GitLab only.
  */
 export const RepoSourceInputSchema = z.discriminatedUnion('platform', [
   z.strictObject({
@@ -110,7 +112,12 @@ export const RepoSourceInputSchema = z.discriminatedUnion('platform', [
     push: gitlab.push.unwrap().optional(),
     deliver: gitlab.deliver.unwrap().optional(),
   }),
-  z.strictObject({ platform: z.literal('backlog'), ...sourceFields }),
+  z.strictObject({
+    platform: z.literal('backlog'),
+    ...sourceFields,
+    push: backlog.push.unwrap().optional(),
+    remote: backlog.remote.unwrap().optional(),
+  }),
   z.strictObject({ platform: z.literal('none') }),
 ]) satisfies z.ZodType<RepoSourceInput>;
 
@@ -136,6 +143,7 @@ const ENTRY_FIELDS = [
   'max_run_attempts',
   'daily_budget_usd',
   'push',
+  'remote',
   'deliver',
 ] as const;
 

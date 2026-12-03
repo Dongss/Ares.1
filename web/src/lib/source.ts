@@ -1,6 +1,7 @@
 import type { ConfigView, RepoSourceFieldsInput, RepoSourceInput } from '../../../src/api/types.js';
 import {
   changeRequestTerms,
+  gitRemoteNameProblem,
   PROPOSAL_SIZES,
   type ProposalSize,
   REPO_SOURCE_DEFAULTS,
@@ -47,8 +48,8 @@ export function sourcePlatformHint(platform: SourcePlatform): string {
       });
     case 'backlog':
       return t({
-        zh: '需求是 Master 自己保存的提案（侦察提的、人写的），不用 GitHub 或 GitLab，写进 config.yaml 的 backlog.repos',
-        en: 'Requirements are proposals the Master keeps itself (from the scout or written by people), with neither GitHub nor GitLab; written under backlog.repos in config.yaml',
+        zh: '需求是 Master 自己保存的提案（侦察提的、人写的），不用 GitHub 或 GitLab，写进 config.yaml 的 backlog.repos；开启 push 还可以把目标分支推送到 git 远端，并从它拉取',
+        en: 'Requirements are proposals the Master keeps itself (from the scout or written by people), with neither GitHub nor GitLab; written under backlog.repos in config.yaml. With push, the target branch is also pushed to and pulled from a git remote',
       });
     case 'none':
       return t({
@@ -208,12 +209,15 @@ export interface SourceForm {
   maxRunAttempts: string;
   /** Empty: no limit. */
   dailyBudgetUsd: string;
+  /** To the code host, or for the local backlog to its git remote `remote`. */
   push: boolean;
   /**
    * `deliver` through a change request rather than `push`: `pr` on GitHub, `mr` on GitLab, so the
    * choice holds while the platform changes.
    */
   byRequest: boolean;
+  /** The git remote a local backlog repo's push goes to, as typed; empty: the default. */
+  remote: string;
 }
 
 /**
@@ -243,8 +247,9 @@ export function sourceFormInit(
     autoMerge: s?.auto_merge ?? d.auto_merge,
     maxRunAttempts: String(s?.max_run_attempts ?? d.max_run_attempts),
     dailyBudgetUsd: optionalText(s?.daily_budget_usd),
-    push: host?.settings.push ?? d.push,
+    push: current?.settings.push ?? d.push,
     byRequest: host ? host.settings.deliver !== d.deliver : false,
+    remote: current?.source === 'backlog' ? current.settings.remote : d.remote,
   };
 }
 
@@ -293,8 +298,11 @@ export function sourceRequest(form: SourceForm): RepoSourceInput {
   const budget = numberOf(form.dailyBudgetUsd);
   if (budget !== undefined) fields.daily_budget_usd = budget;
 
-  if (form.platform === 'backlog') return { platform: 'backlog', ...fields };
   const push = form.push !== d.push ? { push: form.push } : {};
+  if (form.platform === 'backlog') {
+    const remote = sentRemote(form);
+    return { platform: 'backlog', ...fields, ...push, ...(remote ? { remote } : {}) };
+  }
   const issuesRepo = form.issuesRepo.trim();
   if (form.platform === 'github') {
     return {
@@ -314,6 +322,19 @@ export function sourceRequest(form: SourceForm): RepoSourceInput {
   };
 }
 
+/**
+ * The `remote` a local backlog repo's request writes: the name typed, trimmed; none when it is
+ * empty or the default. It is written while push is off too, so that turning push off keeps the
+ * remote the entry names; the box is hidden then, so a name that is not valid is left out rather
+ * than refused where it cannot be seen.
+ */
+function sentRemote(form: SourceForm): string | undefined {
+  const remote = form.remote.trim();
+  if (remote === '' || remote === REPO_SOURCE_DEFAULTS.remote) return undefined;
+  if (!form.push && gitRemoteNameProblem(remote) !== null) return undefined;
+  return remote;
+}
+
 /** A number box's value; undefined when left empty. Not a number: NaN, which the Master refuses. */
 function numberOf(text: string): number | undefined {
   const trimmed = text.trim();
@@ -322,8 +343,10 @@ function numberOf(text: string): number | undefined {
 
 /**
  * What is sure to be refused, told before the form is sent: GitLab without `issues_repo`, a pull
- * or merge request without `push`, no template, and a scout agent that cannot scout. The Master
- * checks everything again, so an empty list does not mean it will take the settings.
+ * or merge request without `push`, no template, a scout agent that cannot scout, and a local
+ * backlog repo's push to a remote whose name git would not take (`gitRemoteNameProblem`). The
+ * Master checks everything again, so an empty list does not mean it will take the settings: it
+ * refuses a remote the repo's clone does not have, say.
  */
 export function sourceFormProblems(
   form: SourceForm,
@@ -350,6 +373,11 @@ export function sourceFormProblems(
         en: `The scout agent ${agent.id} cannot scout: the scout needs an enabled agent that can run read-only`,
       }),
     );
+  }
+  const remote = form.remote.trim();
+  if (form.platform === 'backlog' && form.push && remote !== '') {
+    const problem = gitRemoteNameProblem(remote);
+    if (problem !== null) problems.push(problem);
   }
   if (form.platform !== 'backlog' && form.byRequest && !form.push) {
     const terms = changeRequestTerms(form.platform);

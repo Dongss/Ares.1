@@ -1470,7 +1470,11 @@ function repoSourceViews(master: MasterConfig): Record<string, RepoSourceView> {
       }
       case 'backlog': {
         const repo = master.backlog?.repos[name];
-        return repo ? { source: 'backlog', settings: sourceSettings(repo) } : null;
+        if (!repo) return null;
+        return {
+          source: 'backlog',
+          settings: { ...sourceSettings(repo), push: repo.push, remote: repo.remote },
+        };
       }
       default:
         return null;

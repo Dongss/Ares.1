@@ -159,7 +159,8 @@ const gitlab: RepoSourceView = {
   issuesRepo: 'team/demo',
   settings: { ...settings, scout, push: false, deliver: 'push' },
 };
-const backlog: RepoSourceView = { source: 'backlog', settings: { ...settings, scout } };
+const backlogSettings = { ...settings, push: false, remote: 'origin' };
+const backlog: RepoSourceView = { source: 'backlog', settings: { ...backlogSettings, scout } };
 
 /** Walks the wizard forward from its start, each step ended as given. */
 function walk(...ends: ('done' | 'skipped')[]): OnboardState {
@@ -853,7 +854,7 @@ describe('the last page', () => {
     expect(steps[1]?.text).toContain('让 AI 找活');
     const manual = onboardNextSteps('demo', {
       ...backlog,
-      settings: { ...settings, scout: { ...scout, auto: false } },
+      settings: { ...backlogSettings, scout: { ...scout, auto: false } },
     });
     expect(manual[1]?.text).not.toContain('自动侦察');
   });
