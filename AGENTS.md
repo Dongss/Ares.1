@@ -107,6 +107,8 @@ src/
   workspace/git.ts    git: worktrees, commits, rollback, merge, fast-forward, committed files,
                       cloning or making the repos registered on the dashboard, writing a repo's
                       secret files into a worktree and keeping them out of commits
+  workspace/target-sync.ts keeping a repo's target branch in step with a remote, whatever reaches
+                      it: pulling by fast-forward, pushing once it moved, whether a Run merges
   workspace/detect.ts the setup, verify and start commands a repo's root files suggest, and the
                       variables its example env file lists (pure; the rules follow the table of
                       docs/examples/README.md)
