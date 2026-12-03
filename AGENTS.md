@@ -70,7 +70,8 @@ src/
                       the agent.unreachable / agent.reachable events that tell a human of them
   backlog/            where requirements come from, whatever the source (GitHub or local):
     scouting.ts       the AI scout's scheduling and runs, filing through a ProposalSource
-    local.ts          the local backlog of repos without GitHub: polling, proposals, accepting
+    local.ts          the local backlog of repos without GitHub: polling, proposals, accepting,
+                      and with push their target branch kept in step with a git remote
     guard.ts          the day's budget and auto-accept limits
     iterations.ts     iterations whatever the source: where their children stand, blocked or not,
                       turned down, a scout's change to the plan, cost and time, the summary once

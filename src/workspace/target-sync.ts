@@ -55,10 +55,11 @@ export function gitTransport(
 /** What the caller of a `TargetSync` decides and records. */
 export interface TargetSyncHooks {
   /**
-   * Record an event of the target branch (github.pulled, github.pushed, github.pull_blocked):
-   * the caller adds to `data` what its remote puts there (the platform, the remote's name).
+   * Record an event of the target branch of `repo` (github.pulled, github.pushed,
+   * github.pull_blocked): the caller adds to `data` what its remote puts there (the platform, the
+   * remote's name).
    */
-  event(type: string, data: Record<string, unknown>): void;
+  event(type: string, data: Record<string, unknown>, repo: Repo): void;
   /** Whether some Run of the repo merges into its target branch now (`repoMerging`). */
   merging(repo: Repo): boolean;
   /**
@@ -132,7 +133,7 @@ export class TargetSync {
     if (this.hooks.merging(repo)) return remote;
     if (await this.fastForward(repo, remote)) {
       this.pushed.set(repo.path, remote);
-      this.hooks.event('github.pulled', { repo: repo.name, branch, from: local, to: remote });
+      this.hooks.event('github.pulled', { repo: repo.name, branch, from: local, to: remote }, repo);
     }
     return remote;
   }
@@ -147,7 +148,7 @@ export class TargetSync {
     if (this.pushed.get(repo.path) === head) return false;
     await transport.push(repo.path, branch);
     this.pushed.set(repo.path, head);
-    this.hooks.event('github.pushed', { repo: repo.name, branch, head });
+    this.hooks.event('github.pushed', { repo: repo.name, branch, head }, repo);
     await transport.track(head);
     return true;
   }
@@ -166,13 +167,17 @@ export class TargetSync {
     if (ff.reason === 'diverged') return false;
     if (this.pullBlocked.get(repo.id) === ff.reason) return false;
     this.pullBlocked.set(repo.id, ff.reason);
-    this.hooks.event('github.pull_blocked', {
-      repo: repo.name,
-      branch: repo.targetBranch,
-      reason: ff.reason,
-      worktree: ff.worktree,
-      status: ff.status,
-    });
+    this.hooks.event(
+      'github.pull_blocked',
+      {
+        repo: repo.name,
+        branch: repo.targetBranch,
+        reason: ff.reason,
+        worktree: ff.worktree,
+        status: ff.status,
+      },
+      repo,
+    );
     return false;
   }
 
@@ -181,6 +186,15 @@ export class TargetSync {
    * the streak ended some other way (the divergence went to a merge of its own).
    */
   clearBlocked(repo: Repo): void {
+    this.pullBlocked.delete(repo.id);
+  }
+
+  /**
+   * Forget everything of the repo, as of one never synced: the commit last pushed and why a
+   * fast-forward was refused. For a repo that no longer pushes, or pushes elsewhere now.
+   */
+  forget(repo: Pick<Repo, 'id' | 'path'>): void {
+    this.pushed.delete(repo.path);
     this.pullBlocked.delete(repo.id);
   }
 }
