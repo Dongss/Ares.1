@@ -1,10 +1,10 @@
 import type { ReactNode } from 'react';
-import type { ConfigView, RunSummary } from '../../../src/api/types.js';
+import type { AgentOutageView, ConfigView, RunSummary } from '../../../src/api/types.js';
 import { ITERATION_OPEN_STATUSES } from '../../../src/config/flow.js';
 import { t } from '../../../src/i18n.js';
 import type { HostPlatform, Repo } from '../../../src/store/types.js';
 import { IterationCard } from '../components/IterationCard.js';
-import { Badge, Empty, ErrorBox } from '../components/ui.js';
+import { Badge, Empty, ErrorBox, Pre } from '../components/ui.js';
 import { api } from '../lib/api.js';
 import { repoSourceOf } from '../lib/config.js';
 import {
@@ -29,6 +29,15 @@ import {
 } from '../lib/format.js';
 import { useReloadOn, useResource, useTick } from '../lib/hooks.js';
 import { iterationsOutdatedBy, openIterations } from '../lib/iterations.js';
+import {
+  outageError,
+  outageErrorSummary,
+  outageStatusText,
+  outagesNote,
+  outagesOutdatedBy,
+  outagesTitle,
+  outageTitle,
+} from '../lib/outages.js';
 import { href } from '../lib/router.js';
 import {
   conflictWaitText,
@@ -75,6 +84,7 @@ export function HomePage({
   if (runs.length === 0) {
     return (
       <div className="home">
+        <OutagesPanel />
         <OpenIterations repoId={null} />
         <Empty>
           {t({
@@ -124,6 +134,7 @@ export function HomePage({
 
   return (
     <div className="home">
+      <OutagesPanel />
       <RunFilters filter={filter} counts={counts} repos={repos} />
       <OpenIterations repoId={filter.repoId} />
       {sections.length === 0 ? (
@@ -155,6 +166,57 @@ export function HomePage({
         ))
       )}
     </div>
+  );
+}
+
+/**
+ * The agents that cannot reach their API now, each since when, how long, whether you were told and
+ * its latest error; nothing when every agent reaches its API. Nobody needs to act: their Runs and
+ * scouts wait in place and go on by themselves.
+ */
+function OutagesPanel() {
+  const outages = useResource(() => api.outages(), 'agent-outages');
+  useReloadOn(outages.reload, (e) => outagesOutdatedBy(e.type));
+  const list = outages.data ?? [];
+  // How long each has lasted goes on counting between events.
+  useTick(30_000, list.length > 0);
+  if (!outages.data) return <ErrorBox>{outages.error}</ErrorBox>;
+  if (list.length === 0) return null;
+  const now = new Date();
+  return (
+    <section className="panel panel-attention outages" aria-live="polite">
+      <h2>{outagesTitle(list.length)}</h2>
+      <ul className="outage-list">
+        {list.map((outage) => (
+          <OutageRow key={outage.agentId} outage={outage} now={now} />
+        ))}
+      </ul>
+      <p className="hint outages-note">{outagesNote()}</p>
+    </section>
+  );
+}
+
+/** One agent's outage: since when, how long, and the latest error, the whole of it when opened. */
+function OutageRow({ outage, now }: { outage: AgentOutageView; now: Date }) {
+  const summary = outageErrorSummary(outage);
+  return (
+    <li className="outage">
+      <div className="outage-title">{outageTitle(outage, now)}</div>
+      <div className="hint">{outageStatusText(outage, now)}</div>
+      {summary &&
+        (summary.more ? (
+          <details className="outage-error">
+            <summary>
+              <code>{summary.text}</code>
+            </summary>
+            <Pre>{outageError(outage)}</Pre>
+          </details>
+        ) : (
+          <div className="outage-error">
+            <code>{summary.text}</code>
+          </div>
+        ))}
+    </li>
   );
 }
 

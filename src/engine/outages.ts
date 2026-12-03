@@ -6,6 +6,7 @@
 
 import {
   AGENT_UNREACHABLE_NOTIFY_AFTER_MS,
+  type AgentOutage,
   type AgentOutageEvent,
   agentOutage,
   outageEventDue,
@@ -45,10 +46,18 @@ export class AgentOutages {
     this.settle(agentId, scope, events);
   }
 
+  /**
+   * The outage of `agentId` going on (`agentOutage` with no end yet), with whether a human was
+   * told of it; null when it reaches its API, as far as its latest attempts and scouts tell.
+   */
+  ongoing(agentId: string): AgentOutage | null {
+    const outage = this.latest(agentId, this.events(agentId));
+    return outage && outage.endedAt === null ? outage : null;
+  }
+
   /** Record the event the agent's latest outage is due, if any. */
   private settle(agentId: string, scope: OutageScope, events: EventRow[]): void {
-    const { attempts, scouts } = this.store.agentApiRecords(agentId);
-    const outage = agentOutage(attempts, scouts, events);
+    const outage = this.latest(agentId, events);
     const due = outageEventDue(outage, this.notifyAfterMs);
     if (!outage || !due) return;
     if (due === 'agent.unreachable') {
@@ -67,6 +76,12 @@ export class AgentOutages {
       // When it was over: the end of the first attempt or scout that got an answer again.
       reachableAt: outage.endedAt,
     });
+  }
+
+  /** The agent's latest outage (`events`: its outage events), from its attempts and scouts. */
+  private latest(agentId: string, events: EventRow[]): AgentOutage | null {
+    const { attempts, scouts } = this.store.agentApiRecords(agentId);
+    return agentOutage(attempts, scouts, events);
   }
 
   /** The agent's `agent.unreachable` and `agent.reachable` events, in the order recorded. */

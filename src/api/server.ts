@@ -101,6 +101,7 @@ import { stageServices } from './services.js';
 import { mountDashboard } from './static.js';
 import { collectStats, STATS_RANGES } from './stats.js';
 import type {
+  AgentOutageView,
   AgentSummary,
   BacklogStatus,
   CliInfo,
@@ -645,6 +646,25 @@ export function createApi(deps: ApiDeps): Hono {
 
   // Agents with what they did: executions, outcomes, cost, latest error.
   app.get('/api/agents', (c) => c.json(agentSummaries(store, config()) satisfies AgentSummary[]));
+
+  // The outages going on of the agents in agents.yaml (they could not reach their API), the
+  // oldest first; an agent no longer there runs nothing that could end one.
+  app.get('/api/outages', (c) => {
+    const outages: AgentOutageView[] = [];
+    for (const agentId of config().agents.keys()) {
+      const outage = engine.outages.ongoing(agentId);
+      if (!outage) continue;
+      outages.push({
+        agentId,
+        since: outage.since,
+        lastAt: outage.lastAt,
+        lastError: outage.error,
+        notified: outage.unreachableRecorded,
+      });
+    }
+    outages.sort((a, b) => a.since.localeCompare(b.since) || a.agentId.localeCompare(b.agentId));
+    return c.json(outages);
+  });
 
   // ---- repos ---------------------------------------------------------------
   /**

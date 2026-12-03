@@ -951,6 +951,7 @@ describe('notifications', () => {
     const handle = noticeRows().find((r) => r.kind === 'unreachable')?.handle;
     expect(handle).toContain('等着的 Run 和侦察按 1、2、4、8 分钟、之后每 15 分钟自己再试');
     expect(handle).toContain('暂停再恢复等着的 Run');
+    expect(handle).toContain('首页最上面写着它从什么时候开始和最后一次的报错');
   });
 
   it('explains ares1:auto by the auto_accept setting', () => {

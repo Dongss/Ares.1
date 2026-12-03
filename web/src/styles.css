@@ -535,6 +535,46 @@ textarea:focus {
   padding: 0 16px 12px;
 }
 
+/* The Home page's agents that cannot reach their API: one row each, above everything else. */
+.outages {
+  margin-bottom: 20px;
+  border-left: 3px solid var(--attention);
+}
+.outage-list {
+  margin: 0 0 8px;
+  padding: 0;
+  list-style: none;
+}
+.outage {
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+.outage:first-child {
+  padding-top: 0;
+}
+.outage:last-child {
+  border-bottom: none;
+}
+.outage-title {
+  font-weight: 600;
+}
+.outage-error {
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
+.outage-error code {
+  color: var(--text);
+}
+.outage-error summary {
+  cursor: pointer;
+}
+.outage-error .pre {
+  max-height: 240px;
+}
+.outages .outages-note {
+  margin: 0;
+}
+
 /* ---- iterations: the Iterations page and the card on Home ------------------- */
 
 .progress {

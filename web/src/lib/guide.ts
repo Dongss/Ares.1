@@ -1085,8 +1085,8 @@ function noticeHandling(kind: NoticeKind): string {
     case 'unreachable': {
       const { steps, max } = unreachableWaits();
       return t({
-        zh: `不用重试，也不会用掉次数：等着的 Run 和侦察按 ${join(steps)} 分钟、之后每 ${max} 分钟自己再试，连上后接着做。看正文里的报错原文判断原因：网络或地区被拒（比如换了网络，或者代理、VPN 的出口不被允许），本机断网或 DNS 出错，或者服务商那边过载、故障（可以看它的状态页）。修好网络后想马上再试，暂停再恢复等着的 Run，或者在「需求」页点「让 AI 找活」。收到「Agent 又连上了 API」就是恢复了`,
-        en: `No retry is needed and no attempt is used up: the Runs and scouts waiting try again by themselves after ${join(steps)} minutes, then every ${max}, and go on once it gets through. Tell the cause from the error in the body: the network or region refused (another network, or a proxy or VPN exit that is not allowed), no network or DNS on this machine, or the provider overloaded or down (see its status page). To try at once after fixing the network, pause and resume a waiting Run, or click "Let the AI find work" on the Issues page. "Agent reaches its API again" says it is over`,
+        zh: `不用重试，也不会用掉次数：等着的 Run 和侦察按 ${join(steps)} 分钟、之后每 ${max} 分钟自己再试，连上后接着做；故障没结束时，首页最上面写着它从什么时候开始和最后一次的报错。看正文里的报错原文判断原因：网络或地区被拒（比如换了网络，或者代理、VPN 的出口不被允许），本机断网或 DNS 出错，或者服务商那边过载、故障（可以看它的状态页）。修好网络后想马上再试，暂停再恢复等着的 Run，或者在「需求」页点「让 AI 找活」。收到「Agent 又连上了 API」就是恢复了`,
+        en: `No retry is needed and no attempt is used up: the Runs and scouts waiting try again by themselves after ${join(steps)} minutes, then every ${max}, and go on once it gets through; while it lasts, the top of the Home page says since when and shows the latest error. Tell the cause from the error in the body: the network or region refused (another network, or a proxy or VPN exit that is not allowed), no network or DNS on this machine, or the provider overloaded or down (see its status page). To try at once after fixing the network, pause and resume a waiting Run, or click "Let the AI find work" on the Issues page. "Agent reaches its API again" says it is over`,
       });
     }
     case 'github':

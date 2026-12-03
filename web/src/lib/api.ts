@@ -1,5 +1,6 @@
 import type {
   AgentEventRecord,
+  AgentOutageView,
   AgentSummary,
   BacklogStatus,
   ConfigView,
@@ -140,6 +141,8 @@ export const api = {
   notifyTest: () => request<NotifyTestResult>('POST', '/api/notify/test'),
   config: () => request<ConfigView>('GET', '/api/config'),
   agents: () => request<AgentSummary[]>('GET', '/api/agents'),
+  /** The agents' outages going on: they could not reach their API. */
+  outages: () => request<AgentOutageView[]>('GET', '/api/outages'),
 
   repos: () => request<RepoView[]>('GET', '/api/repos'),
   createRepo: (input: RepoInput) => request<RepoView>('POST', '/api/repos', input),

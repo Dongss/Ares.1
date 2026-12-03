@@ -838,6 +838,31 @@ export interface HealthView {
   version: string | null;
 }
 
+/**
+ * GET /api/outages items: an agent of agents.yaml whose outage goes on. It could not reach its
+ * API (the network or region refused, the connection failed, the API overloaded) in its latest
+ * attempt or scout that said anything of the API, counted over its Runs and its scouts together
+ * (`agentOutage` in src/config/flow.ts). Its Runs and scouts wait for it in place meanwhile; it
+ * is over with the first of them that gets an answer again.
+ */
+export interface AgentOutageView {
+  agentId: string;
+  /**
+   * When it began (ISO): the end of the agent's first attempt or scout that could not reach its
+   * API after the last one that got an answer.
+   */
+  since: string;
+  /** When the latest of its attempts or scouts that could not reach the API ended (ISO). */
+  lastAt: string;
+  /** The CLI's error of the latest of them that gave one, as it said it; null when none did. */
+  lastError: string | null;
+  /**
+   * It has lasted long enough (AGENT_UNREACHABLE_NOTIFY_AFTER_MS) that `agent.unreachable` was
+   * recorded and a human told; its end will be told too (`agent.reachable`).
+   */
+  notified: boolean;
+}
+
 /** How one channel of a test notification went (POST /api/notify/test). */
 export interface NotifyTestChannel {
   /** The channel is set up, so the test was sent through it; false = nothing was sent. */

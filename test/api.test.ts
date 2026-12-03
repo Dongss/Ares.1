@@ -19,6 +19,7 @@ import { statsSince } from '../src/api/stats.js';
 import type {
   AcceptanceResultView,
   AgentEventRecord,
+  AgentOutageView,
   AgentSummary,
   BacklogRepoStatus,
   BacklogStatus,
@@ -2252,6 +2253,72 @@ agents:
 
     expect((await call('POST', `/api/runs/${id}/pause`)).json.status).toBe('paused');
     expect((await call('GET', `/api/runs/${id}`)).json.rateLimited).toBeNull();
+  });
+
+  it("lists the agents' outages going on, and none once the agent reaches its API again", async () => {
+    h = await harness({
+      master: {
+        unreachableWait: { firstMs: 600_000, maxMs: 600_000 },
+        // Told from the first attempt on.
+        agentUnreachableNotifyAfterMs: 0,
+      },
+    });
+    expect((await call('GET', '/api/outages')).json).toEqual([]);
+
+    const error = 'API Error: Connection error. (ECONNREFUSED)';
+    let reachable = false;
+    const scripts = h.scripts;
+    const wrote = scripts.coder;
+    scripts.coder = (ctx) =>
+      reachable && wrote ? wrote(ctx) : { status: 'failed', error, errorKind: 'unreachable' };
+    const { id } = h.run('g');
+    await waitFor(
+      () => h?.master.store.listEvents(id).some((e) => e.type === 'task.unreachable') === true,
+      'the API outage',
+    );
+    await h.waitStatus(id, 'queued');
+    const [attempt] = h.master.store.listRunAttempts(id);
+    const outages = (await call('GET', '/api/outages')).json as AgentOutageView[];
+    expect(outages).toEqual([
+      {
+        agentId: 'coder',
+        since: attempt?.endedAt,
+        lastAt: attempt?.endedAt,
+        lastError: error,
+        notified: true,
+      },
+    ]);
+
+    // Tried again at once, the agent reaches its API: the outage is over.
+    reachable = true;
+    expect((await call('POST', `/api/runs/${id}/pause`)).json.status).toBe('paused');
+    expect((await call('POST', `/api/runs/${id}/resume`)).status).toBe(200);
+    // Past the agent's work, at the merge's approval.
+    await h.waitStatus(id, 'waiting_approval');
+    expect(h.master.store.listRunAttempts(id).map((a) => a.outcome)).toEqual([
+      'unreachable',
+      'passed',
+      'passed',
+    ]);
+    expect((await call('GET', '/api/outages')).json).toEqual([]);
+    expect(
+      h.master.store.listGlobalEventsOfType('agent.reachable').map((e) => e.data.agentId),
+    ).toEqual(['coder']);
+  });
+
+  it("does not wait for the outage's threshold to list it, only to tell it", async () => {
+    h = await harness({ master: { unreachableWait: { firstMs: 600_000, maxMs: 600_000 } } });
+    h.scripts.coder = () => ({ status: 'failed', error: 'fetch failed', errorKind: 'unreachable' });
+    const { id } = h.run('g');
+    await waitFor(
+      () => h?.master.store.listEvents(id).some((e) => e.type === 'task.unreachable') === true,
+      'the API outage',
+    );
+    const outages = (await call('GET', '/api/outages')).json as AgentOutageView[];
+    expect(outages.map((o) => [o.agentId, o.lastError, o.notified])).toEqual([
+      ['coder', 'fetch failed', false],
+    ]);
+    expect(h.master.store.listGlobalEventsOfType('agent.unreachable')).toEqual([]);
   });
 
   it('says when the issue of a failed run is redone, only while it waits for that', async () => {
