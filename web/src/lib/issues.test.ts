@@ -172,6 +172,10 @@ describe('issues display', () => {
     expect(SCOUT_STATUS.failed.tone).toBe('danger');
   });
 
+  it('shows a scout whose agent could not reach its API apart from a failed one', () => {
+    expect(SCOUT_STATUS.unreachable).toMatchObject({ label: '连不上 API', tone: 'attention' });
+  });
+
   it('describes limits', () => {
     expect(budgetText({ dailyUsd: 20, spentToday: 3.2, reached: false })).toBe('$3.20 / $20.00');
     expect(budgetText({ dailyUsd: 20, spentToday: 21, reached: true })).toContain('已达上限');
@@ -416,6 +420,7 @@ describe('issues display in English', () => {
       label: 'Out of quota / rate-limited',
       tone: 'attention',
     });
+    expect(SCOUT_STATUS.unreachable).toMatchObject({ label: 'API unreachable', tone: 'attention' });
     expect(RISK.mid).toMatchObject({ label: 'Medium risk', tone: 'attention' });
     expect(CATEGORY.bug).toBe('Bug');
   });

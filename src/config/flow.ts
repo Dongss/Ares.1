@@ -1383,10 +1383,11 @@ export function rateLimitDelayMs(
 }
 
 /**
- * How long a Run waits when its agent could not reach its API (the network refused or dropped
- * the request, or the API was overloaded): 1, 2, 4, 8 minutes, then every 15, for as long as it
- * takes. Such an outage says nothing about the requirement or the code, and may last hours; the
- * Run tries the same task again at these times until the API answers, using up nothing.
+ * How long a Run or a scout waits when its agent could not reach its API (the network refused or
+ * dropped the request, or the API was overloaded): 1, 2, 4, 8 minutes, then every 15, for as long
+ * as it takes. Such an outage says nothing about the requirement or the code, and may last hours;
+ * the Run tries the same task again at these times until the API answers, using up nothing, and
+ * the automatic scout scouts again at them (see scoutLimitWait).
  */
 export const UNREACHABLE_WAIT: Backoff = { firstMs: 60_000, maxMs: 900_000 };
 
@@ -1486,51 +1487,73 @@ export function recordedLimitWait(
   };
 }
 
+/**
+ * What a scout that ended `status` makes the automatic scout wait for, as a Run's wait for its
+ * agent (`AgentWaitKind`): its agent's quota (`rate_limited`) or its API (`unreachable`); null
+ * for any other status. Such a scout is no failure and does not count toward the back-off.
+ */
+export function scoutWaitKind(status: Scout['status']): AgentWaitKind | null {
+  return status === 'rate_limited' || status === 'unreachable' ? status : null;
+}
+
 export interface ScoutLimitWait {
-  /** Scouts in a row, counting back from the newest, whose agent hit a limit. */
+  /** What the scout waits for: its agent's quota (`rate_limited`) or its API (`unreachable`). */
+  kind: AgentWaitKind;
+  /** Scouts in a row, counting back from the newest, whose agent hit the same. */
   count: number;
   /** When the next automatic scout may start. */
   until: string;
 }
 
 /**
- * The scout the automatic scout's wait for the quota counts from (see scoutLimitWait): the newest
+ * The scout the automatic scout's wait for its agent counts from (see scoutLimitWait): the newest
  * scout that was not cut short by the Master stopping (nor is still running), when its agent hit
- * a limit. `scouts` are newest first. undefined: no wait.
+ * a limit or could not reach its API (`scoutWaitKind`). `scouts` are newest first. undefined: no
+ * wait.
  */
 export function limitedScout<S extends Pick<Scout, 'status'>>(scouts: readonly S[]): S | undefined {
   for (const s of scouts) {
     if (s.status === 'interrupted' || s.status === 'running') continue;
-    return s.status === 'rate_limited' ? s : undefined;
+    return scoutWaitKind(s.status) ? s : undefined;
   }
   return undefined;
 }
 
 /**
- * How long the automatic scout waits after its agent ran out of quota or was rate-limited: the
- * same rule as a Run's (`rateLimitDelayMs`), counted from when the newest such scout
- * (`limitedScout`) ended. Until `resetAt` (epoch ms, the reset time the CLI gave for that scout,
- * which its `scout.rate_limited` event records) plus the margin; without one, 5, 10, 20, 40
- * minutes, then hourly over the scouts in a row that hit a limit. Only while the newest scout
- * that was not cut short by the Master stopping (nor is still running) hit a limit; a scout that
- * ends any other way ends the wait. `scouts` are newest first. null: no wait.
+ * How long the automatic scout waits after its agent ran out of quota or was rate-limited, or
+ * could not reach its API: the same rules as a Run's, counted from when the newest such scout
+ * (`limitedScout`) ended, over the scouts in a row (counting back from it) that ended the same
+ * way. Its status says which rule:
+ * - `rate_limited` (`rateLimitDelayMs` with `wait`): until `resetAt` (epoch ms, the reset time
+ *   the CLI gave for that scout, which its `scout.rate_limited` event records) plus the margin;
+ *   without one, 5, 10, 20, 40 minutes, then hourly;
+ * - `unreachable` (`unreachableWait`): 1, 2, 4, 8 minutes, then every 15, for as long as it
+ *   takes; `resetAt` does not apply.
+ * Only while the newest scout that was not cut short by the Master stopping (nor is still running)
+ * ended that way; a scout that ends any other way ends the wait. `scouts` are newest first. null:
+ * no wait.
  */
 export function scoutLimitWait(
   scouts: Pick<Scout, 'status' | 'startedAt' | 'endedAt'>[],
   resetAt?: number,
   wait: RateLimitWait = RATE_LIMIT_WAIT,
+  unreachableWait: Backoff = UNREACHABLE_WAIT,
 ): ScoutLimitWait | null {
   const newest = limitedScout(scouts);
-  if (!newest) return null;
+  const kind = newest ? scoutWaitKind(newest.status) : null;
+  if (!newest || !kind) return null;
   let count = 0;
   for (const s of scouts) {
     if (s.status === 'interrupted' || s.status === 'running') continue;
-    if (s.status !== 'rate_limited') break;
+    if (s.status !== kind) break;
     count++;
   }
   const from = Date.parse(newest.endedAt ?? newest.startedAt);
-  const until = from + rateLimitDelayMs(wait, from, resetAt, count);
-  return { count, until: new Date(until).toISOString() };
+  const delay =
+    kind === 'rate_limited'
+      ? rateLimitDelayMs(wait, from, resetAt, count)
+      : backoffMs(unreachableWait, count);
+  return { kind, count, until: new Date(from + delay).toISOString() };
 }
 
 /**
@@ -1561,8 +1584,9 @@ export interface ScoutBackoff {
  * - So does a scout started before `changedAt` (the target branch's latest commit): it did not
  *   see the repo as it is now.
  * - A scout cut short by the Master stopping, or still running, neither counts nor ends it.
- * - Nor does a scout whose agent ran out of quota or was rate-limited: it says nothing about the
- *   repo, and waits for the quota apart (see scoutLimitWait).
+ * - Nor does a scout whose agent ran out of quota or was rate-limited, or could not reach its API
+ *   (`scoutWaitKind`): it says nothing about the repo, and waits for the quota or the API apart
+ *   (see scoutLimitWait).
  * `scouts` are newest first. null: no streak, no back-off.
  */
 export function scoutBackoff(
@@ -1575,7 +1599,7 @@ export function scoutBackoff(
   let count = 0;
   let newest: (typeof scouts)[number] | undefined;
   for (const s of scouts) {
-    if (s.status === 'interrupted' || s.status === 'running' || s.status === 'rate_limited') {
+    if (s.status === 'interrupted' || s.status === 'running' || scoutWaitKind(s.status)) {
       continue;
     }
     if (Date.parse(s.startedAt) < changedAt) break;
@@ -1605,13 +1629,14 @@ export const SCOUT_FAILURE_NOTIFY_AFTER = 3;
 /**
  * How many scouts in a row failed, counting back from the newest (started by hand or not). A
  * completed scout ends the streak, whether it filed an issue or not: finding nothing is not
- * failing. Scouts cut short by the Master stopping, still running, or whose agent ran out of quota
- * or was rate-limited neither count nor end it, as in scoutBackoff. `scouts` are newest first.
+ * failing. Scouts cut short by the Master stopping, still running, or whose agent ran out of quota,
+ * was rate-limited or could not reach its API neither count nor end it, as in scoutBackoff: an
+ * outage of hours would otherwise notify a scout that keeps failing. `scouts` are newest first.
  */
 export function scoutFailureStreak(scouts: Pick<Scout, 'status'>[]): number {
   let count = 0;
   for (const s of scouts) {
-    if (s.status === 'interrupted' || s.status === 'running' || s.status === 'rate_limited') {
+    if (s.status === 'interrupted' || s.status === 'running' || scoutWaitKind(s.status)) {
       continue;
     }
     if (s.status !== 'failed') break;

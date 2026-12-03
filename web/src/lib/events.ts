@@ -840,6 +840,19 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
             en: `The agent scouting ${repoOf(event)} ran out of quota or was rate-limited; scouting again once it is back`,
           });
     }
+    case 'scout.unreachable': {
+      // The CLI's error as it said it.
+      const agent = str(d.agentId);
+      return agent
+        ? t({
+            zh: `侦察 ${repoOf(event)} 的 Agent ${agent} 连不上 API，不算失败，也不计入退避，等它恢复后再侦察${withMessage(d.error)}`,
+            en: `Agent ${agent} scouting ${repoOf(event)} could not reach its API; not a failure and no back-off, scouting again once it is back${withMessage(d.error)}`,
+          })
+        : t({
+            zh: `侦察 ${repoOf(event)} 的 Agent 连不上 API，不算失败，也不计入退避，等它恢复后再侦察${withMessage(d.error)}`,
+            en: `The agent scouting ${repoOf(event)} could not reach its API; not a failure and no back-off, scouting again once it is back${withMessage(d.error)}`,
+          });
+    }
     case 'upgrade.started': {
       if (d.reason === 'node_missing') {
         const from = str(d.from);

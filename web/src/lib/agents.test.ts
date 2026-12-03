@@ -250,6 +250,7 @@ describe('isAgentPageEvent', () => {
       'scout.completed',
       'scout.failed',
       'scout.rate_limited',
+      'scout.unreachable',
       'config.reloaded',
     ]) {
       expect(isAgentPageEvent({ type }), type).toBe(true);

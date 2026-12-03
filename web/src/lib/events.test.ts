@@ -227,6 +227,11 @@ const SAMPLES: [string, Record<string, unknown>][] = [
   ],
   ['scout.rate_limited', { scoutId: 's-1', repo: 'demo', retryAt: '2026-11-23T13:00:00Z' }],
   ['scout.rate_limited', { scoutId: 's-1', repo: 'demo' }],
+  [
+    'scout.unreachable',
+    { scoutId: 's-1', repo: 'demo', agentId: 'claude', error: 'API Error: 529 overloaded_error' },
+  ],
+  ['scout.unreachable', { scoutId: 's-1', repo: 'demo' }],
   ['upgrade.started', { from: 'aaaaaaaa1111', to: 'bbbbbbbb2222' }],
   ['upgrade.started', { from: 'aaaaaaaa1111', to: 'aaaaaaaa1111', reason: 'node_missing' }],
   ['upgrade.done', { from: 'aaaaaaaa1111', to: 'bbbbbbbb2222' }],
@@ -659,6 +664,25 @@ describe('globalEventText', () => {
     );
     expect(text('scout.failed', { repo: 'demo', message: 'timeout', streak: 3 })).toBe(
       'Scouting demo failed (3 times in a row): timeout',
+    );
+  });
+
+  it("says a scout's agent could not reach its API, with the CLI's error, and that it waits", () => {
+    const data = { scoutId: 's-1', repo: 'demo', agentId: 'claude', error: 'fetch failed' };
+    expect(text('scout.unreachable', data)).toBe(
+      '侦察 demo 的 Agent claude 连不上 API，不算失败，也不计入退避，等它恢复后再侦察：fetch failed',
+    );
+    expect(text('scout.unreachable', { repo: 'demo' })).toBe(
+      '侦察 demo 的 Agent 连不上 API，不算失败，也不计入退避，等它恢复后再侦察',
+    );
+    // Not a failure: no red.
+    expect(globalEventTone(ev('scout.unreachable', data))).toBe('neutral');
+    setLang('en');
+    expect(text('scout.unreachable', data)).toBe(
+      'Agent claude scouting demo could not reach its API; not a failure and no back-off, scouting again once it is back: fetch failed',
+    );
+    expect(text('scout.unreachable', { repo: 'demo' })).toBe(
+      'The agent scouting demo could not reach its API; not a failure and no back-off, scouting again once it is back',
     );
   });
 

@@ -39,6 +39,7 @@ export const SCOUT_STATUS: Record<ScoutStatus, { readonly label: string; tone: T
   failed: badge('失败', 'Failed', 'danger'),
   interrupted: badge('被中断', 'Interrupted', 'muted'),
   rate_limited: badge('额度用尽/限流', 'Out of quota / rate-limited', 'attention'),
+  unreachable: badge('连不上 API', 'API unreachable', 'attention'),
 };
 
 export const RISK: Record<ScoutProposal['risk'], { readonly label: string; tone: Tone }> = {

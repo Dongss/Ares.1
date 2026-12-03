@@ -156,6 +156,7 @@ export function isAgentPageEvent(e: Pick<EventRow, 'type'>): boolean {
       'scout.completed',
       'scout.failed',
       'scout.rate_limited',
+      'scout.unreachable',
       'config.reloaded',
     ].includes(e.type)
   );

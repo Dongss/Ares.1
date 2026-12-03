@@ -22,6 +22,7 @@ import {
   repoDeliversByPr,
   SCOUT_GOAL_MAX,
   type TemplateSource,
+  UNREACHABLE_WAIT,
 } from '../../../src/config/flow.js';
 import { waitText } from '../../../src/engine/discussion.js';
 import { join, t } from '../../../src/i18n.js';
@@ -881,6 +882,21 @@ function scoutQuotaCondition(): string {
   });
 }
 
+/**
+ * The condition of not waiting for the scout's agent to reach its API again, with the waits of
+ * UNREACHABLE_WAIT: "1、2、4、8 分钟，之后每次 15 分钟".
+ */
+function scoutUnreachableCondition(): string {
+  const w = UNREACHABLE_WAIT;
+  const steps: string[] = [];
+  for (let k = 1; backoffMs(w, k) < w.maxMs; k++) steps.push(String(backoffMs(w, k) / 60_000));
+  const max = w.maxMs / 60_000;
+  return t({
+    zh: `不在等侦察的 Agent 连上 API：连不上 API（网络被拒、连不上、服务过载）不算失败，也不计入退避和连续失败的通知；从那次侦察结束时起，按连续连不上的次数等 ${join(steps)} 分钟，之后每次 ${max} 分钟，直到连上`,
+    en: `Not waiting for the scout's agent to reach its API: an API it cannot reach (the network refusing or dropping the request, or the API overloaded) is no failure and counts toward neither the back-off nor the notice of failures in a row; from the end of that scout it waits ${join(steps)} minutes for the times in a row, then every ${max} ${max === 1 ? 'minute' : 'minutes'}, until it gets through`,
+  });
+}
+
 /** When the Master scouts by itself, and why it does not right now. */
 export function scoutGuide(
   input: Pick<GuideInput, 'github' | 'pollMinutes'>,
@@ -941,6 +957,7 @@ export function scoutGuide(
       en: `Not backing off: after a scout finds nothing or fails it waits ${pollMinutes} ${pollMinutes === 1 ? 'minute' : 'minutes'}, twice as long for each further one in a row, up to ${MAX_SCOUT_BACKOFF_HOURS} hours; a scout that finds work, or a new commit on the target branch, ends the wait`,
     }),
     scoutQuotaCondition(),
+    scoutUnreachableCondition(),
     github.autoAccept.maxRisk === 'none'
       ? t({
           zh: `还没处理的提案加上卡住等人的 Run 少于 ${scout.maxProposals} 个（max_proposals）`,

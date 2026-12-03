@@ -176,9 +176,12 @@ test/
     goes by is `assessedSize` in `src/engine/discussion.ts`), which agents a stage may run with
     and which of them does a round by the requirement's difficulty (`stageAgentIds` /
     `chooseStageAgent`; the difficulty it goes by is `assessedDifficulty` in
-    `src/engine/discussion.ts`), rate-limit waits of Runs and scouts, the wait of a Run whose
-    agent could not reach its API (`UNREACHABLE_WAIT`), what a queued Run's wait for its agent is
-    and how it is read back after a restart (`recordedLimitWait`, by `outcomesInARow`),
+    `src/engine/discussion.ts`), rate-limit waits of Runs and scouts, the wait of a Run or a scout
+    whose agent could not reach its API (`UNREACHABLE_WAIT`), what a queued Run's wait for its
+    agent is and how it is read back after a restart (`recordedLimitWait`, by `outcomesInARow`),
+    which scouts wait for their agent instead of failing and how long the automatic scout waits
+    after them (`scoutWaitKind` / `limitedScout` / `scoutLimitWait`), the scouts the back-off and
+    the failures in a row count (`scoutBackoff` / `scoutFailureStreak`),
     the redo wait of issues and local proposals (`redoDelayMs` / `redoDueAfter` / `redoDueAt` /
     `proposalRedoDueAt`), how many Runs a requirement gets (`attemptsAllowed`), which local
     proposals a human may start over (`proposalRestartable`) or edit (`proposalEditable`), which local proposals are a

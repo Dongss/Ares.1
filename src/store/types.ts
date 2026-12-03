@@ -399,10 +399,18 @@ export interface ReplyTimeoutEntry {
 export type DiscussionEntry = AssessmentEntry | ReplyEntry | ReplyTimeoutEntry;
 
 /**
- * `rate_limited`: its agent ran out of quota or was rate-limited; not a failure, the automatic
- * scout waits for the quota (see scoutLimitWait in src/config/flow.ts).
+ * `rate_limited`: its agent ran out of quota or was rate-limited; `unreachable`: its agent could
+ * not reach its API (the network refused or dropped the request, or the API was overloaded).
+ * Neither is a failure: they say nothing about the repo, and the automatic scout waits for the
+ * quota or the API to come back (see scoutLimitWait in src/config/flow.ts).
  */
-export type ScoutStatus = 'running' | 'completed' | 'failed' | 'interrupted' | 'rate_limited';
+export type ScoutStatus =
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'interrupted'
+  | 'rate_limited'
+  | 'unreachable';
 
 /**
  * Which lead of the scout a proposal follows. problem: something that stops the system or makes

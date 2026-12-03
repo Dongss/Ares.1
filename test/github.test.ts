@@ -1462,6 +1462,206 @@ describe('issues: scout', () => {
     });
   });
 
+  describe("waiting for the API when the scout's agent cannot reach it", () => {
+    afterEach(() => setLang('zh'));
+    const MIN = 60_000;
+    const UNREACHABLE = '侦察的 Agent 连不上 API，等它恢复';
+    /** What Claude Code said while the network the requests came from was refused. */
+    const BLOCKED =
+      "API Error: Request blocked before it reached Anthropic's API (HTTP 403) · the network this request came from isn't allowed";
+    const waiting = (t: Harness) => t.master.issues.status().repos[0]?.scout?.waiting;
+    /** `ms` after the scout ended, as ISO. */
+    const endPlus = (s: { endedAt: string | null }, ms: number) =>
+      new Date(Date.parse(s.endedAt ?? '') + ms).toISOString();
+    /** The scout's agent could not reach its API; `error`: what the CLI said, null for nothing. */
+    const unreachable =
+      (error: string | null = BLOCKED): Script =>
+      () => ({
+        status: 'failed',
+        ...(error === null ? {} : { error }),
+        errorKind: 'unreachable',
+        costUsd: 0.01,
+      });
+    const nothing: Script = () => ({ structured: { gaps: [], proposals: [] } });
+    const broken: Script = () => ({ structured: { proposals: [{ title: '缺字段' }] } });
+
+    /** Auto scouting on a repo whose last commit is old; the n-th scout does `scripts(n)`. */
+    async function autoScouts(scripts: (n: number) => Script, intervalMinutes = 0) {
+      const t = await start(config({ auto: true, intervalMinutes }));
+      oldTargetBranch(t);
+      let n = 0;
+      t.scripts.scout = (ctx) => scripts(++n)(ctx);
+      return t;
+    }
+    /** Poll; the automatic scout it started, once ended; undefined when none started. */
+    async function pollScout(t: Harness): Promise<Scout | undefined> {
+      const before = t.master.store.listScouts().length;
+      await t.master.issues.poll();
+      const scouts = t.master.store.listScouts();
+      if (scouts.length === before) return undefined;
+      expect(scouts[0]?.trigger).toBe('auto');
+      return scoutDone(t, scouts[0]?.id ?? '');
+    }
+    /** Poll; the automatic scout it started, once ended. */
+    async function pollNewScout(t: Harness): Promise<Scout> {
+      const scout = await pollScout(t);
+      if (!scout) throw new Error(`no automatic scout started: ${waiting(t)?.reason}`);
+      return scout;
+    }
+    /** A scout started by hand, once ended. */
+    async function manualScout(t: Harness): Promise<Scout> {
+      const scout = await t.master.issues.startScout('demo', 'manual');
+      return scoutDone(t, scout.id);
+    }
+    const events = (t: Harness, type: string) =>
+      t.master.store.listEventsOfType(type, '1970-01-01T00:00:00.000Z').map((e) => e.data);
+
+    it("records the scout as unreachable with the CLI's error, not failed, and does not back off for it", async () => {
+      const t = await autoScouts(() => unreachable());
+      const scout = await pollNewScout(t);
+      expect(scout).toMatchObject({ status: 'unreachable', costUsd: 0.01, proposals: [] });
+      expect(scout.error).toBe(BLOCKED);
+      expect(events(t, 'scout.failed')).toEqual([]);
+      expect(events(t, 'scout.unreachable')).toEqual([
+        { scoutId: scout.id, repo: 'demo', agentId: 'scout', error: BLOCKED },
+      ]);
+      expect(scoutBackoff(t.master.store.listScouts(), 5)).toBeNull();
+      expect(scoutFailureStreak(t.master.store.listScouts())).toBe(0);
+      // It waits for the API, not for a back-off: a minute, not the 5 of poll_minutes.
+      expect(await pollScout(t)).toBeUndefined();
+      expect(waiting(t)).toEqual({ reason: UNREACHABLE, until: endPlus(scout, MIN) });
+    });
+
+    it('says the agent could not reach its API when the CLI said nothing more', async () => {
+      const t = await autoScouts(() => unreachable(null));
+      const scout = await pollNewScout(t);
+      expect(scout).toMatchObject({ status: 'unreachable', error: '侦察的 Agent 连不上 API' });
+      expect(events(t, 'scout.unreachable')[0]?.error).toBe('侦察的 Agent 连不上 API');
+    });
+
+    it('waits 1, then 2 minutes for outages in a row, and scouts once the API answers', async () => {
+      const t = await autoScouts((n) => (n <= 2 ? unreachable() : nothing));
+      const first = await pollNewScout(t);
+      expect(await pollScout(t)).toBeUndefined();
+      expect(waiting(t)).toEqual({ reason: UNREACHABLE, until: endPlus(first, MIN) });
+
+      elapse(t, MIN);
+      const second = await pollNewScout(t);
+      expect(second.status).toBe('unreachable');
+      expect(await pollScout(t)).toBeUndefined();
+      expect(waiting(t)).toEqual({ reason: UNREACHABLE, until: endPlus(second, 2 * MIN) });
+      elapse(t, MIN);
+      expect(await pollScout(t)).toBeUndefined();
+      elapse(t, MIN);
+      const third = await pollNewScout(t);
+      expect(third.status).toBe('completed');
+      // The outage left no back-off behind: only the scout that found nothing counts.
+      await t.master.issues.poll();
+      expect(waiting(t)).toEqual({
+        reason: '最近 1 次侦察没有找到需求或失败，退避中',
+        until: endPlus(third, 5 * MIN),
+      });
+      expect(events(t, 'scout.failed')).toEqual([]);
+    });
+
+    it('waits every 15 minutes at most, however long the outage', async () => {
+      const t = await autoScouts(() => unreachable());
+      for (const minutes of [1, 2, 4, 8, 15, 15]) {
+        const scout = await pollNewScout(t);
+        expect(scout.status).toBe('unreachable');
+        expect(await pollScout(t)).toBeUndefined();
+        expect(waiting(t)).toEqual({ reason: UNREACHABLE, until: endPlus(scout, minutes * MIN) });
+        elapse(t, minutes * MIN);
+      }
+      // Hours of it neither back off nor tell a human the scout keeps failing.
+      expect(scoutBackoff(t.master.store.listScouts(), 5)).toBeNull();
+      expect(events(t, 'scout.failed')).toEqual([]);
+      expect(events(t, 'scout.unreachable')).toHaveLength(6);
+    });
+
+    it('neither counts nor ends a streak of failures, so no streak is told for the outage', async () => {
+      const t = await start(config());
+      oldTargetBranch(t);
+      const scripts = [
+        ...Array<Script>(7).fill(unreachable()),
+        broken,
+        unreachable(),
+        unreachable(),
+        broken,
+        unreachable(),
+        broken,
+      ];
+      let n = 0;
+      t.scripts.scout = (ctx) => (scripts[n++] ?? nothing)(ctx);
+      for (let i = 0; i < 7; i++) expect((await manualScout(t)).status).toBe('unreachable');
+      // Seven in a row are not three failures in a row: nothing for a human to look at.
+      expect(events(t, 'scout.failed')).toEqual([]);
+      expect(scoutFailureStreak(t.master.store.listScouts())).toBe(0);
+      for (let i = 0; i < 6; i++) await manualScout(t);
+      // The failures around them count on as if they had not been: told at the third.
+      expect(events(t, 'scout.failed').map((d) => d.streak)).toEqual([1, 2, 3]);
+      expect(events(t, 'scout.unreachable')).toHaveLength(10);
+    });
+
+    it('keeps the streak of scouts that found nothing or failed before the outage', async () => {
+      const scripts = [nothing, broken];
+      const t = await autoScouts((n) => scripts[n - 1] ?? nothing);
+      expect((await pollNewScout(t)).status).toBe('completed');
+      elapse(t, 5 * MIN);
+      expect((await pollNewScout(t)).status).toBe('failed');
+      // Backing off after 2 in a row; a scout started by hand cannot reach the API meanwhile.
+      t.scripts.scout = unreachable();
+      expect((await manualScout(t)).status).toBe('unreachable');
+      expect(scoutBackoff(t.master.store.listScouts(), 5)?.count).toBe(2);
+      // The back-off ends after the wait for the API, so it is what holds the scout.
+      expect(await pollScout(t)).toBeUndefined();
+      const failed = t.master.store.listScouts()[1];
+      expect(failed?.status).toBe('failed');
+      expect(waiting(t)).toEqual({
+        reason: '最近 2 次侦察没有找到需求或失败，退避中',
+        until: endPlus(failed ?? { endedAt: null }, 10 * MIN),
+      });
+    });
+
+    it('does not count an unreachable scout toward interval_minutes', async () => {
+      const t = await autoScouts((n) => (n === 1 ? unreachable() : nothing), 120);
+      expect((await pollNewScout(t)).status).toBe('unreachable');
+      expect(await pollScout(t)).toBeUndefined();
+      expect(waiting(t)?.reason).toBe(UNREACHABLE);
+      elapse(t, MIN);
+      expect((await pollNewScout(t)).status).toBe('completed');
+      await t.master.issues.poll();
+      expect(waiting(t)?.reason).toBe('离上次侦察不到设定的间隔');
+    });
+
+    it('still waits after a Master restart, and scouts once the wait is over', async () => {
+      const first = await autoScouts(() => unreachable());
+      const scout = await pollNewScout(first);
+      expect(scout.status).toBe('unreachable');
+      await first.close();
+
+      const t = await restart(first, config({ auto: true }));
+      t.scripts.scout = nothing;
+      expect(t.master.store.getScout(scout.id).status).toBe('unreachable');
+      expect(await pollScout(t)).toBeUndefined();
+      expect(waiting(t)).toEqual({ reason: UNREACHABLE, until: endPlus(scout, MIN) });
+      elapse(t, MIN);
+      expect(await pollNewScout(t)).toMatchObject({ status: 'completed', trigger: 'auto' });
+    });
+
+    it('says why it waits in English', async () => {
+      const t = await autoScouts(() => unreachable(null));
+      setLang('en'); // after the Master started: it applies config.yaml's language
+      const scout = await pollNewScout(t);
+      expect(scout.error).toBe("The scout's agent could not reach its API");
+      await t.master.issues.poll();
+      expect(waiting(t)?.reason).toBe(
+        "The scout's agent could not reach its API; waiting for it to come back",
+      );
+      expect(`${scout.error}\n${waiting(t)?.reason}`).not.toMatch(/[一-鿿]/);
+    });
+  });
+
   it('waits interval_minutes between automatic scouts', async () => {
     const t = await start(config({ auto: true, intervalMinutes: 120 }));
     let n = 0;

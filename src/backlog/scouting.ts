@@ -21,6 +21,7 @@ import {
   scoutBackoff,
   scoutFailureStreak,
   scoutLimitWait,
+  scoutWaitKind,
   splitUnfinishedRuns,
   templateSplits,
 } from '../config/flow.js';
@@ -93,6 +94,10 @@ export function scoutLimitedText(
         });
   return cliError?.trim() ? t({ zh: `${head}：${cliError}`, en: `${head}: ${cliError}` }) : head;
 }
+
+/** Error of a scout whose agent could not reach its API and gave no error of its own. */
+export const scoutUnreachableText = () =>
+  t({ zh: '侦察的 Agent 连不上 API', en: "The scout's agent could not reach its API" });
 
 /** Why an automatic scout does not start now; `until`: it may start after that time. */
 export interface ScoutWait {
@@ -284,7 +289,8 @@ export interface ScoutingDeps {
  * branch in a temporary worktree with its agent read-only. The automatic scout waits while the
  * repo has work that goes on by itself, while the Master waits to upgrade, past the day's
  * budget, within the set interval, while it backs off after scouts that found nothing or failed,
- * while its agent's quota is out, and while enough proposals and stuck Runs wait for a human.
+ * while its agent's quota is out or its agent cannot reach its API, and while enough proposals and
+ * stuck Runs wait for a human.
  */
 export class Scouting {
   private readonly scouting = new Map<string, ScoutEntry>();
@@ -437,7 +443,7 @@ export class Scouting {
    * passed, it is not backing off after scouts that found nothing or failed (see scoutBackoff:
    * the wait doubles with each such scout in a row, and ends once a scout files a proposal or the
    * target branch gets a new commit), and it is not waiting for the quota of an agent that ran
-   * out of it (see scoutLimitWait).
+   * out of it, nor for the API of an agent that could not reach it (see scoutLimitWait).
    */
   async autoScoutWaiting<C extends ProposalSourceConfig>(
     source: ProposalSource<C>,
@@ -470,12 +476,13 @@ export class Scouting {
         }),
       };
     }
-    // The set interval, the back-off and the wait for the agent's quota all hold it; it waits for
-    // the latest of them.
+    // The set interval, the back-off and the wait for the agent's quota or API all hold it; it
+    // waits for the latest of them.
     const scouts = store.listScouts({ repoId: repo.id, limit: 200 });
     let wait: ScoutWait | null = null;
-    // A scout whose agent hit a limit did nothing, so it takes up no interval.
-    const last = scouts.find((s) => s.status !== 'rate_limited');
+    // A scout whose agent hit a limit or could not reach its API did nothing, so it takes up no
+    // interval.
+    const last = scouts.find((s) => !scoutWaitKind(s.status));
     if (last && scout.interval_minutes > 0) {
       const next = Date.parse(last.startedAt) + scout.interval_minutes * 60_000;
       if (next > Date.now()) {
@@ -489,7 +496,7 @@ export class Scouting {
       }
     }
     wait = laterWait(wait, await this.scoutBackoffWait(repo, scouts, source.pollMinutes()));
-    wait = laterWait(wait, this.scoutQuotaWait(scouts));
+    wait = laterWait(wait, this.scoutAgentWait(scouts));
     if (wait) return wait;
     // Do not pile up work nobody has looked at: proposals and Runs stuck waiting for a human.
     const pending = await source.holdingProposals(repo, cfg, scouts);
@@ -501,19 +508,27 @@ export class Scouting {
   }
 
   /**
-   * The wait for the quota after the scout's agent ran out of it or was rate-limited, if it holds
-   * the scout now (see scoutLimitWait). `scouts`: the repo's, newest first.
+   * The wait for the quota after the scout's agent ran out of it or was rate-limited, or for its
+   * API after it could not reach it, if it holds the scout now (see scoutLimitWait). `scouts`:
+   * the repo's, newest first.
    */
-  private scoutQuotaWait(scouts: Scout[]): (ScoutWait & { until: string }) | null {
+  private scoutAgentWait(scouts: Scout[]): (ScoutWait & { until: string }) | null {
     const limited = limitedScout(scouts);
     if (!limited) return null;
-    const limit = scoutLimitWait(scouts, this.scoutResetAt(limited));
+    const resetAt = limited.status === 'rate_limited' ? this.scoutResetAt(limited) : undefined;
+    const limit = scoutLimitWait(scouts, resetAt);
     if (!limit || Date.parse(limit.until) <= Date.now()) return null;
     return {
-      reason: t({
-        zh: '侦察遇到额度用尽或限流，等额度恢复',
-        en: 'The scout ran out of quota or was rate-limited; waiting for the quota to come back',
-      }),
+      reason:
+        limit.kind === 'unreachable'
+          ? t({
+              zh: '侦察的 Agent 连不上 API，等它恢复',
+              en: "The scout's agent could not reach its API; waiting for it to come back",
+            })
+          : t({
+              zh: '侦察遇到额度用尽或限流，等额度恢复',
+              en: 'The scout ran out of quota or was rate-limited; waiting for the quota to come back',
+            }),
       until: limit.until,
     };
   }
@@ -780,6 +795,10 @@ export class Scouting {
         this.scoutRateLimited(scout, repo, result, cost);
         return;
       }
+      if (result.status !== 'completed' && result.errorKind === 'unreachable') {
+        this.scoutUnreachable(scout, repo, result, cost);
+        return;
+      }
       if (result.status !== 'completed') {
         throw new Error(
           result.error ??
@@ -897,6 +916,37 @@ export class Scouting {
         repo: repo.name,
         // When the quota is expected back, if the CLI said.
         ...(resetAt === undefined ? {} : { retryAt: new Date(resetAt).toISOString() }),
+      });
+    });
+  }
+
+  /**
+   * The scout's agent could not reach its API: the network refused or dropped the request, or the
+   * API was overloaded. Like a limit, that passes on its own and says nothing about the repo, so
+   * the scout has not failed: it neither counts toward the back-off nor toward the failures in a
+   * row a human is notified of (no `scout.failed`), and the automatic scout tries again with the
+   * backoff of an unreachable API (see scoutLimitWait). The error is the CLI's own, as it said it.
+   */
+  private scoutUnreachable(
+    scout: Scout,
+    repo: Repo,
+    result: AgentResult,
+    cost: number | null,
+  ): void {
+    const error = result.error?.trim() ? result.error : scoutUnreachableText();
+    const store = this.deps.store;
+    store.tx(() => {
+      store.updateScout(scout.id, {
+        status: 'unreachable',
+        error,
+        costUsd: cost,
+        endedAt: nowIso(),
+      });
+      store.event(null, 'scout.unreachable', {
+        scoutId: scout.id,
+        repo: repo.name,
+        agentId: scout.agentId,
+        error,
       });
     });
   }

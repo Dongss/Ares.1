@@ -821,6 +821,9 @@ describe('scoutGuide', () => {
       '不在等侦察的 Agent 恢复额度：额度用尽或被限流不算失败，也不计入退避；CLI 给了额度重置时间就等到那时再多等 1 分钟，没给就按连续被限流的次数等 5、10、20、40 分钟，之后每次 1 小时',
     );
     expect(g.conditions).toContain(
+      '不在等侦察的 Agent 连上 API：连不上 API（网络被拒、连不上、服务过载）不算失败，也不计入退避和连续失败的通知；从那次侦察结束时起，按连续连不上的次数等 1、2、4、8 分钟，之后每次 15 分钟，直到连上',
+    );
+    expect(g.conditions).toContain(
       '仓库没有会自己往下走的 Run（排队、执行中、等评估回复且设了超时，或等目标分支上的改动清掉后自动合并）：手上的活做完了才找新活；只等人的 Run 不用等，算进下面的上限',
     );
     // Nothing is left to you, so nothing is said about proposals that do not hold it back.
@@ -1597,6 +1600,9 @@ describe('in English', () => {
     );
     expect(scoutGuide(inputEn(autoRepo), now).conditions).toContain(
       "Not waiting for the scout's agent's quota: running out of quota or being rate-limited is no failure and does not count toward the back-off; it waits until the reset time the CLI gave plus 1 minute, or without one 5, 10, 20, 40 minutes for the limits in a row, then every hour",
+    );
+    expect(scoutGuide(inputEn(autoRepo), now).conditions).toContain(
+      "Not waiting for the scout's agent to reach its API: an API it cannot reach (the network refusing or dropping the request, or the API overloaded) is no failure and counts toward neither the back-off nor the notice of failures in a row; from the end of that scout it waits 1, 2, 4, 8 minutes for the times in a row, then every 15 minutes, until it gets through",
     );
     expect(
       scoutGuide({ ...inputEn(autoRepo), pollMinutes: 1 }, now).conditions.join('\n'),

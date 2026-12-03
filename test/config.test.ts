@@ -55,6 +55,7 @@ import {
   scoutBackoff,
   scoutFailureStreak,
   scoutLimitWait,
+  scoutWaitKind,
   serviceContainerName,
   sourcePollMinutes,
   splitUnfinishedRuns,
@@ -3987,6 +3988,24 @@ describe('scoutBackoff', () => {
     expect(scoutBackoff([scout(10, 'rate_limited')], 5)).toBeNull();
     expect(scoutBackoff([scout(20, 'rate_limited'), scout(10, 'completed', filed)], 5)).toBeNull();
   });
+
+  it('neither counts nor ends the streak at scouts whose agent could not reach its API', () => {
+    const scouts = [
+      scout(60, 'unreachable'),
+      scout(50, 'unreachable'),
+      scout(40, 'failed'),
+      scout(35, 'rate_limited'),
+      scout(30, 'unreachable'),
+      scout(20, 'completed'),
+      scout(10, 'completed', filed),
+    ];
+    // The streak counted from the failure at 40, as if the scouts that waited had not been.
+    expect(scoutBackoff(scouts, 5)).toEqual({ count: 2, until: at(41 + 10) });
+    expect(scoutBackoff([scout(10, 'unreachable')], 5)).toBeNull();
+    // An outage of hours leaves no back-off behind.
+    const outage = Array.from({ length: 30 }, (_, i) => scout(1000 - i * 15, 'unreachable'));
+    expect(scoutBackoff([...outage, scout(10, 'completed', filed)], 5)).toBeNull();
+  });
 });
 
 describe('holdsScout', () => {
@@ -4358,6 +4377,23 @@ describe('scoutFailureStreak', () => {
     expect(scoutFailureStreak(mixed)).toBe(3);
     expect(scoutFailureStreak(scouts('rate_limited', 'interrupted', 'running'))).toBe(0);
   });
+
+  it('skips scouts whose agent could not reach its API, however many', () => {
+    const outage = Array.from({ length: 7 }, () => 'unreachable' as const);
+    expect(scoutFailureStreak(scouts(...outage))).toBe(0);
+    expect(scoutFailureStreak(scouts(...outage, 'completed', 'failed'))).toBe(0);
+    expect(scoutFailureStreak(scouts('failed', ...outage, 'failed', 'completed'))).toBe(2);
+  });
+});
+
+describe('scoutWaitKind', () => {
+  it('names what a scout that ended so waits for; none for the other statuses', () => {
+    expect(scoutWaitKind('rate_limited')).toBe('rate_limited');
+    expect(scoutWaitKind('unreachable')).toBe('unreachable');
+    for (const status of ['running', 'completed', 'failed', 'interrupted'] as const) {
+      expect(scoutWaitKind(status), status).toBeNull();
+    }
+  });
 });
 
 describe('scoutLimitWait', () => {
@@ -4382,13 +4418,22 @@ describe('scoutLimitWait', () => {
 
   it('waits until the reset time the CLI gave, plus a minute', () => {
     const scouts = [scout(10, 'rate_limited'), scout(0, 'rate_limited')];
-    expect(scoutLimitWait(scouts, Date.parse(at(200)))).toEqual({ count: 2, until: at(201) });
+    expect(scoutLimitWait(scouts, Date.parse(at(200)))).toEqual({
+      kind: 'rate_limited',
+      count: 2,
+      until: at(201),
+    });
     // A reset time already past when the scout ended: as without one.
-    expect(scoutLimitWait(scouts, Date.parse(at(5)))).toEqual({ count: 2, until: at(11 + 10) });
+    expect(scoutLimitWait(scouts, Date.parse(at(5)))).toEqual({
+      kind: 'rate_limited',
+      count: 2,
+      until: at(11 + 10),
+    });
   });
 
   it('without a reset time waits 5, 10, 20, 40 minutes, then hourly, over the limits in a row', () => {
     const waits = [1, 2, 3, 4, 5, 6].map((n) => scoutLimitWait(limitedInARow(n)));
+    expect(waits.map((w) => w?.kind)).toEqual(Array(6).fill('rate_limited'));
     expect(waits.map((w) => w?.count)).toEqual([1, 2, 3, 4, 5, 6]);
     expect(waits.map((w) => w?.until)).toEqual([5, 10, 20, 40, 60, 60].map((m) => at(1001 + m)));
     // The same rule as a Run whose agent hit a limit.
@@ -4407,22 +4452,80 @@ describe('scoutLimitWait', () => {
       scout(10, 'failed'),
       scout(5, 'rate_limited'),
     ];
-    expect(scoutLimitWait(scouts)).toEqual({ count: 2, until: at(31 + 10) });
+    expect(scoutLimitWait(scouts)).toEqual({
+      kind: 'rate_limited',
+      count: 2,
+      until: at(31 + 10),
+    });
     expect(scoutLimitWait([scout(10, 'interrupted')])).toBeNull();
   });
 
   it('counts from the start of a scout that has no end', () => {
     const scouts = [{ ...scout(10, 'rate_limited'), endedAt: null }];
-    expect(scoutLimitWait(scouts)).toEqual({ count: 1, until: at(15) });
+    expect(scoutLimitWait(scouts)).toEqual({ kind: 'rate_limited', count: 1, until: at(15) });
   });
 
-  it('limitedScout: the newest rate-limited scout the wait counts from', () => {
+  it('limitedScout: the newest scout that waits for its agent, which the wait counts from', () => {
     const newest = { ...scout(30, 'rate_limited'), id: 'newest' };
     const scouts = [scout(50, 'running'), scout(40, 'interrupted'), newest, scout(10, 'failed')];
     expect(limitedScout(scouts)).toBe(newest);
     expect(limitedScout([scout(20, 'failed'), scout(10, 'rate_limited')])).toBeUndefined();
     expect(limitedScout([scout(10, 'interrupted')])).toBeUndefined();
     expect(limitedScout([])).toBeUndefined();
+    const unreachable = { ...scout(30, 'unreachable'), id: 'unreachable' };
+    expect(limitedScout([scout(40, 'interrupted'), unreachable, newest])).toBe(unreachable);
+    expect(limitedScout([scout(20, 'completed'), unreachable])).toBeUndefined();
+  });
+
+  describe('when the agent could not reach its API', () => {
+    const unreachableInARow = (n: number) =>
+      Array.from({ length: n }, (_, i) => scout(1000 - i * 100, 'unreachable'));
+
+    it('waits 1, 2, 4, 8 minutes, then every 15, over the scouts in a row', () => {
+      const waits = [1, 2, 3, 4, 5, 6, 40].map((n) => scoutLimitWait(unreachableInARow(n)));
+      expect(waits.map((w) => w?.kind)).toEqual(Array(7).fill('unreachable'));
+      expect(waits.map((w) => w?.count)).toEqual([1, 2, 3, 4, 5, 6, 40]);
+      expect(waits.map((w) => w?.until)).toEqual([1, 2, 4, 8, 15, 15, 15].map((m) => at(1001 + m)));
+      // The same backoff as a Run whose agent could not reach its API.
+      expect(waits.map((w) => Date.parse(w?.until ?? '') - Date.parse(at(1001)))).toEqual(
+        [1, 2, 3, 4, 5, 6, 40].map((n) => backoffMs(UNREACHABLE_WAIT, n)),
+      );
+    });
+
+    it('takes no reset time, and goes by the backoff it is given', () => {
+      const scouts = unreachableInARow(2);
+      expect(scoutLimitWait(scouts, Date.parse(at(1300)))).toEqual({
+        kind: 'unreachable',
+        count: 2,
+        until: at(1001 + 2),
+      });
+      const wait = { firstMs: 1000, maxMs: 1000 };
+      expect(scoutLimitWait(scouts, undefined, RATE_LIMIT_WAIT, wait)?.until).toBe(
+        new Date(Date.parse(at(1001)) + 1000).toISOString(),
+      );
+    });
+
+    it('counts only the scouts in a row that could not reach it, skipping those cut short', () => {
+      const scouts = [
+        scout(50, 'running'),
+        scout(40, 'unreachable'),
+        scout(30, 'interrupted'),
+        scout(20, 'unreachable'),
+        scout(15, 'rate_limited'),
+        scout(10, 'unreachable'),
+      ];
+      expect(scoutLimitWait(scouts)).toEqual({ kind: 'unreachable', count: 2, until: at(41 + 2) });
+      // A limit after an outage waits for the quota, counting only the limits.
+      const limited = [scout(60, 'rate_limited'), ...scouts];
+      expect(scoutLimitWait(limited)).toEqual({
+        kind: 'rate_limited',
+        count: 1,
+        until: at(61 + 5),
+      });
+      // A scout that ended otherwise ends the wait.
+      expect(scoutLimitWait([scout(60, 'failed'), ...scouts])).toBeNull();
+      expect(scoutLimitWait([scout(60, 'completed'), ...scouts])).toBeNull();
+    });
   });
 });
 

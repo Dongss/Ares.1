@@ -73,6 +73,9 @@ describe('noticeFor automation', () => {
     // Out of quota passes on its own: the automatic scout waits for it, nobody needs to act.
     const limited = { scoutId: 's', repo: 'demo', retryAt: '2026-11-19T01:00:00.000Z' };
     expect(noticeFor(ev('scout.rate_limited', limited, null), undefined)).toBeNull();
+    // Nor does an API the scout's agent could not reach count as the scout failing.
+    const unreachable = { scoutId: 's', repo: 'demo', agentId: 'claude', error: 'fetch failed' };
+    expect(noticeFor(ev('scout.unreachable', unreachable, null), undefined)).toBeNull();
     // A change to the plan dropped: the iteration, blocked, is told of when it blocks.
     const dropped = { scoutId: 's', repo: 'demo', problems: ['它是收尾子项'] };
     expect(noticeFor(ev('scout.update_dropped', dropped, null), undefined)).toBeNull();
