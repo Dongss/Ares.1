@@ -392,6 +392,11 @@ export type RunSummary = Omit<Run, 'template'> & {
   /** Some attempts have no known cost, so `costUsd` is a lower bound. */
   costUnknown: boolean;
   currentStage: { id: string; name: string; round: number } | null;
+  /**
+   * As on GET /api/runs/:id: the Run is queued waiting in place for its agent's quota or for its
+   * agent's API to answer again; null when it does not wait for its agent.
+   */
+  rateLimited: RateLimitedWait | null;
   /** As on GET /api/runs/:id: the Run is queued because `concurrency.max_runs` Runs execute. */
   waitingForMaxRuns: boolean;
   /** As on GET /api/runs/:id: the Run waits for a Run expected to change the same paths. */

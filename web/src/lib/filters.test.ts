@@ -25,6 +25,7 @@ function run(
     templateId: 'dev',
     templateName: 'dev',
     costUnknown: false,
+    rateLimited: null,
     waitingForMaxRuns: false,
     waitingForConflict: null,
     goal: id,

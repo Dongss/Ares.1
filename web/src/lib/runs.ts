@@ -16,6 +16,7 @@ import {
   runPlatform as runPlatformOf,
   runRawLogsExpired,
   sizeMeanings,
+  UNREACHABLE_WAIT,
 } from '../../../src/config/flow.js';
 import type { StageDef } from '../../../src/config/schema.js';
 import {
@@ -47,6 +48,7 @@ import {
 import {
   blockKindText,
   containerProblemKind,
+  formatMinutes,
   formatTime,
   missingCommandText,
   RUN_STATUS,
@@ -680,15 +682,57 @@ export function replyDeadlineOf(detail: Pick<RunDetail, 'run' | 'stageRuns'>): n
   return discussionReplyWait(detail.run, stageIdOf)?.deadline ?? null;
 }
 
-/** 「Agent coder 额度用尽或被限流，预计 14:05:00 继续」: why a queued Run waits, and until when. */
+/**
+ * Why a queued Run waits for its agent, and until when: 「Agent coder 额度用尽或被限流，预计
+ * 14:05:00 继续」 for a limit (`rate_limited`, also when `kind` is not given), 「Agent coder 连不上
+ * API（从 13:25:00 起），预计 14:05:00 再试」 for an API it could not reach (`unreachable`), since
+ * when left out when not known.
+ */
 export function rateLimitText(
-  wait: Pick<RateLimitedWait, 'agentId' | 'retryAt'>,
+  wait: Pick<RateLimitedWait, 'agentId' | 'retryAt'> &
+    Partial<Pick<RateLimitedWait, 'kind' | 'since'>>,
   now = new Date(),
 ): string {
   const at = formatTime(wait.retryAt, now);
+  if (wait.kind === 'unreachable') {
+    if (!wait.since) {
+      return t({
+        zh: `Agent ${wait.agentId} 连不上 API，预计 ${at} 再试`,
+        en: `Agent ${wait.agentId} cannot reach its API; expected to try again at ${at}`,
+      });
+    }
+    const since = formatTime(wait.since, now);
+    return t({
+      zh: `Agent ${wait.agentId} 连不上 API（从 ${since} 起），预计 ${at} 再试`,
+      en: `Agent ${wait.agentId} cannot reach its API (since ${since}); expected to try again at ${at}`,
+    });
+  }
   return t({
     zh: `Agent ${wait.agentId} 额度用尽或被限流，预计 ${at} 继续`,
     en: `Agent ${wait.agentId} is out of quota or rate-limited; expected to continue at ${at}`,
+  });
+}
+
+/**
+ * The CLI's error of the latest attempt a queued Run's wait for its agent came from, as the CLI
+ * gave it, with terminal colors and lines a carriage return wrote over taken out; null when it
+ * gave none.
+ */
+export function agentWaitError(wait: Pick<RateLimitedWait, 'error'>): string | null {
+  const text = wait.error?.split('\n').map(stripAnsi).join('\n').trim();
+  return text ? text : null;
+}
+
+/**
+ * When a Run waiting for its agent's API tries again (`UNREACHABLE_WAIT`): 「间隔从 1 分钟起翻倍，
+ * 最长 15 分钟」; in English to follow "tries again".
+ */
+export function unreachableBackoffText(): string {
+  const first = formatMinutes(UNREACHABLE_WAIT.firstMs / 60_000);
+  const max = formatMinutes(UNREACHABLE_WAIT.maxMs / 60_000);
+  return t({
+    zh: `间隔从 ${first}起翻倍，最长 ${max}`,
+    en: `after ${first} at first, then twice as long each time, up to ${max}`,
   });
 }
 
@@ -1287,7 +1331,32 @@ export function eventText(
   if (event.type === 'task.rate_limited') {
     const { agentId, retryAt } = event.data;
     if (typeof agentId === 'string' && typeof retryAt === 'string') {
-      return rateLimitText({ agentId, retryAt }, now);
+      return rateLimitText({ kind: 'rate_limited', agentId, retryAt }, now);
+    }
+  }
+  if (event.type === 'task.unreachable') {
+    const { agentId, retryAt, since, delayMs } = event.data;
+    if (typeof agentId === 'string' && typeof retryAt === 'string') {
+      const text = rateLimitText(
+        {
+          kind: 'unreachable',
+          agentId,
+          retryAt,
+          since: typeof since === 'string' ? since : undefined,
+        },
+        now,
+      );
+      const wait =
+        typeof delayMs === 'number' && delayMs > 0
+          ? t({
+              zh: `（等 ${formatMinutes(delayMs / 60_000)}）`,
+              en: ` (in ${formatMinutes(delayMs / 60_000)})`,
+            })
+          : '';
+      return t({
+        zh: `${text}${wait}。不算出错，不消耗重试和重做次数，也不换 Agent`,
+        en: `${text}${wait}. This is not an error: no retry or redo is used up, and no other agent takes over`,
+      });
     }
   }
   if (event.type === 'run.waiting_conflict') {

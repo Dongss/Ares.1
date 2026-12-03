@@ -8,6 +8,7 @@ import {
   type RunIssue,
 } from '../../../src/store/types.js';
 import {
+  agentWaitError,
   assessmentDifficulty,
   assessmentHeadline,
   assessmentSize,
@@ -46,6 +47,7 @@ import {
   serviceNote,
   sizeText,
   splitPatch,
+  unreachableBackoffText,
   untrustedIssueText,
   waitingForPr,
   workspaceLines,
@@ -58,6 +60,7 @@ function run(id: string, status: RunSummary['status'], extra: Partial<RunSummary
     templateId: 'dev',
     templateName: 'dev',
     costUnknown: false,
+    rateLimited: null,
     waitingForMaxRuns: false,
     waitingForConflict: null,
     goal: id,
@@ -593,6 +596,83 @@ describe('rate limits', () => {
       'Agent coder is out of quota or rate-limited; expected to continue at 14:05:00',
     );
     expect(text).not.toMatch(/[一-鿿]/);
+  });
+});
+
+describe('waiting for the agent to reach its API', () => {
+  afterEach(() => setLang('zh'));
+  // Local times, as the dashboard shows them.
+  const now = new Date(2026, 11, 2, 14, 0, 0);
+  const since = new Date(2026, 11, 2, 13, 25, 0).toISOString();
+  const yesterday = new Date(2026, 11, 1, 22, 46, 0).toISOString();
+  const retryAt = new Date(2026, 11, 2, 14, 5, 0).toISOString();
+  const error =
+    "API Error: Request blocked before it reached Anthropic's API (HTTP 403) · the network this request came from isn't allowed";
+  const wait = { kind: 'unreachable' as const, agentId: 'coder', retryAt, since, error };
+  const event = (data: Record<string, unknown>) => ({ type: 'task.unreachable', data });
+
+  it('says which agent cannot reach its API, since when, and when the Run tries again', () => {
+    expect(rateLimitText(wait, now)).toBe(
+      'Agent coder 连不上 API（从 13:25:00 起），预计 14:05:00 再试',
+    );
+    // A wait that began another day gives its date.
+    expect(rateLimitText({ ...wait, since: yesterday }, now)).toBe(
+      'Agent coder 连不上 API（从 12-01 22:46 起），预计 14:05:00 再试',
+    );
+    // Since when is not known.
+    expect(rateLimitText({ kind: 'unreachable', agentId: 'coder', retryAt }, now)).toBe(
+      'Agent coder 连不上 API，预计 14:05:00 再试',
+    );
+    // A limit keeps its words, with or without its kind.
+    expect(rateLimitText({ ...wait, kind: 'rate_limited' }, now)).toBe(
+      'Agent coder 额度用尽或被限流，预计 14:05:00 继续',
+    );
+  });
+
+  it('gives the latest error as the CLI gave it, or none', () => {
+    expect(agentWaitError(wait)).toBe(error);
+    // Terminal colors and the spaces around are taken out; the lines stay.
+    expect(
+      agentWaitError({ error: '\u001b[31mAPI Error: 529\u001b[0m\n  overloaded_error\n' }),
+    ).toBe('API Error: 529\n  overloaded_error');
+    expect(agentWaitError({ error: null })).toBeNull();
+    expect(agentWaitError({ error: '  \n ' })).toBeNull();
+  });
+
+  it('says how the Run tries again', () => {
+    expect(unreachableBackoffText()).toBe('间隔从 1 分钟起翻倍，最长 15 分钟');
+  });
+
+  it('words task.unreachable events from their data: the wait and when the Run tries again', () => {
+    const data = { taskId: 't', agentId: 'coder', retryAt, delayMs: 120_000, since, error };
+    expect(eventText(event(data), now)).toBe(
+      'Agent coder 连不上 API（从 13:25:00 起），预计 14:05:00 再试（等 2 分钟）。不算出错，不消耗重试和重做次数，也不换 Agent',
+    );
+    // Without a wait or since when, it says what it knows.
+    expect(eventText(event({ agentId: 'coder', retryAt }), now)).toBe(
+      'Agent coder 连不上 API，预计 14:05:00 再试。不算出错，不消耗重试和重做次数，也不换 Agent',
+    );
+    expect(eventText(event({ taskId: 't', agentId: 'coder' }), now)).toBeNull();
+    expect(eventText(event({ retryAt }), now)).toBeNull();
+  });
+
+  it('in English', () => {
+    setLang('en');
+    const texts = [
+      rateLimitText(wait, now),
+      rateLimitText({ kind: 'unreachable', agentId: 'coder', retryAt }, now),
+      unreachableBackoffText(),
+      eventText(event({ agentId: 'coder', retryAt, delayMs: 60_000, since }), now),
+      eventText(event({ agentId: 'coder', retryAt, delayMs: 900_000 }), now),
+    ];
+    expect(texts).toEqual([
+      'Agent coder cannot reach its API (since 13:25:00); expected to try again at 14:05:00',
+      'Agent coder cannot reach its API; expected to try again at 14:05:00',
+      'after 1 minute at first, then twice as long each time, up to 15 minutes',
+      'Agent coder cannot reach its API (since 13:25:00); expected to try again at 14:05:00 (in 1 minute). This is not an error: no retry or redo is used up, and no other agent takes over',
+      'Agent coder cannot reach its API; expected to try again at 14:05:00 (in 15 minutes). This is not an error: no retry or redo is used up, and no other agent takes over',
+    ]);
+    for (const text of texts) expect(text).not.toMatch(/[一-鿿]/);
   });
 });
 

@@ -1501,6 +1501,7 @@ function summarizeRun(store: Store, engine: Engine, run: ReturnType<Store['getRu
     templateName: template.name ?? template.id,
     currentStage,
     costUnknown: store.listRunAttempts(run.id).some(isCostUnknown),
+    rateLimited: engine.rateLimited(run),
     waitingForMaxRuns: engine.waitingForMaxRuns(run),
     waitingForConflict: engine.waitingForConflict(run),
   };

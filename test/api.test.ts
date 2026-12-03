@@ -1599,6 +1599,7 @@ describe('HTTP API', () => {
       id,
       templateName: '测试流程',
       currentStage: { id: 'merge', name: '合并', round: 1 },
+      rateLimited: null,
     } satisfies Partial<RunSummary>);
 
     const detail = await call('GET', `/api/runs/${id}`);
@@ -2200,9 +2201,14 @@ agents:
       error: '额度用尽或被限流',
     });
     expect(detail.json.attempts.map((a: Attempt) => a.outcome)).toEqual(['rate_limited']);
+    // The Run list says the same.
+    const listed = (await call('GET', '/api/runs')).json as RunSummary[];
+    expect(listed.find((r) => r.id === id)?.rateLimited).toEqual(detail.json.rateLimited);
 
     expect((await call('POST', `/api/runs/${id}/cancel`)).json.status).toBe('cancelled');
     expect((await call('GET', `/api/runs/${id}`)).json.rateLimited).toBeNull();
+    const after = (await call('GET', '/api/runs')).json as RunSummary[];
+    expect(after.find((r) => r.id === id)?.rateLimited).toBeNull();
   });
 
   it('says what a run waiting for its agent API waits for, since when, until when and the error', async () => {
@@ -2228,6 +2234,13 @@ agents:
     });
     expect(detail.json.waitingForMaxRuns).toBe(false);
     expect(detail.json.attempts.map((a: Attempt) => a.outcome)).toEqual(['unreachable']);
+    // The Run list says the same, for the Home page's card.
+    const listed = (await call('GET', '/api/runs')).json as RunSummary[];
+    expect(listed.find((r) => r.id === id)).toMatchObject({
+      status: 'queued',
+      rateLimited: detail.json.rateLimited,
+      waitingForMaxRuns: false,
+    });
     // Not an error of the agent on the Agents page.
     const agents = (await call('GET', '/api/agents')).json as AgentSummary[];
     expect(agents.find((a) => a.id === 'coder')?.runs).toMatchObject({

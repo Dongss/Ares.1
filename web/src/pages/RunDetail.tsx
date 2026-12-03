@@ -4,6 +4,7 @@ import type {
   AcceptanceResultView,
   ConfigView,
   ConflictWait,
+  RateLimitedWait,
   RunDetail,
   StageServiceView,
 } from '../../../src/api/types.js';
@@ -62,6 +63,7 @@ import { useAction, useReloadOn, useResource, useTick } from '../lib/hooks.js';
 import { autoPlanText, roundTasks, stepLabel, stepsDoneText, taskTitle } from '../lib/plan.js';
 import { href } from '../lib/router.js';
 import {
+  agentWaitError,
   assessmentDifficulty,
   assessmentHeadline,
   assessmentSize,
@@ -90,6 +92,7 @@ import {
   serviceLogText,
   serviceNote,
   sizeText,
+  unreachableBackoffText,
   untrustedIssueText,
   waitingForPr,
   workspaceLines,
@@ -473,15 +476,7 @@ function RunActions(props: {
         </div>
       )}
       {run.status === 'queued' && props.detail.rateLimited && (
-        <div className="panel">
-          <h2>{rateLimitText(props.detail.rateLimited)}</h2>
-          <p>
-            {t({
-              zh: '这不算出错，不消耗重试次数，也不用人处理：等待期间它不算在正在执行的 Run 里，排队的其他 Run 照常执行，到时间后从同一个 Task 接着做。想马上再试，可以暂停后再恢复。',
-              en: 'This is not an error: it uses up no retries and needs no human. Meanwhile it does not count among the executing Runs, so other queued Runs go ahead, and the same Task carries on at that time. To try again right away, pause and resume the Run.',
-            })}
-          </p>
-        </div>
+        <AgentWaitPanel wait={props.detail.rateLimited} />
       )}
       {run.status === 'queued' && props.detail.waitingForConflict && (
         <ConflictWaitPanel wait={props.detail.waitingForConflict} />
@@ -491,8 +486,8 @@ function RunActions(props: {
           <h2>{maxRunsWaitText(props.config?.maxRuns ?? null)}</h2>
           <p>
             {t({
-              zh: '不用人处理：每结束一个执行中的 Run，排队的 Run 就按先后开始下一个（它的仓库也要有空位，见 concurrency.per_repo）。等审批、卡住、暂停和等额度恢复的 Run 不占名额。想让更多 Run 同时执行，调高 config.yaml 的 concurrency.max_runs，保存后马上生效。',
-              en: "It needs no human: each time an executing Run ends, the next queued Run starts in queue order (its repo needs room too, see concurrency.per_repo). Runs waiting for approval, blocked, paused or waiting for their agent's quota take no place. For more Runs at a time, raise concurrency.max_runs in config.yaml; it takes effect once saved.",
+              zh: '不用人处理：每结束一个执行中的 Run，排队的 Run 就按先后开始下一个（它的仓库也要有空位，见 concurrency.per_repo）。等审批、卡住、暂停、等额度恢复和等 Agent 连上 API 的 Run 不占名额。想让更多 Run 同时执行，调高 config.yaml 的 concurrency.max_runs，保存后马上生效。',
+              en: "It needs no human: each time an executing Run ends, the next queued Run starts in queue order (its repo needs room too, see concurrency.per_repo). Runs waiting for approval, blocked, paused, or waiting for their agent's quota or API take no place. For more Runs at a time, raise concurrency.max_runs in config.yaml; it takes effect once saved.",
             })}
           </p>
         </div>
@@ -546,6 +541,48 @@ function RunActions(props: {
         </div>
       )}
       <ErrorBox>{action.error}</ErrorBox>
+    </div>
+  );
+}
+
+/**
+ * A queued Run waiting in place for its agent (`RunDetail.rateLimited`): for its quota to come
+ * back, or for its API to answer again, since when, when it tries again and the CLI's latest
+ * error.
+ */
+function AgentWaitPanel({ wait }: { wait: RateLimitedWait }) {
+  if (wait.kind === 'rate_limited') {
+    return (
+      <div className="panel">
+        <h2>{rateLimitText(wait)}</h2>
+        <p>
+          {t({
+            zh: '这不算出错，不消耗重试次数，也不用人处理：等待期间它不算在正在执行的 Run 里，排队的其他 Run 照常执行，到时间后从同一个 Task 接着做。想马上再试，可以暂停后再恢复。',
+            en: 'This is not an error: it uses up no retries and needs no human. Meanwhile it does not count among the executing Runs, so other queued Runs go ahead, and the same Task carries on at that time. To try again right away, pause and resume the Run.',
+          })}
+        </p>
+      </div>
+    );
+  }
+  const error = agentWaitError(wait);
+  const backoff = unreachableBackoffText();
+  return (
+    <div className="panel">
+      <h2>{rateLimitText(wait)}</h2>
+      <p>
+        {t({
+          zh: `Run 在等 Agent 连上它的 API：Agent 的请求没有到达 API（网络或地区被拒、连不上），或者 API 过载没有处理。这说明不了需求和代码，不算出错：不消耗重试和重做次数，不换 Agent，也不用人处理。等待期间它不算在正在执行的 Run 里，排队的其他 Run 照常执行；它按退避再试（${backoff}），API 恢复后从同一个 Task 接着做。想马上再试，可以暂停后再恢复。`,
+          en: `The Run waits for its agent to reach its API: the agent's request did not get there (it was refused for the network or region it came from, or the connection failed), or the API was too overloaded to handle it. That says nothing about the requirement or the code, so it is not an error: no retry or redo is used up, no other agent takes over, and no human is needed. Meanwhile it does not count among the executing Runs, so other queued Runs go ahead; it tries again ${backoff}, and carries on from the same Task once the API answers. To try again right away, pause and resume the Run.`,
+        })}
+      </p>
+      {error && (
+        <>
+          <p className="muted">
+            {t({ zh: '最后一次的报错原文：', en: 'The latest error, as the CLI gave it:' })}
+          </p>
+          <Pre>{error}</Pre>
+        </>
+      )}
     </div>
   );
 }
