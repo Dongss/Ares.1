@@ -489,6 +489,60 @@ describe('globalEventText', () => {
     }
   });
 
+  it('names the git remote in the events of a local backlog repo (platform: git)', () => {
+    const git = { platform: 'git', remoteName: 'origin', repo: 'demo', branch: 'main' };
+    const pair = { ...git, local: 'aaaaaaaa1111', remote: 'cccc33334444' };
+    const samples: [string, Record<string, unknown>][] = [
+      ['github.error', { ...git, message: '推送 main 到远端 origin 失败：Permission denied' }],
+      ['github.pushed', { ...git, head: 'abcdef1234567890' }],
+      ['github.pulled', { ...git, from: 'aaaa1111', to: 'bbbb' }],
+      ['github.diverged', pair],
+      ['github.diverged', { ...pair, repeated: true }],
+      ['github.pull_blocked', { ...git, reason: 'dirty', worktree: '/w/demo' }],
+    ];
+    expect(samples.map(([type, data]) => text(type, data))).toEqual([
+      '访问 demo 的远端仓库 origin 出错：推送 main 到远端 origin 失败：Permission denied',
+      '把 demo 的 main 推送到了远端仓库 origin（abcdef12）',
+      '从远端仓库 origin 拉取了新提交，demo 的 main 快进了过去（aaaa1111 → bbbb）；之后的 Run 以它为基础',
+      'demo 的 main 和远端仓库 origin 上的已经分叉（本地 aaaaaaaa，origin cccc3333），两边各有对方没有的提交，不会自动合并，要你手动合并后推送；在此之前不推送',
+      'demo 的 main 和远端仓库 origin 上的已经分叉（本地 aaaaaaaa，origin cccc3333），两边各有对方没有的提交，不会自动合并，要你手动合并后推送；在此之前不推送',
+      '远端仓库 origin 上有新提交，但 demo 的 main 检出在 /w/demo 有未提交的改动，没能快进；提交或丢弃这些改动后，下一轮检查会自动拉取',
+    ]);
+    // Without the remote's name it still says which repo.
+    const { remoteName: _, ...unnamed } = git;
+    expect(text('github.pushed', unnamed)).toBe('把 demo 的 main 推送到了远端仓库');
+    expect(text('github.pulled', unnamed)).toBe(
+      '从远端仓库拉取了新提交，demo 的 main 快进了过去；之后的 Run 以它为基础',
+    );
+    for (const [type, data] of samples) {
+      const zh = text(type, data);
+      expect(zh, type).not.toMatch(/GitHub|GitLab|issue/);
+      // The same tone and link as GitHub's.
+      const { platform: _p, remoteName: _r, ...github } = data;
+      expect(globalEventTone(ev(type, data)), type).toBe(globalEventTone(ev(type, github)));
+      expect(globalEventLink(ev(type, data)), type).toEqual(globalEventLink(ev(type, github)));
+    }
+    setLang('en');
+    expect(
+      samples.map(([type, data]) =>
+        text(type, type === 'github.error' ? { ...data, message: 'Permission denied' } : data),
+      ),
+    ).toEqual([
+      'A request to the remote origin of demo failed: Permission denied',
+      'Pushed main of demo to the remote origin (abcdef12)',
+      'Pulled new commits from the remote origin and fast-forwarded main of demo to them (aaaa1111 → bbbb); later Runs build on them',
+      'Diverged from the remote origin: main of demo (local aaaaaaaa, origin cccc3333) and the one on the remote origin each have commits the other lacks, and they are not merged by themselves. Merge them by hand and push; until then nothing is pushed',
+      'Diverged from the remote origin: main of demo (local aaaaaaaa, origin cccc3333) and the one on the remote origin each have commits the other lacks, and they are not merged by themselves. Merge them by hand and push; until then nothing is pushed',
+      'The remote origin has new commits, but main of demo is checked out in /w/demo with uncommitted changes and could not be fast-forwarded; once they are committed or discarded, the next check pulls by itself',
+    ]);
+    expect(text('github.pushed', unnamed)).toBe('Pushed main of demo to the remote repository');
+    for (const [type, data] of samples) {
+      const en = text(type, type === 'github.error' ? { ...data, message: 'denied' } : data);
+      expect(en, type).not.toMatch(/GitHub|GitLab|issue/);
+      expect(en, type).not.toMatch(/[一-鿿]/);
+    }
+  });
+
   it("says how the Master's merge of a divergence went", () => {
     const pair = { repo: 'demo', branch: 'main', local: 'aaaaaaaa1111', remote: 'cccc33334444' };
     const conflict = { ...pair, conflict: true, files: ['a.ts', 'b.ts'] };

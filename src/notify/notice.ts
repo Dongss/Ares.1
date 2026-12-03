@@ -208,21 +208,21 @@ export const NOTICE_KINDS: Record<NoticeKind, { label: string; when: string }> =
   github: {
     zh: {
       label: 'GitHub 访问失败',
-      when: '在 GitHub 或 GitLab 上读写 issue、推送目标分支失败，GitLab 的标题写作「GitLab 访问失败」。同一串连续失败里，同一个错误只通知一次；有一轮访问全部成功后重新开始',
+      when: '在 GitHub 或 GitLab 上读写 issue、推送目标分支失败，GitLab 的标题写作「GitLab 访问失败」。同一串连续失败里，同一个错误只通知一次；有一轮访问全部成功后重新开始。本地提案池里设了 push: true 的仓库，拉取或推送它的 git 远端失败也通知，标题写作「远端仓库访问失败」，后面写着仓库名；同一个仓库连续失败只通知第一次，有一次成功后重新开始',
     },
     en: {
       label: 'GitHub access failed',
-      when: 'Reading or writing issues, or pushing the target branch, failed on GitHub or GitLab, titled "GitLab access failed" for GitLab. Within a streak of failures each error is notified once; the streak ends, and errors are notified again, after a round in which every call to that host succeeds',
+      when: 'Reading or writing issues, or pushing the target branch, failed on GitHub or GitLab, titled "GitLab access failed" for GitLab. Within a streak of failures each error is notified once; the streak ends, and errors are notified again, after a round in which every call to that host succeeds. For a repo of the local backlog with push: true, fetching from or pushing to its git remote failed, titled "Remote repository access failed" with the repo after it; only the first of the failures of a repo in a row is notified, until one succeeds',
     },
   },
   pull: {
     zh: {
       label: '没能拉取 GitHub 上的新提交',
-      when: 'GitHub 或 GitLab 上的目标分支有本地没有的提交，但 Master 没能把本地目标分支更新过去，标题后面写着仓库名（GitLab 的标题写作「没能拉取 GitLab 上的新提交」）：两边已经分叉（各有对方没有的提交），Master 自动合并时有冲突或者合并后检查没通过，于是交给一个 Run，由编码 Agent 合并，评审并合并后自动推送，点开就是这个 Run；建不了 Run，或者这个 Run 被终止、失败了，就要你手动合并；合并前都不推送。或者检查要用的程序找不到；或者目标分支检出的工作目录里有未提交的改动。同一次分叉里，交给同一个 Run、要你手动合并、同一种原因都只通知一次',
+      when: 'GitHub 或 GitLab 上的目标分支有本地没有的提交，但 Master 没能把本地目标分支更新过去，标题后面写着仓库名（GitLab 的标题写作「没能拉取 GitLab 上的新提交」）：两边已经分叉（各有对方没有的提交），Master 自动合并时有冲突或者合并后检查没通过，于是交给一个 Run，由编码 Agent 合并，评审并合并后自动推送，点开就是这个 Run；建不了 Run，或者这个 Run 被终止、失败了，就要你手动合并；合并前都不推送。或者检查要用的程序找不到；或者目标分支检出的工作目录里有未提交的改动。同一次分叉里，交给同一个 Run、要你手动合并、同一种原因都只通知一次。本地提案池里设了 push: true 的仓库，它的 git 远端上有本地没有的提交时也一样，标题写作「没能拉取远端仓库上的新提交」：目标分支检出的工作目录里有未提交的改动；或者两边已经分叉，这时不自动合并，要你手动合并后推送，在此之前不推送，同一次分叉只通知一次',
     },
     en: {
       label: 'Could not pull new commits from GitHub',
-      when: "The target branch on GitHub or GitLab has commits the local one lacks, but the Master could not bring the local branch up to them, with the repo after the title (which says GitLab for GitLab): the two have diverged (each has commits the other lacks) and the Master's merge of the two conflicts or fails the checks, so a Run takes it over, whose coding agent merges them, pushed once the Run is reviewed and merged (a click opens the Run); when no Run can be created, or the Run is terminated or fails, you need to merge them; nothing is pushed until they are merged. Or a program the checks start is missing; or the target branch is checked out with uncommitted changes. Within a divergence, handing it to a Run, asking you to merge, and each reason are each notified once",
+      when: 'The target branch on GitHub or GitLab has commits the local one lacks, but the Master could not bring the local branch up to them, with the repo after the title (which says GitLab for GitLab): the two have diverged (each has commits the other lacks) and the Master\'s merge of the two conflicts or fails the checks, so a Run takes it over, whose coding agent merges them, pushed once the Run is reviewed and merged (a click opens the Run); when no Run can be created, or the Run is terminated or fails, you need to merge them; nothing is pushed until they are merged. Or a program the checks start is missing; or the target branch is checked out with uncommitted changes. Within a divergence, handing it to a Run, asking you to merge, and each reason are each notified once. The same goes for a repo of the local backlog with push: true whose git remote has commits the local branch lacks, titled "Could not pull new commits from the remote repository": the target branch is checked out with uncommitted changes; or the two have diverged, which is not merged by itself: you need to merge them and push, and nothing is pushed until then. Each divergence is notified once',
     },
   },
   upgrade: {
@@ -254,26 +254,76 @@ const withDetail = (label: string, detail?: string) =>
 /** A notification's title: its kind's label, then the detail if any. */
 const titleOf = (kind: NoticeKind, detail?: string) => withDetail(NOTICE_KINDS[kind].label, detail);
 
-/** A code host as people know it. */
-type HostName = 'GitHub' | 'GitLab';
+/**
+ * Where the commits and calls of a `github.*` event or a scout's went: a code host as people know
+ * it (the GitLab bridge records its own with `platform: 'gitlab'`, GitHub's go without), or the
+ * git remote a repo of the local backlog pulls from and pushes to (`platform: 'git'`), by its name
+ * (`remoteName`, e.g. origin) when the event has it. Shared by the notifications and the dashboard.
+ */
+export type EventHost =
+  | { platform: 'github' | 'gitlab'; name: 'GitHub' | 'GitLab' }
+  | { platform: 'git'; remoteName: string | null };
+
+/** The host of a `github.*` event or a scout's, from its data (`EventHost`). */
+export function eventHost(data: Record<string, unknown>): EventHost {
+  if (data.platform === 'git') return { platform: 'git', remoteName: text(data.remoteName) };
+  return data.platform === 'gitlab'
+    ? { platform: 'gitlab', name: 'GitLab' }
+    : { platform: 'github', name: 'GitHub' };
+}
 
 /**
- * The code host a `github.*` event or a scout's is about: the GitLab bridge records its own with
- * `platform: 'gitlab'`, GitHub's go without.
+ * A git remote in Chinese, followed by `after`: 「远端仓库 origin 上的」, spaced off a Chinese word
+ * that follows as a Latin name is; 「远端仓库上的」 without a name.
  */
-const hostOf = (data: Record<string, unknown>): HostName =>
-  data.platform === 'gitlab' ? 'GitLab' : 'GitHub';
+export function zhRemote(remoteName: string | null, after = ''): string {
+  if (!remoteName) return `远端仓库${after}`;
+  const spaced = after !== '' && !/^[\p{P}\s]/u.test(after);
+  return `远端仓库 ${remoteName}${spaced ? ' ' : ''}${after}`;
+}
+
+/** A git remote in English: "the remote origin"; "the remote repository" without a name. */
+export function enRemote(remoteName: string | null): string {
+  return remoteName ? `the remote ${remoteName}` : 'the remote repository';
+}
 
 /**
- * The title of a notification about a code host (kind `github` or `pull`): its kind's label, which
- * names GitHub, naming GitLab instead for GitLab's events. The kind stays the same either way.
+ * The host as a sentence names it, in the language in use: GitHub, GitLab, 「远端仓库 origin」 /
+ * "the remote origin".
  */
-function hostTitleOf(kind: 'github' | 'pull', host: HostName, detail?: string): string {
-  if (host === 'GitHub') return titleOf(kind, detail);
+export function hostName(host: EventHost): string {
+  if (host.platform !== 'git') return host.name;
+  return t({ zh: zhRemote(host.remoteName), en: enRemote(host.remoteName) });
+}
+
+/**
+ * The host next to a commit of its own, beside the local one: GitHub, GitLab, the remote's name
+ * (「远端」 / "remote" without one).
+ */
+export function hostShort(host: EventHost): string {
+  if (host.platform !== 'git') return host.name;
+  return host.remoteName ?? t({ zh: '远端', en: 'remote' });
+}
+
+/**
+ * The title of a notification about a code host or a git remote (kind `github` or `pull`): its
+ * kind's label, which names GitHub, naming GitLab instead for GitLab's events and the remote
+ * repository for a git remote's. The kind stays the same either way.
+ */
+function hostTitleOf(kind: 'github' | 'pull', host: EventHost, detail?: string): string {
+  if (host.platform === 'github') return titleOf(kind, detail);
+  const git = host.platform === 'git';
   const label =
     kind === 'github'
-      ? t({ zh: 'GitLab 访问失败', en: 'GitLab access failed' })
-      : t({ zh: '没能拉取 GitLab 上的新提交', en: 'Could not pull new commits from GitLab' });
+      ? git
+        ? t({ zh: '远端仓库访问失败', en: 'Remote repository access failed' })
+        : t({ zh: 'GitLab 访问失败', en: 'GitLab access failed' })
+      : git
+        ? t({
+            zh: '没能拉取远端仓库上的新提交',
+            en: 'Could not pull new commits from the remote repository',
+          })
+        : t({ zh: '没能拉取 GitLab 上的新提交', en: 'Could not pull new commits from GitLab' });
   return withDetail(label, detail);
 }
 
@@ -408,7 +458,7 @@ function pullNotice(event: EventRow, body: string): Notice {
   const repo = text(event.data.repo);
   return {
     kind: 'pull',
-    title: hostTitleOf('pull', hostOf(event.data), repo ?? undefined),
+    title: hostTitleOf('pull', eventHost(event.data), repo ?? undefined),
     body,
     runId: null,
     about: 'issues',
@@ -566,7 +616,7 @@ function agentReachableNotice(event: EventRow): Notice {
 }
 
 /** Where to decide the proposals a scout left for a human, on the code host its issues are on. */
-function proposalsOnHostText(host: HostName): string {
+function proposalsOnHostText(host: string): string {
   return t({
     zh: `这些提案不能自动采纳（太大或超出自动采纳的风险），去 ${host} 上采纳或关闭`,
     en: `These proposals cannot be accepted automatically (too large or above the auto-accept risk); accept or close them on ${host}`,
@@ -577,9 +627,9 @@ function proposalsOnHostText(host: HostName): string {
  * The notification for an event, or null when nobody has to act. Only things that wait for a
  * human: approvals, stuck or failed Runs, proposals the Master may not accept by itself, an
  * iteration blocked by a step that failed or was dropped, failures of the Master's own
- * automation (GitHub or GitLab, upgrades, a scout that keeps failing), an agent that has not
- * reached its API for long (and once more when it does again), and a target branch that cannot
- * take the new commits on its code host by itself.
+ * automation (GitHub or GitLab, a git remote of the local backlog, upgrades, a scout that keeps
+ * failing), an agent that has not reached its API for long (and once more when it does again),
+ * and a target branch that cannot take the new commits on its code host or git remote by itself.
  * Finished Runs are not announced.
  */
 export function noticeFor(event: EventRow, goal: string | undefined): Notice | null {
@@ -626,7 +676,7 @@ export function noticeFor(event: EventRow, goal: string | undefined): Notice | n
                 zh: '这些提案没有自动采纳（太大、超出自动采纳的风险，或今天的自动采纳额度用完了），去看板的需求页上采纳或拒绝',
                 en: "These proposals were not accepted automatically (too large, above the auto-accept risk, or past today's auto-accept limit); accept or reject them on the dashboard's Issues page",
               })
-            : proposalsOnHostText(hostOf(event.data)),
+            : proposalsOnHostText(hostName(eventHost(event.data))),
         runId: null,
         about: 'issues',
       };
@@ -666,32 +716,54 @@ export function noticeFor(event: EventRow, goal: string | undefined): Notice | n
     case 'agent.reachable':
       // Recorded only for an outage that was told, once it is over.
       return agentReachableNotice(event);
-    case 'github.error':
+    case 'github.error': {
+      // A git remote failing again in a row (the bridges' own errors never say so): told the
+      // first time.
+      if (event.data.repeated === true) return null;
+      const host = eventHost(event.data);
+      // A git remote is a repo's own: its title names the repo.
+      const repo = host.platform === 'git' ? text(event.data.repo) : null;
       return {
         kind: 'github',
-        title: hostTitleOf('github', hostOf(event.data)),
+        title: hostTitleOf('github', host, repo ?? undefined),
         body: firstLine(String(event.data.message ?? ''), 200),
         runId: null,
         about: 'issues',
       };
+    }
     case 'github.diverged': {
       // The same divergence, after a Run merged or more was pushed: told the first time.
       if (event.data.repeated === true) return null;
-      const host = hostOf(event.data);
+      const host = eventHost(event.data);
+      const git = host.platform === 'git';
+      const name = hostName(host);
       const branch = text(event.data.branch) ?? t({ zh: '目标分支', en: 'The target branch' });
       const local = text(event.data.local);
       const remote = text(event.data.remote);
+      const short = hostShort(host);
       const at =
         local && remote
           ? t({
-              zh: `（本地 ${local.slice(0, 7)}，${host} ${remote.slice(0, 7)}）`,
-              en: ` (local ${local.slice(0, 7)}, ${host} ${remote.slice(0, 7)})`,
+              zh: `（本地 ${local.slice(0, 7)}，${short} ${remote.slice(0, 7)}）`,
+              en: ` (local ${local.slice(0, 7)}, ${short} ${remote.slice(0, 7)})`,
             })
           : '';
-      const until = t({
-        zh: '在此之前 Master 不推送，已完成 Run 的 issue 保持打开',
-        en: 'until then the Master pushes nothing and the issues of completed Runs stay open',
+      // 「main 和 GitHub 上的已经分叉」 / "main has diverged from GitHub's".
+      const apart = t({
+        zh: git
+          ? `${branch} 和${zhRemote(host.remoteName, '上的已经分叉')}`
+          : `${branch} 和 ${name} 上的已经分叉`,
+        en: git
+          ? `${branch} has diverged from the one on ${name}`
+          : `${branch} has diverged from ${name}'s`,
       });
+      // A git remote of the local backlog has no issues to keep open.
+      const until = git
+        ? t({ zh: '在此之前不推送', en: 'until then nothing is pushed' })
+        : t({
+            zh: '在此之前 Master 不推送，已完成 Run 的 issue 保持打开',
+            en: 'until then the Master pushes nothing and the issues of completed Runs stay open',
+          });
       const cause = divergedCause(event.data);
       const handedTo = text(event.data.runId);
       if (handedTo) {
@@ -701,8 +773,8 @@ export function noticeFor(event: EventRow, goal: string | undefined): Notice | n
           ...pullNotice(
             event,
             t({
-              zh: `${branch} 和 ${host} 上的已经分叉${at}${why}；已交给 Run ${handedTo} 处理：编码 Agent 合并两边，评审并合并后自动推送。${until}`,
-              en: `${branch} has diverged from ${host}'s${at}${why}. Run ${handedTo} takes it over: its coding agent merges the two, and once reviewed and merged it is pushed by itself; ${until}`,
+              zh: `${apart}${at}${why}；已交给 Run ${handedTo} 处理：编码 Agent 合并两边，评审并合并后自动推送。${until}`,
+              en: `${apart}${at}${why}. Run ${handedTo} takes it over: its coding agent merges the two, and once reviewed and merged it is pushed by itself; ${until}`,
             }),
           ),
           runId: handedTo,
@@ -713,8 +785,8 @@ export function noticeFor(event: EventRow, goal: string | undefined): Notice | n
         return pullNotice(
           event,
           t({
-            zh: `${branch} 和 ${host} 上的已经分叉${at}，${cause.text}；${cause.retry}，${until}`,
-            en: `${branch} has diverged from ${host}'s${at}, and ${cause.text}. ${cause.retry}; ${until}`,
+            zh: `${apart}${at}，${cause.text}；${cause.retry}，${until}`,
+            en: `${apart}${at}, and ${cause.text}. ${cause.retry}; ${until}`,
           }),
         );
       }
@@ -722,16 +794,16 @@ export function noticeFor(event: EventRow, goal: string | undefined): Notice | n
         return pullNotice(
           event,
           t({
-            zh: `${branch} 和 ${host} 上的已经分叉${at}，${cause.text}，要你手动合并后推送；${until}`,
-            en: `${branch} has diverged from ${host}'s${at}, and ${cause.text}. Merge the two by hand and push; ${until}`,
+            zh: `${apart}${at}，${cause.text}，要你手动合并后推送；${until}`,
+            en: `${apart}${at}, and ${cause.text}. Merge the two by hand and push; ${until}`,
           }),
         );
       }
       return pullNotice(
         event,
         t({
-          zh: `${branch} 和 ${host} 上的已经分叉${at}，要你手动合并后推送；${until}`,
-          en: `${branch} has diverged from ${host}'s${at}; merge the two by hand and push. Until then the Master pushes nothing and the issues of completed Runs stay open`,
+          zh: `${apart}${at}，要你手动合并后推送；${until}`,
+          en: `${apart}${at}; merge the two by hand and push. ${capitalize(until)}`,
         }),
       );
     }
@@ -757,12 +829,16 @@ export function noticeFor(event: EventRow, goal: string | undefined): Notice | n
       const branch = text(event.data.branch) ?? t({ zh: '目标分支', en: 'The target branch' });
       const worktree = text(event.data.worktree);
       const where = worktree ? t({ zh: `在 ${worktree} `, en: ` in ${worktree}` }) : '';
-      const host = hostOf(event.data);
+      const host = eventHost(event.data);
+      const name = hostName(host);
+      // 「不能快进到 GitHub 上的新提交」, 「不能快进到远端仓库 origin 上的新提交」.
+      const onHost =
+        host.platform === 'git' ? zhRemote(host.remoteName, '上的新提交') : ` ${name} 上的新提交`;
       return pullNotice(
         event,
         t({
-          zh: `${branch} 检出${where}有未提交的改动，不能快进到 ${host} 上的新提交；提交或丢弃这些改动后，下一轮检查会自动拉取`,
-          en: `${branch} is checked out${where} with uncommitted changes, so it cannot be fast-forwarded to the new commits on ${host}; once they are committed or discarded, the next check pulls by itself`,
+          zh: `${branch} 检出${where}有未提交的改动，不能快进到${onHost}；提交或丢弃这些改动后，下一轮检查会自动拉取`,
+          en: `${branch} is checked out${where} with uncommitted changes, so it cannot be fast-forwarded to the new commits on ${name}; once they are committed or discarded, the next check pulls by itself`,
         }),
       );
     }
