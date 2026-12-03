@@ -8429,6 +8429,7 @@ describe('issues: texts', () => {
       approvalMs: 0,
       blockedMs: 0,
       pausedMs: 0,
+      sleptMs: 0,
     };
     const done = issueUpdate(completed, {
       ...ctx,
@@ -8499,6 +8500,21 @@ describe('issues: texts', () => {
       '用时 916 分钟（其中 Agent 执行 10 分钟、排队 6 分钟、等人 900 分钟）',
     );
     expect(stopped.comment).not.toContain('停工');
+    // The machine asleep is a group of its own: neither the queue nor waiting for a human.
+    const slept = issueUpdate(completed, {
+      ...ctx,
+      times: {
+        ...none,
+        totalMs: 960 * min,
+        agentMs: 10 * min,
+        queuedMs: 20 * min,
+        stoppedMs: 30 * min,
+        sleptMs: 900 * min,
+      },
+    });
+    expect(slept.comment).toContain(
+      '用时 960 分钟（其中 Agent 执行 10 分钟、排队 20 分钟、等人 30 分钟、机器睡眠 900 分钟）',
+    );
     expect(issueUpdate(run({ status: 'failed', error: '炸了' }), ctx).label).toBe(LABELS.failed);
   });
 
@@ -8571,6 +8587,7 @@ describe('issues: texts', () => {
         approvalMs: 0,
         blockedMs: 0,
         pausedMs: 0,
+        sleptMs: 0,
       };
       const done = issueUpdate(completed, { ...ctx, times: { ...none, totalMs: 12 * 60_000 } });
       expect(done.comment).toBe(
@@ -8586,6 +8603,14 @@ describe('issues: texts', () => {
         'cost $1.23 · took 60 min (of which Agent work 10 min, Waiting for a human 50 min)',
       );
       expect(stopped.comment).not.toMatch(cjk);
+      const slept = issueUpdate(completed, {
+        ...ctx,
+        times: { ...none, totalMs: 60 * 60_000, agentMs: 10 * 60_000, sleptMs: 50 * 60_000 },
+      });
+      expect(slept.comment).toContain(
+        'cost $1.23 · took 60 min (of which Agent work 10 min, Machine asleep 50 min)',
+      );
+      expect(slept.comment).not.toMatch(cjk);
       const failed = issueUpdate(run({ status: 'failed', error: 'boom' }), ctx);
       expect(failed.comment).toBe(
         'The Run failed:\n\n> boom\n\nTo redo it, add the `ares1:ready` label again.' +

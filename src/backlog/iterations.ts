@@ -12,7 +12,7 @@ import {
   MAX_ITERATION_CHILDREN,
   unmetDependencies,
 } from '../config/flow.js';
-import { minutes, storedRunTimes, workSwitchesOf } from '../engine/times.js';
+import { globalTimeRecordsOf, minutes, storedRunTimes } from '../engine/times.js';
 import {
   type IterationUpdate,
   oneLine,
@@ -481,7 +481,10 @@ export interface IterationTotals {
   costUsd: number;
   /** From its acceptance to its end, or to now while it goes on; null while not accepted. */
   elapsedMs: number | null;
-  /** The agents' executions in all of them, each from start to end (`storedRunTimes`). */
+  /**
+   * The agents' executions in all of them, each from start to end, less the time the machine
+   * slept (`storedRunTimes`).
+   */
   agentMs: number;
 }
 
@@ -496,13 +499,13 @@ export function iterationTotals(
   now = Date.now(),
 ): IterationTotals {
   const runs = iteration.children.flatMap((c) => childRuns(store, iteration, c));
-  const switches = workSwitchesOf(store);
+  const global = globalTimeRecordsOf(store);
   const end = iteration.endedAt ? Date.parse(iteration.endedAt) : now;
   return {
     runs: runs.length,
     costUsd: runs.reduce((sum, r) => sum + r.costUsd, 0),
     elapsedMs: iteration.decidedAt ? Math.max(0, end - Date.parse(iteration.decidedAt)) : null,
-    agentMs: runs.reduce((sum, r) => sum + storedRunTimes(store, r, switches).agentMs, 0),
+    agentMs: runs.reduce((sum, r) => sum + storedRunTimes(store, r, global).agentMs, 0),
   };
 }
 

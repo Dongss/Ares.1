@@ -100,6 +100,7 @@ describe('format helpers', () => {
       approvalMs: 0,
       blockedMs: 0,
       pausedMs: 0,
+      sleptMs: 0,
     };
     const createdAt = '2026-11-20T00:00:00.000Z';
     const at = (min: number) => new Date(Date.parse(createdAt) + min * MIN).toISOString();
@@ -121,6 +122,7 @@ describe('format helpers', () => {
         conflictWaitMs: 0,
         queuedMs: 12,
         agentMs: 90 * MIN + 400,
+        sleptMs: 0,
       };
       // The Run's page lists the time work was switched off on its own, after the queue.
       expect(runTimePartTexts(times)).toEqual([
@@ -180,6 +182,27 @@ describe('format helpers', () => {
       expect(formatRunTime({ createdAt, finishedAt: null }, times, Date.parse(at(20)))).toBe(
         '20 分 0 秒（Agent 执行 5 分 0 秒、等审批 10 分 0 秒）',
       );
+    });
+
+    it('shows the time the machine slept on its own, after the other parts', () => {
+      const times = {
+        ...none,
+        totalMs: 15 * 60 * MIN,
+        agentMs: 20 * MIN,
+        queuedMs: 40 * MIN,
+        sleptMs: 14 * 60 * MIN,
+      };
+      expect(formatRunTime({ createdAt, finishedAt: at(15 * 60) }, times)).toBe(
+        '15 小时 0 分（Agent 执行 20 分 0 秒、排队 40 分 0 秒、机器睡眠 14 小时 0 分）',
+      );
+      setLang('en');
+      try {
+        const texts = runTimePartTexts(times);
+        expect(texts).toEqual(['Agent work 20m 0s', 'Queued 40m 0s', 'Machine asleep 14h 0m']);
+        for (const text of texts) expect(text).not.toMatch(/[一-鿿]/);
+      } finally {
+        setLang('zh');
+      }
     });
   });
 

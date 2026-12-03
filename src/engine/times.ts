@@ -1,14 +1,22 @@
 // How long a Run took, and how much of that the agents worked, the Run waited in the queue (for
-// any Run ahead of it, or for one it overlaps), or it waited for a human. Used for the scout's
-// digest, the issue's closing comment and the Run's page on the dashboard, so that time spent
-// queued behind other Runs, with work switched off, paused, or waiting for an approval or a reply
-// is not read as slow agents. Pure (type imports and src/i18n.ts only): the dashboard imports it.
+// any Run ahead of it, or for one it overlaps), it waited for a human, or the machine slept. Used
+// for the scout's digest, the issue's closing comment and the Run's page on the dashboard, so that
+// time spent queued behind other Runs, with work switched off, paused, waiting for an approval or
+// a reply, or with the machine asleep is not read as slow agents. The machine's sleeps (the global
+// `master.slept` events) are taken out of every other part first: while it slept, nothing waited
+// for a Run, a human or an agent, it was all stopped. Pure (type imports and src/i18n.ts only):
+// the dashboard imports it.
 
 import { t } from '../i18n.js';
 import type { Approval, Attempt, EventRow, Run, RunStatus } from '../store/types.js';
 
+/**
+ * A Run's time, split. Every part but `sleptMs` leaves out what passed while the machine slept;
+ * the parts need not add up to the total (checks and merges are in no part, and executions side
+ * by side each count).
+ */
 export interface RunTimes {
-  /** From creation to finish; null while the Run has not finished. */
+  /** From creation to finish; null while the Run has not finished. Sleeps included. */
   totalMs: number | null;
   /** Executions that ended, each from start to end; executions side by side each count in full. */
   agentMs: number;
@@ -27,8 +35,8 @@ export interface RunTimes {
   conflictWaitMs: number;
   /**
    * The part of those stretches in the queue while work was switched off: the Run waited for a
-   * human to switch it on, not for the queue. Comes first: none of it counts as waiting for a Run
-   * it overlaps either.
+   * human to switch it on, not for the queue. Comes first after the sleeps: none of it counts as
+   * waiting for a Run it overlaps either.
    */
   stoppedMs: number;
   /** Approvals that were decided, each from asked to decided. */
@@ -40,25 +48,44 @@ export interface RunTimes {
   blockedMs: number;
   /** Paused, each time until the Run's next status change (resumed or terminated). */
   pausedMs: number;
+  /**
+   * The machine asleep (`sleeps`) within the time the Run has counted: from creation to finish
+   * once finished; before that, its stretches that ended (its statuses up to the latest change,
+   * and executions and approvals that ended). Sleeps that overlap count once. Each other part
+   * leaves out the sleeps within its own stretches.
+   */
+  sleptMs: number;
 }
 
-/** What a Run's times are worked out from: its records as the store has them. */
-export interface RunRecords {
-  attempts: readonly Pick<Attempt, 'startedAt' | 'endedAt'>[];
-  approvals: readonly Pick<Approval, 'createdAt' | 'decidedAt'>[];
-  /** `run.status` events carry the new status in `data.status`. */
-  events: readonly RunEvent[];
+/** The Master's own records every Run's times go by, whichever the Run. */
+export interface GlobalTimeRecords {
   /**
    * Every time the work switch was turned on or off (the global `master.working` events), in the
    * order they were recorded. None means it was always on.
    */
   workSwitches?: readonly WorkSwitch[];
+  /** Every time the machine slept (the global `master.slept` events). None means it never did. */
+  sleeps?: readonly SleepSpan[];
+}
+
+/** What a Run's times are worked out from: its records as the store has them. */
+export interface RunRecords extends GlobalTimeRecords {
+  attempts: readonly Pick<Attempt, 'startedAt' | 'endedAt'>[];
+  approvals: readonly Pick<Approval, 'createdAt' | 'decidedAt'>[];
+  /** `run.status` events carry the new status in `data.status`. */
+  events: readonly RunEvent[];
 }
 
 /** The work switch turned on or off at `ts`. */
 export interface WorkSwitch {
   ts: string;
   on: boolean;
+}
+
+/** The machine slept from `from` to `to` (ISO), as a `master.slept` event recorded it. */
+export interface SleepSpan {
+  from: string;
+  to: string;
 }
 
 /** A Run's event, as `runTimes` and `conflictWaitSpans` read it. */
@@ -122,47 +149,86 @@ export function conflictWaitSpans(events: readonly RunEvent[]): ConflictWaitSpan
 
 const span = (from: string, to: string) => Math.max(0, Date.parse(to) - Date.parse(from));
 
+/** A stretch of time, in epoch milliseconds. */
+interface Stretch {
+  from: number;
+  to: number;
+}
+
 /**
- * How much of the time from `from` to `to` work was switched off. Before the first switch it was
- * on; within the time, it is as the last switch before it left it.
+ * The stretches oldest first, those that overlap or touch made one, so that no time is in two;
+ * those without a length (or with a time that cannot be read) are left out.
  */
-function switchedOffMs(from: string, to: string, switches: readonly WorkSwitch[]): number {
-  const end = Date.parse(to);
-  let mark = Date.parse(from);
+function merged(stretches: readonly Stretch[]): Stretch[] {
+  const out: Stretch[] = [];
+  for (const s of [...stretches].filter((s) => s.to > s.from).sort((a, b) => a.from - b.from)) {
+    const last = out.at(-1);
+    if (last && s.from <= last.to) last.to = Math.max(last.to, s.to);
+    else out.push({ ...s });
+  }
+  return out;
+}
+
+/** How much of the time from `from` to `to` falls within `stretches` (merged, oldest first). */
+function within(from: number, to: number, stretches: readonly Stretch[]): number {
+  let ms = 0;
+  for (const s of stretches) {
+    if (s.from >= to) break;
+    const length = Math.min(to, s.to) - Math.max(from, s.from);
+    if (length > 0) ms += length;
+  }
+  return ms;
+}
+
+/** How much of the time from `from` to `to` (epoch milliseconds) counts. */
+type Length = (from: number, to: number) => number;
+
+/**
+ * How much of the time from `from` to `to` work was switched off, counted by `length`. Before the
+ * first switch it was on; within the time, it is as the last switch before it left it.
+ */
+function switchedOffMs(
+  from: number,
+  to: number,
+  switches: readonly WorkSwitch[],
+  length: Length,
+): number {
+  let mark = from;
   let on = true;
   let off = 0;
   for (const s of switches) {
     const at = Date.parse(s.ts);
-    if (at >= end) break;
+    if (at >= to) break;
     // A switch at or before the start (or out of order) only sets what it is from then on.
     if (at > mark) {
-      if (!on) off += at - mark;
+      if (!on) off += length(mark, at);
       mark = at;
     }
     on = s.on;
   }
-  if (!on && end > mark) off += end - mark;
+  if (!on && to > mark) off += length(mark, to);
   return off;
 }
 
 /**
- * How much of the time in the queue from `from` to `to` the Run waited for a Run it overlaps:
- * the part within its waits (`waits`), less what passed with work switched off, which counts as
- * stopped.
+ * How much of the time in the queue from `from` to `to` the Run waited for a Run it overlaps,
+ * counted by `length`: the part within its waits (`waits`), less what passed with work switched
+ * off, which counts as stopped.
  */
 function conflictWaitedMs(
-  from: string,
-  to: string,
+  from: number,
+  to: number,
   waits: readonly ConflictWaitSpan[],
   switches: readonly WorkSwitch[],
+  length: Length,
 ): number {
   let waited = 0;
   for (const w of waits) {
     // A wait recorded just before the Run went back to the queue counts from the requeue on.
-    const start = Date.parse(w.from) > Date.parse(from) ? w.from : from;
-    const end = w.to !== null && Date.parse(w.to) < Date.parse(to) ? w.to : to;
-    const length = span(start, end);
-    if (length > 0) waited += length - Math.min(length, switchedOffMs(start, end, switches));
+    const start = Math.max(Date.parse(w.from), from);
+    const end = w.to === null ? to : Math.min(Date.parse(w.to), to);
+    const part = length(start, end);
+    if (part > 0) waited += part - Math.min(part, switchedOffMs(start, end, switches, length));
   }
   return waited;
 }
@@ -175,20 +241,34 @@ export function runTimes(
   run: Pick<Run, 'createdAt' | 'finishedAt'>,
   records: RunRecords,
 ): RunTimes {
+  // Every part counts only the time the machine was awake within its own stretches: the sleeps
+  // within them are left out, and told apart as `sleptMs` once, however many parts they fell in.
+  const sleeps = merged(
+    (records.sleeps ?? []).map((s) => ({ from: Date.parse(s.from), to: Date.parse(s.to) })),
+  );
+  const awake: Length = (from, to) => (to > from ? to - from - within(from, to, sleeps) : 0);
+  const awakeBetween = (from: string, to: string) => awake(Date.parse(from), Date.parse(to));
+  // The stretches the Run has counted so far, besides its statuses up to the latest change.
+  const ended: Stretch[] = [];
   let agentMs = 0;
   for (const a of records.attempts) {
-    if (a.endedAt) agentMs += span(a.startedAt, a.endedAt);
+    if (!a.endedAt) continue;
+    agentMs += awakeBetween(a.startedAt, a.endedAt);
+    ended.push({ from: Date.parse(a.startedAt), to: Date.parse(a.endedAt) });
   }
   let approvalMs = 0;
   for (const ap of records.approvals) {
-    if (ap.decidedAt) approvalMs += span(ap.createdAt, ap.decidedAt);
+    if (!ap.decidedAt) continue;
+    approvalMs += awakeBetween(ap.createdAt, ap.decidedAt);
+    ended.push({ from: Date.parse(ap.createdAt), to: Date.parse(ap.decidedAt) });
   }
   // A Run is created queued without a status event; from then on every status change records a
   // `run.status` event, which ends the status before it. A block is recorded right after the
   // status change into it, so the next status change (a retry, a reply to the discussion,
-  // termination) ends it. Of each stretch in the queue, what passed with work switched off is told
-  // apart first: a paused or running Run is not held up by the switch, so only queueing is. Of the
-  // rest, what passed within a wait for a Run it overlaps (`conflictWaitSpans`) is told apart too.
+  // termination) ends it. Of each stretch in the queue, the sleeps are left out first; of the time
+  // awake, what passed with work switched off is told apart next: a paused or running Run is not
+  // held up by the switch, so only queueing is. Of the rest, what passed within a wait for a Run
+  // it overlaps (`conflictWaitSpans`) is told apart too.
   const switches = records.workSwitches ?? [];
   const events = [...records.events].sort((a, b) => a.id - b.id);
   const waits = conflictWaitSpans(events);
@@ -204,21 +284,33 @@ export function runTimes(
     if (e.type === 'run.blocked') {
       blockedSince.push(e.ts);
     } else if (e.type === 'run.status') {
-      for (const s of blockedSince) blockedMs += span(s, e.ts);
+      for (const s of blockedSince) blockedMs += awakeBetween(s, e.ts);
       blockedSince = [];
       if (status === 'queued') {
-        const queued = span(since, e.ts);
-        const stopped = Math.min(queued, switchedOffMs(since, e.ts, switches));
-        const waited = Math.min(queued - stopped, conflictWaitedMs(since, e.ts, waits, switches));
+        const from = Date.parse(since);
+        const to = Date.parse(e.ts);
+        const queued = awake(from, to);
+        const stopped = Math.min(queued, switchedOffMs(from, to, switches, awake));
+        const waited = Math.min(
+          queued - stopped,
+          conflictWaitedMs(from, to, waits, switches, awake),
+        );
         stoppedMs += stopped;
         conflictWaitMs += waited;
         queuedMs += queued - stopped - waited;
-      } else if (status === 'paused') pausedMs += span(since, e.ts);
+      } else if (status === 'paused') pausedMs += awakeBetween(since, e.ts);
       const next = e.data.status;
       status = typeof next === 'string' ? (next as RunStatus) : null;
       since = e.ts;
     }
   }
+  // A finished Run has counted all its time; one going on, its statuses that ended (from its
+  // creation to its latest status change) and the executions and approvals that ended since.
+  const counted = merged(
+    run.finishedAt
+      ? [{ from: Date.parse(run.createdAt), to: Date.parse(run.finishedAt) }]
+      : [{ from: Date.parse(run.createdAt), to: Date.parse(since) }, ...ended],
+  );
   return {
     totalMs: run.finishedAt ? span(run.createdAt, run.finishedAt) : null,
     agentMs,
@@ -228,6 +320,7 @@ export function runTimes(
     approvalMs,
     blockedMs,
     pausedMs,
+    sleptMs: counted.reduce((sum, s) => sum + within(s.from, s.to, sleeps), 0),
   };
 }
 
@@ -254,20 +347,41 @@ export function workSwitchesOf(
 }
 
 /**
+ * Every time the machine slept, from the store's global `master.slept` events (recorded by
+ * src/host/sleep-watch.ts). One without a time that can be read at either end, or that ends no
+ * later than it began, is left out.
+ */
+export function sleepsOf(store: Pick<RunRecordReader, 'listGlobalEventsOfType'>): SleepSpan[] {
+  return store.listGlobalEventsOfType('master.slept').flatMap((e) => {
+    const { from, to } = e.data;
+    return typeof from === 'string' && typeof to === 'string' && Date.parse(to) > Date.parse(from)
+      ? [{ from, to }]
+      : [];
+  });
+}
+
+/** The global records every Run's times go by, each read once from the store. */
+export function globalTimeRecordsOf(
+  store: Pick<RunRecordReader, 'listGlobalEventsOfType'>,
+): Required<GlobalTimeRecords> {
+  return { workSwitches: workSwitchesOf(store), sleeps: sleepsOf(store) };
+}
+
+/**
  * `runTimes` of a Run, from its records in the store. A caller working out the times of several
- * Runs passes the work switches (`workSwitchesOf`) read once for all of them; otherwise they are
- * read here.
+ * Runs passes the global records (`globalTimeRecordsOf`) read once for all of them; otherwise
+ * they are read here.
  */
 export function storedRunTimes(
   store: RunRecordReader,
   run: Run,
-  switches?: readonly WorkSwitch[],
+  global: Required<GlobalTimeRecords> = globalTimeRecordsOf(store),
 ): RunTimes {
   return runTimes(run, {
     attempts: store.listRunAttempts(run.id),
     approvals: store.listApprovals(run.id),
     events: store.listEvents(run.id),
-    workSwitches: switches ?? workSwitchesOf(store),
+    ...global,
   });
 }
 
@@ -289,6 +403,7 @@ export function runTimePartLabels(): Record<RunTimePart, string> {
       approvalMs: '等审批',
       blockedMs: '卡住等人',
       pausedMs: '暂停',
+      sleptMs: '机器睡眠',
     },
     en: {
       agentMs: 'Agent work',
@@ -298,6 +413,7 @@ export function runTimePartLabels(): Record<RunTimePart, string> {
       approvalMs: 'Awaiting approval',
       blockedMs: 'Stuck, waiting for a human',
       pausedMs: 'Paused',
+      sleptMs: 'Machine asleep',
     },
   });
 }
@@ -310,10 +426,10 @@ export function runTimeParts(times: RunTimes): [label: string, ms: number][] {
 
 /**
  * The coarser groups a Run's time is told in on the issue's closing comment: the agents' work,
- * the queue (waiting for other Runs, whether any ahead of it or one it overlaps), and everything
- * spent waiting for a human.
+ * the queue (waiting for other Runs, whether any ahead of it or one it overlaps), everything
+ * spent waiting for a human, and the machine asleep, when nothing could go on, which is neither.
  */
-export type RunTimeGroup = 'agent' | 'queue' | 'human';
+export type RunTimeGroup = 'agent' | 'queue' | 'human' | 'asleep';
 
 /**
  * Which group each part of a Run's time falls in. A Record, so that a part added to `RunTimes`
@@ -329,12 +445,15 @@ export const RUN_TIME_PART_GROUP: Record<RunTimePart, RunTimeGroup> = {
   approvalMs: 'human',
   blockedMs: 'human',
   pausedMs: 'human',
+  // Neither a Run nor a human held it up: the machine slept.
+  sleptMs: 'asleep',
 };
 
 /**
- * What each group is called, in the order the groups are listed. The agents' work and the queue
- * are called what their parts are called, so the issue's closing comment, the scout's digest and
- * the dashboard name them alike; a Run waiting for one it overlaps is in the queue as well.
+ * What each group is called, in the order the groups are listed. The agents' work, the queue and
+ * the machine asleep are called what their parts are called, so the issue's closing comment, the
+ * scout's digest and the dashboard name them alike; a Run waiting for one it overlaps is in the
+ * queue as well.
  */
 function runTimeGroupLabels(): Record<RunTimeGroup, string> {
   const parts = runTimePartLabels();
@@ -342,6 +461,7 @@ function runTimeGroupLabels(): Record<RunTimeGroup, string> {
     agent: parts.agentMs,
     queue: parts.queuedMs,
     human: t({ zh: '等人', en: 'Waiting for a human' }),
+    asleep: parts.sleptMs,
   };
 }
 

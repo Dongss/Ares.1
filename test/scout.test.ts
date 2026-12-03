@@ -279,24 +279,33 @@ describe('runDigest', () => {
     ] as const) {
       store.db.prepare('UPDATE events SET ts = ? WHERE id = ?').run(later(first, min), e?.id ?? 0);
     }
+    // The machine slept for 2 minutes while the second Run's agent worked.
+    store.event(null, 'master.slept', { from: later(second, 31), to: later(second, 33) });
     const reads = vi.spyOn(store, 'listGlobalEventsOfType');
     let text: string;
     try {
       text = digest(h);
-      expect(reads.mock.calls.filter(([type]) => type === 'master.working')).toHaveLength(1);
+      for (const type of ['master.working', 'master.slept']) {
+        expect(reads.mock.calls.filter(([read]) => read === type)).toHaveLength(1);
+      }
     } finally {
       reads.mockRestore();
     }
     expect(text).toContain('，用时 35 分钟（Agent 执行 5 分钟，排队 5 分钟，停工 25 分钟）');
-    expect(text).toContain('，用时 35 分钟（Agent 执行 5 分钟，排队 20 分钟，停工 10 分钟）');
+    expect(text).toContain(
+      '，用时 35 分钟（Agent 执行 3 分钟，排队 20 分钟，停工 10 分钟，机器睡眠 2 分钟）',
+    );
     // The same times as each Run's read on its own.
     expect(storedRunTimes(store, store.getRun(first.id))).toMatchObject({
       queuedMs: 5 * 60_000,
       stoppedMs: 25 * 60_000,
+      sleptMs: 0,
     });
     expect(storedRunTimes(store, store.getRun(second.id))).toMatchObject({
+      agentMs: 3 * 60_000,
       queuedMs: 20 * 60_000,
       stoppedMs: 10 * 60_000,
+      sleptMs: 2 * 60_000,
     });
   });
 
@@ -1475,6 +1484,31 @@ describe('scoutPrompt', () => {
     expect(clue).toContain(
       '用时里「停工」「等审批」「卡住等人」「暂停」的部分是在等人处理，「排队」的部分是在等别的 Run 做完（也包括等升级、Master 没运行的时候）',
     );
+  });
+
+  it('tells the scout that the machine asleep does not mean slow agents', () => {
+    const clue = prompt.split('\n').find((l) => l.startsWith('1. '));
+    expect(clue).toContain(
+      '「机器睡眠」是 Master 所在的机器睡着了、什么也做不了的时间（已经从其他各部分扣掉），都不说明 Agent 慢',
+    );
+    setLang('en');
+    try {
+      const english = firstLead(
+        scoutPrompt({
+          repoName: 'demo',
+          max: 3,
+          runs: '',
+          issues: '',
+          splits: false,
+          autoAcceptsL: false,
+        }),
+      );
+      expect(english).toContain(
+        '"Machine asleep" is time the machine the Master runs on was asleep and nothing could be done (already taken out of the other parts): none of these mean the agents were slow',
+      );
+    } finally {
+      setLang('zh');
+    }
   });
 
   it('counts waiting for an overlapping Run as the queue, and lets the scout suggest raising per_repo', () => {

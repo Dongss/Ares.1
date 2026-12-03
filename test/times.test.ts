@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   conflictWaitSpans,
+  globalTimeRecordsOf,
   groupedTimeParts,
   minutes,
   RUN_TIME_PART_GROUP,
@@ -9,6 +10,7 @@ import {
   runTimePartLabels,
   runTimeParts,
   runTimes,
+  sleepsOf,
   timeParts,
   workSwitchesOf,
 } from '../src/engine/times.js';
@@ -87,6 +89,7 @@ describe('runTimes', () => {
       approvalMs: 60 * MIN,
       blockedMs: 20 * MIN + 3 * MIN,
       pausedMs: 10 * MIN,
+      sleptMs: 0,
     });
   });
 
@@ -159,6 +162,200 @@ describe('runTimes', () => {
       approvalMs: 0,
       blockedMs: 0,
       pausedMs: 0,
+      sleptMs: 0,
+    });
+  });
+
+  describe('with the machine asleep', () => {
+    const slept = (from: number, to: number) => ({ from: at(from), to: at(to) });
+    const without = runTimes(created, records);
+
+    it('is as without sleeps when the machine never slept within the Run', () => {
+      expect(runTimes(created, { ...records, sleeps: [] })).toEqual(without);
+      // Before the Run was created, and after its latest status change while it goes on.
+      expect(
+        runTimes(created, { ...records, sleeps: [slept(-100, -10), slept(165, 300)] }),
+      ).toEqual(without);
+    });
+
+    it.each([
+      ['the queue', slept(1, 3), 'queuedMs', 2],
+      ['an execution', slept(7, 9), 'agentMs', 2],
+      ['a block', slept(30, 40), 'blockedMs', 10],
+      ['the assessment discussion', slept(51, 52), 'blockedMs', 1],
+      ['an approval', slept(80, 100), 'approvalMs', 20],
+      ['a pause', slept(137, 140), 'pausedMs', 3],
+    ] as const)('takes a sleep in %s out of that part alone', (_, sleep, part, min) => {
+      expect(runTimes(created, { ...records, sleeps: [sleep] })).toEqual({
+        ...without,
+        [part]: without[part] - min * MIN,
+        sleptMs: min * MIN,
+      });
+    });
+
+    it('counts a sleep while running between executions as asleep only', () => {
+      // Running from 5 to 25, executing until 21:30 (the checks, say): no part has the time.
+      expect(runTimes(created, { ...records, sleeps: [slept(22, 24)] })).toEqual({
+        ...without,
+        sleptMs: 2 * MIN,
+      });
+    });
+
+    it('takes a sleep across several parts out of each, by the time in it', () => {
+      // Executing until 21:30, blocked from 25 to 45, queued to 48, running to 50.
+      const times = runTimes(created, { ...records, sleeps: [slept(20, 50)] });
+      expect(times).toEqual({
+        ...without,
+        agentMs: without.agentMs - 90_500,
+        blockedMs: without.blockedMs - 20 * MIN,
+        queuedMs: without.queuedMs - 3 * MIN,
+        sleptMs: 30 * MIN,
+      });
+    });
+
+    it('takes a sleep out of every execution side by side, and counts it once', () => {
+      const side = {
+        attempts: [
+          { startedAt: at(0), endedAt: at(10) },
+          { startedAt: at(2), endedAt: at(12) },
+        ],
+        approvals: [],
+        events: [status('running', 0), status('completed', 12)],
+      };
+      const finished = { createdAt: at(0), finishedAt: at(12) };
+      expect(runTimes(finished, { ...side, sleeps: [slept(4, 8)] })).toMatchObject({
+        totalMs: 12 * MIN,
+        agentMs: (10 - 4 + 10 - 4) * MIN,
+        sleptMs: 4 * MIN,
+      });
+    });
+
+    it('counts overlapping sleeps once', () => {
+      const times = runTimes(created, {
+        ...records,
+        sleeps: [slept(1, 3), slept(2, 4), slept(1, 3), slept(3, 4)],
+      });
+      expect(times).toEqual({ ...without, queuedMs: without.queuedMs - 3 * MIN, sleptMs: 3 * MIN });
+    });
+
+    it('counts only the part within the Run of a sleep across its creation or finish', () => {
+      const finished = { createdAt: at(0), finishedAt: at(80) };
+      const events = [
+        status('running', 30),
+        status('paused', 40),
+        status('queued', 60),
+        status('running', 70),
+        status('completed', 80),
+      ];
+      const none = { attempts: [], approvals: [] };
+      const times = runTimes(finished, {
+        ...none,
+        events,
+        sleeps: [slept(-60, 10), slept(75, 200)],
+      });
+      // The total stays from creation to finish, sleeps and all.
+      expect(times).toMatchObject({
+        totalMs: 80 * MIN,
+        queuedMs: (30 - 10 + 10) * MIN,
+        pausedMs: 20 * MIN,
+        sleptMs: (10 + 5) * MIN,
+      });
+    });
+
+    it('counts, while the Run goes on, the sleeps in the stretches that ended', () => {
+      // Running since 2 and not finished: the execution from 5 to 20 ended, the status did not.
+      const going = {
+        attempts: [
+          { startedAt: at(5), endedAt: at(20) },
+          { startedAt: at(22), endedAt: null },
+        ],
+        approvals: [],
+        events: [status('running', 2)],
+      };
+      expect(
+        runTimes(created, { ...going, sleeps: [slept(1, 3), slept(10, 12), slept(14, 15)] }),
+      ).toMatchObject({ queuedMs: MIN, agentMs: 12 * MIN, sleptMs: (1 + 2 + 1) * MIN });
+      // Not in an execution that ended nor before the latest status change: not counted yet.
+      expect(runTimes(created, { ...going, sleeps: [slept(3, 4), slept(25, 40)] })).toMatchObject({
+        queuedMs: 2 * MIN,
+        agentMs: 15 * MIN,
+        sleptMs: 0,
+      });
+    });
+
+    it('leaves sleeps that end before they begin out', () => {
+      expect(runTimes(created, { ...records, sleeps: [slept(3, 1), slept(2, 2)] })).toEqual(
+        without,
+      );
+    });
+
+    describe('in the queue with work switched off or waiting for an overlapping Run', () => {
+      const turned = (on: boolean, min: number) => ({ ts: at(min), on });
+      const none = { attempts: [], approvals: [] };
+      const finished = { createdAt: at(0), finishedAt: at(80) };
+      // Queued from 0 to 30, running to 40, paused to 60, queued again to 70, running to 80.
+      const events = [
+        status('running', 30),
+        status('paused', 40),
+        status('queued', 60),
+        status('running', 70),
+        status('completed', 80),
+      ];
+      const off = [turned(false, 10), turned(true, 25)];
+
+      it('takes a sleep with work switched off out of the time stopped', () => {
+        expect(
+          runTimes(finished, { ...none, events, workSwitches: off, sleeps: [slept(15, 20)] }),
+        ).toMatchObject({ queuedMs: 25 * MIN, stoppedMs: 10 * MIN, sleptMs: 5 * MIN });
+      });
+
+      it('takes the sleeps out of the queue first, then tells the time stopped from the rest', () => {
+        // Asleep from 5 to 15: half of it queued, half with work switched off.
+        const times = runTimes(finished, {
+          ...none,
+          events,
+          workSwitches: off,
+          sleeps: [slept(5, 15)],
+        });
+        expect(times).toMatchObject({
+          queuedMs: (5 + 5 + 10) * MIN,
+          stoppedMs: 10 * MIN,
+          pausedMs: 20 * MIN,
+          sleptMs: 10 * MIN,
+        });
+        // Nothing is counted twice: the parts in the queue and asleep add up to its time.
+        expect(times.queuedMs + times.stoppedMs + times.sleptMs).toBe(40 * MIN);
+      });
+
+      it('takes a sleep while waiting for an overlapping Run out of the wait', () => {
+        const conflictEvents = [
+          status('running', 0),
+          event('run.waiting_conflict', 5, { blockedBy: 'run-a', paths: ['src/a.ts'] }),
+          status('queued', 5),
+          status('running', 40),
+          status('completed', 50),
+        ];
+        const ended = { createdAt: at(0), finishedAt: at(50) };
+        expect(
+          runTimes(ended, { ...none, events: conflictEvents, sleeps: [slept(20, 30)] }),
+        ).toMatchObject({ queuedMs: 0, conflictWaitMs: 25 * MIN, sleptMs: 10 * MIN });
+        // Asleep from 15 to 25, with work switched off from 10 to 20: each part loses its share.
+        const times = runTimes(ended, {
+          ...none,
+          events: conflictEvents,
+          workSwitches: [turned(false, 10), turned(true, 20)],
+          sleeps: [slept(15, 25)],
+        });
+        expect(times).toMatchObject({
+          queuedMs: 0,
+          stoppedMs: 5 * MIN,
+          conflictWaitMs: 20 * MIN,
+          sleptMs: 10 * MIN,
+        });
+        expect(times.queuedMs + times.stoppedMs + times.conflictWaitMs + times.sleptMs).toBe(
+          35 * MIN,
+        );
+      });
     });
   });
 
@@ -434,6 +631,50 @@ describe('workSwitchesOf', () => {
   });
 });
 
+describe('sleepsOf', () => {
+  it('reads the sleeps from the master.slept events, leaving out those it cannot read', () => {
+    const types: string[] = [];
+    const sleeps = sleepsOf({
+      listGlobalEventsOfType: (type) => {
+        types.push(type);
+        return [
+          { ts: at(10), data: { from: at(1), to: at(9) } },
+          { ts: at(11), data: { from: at(2) } },
+          { ts: at(12), data: { from: 3, to: at(4) } },
+          { ts: at(13), data: { from: 'last night', to: at(5) } },
+          { ts: at(14), data: { from: at(6), to: 'this morning' } },
+          // Ends before it began, or as it began.
+          { ts: at(15), data: { from: at(8), to: at(7) } },
+          { ts: at(16), data: { from: at(8), to: at(8) } },
+          { ts: at(30), data: { from: at(20), to: at(29) } },
+        ];
+      },
+    });
+    expect(types).toEqual(['master.slept']);
+    expect(sleeps).toEqual([
+      { from: at(1), to: at(9) },
+      { from: at(20), to: at(29) },
+    ]);
+  });
+
+  it('reads the work switch and the sleeps once each, for every Run', () => {
+    const types: string[] = [];
+    const global = globalTimeRecordsOf({
+      listGlobalEventsOfType: (type) => {
+        types.push(type);
+        return type === 'master.slept'
+          ? [{ ts: at(5), data: { from: at(1), to: at(4) } }]
+          : [{ ts: at(0), data: { on: false } }];
+      },
+    });
+    expect(types.sort()).toEqual(['master.slept', 'master.working']);
+    expect(global).toEqual({
+      workSwitches: [{ ts: at(0), on: false }],
+      sleeps: [{ from: at(1), to: at(4) }],
+    });
+  });
+});
+
 describe('time texts', () => {
   it('rounds to whole minutes, at least one', () => {
     expect(minutes(0)).toBe(1);
@@ -463,6 +704,7 @@ describe('time texts', () => {
       conflictWaitMs: 7,
       queuedMs: 2,
       agentMs: 1,
+      sleptMs: 8,
       totalMs: 100,
     };
     expect(runTimeParts(times)).toEqual([
@@ -473,6 +715,7 @@ describe('time texts', () => {
       ['等审批', 3],
       ['卡住等人', 4],
       ['暂停', 5],
+      ['机器睡眠', 8],
     ]);
   });
 });
@@ -487,28 +730,33 @@ describe('grouped time parts', () => {
     approvalMs: 300,
     blockedMs: 4000,
     pausedMs: 50000,
+    sleptMs: 80000000,
   };
   const parts = Object.keys(runTimePartLabels()) as RunTimePart[];
 
   it('puts every part of the time but the total in exactly one group', () => {
     expect(Object.keys(RUN_TIME_PART_GROUP).sort()).toEqual([...parts].sort());
     for (const part of parts) {
-      expect(['agent', 'queue', 'human']).toContain(RUN_TIME_PART_GROUP[part]);
+      expect(['agent', 'queue', 'human', 'asleep']).toContain(RUN_TIME_PART_GROUP[part]);
     }
   });
 
-  it('lists the agents, the queue and the waiting for a human, in that order', () => {
-    // Waiting for an overlapping Run is waiting in the queue, for another Run.
+  it('lists the agents, the queue, the waiting for a human and the machine asleep, in order', () => {
+    // Waiting for an overlapping Run is waiting in the queue, for another Run; the machine asleep
+    // is neither the queue nor waiting for a human.
     expect(groupedTimeParts(times)).toEqual([
       ['Agent 执行', 1],
       ['排队', 20 + 7000000],
       ['等人', 600000 + 300 + 4000 + 50000],
+      ['机器睡眠', 80000000],
     ]);
   });
 
-  it('names the agents and the queue as their parts are named', () => {
+  it('names the agents, the queue and the machine asleep as their parts are named', () => {
     const labels = groupedTimeParts(times).map(([label]) => label);
-    expect(labels.slice(0, 2)).toEqual([runTimePartLabels().agentMs, runTimePartLabels().queuedMs]);
+    const named = runTimePartLabels();
+    expect(labels.slice(0, 2)).toEqual([named.agentMs, named.queuedMs]);
+    expect(labels[3]).toBe(named.sleptMs);
   });
 
   it('adds up to the parts of the time', () => {
@@ -535,6 +783,7 @@ describe('time texts in English', () => {
       approvalMs: 2 * MIN,
       blockedMs: 0,
       pausedMs: 0,
+      sleptMs: 600 * MIN,
     };
     expect(timeParts(runTimeParts(times))).toEqual([
       'Agent work 40 min',
@@ -542,16 +791,19 @@ describe('time texts in English', () => {
       'Waiting for an overlapping Run 4 min',
       'Work switched off 50 min',
       'Awaiting approval 2 min',
+      'Machine asleep 600 min',
     ]);
     expect(timeParts(groupedTimeParts(times))).toEqual([
       'Agent work 40 min',
       'Queued 7 min',
       'Waiting for a human 52 min',
+      'Machine asleep 600 min',
     ]);
     expect(groupedTimeParts(times).map(([label]) => label)).toEqual([
       'Agent work',
       'Queued',
       'Waiting for a human',
+      'Machine asleep',
     ]);
   });
 
@@ -559,6 +811,7 @@ describe('time texts in English', () => {
     setLang('en');
     const labels = Object.values(runTimePartLabels());
     expect(labels).toContain('Work switched off');
+    expect(labels).toContain('Machine asleep');
     for (const label of labels) expect(label).not.toMatch(/[一-鿿]/);
   });
 });

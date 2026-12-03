@@ -36,6 +36,8 @@ import { planSteps } from '../engine/plan.js';
 import {
   type ConflictWaitSpan,
   conflictWaitSpans,
+  type GlobalTimeRecords,
+  globalTimeRecordsOf,
   minutes,
   type RunTimePart,
   type RunTimes,
@@ -44,8 +46,6 @@ import {
   SHOWN_PART_MS,
   storedRunTimes,
   timeParts,
-  type WorkSwitch,
-  workSwitchesOf,
 } from '../engine/times.js';
 import type { HostAuthored, HostIssue } from '../host/code-host.js';
 import { join, t } from '../i18n.js';
@@ -1505,12 +1505,12 @@ class SlotHistory {
 export function runDigest(store: Store, repoId: string, perRepo: number, limit = 15): string {
   const runs = store.listRuns({ repoId }).slice(0, limit);
   if (runs.length === 0) return t({ zh: '（还没有 Run）', en: '(no Runs yet)' });
-  // Every finished Run's times need the whole record of the work switch: read it once, at the
-  // first finished Run, rather than once per Run.
-  let switches: WorkSwitch[] | undefined;
-  const workSwitches = () => {
-    switches ??= workSwitchesOf(store);
-    return switches;
+  // Every finished Run's times need the whole record of the work switch and of the machine's
+  // sleeps: read them once, at the first finished Run, rather than once per Run.
+  let global: Required<GlobalTimeRecords> | undefined;
+  const globalRecords = () => {
+    global ??= globalTimeRecordsOf(store);
+    return global;
   };
   const slot = new SlotHistory(store, repoId);
   const overlapping = overlappingRuns(runs.map((run) => slot.executionsOf(run.id)));
@@ -1533,7 +1533,7 @@ export function runDigest(store: Store, repoId: string, perRepo: number, limit =
       // A Run that waited for one it overlaps says how long, finished or not.
       const times =
         run.finishedAt || conflictWaits.length > 0
-          ? storedRunTimes(store, run, workSwitches())
+          ? storedRunTimes(store, run, globalRecords())
           : null;
       const took = times ? tookText(times) : '';
       const status = statusText(run.status);
@@ -2645,8 +2645,8 @@ Before planning or proposing anything, list the goals README.md states, in its o
 /** Lead 1, the problems that stop the system or make it spin without progress. */
 function problemLead(input: ScoutPromptInput): string {
   return t({
-    zh: `1. 让系统停转或空耗的问题：下面附的最近 Run 里卡住、失败、反复返工、评审反复提同类意见、费用或 Agent 执行用时异常的${upgradeLead(input.upgrade)}。用时里「${part('stoppedMs')}」「${part('approvalMs')}」「${part('blockedMs')}」「${part('pausedMs')}」的部分是在等人处理，「${part('queuedMs')}」的部分是在等别的 Run 做完（也包括等升级、Master 没运行的时候），「${part('conflictWaitMs')}」和排队一样是在等别的 Run（避开和它改同一处的 Run，免得合并时冲突），都不说明 Agent 慢。摘要开头写着当时的 concurrency.per_repo 和有几个 Run 并行执行过：per_repo 为 1、排队时间远多于 Agent 执行时间、并行带来的错开等待和「并行时合并冲突」又很少时，可以建议人调大 per_repo，并写明依据。per_repo 由用户在自己数据目录的 config.yaml 里设置，不在仓库里：侦察只提建议，不改用户的配置。需求评估提了疑问、需求在讨论后改过或结论为不做，说明这条需求没写清楚或方向有偏差：留意其中的疑问和理由，新提案不要再犯。`,
-    en: `1. Problems that stop the system or make it spin without progress: Runs below that got stuck, failed, needed rework again and again, drew the same kind of review comments again and again, or took unusual cost or agent time${upgradeLead(input.upgrade)}. In the times, "${part('stoppedMs')}", "${part('approvalMs')}", "${part('blockedMs')}" and "${part('pausedMs')}" are time spent waiting for a human; "${part('queuedMs')}" is time spent waiting for other Runs to finish (including while an upgrade is pending or the Master is not running), and "${part('conflictWaitMs')}" is waiting for another Run just like the queue (keeping clear of a Run that changes the same place, so that the two do not conflict at the merge): none of these mean the agents were slow. The digest of the Runs opens with concurrency.per_repo at the time and how many Runs executed side by side: when per_repo is 1, the Runs spent far more time queued than executing, and working side by side brought few waits for overlapping Runs and few merge conflicts, you may suggest that a human raise per_repo, giving your grounds. per_repo is set by the user in config.yaml in their own data directory, not in the repo: the scout only suggests it and does not change the user's configuration. When the requirement assessment asked questions, the requirement was revised in the discussion, or the conclusion was to drop it, the requirement was unclear or off course: note the questions and reasons, and do not repeat those mistakes in new proposals.`,
+    zh: `1. 让系统停转或空耗的问题：下面附的最近 Run 里卡住、失败、反复返工、评审反复提同类意见、费用或 Agent 执行用时异常的${upgradeLead(input.upgrade)}。用时里「${part('stoppedMs')}」「${part('approvalMs')}」「${part('blockedMs')}」「${part('pausedMs')}」的部分是在等人处理，「${part('queuedMs')}」的部分是在等别的 Run 做完（也包括等升级、Master 没运行的时候），「${part('conflictWaitMs')}」和排队一样是在等别的 Run（避开和它改同一处的 Run，免得合并时冲突），「${part('sleptMs')}」是 Master 所在的机器睡着了、什么也做不了的时间（已经从其他各部分扣掉），都不说明 Agent 慢。摘要开头写着当时的 concurrency.per_repo 和有几个 Run 并行执行过：per_repo 为 1、排队时间远多于 Agent 执行时间、并行带来的错开等待和「并行时合并冲突」又很少时，可以建议人调大 per_repo，并写明依据。per_repo 由用户在自己数据目录的 config.yaml 里设置，不在仓库里：侦察只提建议，不改用户的配置。需求评估提了疑问、需求在讨论后改过或结论为不做，说明这条需求没写清楚或方向有偏差：留意其中的疑问和理由，新提案不要再犯。`,
+    en: `1. Problems that stop the system or make it spin without progress: Runs below that got stuck, failed, needed rework again and again, drew the same kind of review comments again and again, or took unusual cost or agent time${upgradeLead(input.upgrade)}. In the times, "${part('stoppedMs')}", "${part('approvalMs')}", "${part('blockedMs')}" and "${part('pausedMs')}" are time spent waiting for a human; "${part('queuedMs')}" is time spent waiting for other Runs to finish (including while an upgrade is pending or the Master is not running), and "${part('conflictWaitMs')}" is waiting for another Run just like the queue (keeping clear of a Run that changes the same place, so that the two do not conflict at the merge), and "${part('sleptMs')}" is time the machine the Master runs on was asleep and nothing could be done (already taken out of the other parts): none of these mean the agents were slow. The digest of the Runs opens with concurrency.per_repo at the time and how many Runs executed side by side: when per_repo is 1, the Runs spent far more time queued than executing, and working side by side brought few waits for overlapping Runs and few merge conflicts, you may suggest that a human raise per_repo, giving your grounds. per_repo is set by the user in config.yaml in their own data directory, not in the repo: the scout only suggests it and does not change the user's configuration. When the requirement assessment asked questions, the requirement was revised in the discussion, or the conclusion was to drop it, the requirement was unclear or off course: note the questions and reasons, and do not repeat those mistakes in new proposals.`,
   });
 }
 

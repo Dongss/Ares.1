@@ -1728,6 +1728,41 @@ describe('HTTP API', () => {
     expect(events.json.map((e: { type: string }) => e.type)).toContain('merge.done');
   });
 
+  it("tells the machine's sleeps apart in a Run's times", async () => {
+    h = await harness();
+    const store = h.master.store;
+    const id = h.run('加功能').id;
+    await h.waitStatus(id, 'waiting_approval');
+    expect((await call('POST', `/api/runs/${id}/approve`, {})).status).toBe(200);
+    await h.waitStatus(id, 'completed');
+    // Finished an hour after it was created; its agents worked from 10 to 20 and 30 to 40.
+    const created = Date.parse(store.getRun(id).createdAt);
+    const at = (min: number) => new Date(created + min * 60_000).toISOString();
+    store.updateRun(id, { finishedAt: at(60) });
+    const [first, second] = store.listRunAttempts(id);
+    store.updateAttempt(first?.id ?? '', { startedAt: at(10), endedAt: at(20) });
+    store.updateAttempt(second?.id ?? '', { startedAt: at(30), endedAt: at(40) });
+    // Asleep before the Run, during its first agent (twice over), and across its finish; each
+    // recorded once the machine had been awake for a while.
+    for (const [from, to] of [
+      [-30, -20],
+      [12, 15],
+      [13, 14],
+      [50, 70],
+    ] as const) {
+      const e = store.event(null, 'master.slept', { from: at(from), to: at(to) });
+      store.db.prepare('UPDATE events SET ts = ? WHERE id = ?').run(at(to + 5), e.id);
+    }
+
+    const detail = await call('GET', `/api/runs/${id}`);
+    expect(detail.json.times).toMatchObject({
+      totalMs: 60 * 60_000,
+      agentMs: (10 - 3 + 10) * 60_000,
+      sleptMs: (3 + 10) * 60_000,
+    });
+    expect(detail.json.times).toEqual(storedRunTimes(store, store.getRun(id)));
+  });
+
   it('gives what each acceptance round found, oldest first', async () => {
     const agents = `${TEST_AGENTS_YAML}  acceptor:\n    cli: fake\n    model: acceptor\n`;
     const workflow = TEST_WORKFLOW_YAML.replace(
