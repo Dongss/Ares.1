@@ -1129,12 +1129,14 @@ export function useContainerForm(repo: Repo) {
  * Master answered. `suggestion`: the image detecting from the project files suggested, shown with
  * its basis and a button that puts it in the box (null: detecting suggested none, which it says;
  * undefined: not detected, or the branch could not be read, which is left unsaid). `branch`: the
- * target branch detecting read.
+ * target branch detecting read. `skipped`: why the files it read gave no image
+ * (`RepoDetection.imageSkipped`), said when it suggested none.
  */
 export function ContainerFields(props: {
   container: ContainerFormState;
   suggestion?: DetectedImage | null;
   branch: string;
+  skipped: readonly string[];
 }) {
   const { container, suggestion } = props;
   const { form, setForm, problem } = container;
@@ -1148,7 +1150,9 @@ export function ContainerFields(props: {
           onAdopt={() => setForm(adoptContainerSuggestion(suggestion))}
         />
       )}
-      {suggestion === null && <p className="hint">{containerNoSuggestionNote(props.branch)}</p>}
+      {suggestion === null && (
+        <p className="hint">{containerNoSuggestionNote(props.branch, props.skipped)}</p>
+      )}
       <label className="field">
         <span>
           {containerImageLabel()}
@@ -1295,6 +1299,7 @@ function ContainerEditor(props: {
         container={container}
         suggestion={detection?.image}
         branch={detection?.branch ?? repo.targetBranch}
+        skipped={detection?.imageSkipped ?? []}
       />
       <div className="form-actions">
         <button type="submit" className="btn-primary" disabled={unsaved}>

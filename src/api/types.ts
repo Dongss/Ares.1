@@ -222,18 +222,34 @@ export interface DetectedImage {
 }
 
 /**
+ * The container image a repo's devcontainer.json or version files suggest
+ * (`detectContainerImage`), and why the files read suggested none.
+ */
+export interface ImageDetection {
+  /** The container image suggested; null when the files suggest none. */
+  image: DetectedImage | null;
+  /**
+   * Why each file read gave no image, one sentence each in the Master's language, in the order
+   * read (a file with several unusable lines, .tool-versions, may have several): with `image`
+   * null, why none was suggested; empty only when none of the files is on the branch as a
+   * regular file (a symlink is not read), so that an empty list means there was nothing to read.
+   * With an image suggested, the files read before the one it comes from that gave none, which
+   * its basis lists too.
+   */
+  imageSkipped: string[];
+}
+
+/**
  * GET /api/repos/:id/detect: the setup, verify and start commands the files at the root of the
  * repo's target branch suggest, and the variables its example env file lists
  * (`detectProjectCommands`), and the container image its devcontainer.json or version files
- * suggest (`detectContainerImage`), read from the commit it is at. `basis`, `serve.basis` and
- * `image.basis` are in the Master's language.
+ * suggest (`detectContainerImage`), read from the commit it is at. `basis`, `serve.basis`,
+ * `image.basis` and `imageSkipped` are in the Master's language.
  */
-export interface RepoDetection extends DetectedCommands {
+export interface RepoDetection extends DetectedCommands, ImageDetection {
   /** The target branch read, and the commit it was at. */
   branch: string;
   commit: string;
-  /** The container image suggested; null when the files suggest none. */
-  image: DetectedImage | null;
 }
 
 /**

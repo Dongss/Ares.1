@@ -728,12 +728,17 @@ describe('the variables detectProjectCommands reads from an example env file', (
   });
 });
 
+/** The image `detectContainerImage` suggests, null when none; its reasons are tested apart. */
+function suggested(contents: Record<string, string>) {
+  return detectContainerImage(contents).image;
+}
+
 describe('the container image detectContainerImage suggests', () => {
   const DEVCONTAINER = '.devcontainer/devcontainer.json';
 
   it('takes the image field of .devcontainer/devcontainer.json before .devcontainer.json', () => {
     expect(
-      detectContainerImage({
+      suggested({
         [DEVCONTAINER]: '{ "image": "golang:1.22" }',
         '.devcontainer.json': '{ "image": "rust:1.78" }',
         '.nvmrc': '20\n',
@@ -743,7 +748,7 @@ describe('the container image detectContainerImage suggests', () => {
       basis:
         '`.devcontainer/devcontainer.json` 的 image 字段是 `golang:1.22`，和项目的开发容器用同一个镜像',
     });
-    expect(detectContainerImage({ '.devcontainer.json': '{ "image": "rust:1.78" }' })?.image).toBe(
+    expect(suggested({ '.devcontainer.json': '{ "image": "rust:1.78" }' })?.image).toBe(
       'rust:1.78',
     );
   });
@@ -759,7 +764,7 @@ describe('the container image detectContainerImage suggests', () => {
       '  "postCreateCommand": "echo \\"//\\" && npm ci"',
       '}',
     ].join('\n');
-    expect(detectContainerImage({ [DEVCONTAINER]: text })?.image).toBe(
+    expect(suggested({ [DEVCONTAINER]: text })?.image).toBe(
       'mcr.microsoft.com/devcontainers/typescript-node:1-20-bookworm',
     );
     expect(JSON.parse(stripJsonc(text))).toEqual({
@@ -768,9 +773,9 @@ describe('the container image detectContainerImage suggests', () => {
       postCreateCommand: 'echo "//" && npm ci',
     });
     // A byte order mark and Windows line ends too.
-    expect(
-      detectContainerImage({ [DEVCONTAINER]: '\uFEFF{\r\n"image": "node:22" // x\r\n}' }),
-    ).toMatchObject({ image: 'node:22' });
+    expect(suggested({ [DEVCONTAINER]: '\uFEFF{\r\n"image": "node:22" // x\r\n}' })).toMatchObject({
+      image: 'node:22',
+    });
   });
 
   it('allows trailing commas, after a comment too', () => {
@@ -780,26 +785,24 @@ describe('the container image detectContainerImage suggests', () => {
   "forwardPorts": [3000, 8000,],
   "customizations": {}, // last
 }`;
-    expect(detectContainerImage({ [DEVCONTAINER]: text })?.image).toBe('python:3.12');
+    expect(suggested({ [DEVCONTAINER]: text })?.image).toBe('python:3.12');
     // A comma in a string is no trailing comma.
     expect(JSON.parse(stripJsonc('{ "a": "x,}", }'))).toEqual({ a: 'x,}' });
   });
 
   it('suggests nothing from a devcontainer built from a Dockerfile, and goes on', () => {
     const built = '{ "build": { "dockerfile": "Dockerfile" } }';
-    expect(detectContainerImage({ [DEVCONTAINER]: built })).toBeNull();
-    expect(detectContainerImage({ [DEVCONTAINER]: '{ "dockerFile": "Dockerfile" }' })).toBeNull();
-    expect(
-      detectContainerImage({ [DEVCONTAINER]: '{ "dockerComposeFile": "compose.yaml" }' }),
-    ).toBeNull();
-    expect(detectContainerImage({ [DEVCONTAINER]: built, '.nvmrc': 'v20.11.0\n' })).toEqual({
+    expect(suggested({ [DEVCONTAINER]: built })).toBeNull();
+    expect(suggested({ [DEVCONTAINER]: '{ "dockerFile": "Dockerfile" }' })).toBeNull();
+    expect(suggested({ [DEVCONTAINER]: '{ "dockerComposeFile": "compose.yaml" }' })).toBeNull();
+    expect(suggested({ [DEVCONTAINER]: built, '.nvmrc': 'v20.11.0\n' })).toEqual({
       image: 'node:20',
       basis:
         '`.nvmrc` 指定 Node `v20.11.0`，用 Docker 官方的 `node:20` 镜像；没有用的：`.devcontainer/devcontainer.json` 用 Dockerfile 构建镜像，没有 image 字段',
     });
     // The other devcontainer file comes next.
     expect(
-      detectContainerImage({ [DEVCONTAINER]: built, '.devcontainer.json': '{"image":"node:22"}' }),
+      suggested({ [DEVCONTAINER]: built, '.devcontainer.json': '{"image":"node:22"}' }),
     ).toMatchObject({ image: 'node:22' });
   });
 
@@ -814,18 +817,18 @@ describe('the container image detectContainerImage suggests', () => {
       '{ "image": 20 }',
       '{ "image": "  " }',
     ]) {
-      expect(detectContainerImage({ [DEVCONTAINER]: text })).toBeNull();
+      expect(suggested({ [DEVCONTAINER]: text })).toBeNull();
     }
     expect(
-      detectContainerImage({ [DEVCONTAINER]: '{ "image": ', '.python-version': '3.12\n' })?.basis,
+      suggested({ [DEVCONTAINER]: '{ "image": ', '.python-version': '3.12\n' })?.basis,
     ).toContain('没有用的：`.devcontainer/devcontainer.json` 解析不了');
   });
 
   it('suggests nothing from an image with a variable in it', () => {
     // A devcontainer variable, which only the dev container tools fill in.
     const text = `{ "image": "mcr.microsoft.com/devcontainers/base:\${localEnv:VARIANT}" }`;
-    expect(detectContainerImage({ [DEVCONTAINER]: text })).toBeNull();
-    expect(detectContainerImage({ [DEVCONTAINER]: text, '.nvmrc': '22' })).toMatchObject({
+    expect(suggested({ [DEVCONTAINER]: text })).toBeNull();
+    expect(suggested({ [DEVCONTAINER]: text, '.nvmrc': '22' })).toMatchObject({
       image: 'node:22',
       basis: expect.stringContaining('里有变量'),
     });
@@ -834,41 +837,35 @@ describe('the container image detectContainerImage suggests', () => {
   it('suggests no image that cannot be registered', () => {
     for (const image of ['--privileged', 'node 20', `node:${'2'.repeat(600)}`]) {
       const text = JSON.stringify({ image });
-      expect(detectContainerImage({ [DEVCONTAINER]: text })).toBeNull();
-      expect(detectContainerImage({ [DEVCONTAINER]: text, '.nvmrc': '20' })).toMatchObject({
+      expect(suggested({ [DEVCONTAINER]: text })).toBeNull();
+      expect(suggested({ [DEVCONTAINER]: text, '.nvmrc': '20' })).toMatchObject({
         image: 'node:20',
         basis: expect.stringContaining('的 image 字段不能登记：'),
       });
     }
     // Nor one a version file would make too long.
-    expect(detectContainerImage({ '.nvmrc': `${'2'.repeat(600)}\n` })).toBeNull();
+    expect(suggested({ '.nvmrc': `${'2'.repeat(600)}\n` })).toBeNull();
   });
 
   it('takes the major version of .nvmrc and .node-version', () => {
     for (const version of ['20', 'v20', '20.11.0', 'v20.11.0', '20.x', '  20.11.1  ']) {
-      expect(detectContainerImage({ '.nvmrc': `${version}\n` })?.image).toBe('node:20');
-      expect(detectContainerImage({ '.node-version': version })?.image).toBe('node:20');
+      expect(suggested({ '.nvmrc': `${version}\n` })?.image).toBe('node:20');
+      expect(suggested({ '.node-version': version })?.image).toBe('node:20');
     }
-    expect(detectContainerImage({ '.nvmrc': '# the LTS\n\n22.1.0 # current\n' })).toEqual({
+    expect(suggested({ '.nvmrc': '# the LTS\n\n22.1.0 # current\n' })).toEqual({
       image: 'node:22',
       basis: '`.nvmrc` 指定 Node `22.1.0`，用 Docker 官方的 `node:22` 镜像',
     });
     // .nvmrc first.
-    expect(detectContainerImage({ '.nvmrc': '18', '.node-version': '18' })?.basis).toMatch(
-      /^`\.nvmrc`/,
-    );
+    expect(suggested({ '.nvmrc': '18', '.node-version': '18' })?.basis).toMatch(/^`\.nvmrc`/);
   });
 
   it('takes the major and minor version of .python-version', () => {
     for (const version of ['3.12', '3.12.4', '3.13.0rc1', '3.12.4\n3.11.9\n']) {
-      expect(detectContainerImage({ '.python-version': version })?.image).toMatch(
-        /^python:3\.1[23]$/,
-      );
+      expect(suggested({ '.python-version': version })?.image).toMatch(/^python:3\.1[23]$/);
     }
-    expect(detectContainerImage({ '.python-version': '3.12.4\n3.11.9\n' })?.image).toBe(
-      'python:3.12',
-    );
-    expect(detectContainerImage({ '.python-version': '3' })).toBeNull();
+    expect(suggested({ '.python-version': '3.12.4\n3.11.9\n' })?.image).toBe('python:3.12');
+    expect(suggested({ '.python-version': '3' })).toBeNull();
   });
 
   it('takes nodejs, python, golang and rust from .tool-versions in its line order', () => {
@@ -879,10 +876,10 @@ describe('the container image detectContainerImage suggests', () => {
       ['rust 1.78.0', 'rust:1.78'],
     ];
     for (const [line, image] of cases) {
-      expect(detectContainerImage({ '.tool-versions': `${line}\n` })?.image).toBe(image);
+      expect(suggested({ '.tool-versions': `${line}\n` })?.image).toBe(image);
     }
     expect(
-      detectContainerImage({
+      suggested({
         '.tool-versions': '# tools\nterraform 1.7.0\nruby 3.3.0\ngolang 1.22.3 # go\n',
       }),
     ).toEqual({
@@ -890,9 +887,7 @@ describe('the container image detectContainerImage suggests', () => {
       basis: '`.tool-versions` 的 golang 指定 Go `1.22.3`，用 Docker 官方的 `golang:1.22` 镜像',
     });
     // Tools it does not know, a line without a version and versions it cannot make an image of.
-    expect(
-      detectContainerImage({ '.tool-versions': 'java 21\nnodejs\nrust stable\ngolang 1\n' }),
-    ).toBeNull();
+    expect(suggested({ '.tool-versions': 'java 21\nnodejs\nrust stable\ngolang 1\n' })).toBeNull();
   });
 
   it('skips what names no exact version, such as lts/*, system or pypy', () => {
@@ -908,9 +903,9 @@ describe('the container image detectContainerImage suggests', () => {
       ['.python-version', '3.12-dev'],
       ['.tool-versions', 'nodejs lts\npython system\n'],
     ] as const) {
-      expect(detectContainerImage({ [file]: text })).toBeNull();
+      expect(suggested({ [file]: text })).toBeNull();
     }
-    expect(detectContainerImage({ '.nvmrc': 'lts/*\n', '.python-version': '3.12\n' })).toEqual({
+    expect(suggested({ '.nvmrc': 'lts/*\n', '.python-version': '3.12\n' })).toEqual({
       image: 'python:3.12',
       basis:
         '`.python-version` 指定 Python `3.12`，用 Docker 官方的 `python:3.12` 镜像；没有用的：`.nvmrc` 的 `lts/*` 推不出具体的 Node 版本',
@@ -919,7 +914,7 @@ describe('the container image detectContainerImage suggests', () => {
 
   it('suggests only the first language named, and says the others were ignored', () => {
     expect(
-      detectContainerImage({
+      suggested({
         '.nvmrc': '20\n',
         '.node-version': '20.11.0\n',
         '.python-version': '3.12\n',
@@ -932,14 +927,13 @@ describe('the container image detectContainerImage suggests', () => {
     });
     // The devcontainer's image is the project's own: nothing is said of the version files.
     expect(
-      detectContainerImage({ [DEVCONTAINER]: '{"image":"node:20"}', '.python-version': '3.12' })
-        ?.basis,
+      suggested({ [DEVCONTAINER]: '{"image":"node:20"}', '.python-version': '3.12' })?.basis,
     ).not.toContain('python');
   });
 
   it('suggests nothing without any of its files', () => {
-    expect(detectContainerImage({})).toBeNull();
-    expect(detectContainerImage({ 'package.json': '{}', '.env.example': 'A=1' })).toBeNull();
+    expect(suggested({})).toBeNull();
+    expect(suggested({ 'package.json': '{}', '.env.example': 'A=1' })).toBeNull();
     expect(IMAGE_READ_FILES).toEqual([
       '.devcontainer/devcontainer.json',
       '.devcontainer.json',
@@ -959,7 +953,7 @@ describe('the container image detectContainerImage suggests', () => {
       const files = [...cells[1].matchAll(/`([^`]+)`/g)].map((m) => m[1] as string);
       for (const file of files) {
         expect(VERSION_FILES).toContain(file);
-        expect(detectContainerImage({ [file]: `${cells[2]}\n` })?.image, line).toBe(cells[3]);
+        expect(suggested({ [file]: `${cells[2]}\n` })?.image, line).toBe(cells[3]);
         rows++;
       }
     }
@@ -969,8 +963,8 @@ describe('the container image detectContainerImage suggests', () => {
   it('writes the basis in English with no Chinese left', () => {
     setLang('en');
     const cases = [
-      detectContainerImage({ [DEVCONTAINER]: '{"image":"node:20"}' }),
-      detectContainerImage({
+      suggested({ [DEVCONTAINER]: '{"image":"node:20"}' }),
+      suggested({
         [DEVCONTAINER]: '{ "build": {} }',
         '.devcontainer.json': `{ "image": "a:\${x}" }`,
         '.nvmrc': 'lts/*',
@@ -978,11 +972,11 @@ describe('the container image detectContainerImage suggests', () => {
         '.python-version': 'system',
         '.tool-versions': 'golang 1.22.3\npython 3.12.1\nrust 1.78.0\n',
       }),
-      detectContainerImage({ [DEVCONTAINER]: '{', '.nvmrc': '20' }),
-      detectContainerImage({ [DEVCONTAINER]: '{"dockerComposeFile":"x"}', '.nvmrc': '20' }),
-      detectContainerImage({ [DEVCONTAINER]: '{"name":"x"}', '.nvmrc': '20' }),
-      detectContainerImage({ [DEVCONTAINER]: '{"image":"-x"}', '.nvmrc': '20' }),
-      detectContainerImage({ '.tool-versions': 'nodejs 20\npython 3.12\n' }),
+      suggested({ [DEVCONTAINER]: '{', '.nvmrc': '20' }),
+      suggested({ [DEVCONTAINER]: '{"dockerComposeFile":"x"}', '.nvmrc': '20' }),
+      suggested({ [DEVCONTAINER]: '{"name":"x"}', '.nvmrc': '20' }),
+      suggested({ [DEVCONTAINER]: '{"image":"-x"}', '.nvmrc': '20' }),
+      suggested({ '.tool-versions': 'nodejs 20\npython 3.12\n' }),
     ];
     for (const found of cases) {
       expect(found).not.toBeNull();
@@ -1006,5 +1000,112 @@ describe('the container image detectContainerImage suggests', () => {
     expect(cases[6]?.basis).toContain(
       '`python:3.12` (the python line of `.tool-versions`) was ignored',
     );
+  });
+});
+
+describe('why the files detectContainerImage reads gave no image', () => {
+  const DEVCONTAINER = '.devcontainer/devcontainer.json';
+
+  it('gives the reasons when it suggests none, such as an .nvmrc of lts/*', () => {
+    expect(detectContainerImage({ '.nvmrc': 'lts/*\n' })).toEqual({
+      image: null,
+      imageSkipped: ['`.nvmrc` 的 `lts/*` 推不出具体的 Node 版本'],
+    });
+  });
+
+  it('gives none without any of its files', () => {
+    expect(detectContainerImage({})).toEqual({ image: null, imageSkipped: [] });
+    expect(detectContainerImage({ 'package.json': '{}', '.env.example': 'A=1' })).toEqual({
+      image: null,
+      imageSkipped: [],
+    });
+  });
+
+  it('gives a reason for every file there, in the order read', () => {
+    expect(
+      detectContainerImage({
+        [DEVCONTAINER]: '{ "build": { "dockerfile": "Dockerfile" } }',
+        '.devcontainer.json': '{',
+        '.nvmrc': 'lts/*',
+        '.node-version': '',
+        '.python-version': 'system',
+        '.tool-versions': 'ruby 3.3.0\nterraform 1.7.0\n',
+      }),
+    ).toEqual({
+      image: null,
+      imageSkipped: [
+        '`.devcontainer/devcontainer.json` 用 Dockerfile 构建镜像，没有 image 字段',
+        '`.devcontainer.json` 解析不了',
+        '`.nvmrc` 的 `lts/*` 推不出具体的 Node 版本',
+        '`.node-version` 是空的',
+        '`.python-version` 的 `system` 推不出具体的 Python 版本',
+        '`.tool-versions` 里没有 Node、Python、Go、Rust 的版本',
+      ],
+    });
+  });
+
+  it('says why a .tool-versions without a version of a known language gave none', () => {
+    const none = ['`.tool-versions` 里没有 Node、Python、Go、Rust 的版本'];
+    for (const text of ['', '# tools\n', 'java 21\nnodejs\n']) {
+      expect(detectContainerImage({ '.tool-versions': text }).imageSkipped).toEqual(none);
+    }
+    // A line of a known language that names no exact version says so itself, and nothing more.
+    expect(detectContainerImage({ '.tool-versions': 'ruby 3.3\nrust stable\n' })).toEqual({
+      image: null,
+      imageSkipped: ['`.tool-versions` 的 rust 的 `stable` 推不出具体的 Rust 版本'],
+    });
+    // Beside a suggested image, the basis says it too.
+    expect(detectContainerImage({ '.nvmrc': '20', '.tool-versions': 'ruby 3.3\n' })).toEqual({
+      image: {
+        image: 'node:20',
+        basis:
+          '`.nvmrc` 指定 Node `20`，用 Docker 官方的 `node:20` 镜像；没有用的：`.tool-versions` 里没有 Node、Python、Go、Rust 的版本',
+      },
+      imageSkipped: ['`.tool-versions` 里没有 Node、Python、Go、Rust 的版本'],
+    });
+  });
+
+  it('gives the same reasons as the basis of an image suggested', () => {
+    const built = '{ "dockerFile": "Dockerfile" }';
+    const found = detectContainerImage({ [DEVCONTAINER]: built, '.python-version': '3.12' });
+    expect(found.image?.image).toBe('python:3.12');
+    expect(found.imageSkipped).toEqual([
+      '`.devcontainer/devcontainer.json` 用 Dockerfile 构建镜像，没有 image 字段',
+    ]);
+    expect(found.image?.basis).toContain(`没有用的：${found.imageSkipped[0]}`);
+    // A devcontainer's image is taken before any version file is read.
+    expect(
+      detectContainerImage({ '.devcontainer.json': '{"image":"node:22"}', '.nvmrc': 'lts/*' }),
+    ).toEqual({
+      image: {
+        image: 'node:22',
+        basis: '`.devcontainer.json` 的 image 字段是 `node:22`，和项目的开发容器用同一个镜像',
+      },
+      imageSkipped: [],
+    });
+  });
+
+  it('gives the reasons in English with no Chinese left', () => {
+    setLang('en');
+    const found = detectContainerImage({
+      [DEVCONTAINER]: '{ "dockerComposeFile": "compose.yaml" }',
+      '.devcontainer.json': `{ "image": "a:\${x}" }`,
+      '.nvmrc': 'lts/*',
+      '.node-version': '',
+      '.python-version': 'pypy3.10-7.3.12',
+      '.tool-versions': 'java 21\n',
+    });
+    expect(found).toEqual({
+      image: null,
+      imageSkipped: [
+        '`.devcontainer/devcontainer.json` uses Docker Compose and has no image field',
+        `the image field \`a:\${x}\` of \`.devcontainer.json\` has a variable in it`,
+        "`.nvmrc`'s `lts/*` names no exact Node version",
+        '`.node-version` is empty',
+        "`.python-version`'s `pypy3.10-7.3.12` names no exact Python version",
+        '`.tool-versions` names no version of Node, Python, Go or Rust',
+      ],
+    });
+    expect(found.imageSkipped.join('\n')).not.toMatch(/[一-鿿]/);
   });
 });

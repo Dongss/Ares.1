@@ -130,12 +130,20 @@ export function containerSuggestionAdoptedNote(): string {
 
 /**
  * What the form says when detecting from the files committed on the target branch `branch`
- * suggested no image.
+ * suggested no image. `skipped`: why each file read gave none (`RepoDetection.imageSkipped`, in
+ * the Master's language), listed as they are; empty when none of the files is there, which the
+ * note says instead. Only whether it is empty matters here, never its wording.
  */
-export function containerNoSuggestionNote(branch: string): string {
+export function containerNoSuggestionNote(branch: string, skipped: readonly string[]): string {
+  if (skipped.length === 0) {
+    return t({
+      zh: `目标分支 ${branch} 上提交的 .devcontainer/devcontainer.json、.devcontainer.json、.nvmrc、.node-version、.python-version、.tool-versions 推不出镜像，没有建议；需要时自己填写。`,
+      en: `The .devcontainer/devcontainer.json, .devcontainer.json, .nvmrc, .node-version, .python-version and .tool-versions committed on the target branch ${branch} suggest no image; type one in if the project needs it.`,
+    });
+  }
   return t({
-    zh: `目标分支 ${branch} 上提交的 .devcontainer/devcontainer.json、.devcontainer.json、.nvmrc、.node-version、.python-version、.tool-versions 推不出镜像，没有建议；需要时自己填写。`,
-    en: `The .devcontainer/devcontainer.json, .devcontainer.json, .nvmrc, .node-version, .python-version and .tool-versions committed on the target branch ${branch} suggest no image; type one in if the project needs it.`,
+    zh: `读了目标分支 ${branch} 上提交的这些文件，没有建议：${skipped.join('；')}。需要时自己填写。`,
+    en: `The files committed on the target branch ${branch} were read, but none suggests an image: ${skipped.join('; ')}. Type one in if the project needs it.`,
   });
 }
 

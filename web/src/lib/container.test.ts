@@ -169,14 +169,41 @@ describe('the texts of the runtime environment form', () => {
     expect(hint).toContain('Saved blank, the image is cleared');
   });
 
-  it('name the files read when detecting suggested no image', () => {
-    const note = containerNoSuggestionNote('main');
+  it('name the files looked for when detecting found none of them', () => {
+    const note = containerNoSuggestionNote('main', []);
     expect(note).toContain('目标分支 main');
     for (const file of ['.devcontainer/devcontainer.json', '.nvmrc', '.tool-versions']) {
       expect(note).toContain(file);
     }
+    expect(note).toContain('推不出镜像，没有建议；需要时自己填写。');
     setLang('en');
-    expect(containerNoSuggestionNote('main')).toContain('the target branch main suggest no image');
+    expect(containerNoSuggestionNote('main', [])).toContain(
+      'the target branch main suggest no image',
+    );
+  });
+
+  // As the Master writes them, in its language; the note lists them as they are.
+  const zhSkipped = [
+    '`.nvmrc` 的 `lts/*` 推不出具体的 Node 版本',
+    '`.devcontainer.json` 用 Dockerfile 构建镜像，没有 image 字段',
+  ];
+  const enSkipped = [
+    "`.nvmrc`'s `lts/*` names no exact Node version",
+    '`.devcontainer.json` builds its image from a Dockerfile and has no image field',
+  ];
+
+  it('give why the files read suggested no image', () => {
+    expect(containerNoSuggestionNote('main', zhSkipped)).toBe(
+      '读了目标分支 main 上提交的这些文件，没有建议：`.nvmrc` 的 `lts/*` 推不出具体的 Node 版本；`.devcontainer.json` 用 Dockerfile 构建镜像，没有 image 字段。需要时自己填写。',
+    );
+    // Only the reasons given: not the list of every file looked for.
+    expect(containerNoSuggestionNote('dev', zhSkipped.slice(0, 1))).not.toContain(
+      '.python-version',
+    );
+    setLang('en');
+    expect(containerNoSuggestionNote('main', enSkipped)).toBe(
+      "The files committed on the target branch main were read, but none suggests an image: `.nvmrc`'s `lts/*` names no exact Node version; `.devcontainer.json` builds its image from a Dockerfile and has no image field. Type one in if the project needs it.",
+    );
   });
 
   const labels = () => [
@@ -226,7 +253,8 @@ describe('the texts of the runtime environment form', () => {
       containerSummary(null).note,
       containerEditLabel(null),
       containerEditLabel(node),
-      containerNoSuggestionNote('main'),
+      containerNoSuggestionNote('main', []),
+      containerNoSuggestionNote('main', enSkipped),
       containerClearWarning({ image: '' }, node) ?? '',
     ];
     expect(texts.join('\n')).not.toMatch(CHINESE);

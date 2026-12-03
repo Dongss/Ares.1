@@ -950,7 +950,8 @@ export function createApi(deps: ApiDeps): Hono {
 
   // Setup and verify commands suggested by the files at the root of the repo's target branch, as
   // committed, the variables its example env file lists, and the container image its
-  // devcontainer.json or version files suggest: a worktree's uncommitted changes play no part.
+  // devcontainer.json or version files suggest, with why the files read gave none: a worktree's
+  // uncommitted changes play no part.
   // Saves nothing.
   app.get('/api/repos/:id/detect', async (c) => {
     const repo = store.getRepo(c.req.param('id'));
@@ -972,7 +973,7 @@ export function createApi(deps: ApiDeps): Hono {
       branch: repo.targetBranch,
       commit: root.commit,
       ...detectProjectCommands(root),
-      image: detectContainerImage(imageFiles),
+      ...detectContainerImage(imageFiles),
     } satisfies RepoDetection);
   });
 

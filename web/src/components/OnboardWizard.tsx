@@ -374,6 +374,7 @@ function RuntimeStep(props: {
         container={container}
         suggestion={detection?.image}
         branch={detection?.branch ?? repo.targetBranch}
+        skipped={detection?.imageSkipped ?? []}
       />
       <div className="form-actions">
         <button

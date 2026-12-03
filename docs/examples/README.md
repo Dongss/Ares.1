@@ -100,7 +100,7 @@ Ares.1 自己的仓库登记时，启动命令先构建、再用临时的数据�
   - 先看 `.devcontainer/devcontainer.json`，再看根目录的 `.devcontainer.json`，取 `image` 字段。文件可以带 `//` 和 `/* */` 注释、末尾可以多一个逗号（VS Code 的写法），字符串里的 `//`（比如 URL）不算注释。解析不了、没有 `image`（比如只写了 `build` / `dockerFile`，用 Dockerfile 构建，或者用 Docker Compose）、`image` 里有 `${…}` 这样的变量时，都不从这个文件建议，接着看下一个。
   - 两个 devcontainer 文件都用不上时，按 `.nvmrc`、`.node-version`、`.python-version`、`.tool-versions` 的顺序看版本文件，用 Docker 官方的语言镜像，规则见下表。跳过空行和 `#` 注释，`.nvmrc`、`.node-version`、`.python-version` 只看第一个版本；`.tool-versions` 按行的顺序，只认 `nodejs`、`python`、`golang`、`rust` 四种，别的工具不管。`lts/*`、`node`、`system`、`pypy3.10` 这类推不出具体版本的跳过这一项。
   - 版本文件指定了好几种语言（或者同一种语言的不同版本）时，只建议排在最前面的一个，依据里写明其余几个被忽略了：一个官方镜像只有一种工具链，项目要几种时请换成都装好了的镜像（比如 devcontainer 用的那种）。
-  - 建议的镜像也要通过登记镜像时的校验（不能有空白、不能以 `-` 开头、最长 512 个字符），通不过就不建议。没用上的 devcontainer 文件和版本跳过的原因写在依据末尾。
+  - 建议的镜像也要通过登记镜像时的校验（不能有空白、不能以 `-` 开头、最长 512 个字符），通不过就不建议。没用上的 devcontainer 文件和版本跳过的原因（`.tool-versions` 里一种认识的语言的版本都没有时也有一条）推出了镜像时写在依据末尾；推不出来时没有依据，看板在表单里逐条写出这些原因，这几个文件一个都没有时列出找过的文件。
 
   | 版本文件 | 写法 | 建议的镜像 |
   |---|---|---|

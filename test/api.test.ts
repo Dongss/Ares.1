@@ -1175,6 +1175,7 @@ describe('HTTP API', () => {
       serve: null,
       envVars: null,
       image: null,
+      imageSkipped: [],
       basis: [
         expect.stringContaining('Node（pnpm）'),
         'Go：go.mod',
@@ -1214,8 +1215,9 @@ describe('HTTP API', () => {
     expect(basis[0]).not.toMatch(/[一-鿿]/);
     // No example env file: no variables, and no line on them.
     expect((res.json as RepoDetection).envVars).toBeNull();
-    // No devcontainer.json or version file: no image.
+    // No devcontainer.json or version file: no image, and no file to say anything of.
     expect((res.json as RepoDetection).image).toBeNull();
+    expect((res.json as RepoDetection).imageSkipped).toEqual([]);
   });
 
   it('suggests the image of the devcontainer.json committed on the target branch', async () => {
@@ -1278,7 +1280,49 @@ describe('HTTP API', () => {
 
     git(dir, 'rm', '-q', '.python-version');
     git(dir, 'commit', '-q', '-m', 'no python');
-    expect(((await call('GET', '/api/repos/mine/detect')).json as RepoDetection).image).toBeNull();
+    // The symlinks are not read, so there is nothing to say of them.
+    expect((await call('GET', '/api/repos/mine/detect')).json).toMatchObject({
+      image: null,
+      imageSkipped: [],
+    });
+  });
+
+  it('says why the files committed on the target branch suggest no image', async () => {
+    h = await harness();
+    const dir = initRepo();
+    writeFile(join(dir, '.nvmrc'), 'lts/*\n');
+    writeFile(join(dir, '.devcontainer.json'), '{ "build": { "dockerfile": "Dockerfile" } }\n');
+    git(dir, 'add', '-A');
+    git(dir, 'commit', '-q', '-m', 'no exact version');
+    // Uncommitted changes in the worktree play no part.
+    writeFile(join(dir, '.nvmrc'), '20\n');
+    expect((await call('POST', '/api/repos', { name: 'mine', path: dir })).status).toBe(201);
+
+    const res = await call('GET', '/api/repos/mine/detect');
+    expect(res.status).toBe(200);
+    expect(res.json).toMatchObject({
+      image: null,
+      imageSkipped: [
+        '`.devcontainer.json` 用 Dockerfile 构建镜像，没有 image 字段',
+        '`.nvmrc` 的 `lts/*` 推不出具体的 Node 版本',
+      ],
+    });
+
+    // In the Master's language.
+    setLang('en');
+    const en = (await call('GET', '/api/repos/mine/detect')).json as RepoDetection;
+    expect(en.imageSkipped).toEqual([
+      '`.devcontainer.json` builds its image from a Dockerfile and has no image field',
+      "`.nvmrc`'s `lts/*` names no exact Node version",
+    ]);
+
+    // With an image suggested, the files before it that gave none, as its basis says.
+    git(dir, 'commit', '-q', '-am', 'node 20');
+    const node = (await call('GET', '/api/repos/mine/detect')).json as RepoDetection;
+    expect(node.image?.image).toBe('node:20');
+    expect(node.imageSkipped).toEqual([
+      '`.devcontainer.json` builds its image from a Dockerfile and has no image field',
+    ]);
   });
 
   it('lists the variables of the example env file committed on the target branch', async () => {
@@ -1304,6 +1348,7 @@ describe('HTTP API', () => {
       serve: null,
       envVars: { names: ['DATABASE_URL'], file: '.env.example' },
       image: null,
+      imageSkipped: [],
       basis: [
         'Go：go.mod',
         '没有建议启动命令：从 go.mod 看不出服务怎么起；项目要起服务时请按实际情况填写',

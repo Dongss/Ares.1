@@ -12,7 +12,7 @@
 // else the official image of the first language its version files name (.nvmrc, .node-version,
 // .python-version, .tool-versions): node:<major>, python:<major.minor>, golang:<major.minor>,
 // rust:<major.minor>; nothing from an alias such as lts/*, and nothing that does not pass
-// `containerImageProblem`.
+// `containerImageProblem`. With or without an image, why each file read gave none.
 // The rules follow the tables of docs/examples/README.md ("在看板上登记仓库"), the one place they
 // are written for people; change both together.
 //
@@ -20,9 +20,14 @@
 // that does: the caller reads the files (`committedRootFiles` and `committedFileContents` in
 // src/workspace/git.ts), so the rules are tested on plain objects, and they stay free to be
 // shared with the dashboard, which cannot bundle Node modules. The types the API returns,
-// `DetectedCommands` and `DetectedImage`, live in src/api/types.ts, which the dashboard imports.
+// `DetectedCommands` and `ImageDetection`, live in src/api/types.ts, which the dashboard imports.
 
-import type { DetectedCommands, DetectedEnvVars, DetectedImage } from '../api/types.js';
+import type {
+  DetectedCommands,
+  DetectedEnvVars,
+  DetectedImage,
+  ImageDetection,
+} from '../api/types.js';
 import {
   containerImageProblem,
   isEnvName,
@@ -716,19 +721,20 @@ const LANGUAGE_NAMES: Readonly<Record<Language, string>> = {
  * node:<major>, python:<major.minor>, golang:<major.minor>, rust:<major.minor>, skipping what
  * names no exact version (`lts/*`, `system`, `pypy3.10`). One image only: the first; the basis
  * says which others were ignored, and why the files there suggested nothing. Any image suggested
- * passes `containerImageProblem`.
+ * passes `containerImageProblem`. `imageSkipped`: why each file read gave no image, in the order
+ * read, whether an image was suggested or not; every file there that gave none has at least one
+ * reason, so it is empty only without any of the files.
  */
-export function detectContainerImage(
-  contents: Readonly<Record<string, string>>,
-): DetectedImage | null {
-  // What was there but suggests nothing, for the basis of an image suggested from a later file.
+export function detectContainerImage(contents: Readonly<Record<string, string>>): ImageDetection {
+  // What was there but suggests nothing, for people, and for the basis of an image suggested
+  // from a later file.
   const skipped: string[] = [];
   for (const file of DEVCONTAINER_FILES) {
     const text = contents[file];
     if (text === undefined) continue;
     const found = devcontainerImage(file, text);
     if ('image' in found) {
-      return {
+      const image: DetectedImage = {
         image: found.image,
         basis: withSkipped(
           t({
@@ -738,6 +744,7 @@ export function detectContainerImage(
           skipped,
         ),
       };
+      return { image, imageSkipped: skipped };
     }
     skipped.push(found.skipped);
   }
@@ -751,7 +758,7 @@ export function detectContainerImage(
     skipped.push(...found.skipped);
   }
   const [chosen, ...rest] = named;
-  if (chosen === undefined) return null;
+  if (chosen === undefined) return { image: null, imageSkipped: skipped };
   const others: VersionImage[] = [];
   for (const other of rest) {
     if (other.image !== chosen.image && !others.some((o) => o.image === other.image)) {
@@ -771,7 +778,10 @@ export function detectContainerImage(
           zh: `；${join(listed)}被忽略了：只建议排在最前面的一个，项目要几种工具链时请换成都装好了的镜像`,
           en: `; ${join(listedEn)} ${others.length === 1 ? 'was' : 'were'} ignored, as only the first is suggested: if the project needs several toolchains, pick an image that has them all`,
         });
-  return { image: chosen.image, basis: withSkipped(`${lead}${ignored}`, skipped) };
+  return {
+    image: { image: chosen.image, basis: withSkipped(`${lead}${ignored}`, skipped) },
+    imageSkipped: skipped,
+  };
 }
 
 function upperFirst(text: string): string {
@@ -902,7 +912,10 @@ function versionFile(file: string, text: string): { named: VersionImage[]; skipp
   return versionImage(language, version, code(file));
 }
 
-/** The images of the lines of .tool-versions for the languages known, in the file's order. */
+/**
+ * The images of the lines of .tool-versions for the languages known, in the file's order; when it
+ * has no line with a version of one (only other tools, or none at all), a reason saying so.
+ */
 function toolVersions(text: string): { named: VersionImage[]; skipped: string[] } {
   const named: VersionImage[] = [];
   const skipped: string[] = [];
@@ -920,6 +933,15 @@ function toolVersions(text: string): { named: VersionImage[]; skipped: string[] 
     );
     named.push(...found.named);
     skipped.push(...found.skipped);
+  }
+  if (named.length === 0 && skipped.length === 0) {
+    const languages = Object.values(LANGUAGE_NAMES);
+    skipped.push(
+      t({
+        zh: `${code('.tool-versions')} 里没有 ${join(languages)} 的版本`,
+        en: `${code('.tool-versions')} names no version of ${languages.slice(0, -1).join(', ')} or ${languages.at(-1)}`,
+      }),
+    );
   }
   return { named, skipped };
 }
