@@ -432,7 +432,15 @@ export class Master {
       });
     const issues = bridge('github', opts.github);
     const gitlabIssues = bridge('gitlab', opts.gitlab);
-    const backlog = new LocalBacklog({ store, engine, config, scouting, refreshTemplates });
+    const backlog = new LocalBacklog({
+      store,
+      engine,
+      paths,
+      config,
+      scouting,
+      nodeMissing,
+      refreshTemplates,
+    });
     const notifier = new SystemNotifier(store, config, opts.notice);
     const webhook = new WebhookNotifier(store, config, {
       fetch: opts.fetch,
