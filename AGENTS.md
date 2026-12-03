@@ -115,6 +115,8 @@ src/
                       worktree and keeping them out of commits
   workspace/target-sync.ts keeping a repo's target branch in step with a remote, whatever reaches
                       it: pulling by fast-forward, pushing once it moved, whether a Run merges
+  workspace/remote-merge.ts the target branch diverged from the remote's: the Master merges it by
+                      itself or hands the merge to a Run; shared by GitHub, GitLab, local backlog
   workspace/detect.ts the setup, verify and start commands a repo's root files suggest, and the
                       variables its example env file lists (pure; the rules follow the table of
                       docs/examples/README.md)
