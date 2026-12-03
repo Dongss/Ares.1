@@ -6,6 +6,13 @@ import type { HostPlatform, Repo } from '../../../src/store/types.js';
 import { IterationCard } from '../components/IterationCard.js';
 import { Badge, Empty, ErrorBox, Pre } from '../components/ui.js';
 import { api } from '../lib/api.js';
+import {
+  AVAILABILITY_REFRESH_MS,
+  availabilityOutdatedBy,
+  sleepTip,
+  sleepTipNotes,
+  sleepTipTitle,
+} from '../lib/availability.js';
 import { repoSourceOf } from '../lib/config.js';
 import {
   countRunFilters,
@@ -85,6 +92,7 @@ export function HomePage({
     return (
       <div className="home">
         <OutagesPanel />
+        <SleepPanel />
         <OpenIterations repoId={null} />
         <Empty>
           {t({
@@ -135,6 +143,7 @@ export function HomePage({
   return (
     <div className="home">
       <OutagesPanel />
+      <SleepPanel />
       <RunFilters filter={filter} counts={counts} repos={repos} />
       <OpenIterations repoId={filter.repoId} />
       {sections.length === 0 ? (
@@ -217,6 +226,46 @@ function OutageRow({ outage, now }: { outage: AgentOutageView; now: Date }) {
           </div>
         ))}
     </li>
+  );
+}
+
+/**
+ * When the machine slept with work switched on for more than SLEEP_TIP_SHARE of the last 24 hours:
+ * how long, how much work that cost, why the Master did not keep it awake if it could not, and
+ * what to do. Nothing otherwise, nor when the figures cannot be loaded: the stats page shows them.
+ */
+function SleepPanel() {
+  // The day ends now: a night's sleep leaves the last 24 hours as the day goes on.
+  const tick = useTick(AVAILABILITY_REFRESH_MS);
+  const availability = useResource(() => api.availability(), `availability:${tick}`);
+  const health = useResource(() => api.health(), 'health');
+  useReloadOn(
+    () => {
+      availability.reload();
+      health.reload();
+    },
+    (e) => availabilityOutdatedBy(e.type),
+  );
+  const tip = availability.data ? sleepTip(availability.data.day) : null;
+  if (!tip) return null;
+  return (
+    <section className="panel panel-attention sleep-tip" aria-live="polite">
+      <h2>{sleepTipTitle()}</h2>
+      <p>{tip}</p>
+      {sleepTipNotes(health.data?.keepAwake).map((note) => (
+        <p key={note} className="hint">
+          {note}
+        </p>
+      ))}
+      <p className="hint">
+        <a href={href.stats}>
+          {t({
+            zh: '在统计页看最近 7 天能干活的时间',
+            en: 'Time able to work over the last 7 days, on the Stats page',
+          })}
+        </a>
+      </p>
+    </section>
   );
 }
 

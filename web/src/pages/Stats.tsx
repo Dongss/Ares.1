@@ -4,8 +4,18 @@ import { t } from '../../../src/i18n.js';
 import type { Repo } from '../../../src/store/types.js';
 import { Collapsible, Empty, ErrorBox } from '../components/ui.js';
 import { api } from '../lib/api.js';
+import {
+  AVAILABILITY_REFRESH_MS,
+  type AvailabilityRow,
+  availabilityOutdatedBy,
+  availabilityRows,
+  availabilityText,
+  keepAwakeText,
+  sleepAdvice,
+  sleptMuch,
+} from '../lib/availability.js';
 import { formatCost, formatDuration, formatTokens } from '../lib/format.js';
-import { useReloadOn, useResource } from '../lib/hooks.js';
+import { useReloadOn, useResource, useTick } from '../lib/hooks.js';
 import {
   agentLabel,
   average,
@@ -41,6 +51,7 @@ export function StatsPage({ repos }: { repos: Repo[] }) {
   return (
     <div className="stats">
       <h1>{t({ zh: '统计', en: 'Stats' })}</h1>
+      <AvailabilitySection />
       <StatsFilters filter={filter} repos={repos} />
       <ErrorBox>{stats.error}</ErrorBox>
       {stats.data ? (
@@ -60,6 +71,89 @@ export function StatsPage({ repos }: { repos: Repo[] }) {
       ) : (
         !stats.error && <Empty>{t({ zh: '加载中…', en: 'Loading…' })}</Empty>
       )}
+    </div>
+  );
+}
+
+/**
+ * How much of the last 7 days the Master could work, and what kept it from working the rest;
+ * whether it keeps the machine from sleeping now. Of the Master as a whole, so above the filters.
+ */
+function AvailabilitySection() {
+  // The window ends now: it moves on with no event at all.
+  const tick = useTick(AVAILABILITY_REFRESH_MS);
+  const availability = useResource(() => api.availability(), `availability:${tick}`);
+  const health = useResource(() => api.health(), 'health');
+  useReloadOn(
+    () => {
+      availability.reload();
+      health.reload();
+    },
+    (e) => availabilityOutdatedBy(e.type),
+  );
+  const week = availability.data?.week;
+  const rows = week ? availabilityRows(week) : [];
+  return (
+    <Section title={t({ zh: '能干活的时间（最近 7 天）', en: 'Time able to work (last 7 days)' })}>
+      <ErrorBox>{availability.error ?? health.error}</ErrorBox>
+      {week ? (
+        <div className="card availability">
+          <AvailabilityBar rows={rows} />
+          <table className="table availability-table">
+            <tbody>
+              {rows.map((row) => (
+                <tr key={row.id}>
+                  <td>
+                    <i className={`key key-${row.id}`} aria-hidden="true" />
+                    {row.label}
+                    <span className="hint availability-note">{row.note}</span>
+                  </td>
+                  <td className="num">{formatDuration(row.ms)}</td>
+                  <td className="num">{row.share}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {health.data && (
+            <p
+              className={
+                health.data.keepAwake.state === 'unavailable'
+                  ? 'availability-keep-awake text-attention'
+                  : 'availability-keep-awake'
+              }
+            >
+              {keepAwakeText(health.data.keepAwake)}
+            </p>
+          )}
+          {sleptMuch(week) && <p className="hint text-attention">{sleepAdvice()}</p>}
+          <p className="hint">
+            {t({
+              zh: '能干活：工作开关开着、机器醒着；开关关着期间的睡眠算作开关关着。Master 没在运行的时间检测不到，算在能干活里。最近 7×24 小时到现在为止，不受下面的时间范围和仓库筛选影响。',
+              en: 'Able to work: work switched on and the machine awake; sleep while work was switched off counts as switched off. Time the Master was not running cannot be told apart and counts as able to work. The last 7 × 24 hours up to now, whatever the range and repo chosen below.',
+            })}
+          </p>
+        </div>
+      ) : (
+        !availability.error && <Empty>{t({ zh: '加载中…', en: 'Loading…' })}</Empty>
+      )}
+    </Section>
+  );
+}
+
+/** The parts of the week end to end, each as wide as its share; the table below gives figures. */
+function AvailabilityBar({ rows }: { rows: AvailabilityRow[] }) {
+  const parts = rows.filter((row) => row.fraction > 0);
+  if (parts.length === 0) return null;
+  return (
+    <div className="availability-bar" role="img" aria-label={availabilityText(rows)}>
+      {parts.map((row) => (
+        <span
+          key={row.id}
+          className={`seg seg-${row.id}`}
+          style={{ flexGrow: row.fraction }}
+          title={`${row.label} ${formatDuration(row.ms)} · ${row.share}`}
+        />
+      ))}
     </div>
   );
 }

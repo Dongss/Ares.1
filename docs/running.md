@@ -2323,7 +2323,7 @@ cron 不会在任务结束后结束它启动的进程。停掉时把这一行注
 - Linux：起 `systemd-inhibit --what=idle:sleep --who=ares1 --why=<说明> --mode=block /bin/sh -c '<循环>'`，阻止空闲和睡眠（`systemd-inhibit --list` 能看到它）。循环每 10 秒看一次 Master 和 `systemd-inhibit` 自己还在不在，有一个不在就退出，锁随之放开；不用 `sleep infinity`，否则 Master 被 `kill -9` 后锁会一直留着。需要 systemd（logind）：没有 systemd 的机器（比如容器里）上 `systemd-inhibit` 起来就失败，Master 按上面的规则隔一会儿重起，`master.out` 里会一直有 `[防睡眠]` 的记录，这时把 `keep_awake` 设成 `false`。
 - 其他平台，或者 PATH 里找不到 `caffeinate`、`systemd-inhibit`：不报错，Master 照常工作，在事件列表里记一条全局事件 `master.keep_awake_unavailable`（看板「事件」页能看到，标成橙色，写明「这台机器上没法阻止睡眠」和原因；见上面的「全局事件」），数据是 `{ platform, reason, program }`：`platform` 是 Node 的平台名（如 `win32`），`reason` 是 `unsupported_platform`（不是 macOS 或 Linux）或 `program_missing`（找不到程序，这时 `program` 是程序名）。每次 Master 启动最多记一条；装好程序后，下次打开工作开关或配置重新加载时就会用上。
 
-`/api/health` 的 `keepAwake` 说明现在的情况，看板据此显示：
+`/api/health` 的 `keepAwake` 说明现在的情况，看板据此在「统计」页的「能干活的时间」面板里写一句（见下面的「能干活的时间」）：「Master 正在阻止这台机器睡眠（caffeinate）」，「没有阻止这台机器睡眠」加上原因（`keep_awake` 关着、工作开关关着），防睡眠的程序意外退出、等着重起，或者「这台机器上没法阻止睡眠」加上原因（只支持 macOS 和 Linux、PATH 里找不到程序），没法阻止时标成橙色。字段：
 
 - `state`：`active`（持有锁）、`off`（这台机器能阻止睡眠，但现在没有持有）或 `unavailable`（这台机器上做不到）。
 - `reason`：`active` 时为 `null`；`off` 时是 `disabled`（`keep_awake: false`）、`not_working`（工作开关关着）、`restarting`（子进程意外退出，等着重起）或 `stopped`（Master 正在退出）；`unavailable` 时是 `unsupported_platform` 或 `program_missing`。
@@ -2382,6 +2382,12 @@ API `GET /api/availability` 返回最近 24 小时和最近 7×24 小时的这�
 
 - `at`：算的时刻（ISO），也是两段时间的终点。
 - `day`、`week`：最近 24 小时、最近 7×24 小时。`from`、`to` 是起止时间（ISO），`totalMs` 是整段的毫秒数，`workingMs`、`switchedOffMs`、`sleptMs` 分别是能干活、开关关着、机器睡眠的毫秒数，三者之和等于 `totalMs`。
+
+看板上：
+
+- 「统计」页最上面（时间范围和仓库筛选的上方，不受它们影响）是「能干活的时间（最近 7 天）」面板：一条按比例分段的横条，下面三行「能干活」「开关关着」「机器睡眠」，各自的时长和占比。占比取整数，按最大余数分配，三者加起来正好是 100%；大于 0 却不到 1% 的写成「<1%」。再下面一行写防睡眠现在的状态（见上面 `/api/health` 的 `keepAwake`）。最近 7 天开关开着时机器睡眠超过 30% 时，附一句提示：合盖或用电池时 macOS 照样会睡，要让 Master 晚上和周末也干活就插电、不合盖，或者跑在常开的机器上（就是上面「软件做不到的部分」）。
+- 首页：最近 24 小时里开关开着时机器睡眠超过 30%（正好 30% 不算）时，在最上面显示一个橙色的提示「机器睡得太多」，写明开关开着时机器睡了多久、占多少，这些时间 Master 本可以干活却什么也做不了，以及能干活的只有多久、占多少；接着是同样的插电、不合盖的建议和到统计页的链接。这台机器上没法阻止睡眠，或者 `keep_awake` 关着时，先写明这一点。不超过 30% 时不显示。
+- 两处在记下睡眠（`master.slept`）、打开或关闭工作开关（`master.working`）、配置重新加载（`config.reloaded`）、发现没法阻止睡眠（`master.keep_awake_unavailable`）时刷新；两段时间都到现在为止，没有事件时也每 5 分钟刷新一次，所以一夜的睡眠移出最近 24 小时后，首页的提示自己消失。
 
 ## 手动升级
 

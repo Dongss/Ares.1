@@ -20,9 +20,10 @@
   --diff-add: #e6f6ea;
   --diff-del: #fdecec;
   --diff-hunk: #eef3fc;
-  /* chart series: categorical slots 1 and 2, validated for color vision deficiency */
+  /* chart series: categorical slots 1 to 3, validated together for color vision deficiency */
   --series-1: #2a78d6;
   --series-2: #eb6834;
+  --series-3: #00b894;
   --radius: 8px;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   color-scheme: light;
@@ -52,6 +53,7 @@
     --diff-hunk: #1c2a44;
     --series-1: #3987e5;
     --series-2: #d95926;
+    --series-3: #00a888;
     color-scheme: dark;
   }
 }
@@ -573,6 +575,15 @@ textarea:focus {
 }
 .outages .outages-note {
   margin: 0;
+}
+
+/* The Home page's tip when the machine slept through much of the last 24 hours. */
+.sleep-tip {
+  margin-bottom: 20px;
+  border-left: 3px solid var(--attention);
+}
+.sleep-tip p:last-child {
+  margin-bottom: 0;
 }
 
 /* ---- iterations: the Iterations page and the card on Home ------------------- */
@@ -2269,6 +2280,51 @@ button.flow-stage-body:hover:not(:disabled) {
 .key-scouts,
 .seg-scouts {
   background: var(--series-2);
+}
+
+/* Time able to work: a thin bar split into its parts, the table below giving the figures. */
+.availability > :last-child {
+  margin-bottom: 0;
+}
+.availability-bar {
+  display: flex;
+  gap: 2px;
+  height: 8px;
+  margin-bottom: 12px;
+  overflow: hidden;
+  border-radius: 4px;
+}
+.availability-bar .seg {
+  display: block;
+  flex-basis: 0;
+  min-width: 2px;
+}
+.key-working,
+.seg-working {
+  background: var(--series-1);
+}
+.key-switchedOff,
+.seg-switchedOff {
+  background: var(--series-3);
+}
+.key-slept,
+.seg-slept {
+  background: var(--series-2);
+}
+.availability-table {
+  margin-bottom: 10px;
+}
+.availability-table .key {
+  margin-right: 8px;
+}
+.availability-note {
+  margin-left: 10px;
+}
+.availability-keep-awake {
+  margin: 0 0 6px;
+}
+.availability > .hint {
+  margin: 0 0 6px;
 }
 .chart-plot {
   display: grid;
