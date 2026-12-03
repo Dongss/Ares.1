@@ -42,7 +42,7 @@ import {
   Upgrader,
 } from './upgrade/upgrader.js';
 import { errorMessage, newId, nowIso, parseJson, StoppableWork } from './util.js';
-import { dockerBin } from './verify/commands.js';
+import { dockerBin, sweepEnvFileDirs } from './verify/commands.js';
 import { removeLeftoverServiceContainers } from './verify/serve.js';
 import { RepoTrials } from './verify/trial.js';
 import { git, revParse } from './workspace/git.js';
@@ -115,6 +115,12 @@ export interface MasterOptions {
    * (tests move it on).
    */
   now?: () => number;
+  /**
+   * Where leftover env-files of containers are swept from (`sweepEnvFileDirs`); default the
+   * system's temporary directory, where they are written. Tests give one of their own: the
+   * machine's may hold a great many entries, gone through again by each Master they open.
+   */
+  envFileRoot?: string;
   /** How long the engine waits before retrying an agent that errored (tests shorten it). */
   agentRetryBackoff?: Backoff;
   /** How long a Run waits for its rate-limited agent's quota (tests shorten it). */
@@ -462,7 +468,8 @@ export class Master {
     });
     // Leftover worktrees of failed and cancelled Runs, and of trials a Master stopped in, go with
     // the raw logs: at start, once the engine has recovered the Runs, and then daily; so do the
-    // containers of the services a Master stopped in.
+    // containers of the services a Master stopped in, and the env-files of containers left a day
+    // in the system's temporary directory.
     const logPruner = new RawLogPruner(store, opts.now, () => {
       engine.sweepLeftoverWorkspaces().catch((err) => {
         console.warn(
@@ -485,6 +492,14 @@ export class Master {
           t({
             zh: `[容器] 补删服务留下的容器失败：${errorMessage(err)}`,
             en: `[containers] Could not remove the leftover containers of services: ${errorMessage(err)}`,
+          }),
+        );
+      });
+      sweepEnvFileDirs({ root: opts.envFileRoot, now: (opts.now ?? Date.now)() }).catch((err) => {
+        console.warn(
+          t({
+            zh: `[容器] 补删系统临时目录里留下的 env-file 目录（ares1-env-*）失败：${errorMessage(err)}`,
+            en: `[containers] Could not remove the leftover env-file directories (ares1-env-*) in the system's temporary directory: ${errorMessage(err)}`,
           }),
         );
       });

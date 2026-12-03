@@ -1,4 +1,15 @@
-import { chmodSync, existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  lutimesSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AGENT_GH_TOKEN, agentEnv } from '../src/adapters/process.js';
@@ -7,6 +18,7 @@ import {
   type CommandContainer,
   commandContainer,
   dockerBin,
+  ENV_FILE_DIR_MAX_AGE_MS,
   environmentProblem,
   firstMissingCommand,
   firstProgram,
@@ -14,12 +26,15 @@ import {
   missingProgram,
   runCommand,
   runCommands,
+  sweepEnvFileDirs,
 } from '../src/verify/commands.js';
 import {
   FAKE_DOCKER_MISSING_IMAGE,
   FAKE_DOCKER_NO_SHELL_IMAGE,
   type FakeDocker,
   fakeDocker,
+  type Harness,
+  harness,
   readEnvFile,
   tmpDir,
   waitFor,
@@ -834,5 +849,132 @@ describe('runCommand in a container', () => {
       /^Verify command `npm test` failed \(exit code 125\)/,
     );
     expect(formatCommandFailure(image)).not.toMatch(CJK);
+  });
+});
+
+describe('sweepEnvFileDirs', () => {
+  let h: Harness | undefined;
+  afterEach(async () => {
+    await h?.close();
+    h = undefined;
+    vi.restoreAllMocks();
+  });
+
+  const DAY = ENV_FILE_DIR_MAX_AGE_MS;
+  /** Sets the times of `path` itself, a symbolic link's own and not its target's, `ago` ms back. */
+  const age = (path: string, ago: number) => {
+    const at = new Date(Date.now() - ago);
+    lutimesSync(path, at, at);
+  };
+  const CJK = /[　-〿一-鿿＀-￯]/;
+  /** A directory as `writeEnvFile` leaves one, named `name` in `root`, `ago` ms old. */
+  const envDir = (root: string, name: string, ago: number) => {
+    const dir = join(root, name);
+    mkdirSync(dir, { mode: 0o700 });
+    writeFileSync(join(dir, 'env'), 'TOKEN=s3cret\n', { mode: 0o600 });
+    age(dir, ago);
+    return dir;
+  };
+
+  it('removes only the directories of env-files of this user older than a day', async () => {
+    const root = tmpDir();
+    const old = envDir(root, 'ares1-env-old', DAY + 60_000);
+    const fresh = envDir(root, 'ares1-env-fresh', DAY - 60_000);
+    const other = envDir(root, 'ares1-other-old', 7 * DAY);
+    const file = join(root, 'ares1-env-file');
+    writeFileSync(file, 'TOKEN=s3cret\n');
+    age(file, 7 * DAY);
+    // A link of the name to an old directory: the link and the directory it points to stay.
+    const target = envDir(tmpDir(), 'ares1-env-target', 7 * DAY);
+    const link = join(root, 'ares1-env-link');
+    symlinkSync(target, link);
+    age(link, 7 * DAY);
+
+    expect(await sweepEnvFileDirs({ root, now: Date.now() })).toEqual([old]);
+    expect(existsSync(old)).toBe(false);
+    expect(existsSync(fresh)).toBe(true);
+    expect(existsSync(other)).toBe(true);
+    expect(readFileSync(file, 'utf8')).toBe('TOKEN=s3cret\n');
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(readFileSync(join(target, 'env'), 'utf8')).toBe('TOKEN=s3cret\n');
+    // Nothing left to remove a second time.
+    expect(await sweepEnvFileDirs({ root, now: Date.now() })).toEqual([]);
+  });
+
+  it('goes by now and the age it is given', async () => {
+    const root = tmpDir();
+    const dir = envDir(root, 'ares1-env-hour', 3_600_000);
+    expect(await sweepEnvFileDirs({ root, now: Date.now() })).toEqual([]);
+    expect(await sweepEnvFileDirs({ root, now: Date.now() + DAY })).toEqual([dir]);
+    const short = envDir(root, 'ares1-env-minutes', 10 * 60_000);
+    expect(await sweepEnvFileDirs({ root, now: Date.now(), maxAgeMs: 60_000 })).toEqual([short]);
+  });
+
+  it.skipIf(typeof process.getuid !== 'function')("leaves another user's directories", async () => {
+    const root = tmpDir();
+    const dir = envDir(root, 'ares1-env-theirs', 7 * DAY);
+    const uid = (process.getuid as () => number)();
+    vi.spyOn(process, 'getuid').mockReturnValue(uid + 1);
+    expect(await sweepEnvFileDirs({ root, now: Date.now() })).toEqual([]);
+    expect(existsSync(join(dir, 'env'))).toBe(true);
+  });
+
+  // root can remove anything.
+  it.skipIf(typeof process.getuid !== 'function' || process.getuid() === 0)(
+    'skips a directory it cannot remove, without throwing',
+    async () => {
+      const root = tmpDir();
+      const stuck = envDir(root, 'ares1-env-stuck', 7 * DAY);
+      chmodSync(root, 0o500);
+      try {
+        expect(await sweepEnvFileDirs({ root, now: Date.now() })).toEqual([]);
+      } finally {
+        chmodSync(root, 0o700);
+      }
+      expect(existsSync(stuck)).toBe(true);
+    },
+  );
+
+  it('throws when it cannot list the directory', async () => {
+    await expect(
+      sweepEnvFileDirs({ root: join(tmpDir(), 'missing'), now: Date.now() }),
+    ).rejects.toThrow(/ENOENT/);
+  });
+
+  it('is swept by the Master when it starts', async () => {
+    const root = tmpDir();
+    const old = envDir(root, 'ares1-env-old', DAY + 60_000);
+    const fresh = envDir(root, 'ares1-env-fresh', 60_000);
+    h = await harness({ master: { envFileRoot: root } });
+    await waitFor(() => !existsSync(old), 'the old env-file directory to go');
+    expect(existsSync(join(fresh, 'env'))).toBe(true);
+  });
+
+  it('is told of in the Master output when it fails, in either language', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const root = join(tmpDir(), 'missing');
+    h = await harness({ master: { envFileRoot: root } });
+    const told = () => warn.mock.calls.map(([message]) => String(message));
+    await waitFor(
+      () => told().some((m) => m.startsWith('[容器] 补删系统临时目录里留下的 env-file 目录')),
+      'the warning',
+    );
+    await h.close();
+
+    setLang('en');
+    try {
+      h = await harness({ master: { envFileRoot: root } });
+      await waitFor(
+        () =>
+          told().some((m) => m.startsWith('[containers] Could not remove the leftover env-file')),
+        'the English warning',
+      );
+      const english = told().find((m) =>
+        m.startsWith('[containers] Could not remove the leftover env-file'),
+      );
+      expect(english).not.toMatch(CJK);
+    } finally {
+      setLang('zh');
+    }
   });
 });

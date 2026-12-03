@@ -705,6 +705,9 @@ export async function harness(opts: HarnessOptions = {}): Promise<Harness> {
     execFile: (_file, _args, _options, callback) => callback(null),
     // Retry an agent that errored right away.
     agentRetryBackoff: { firstMs: 0, maxMs: 0 },
+    // Not the system's temporary directory: going through all of it at each Master the tests
+    // open slows them down, and its leftovers are not theirs to remove.
+    envFileRoot: home,
     ...opts.master,
   });
   const repoDir = opts.repoDir ?? initRepo();

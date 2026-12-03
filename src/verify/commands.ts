@@ -12,6 +12,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
+import { lstat, opendir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve as resolvePath } from 'node:path';
 import { groupAlive } from '../adapters/process.js';
@@ -147,6 +148,9 @@ export const CONTAINER_HOME = '/tmp';
  * fails on a line over 64 KiB. A longer variable is passed by name (`--env NAME`) instead.
  */
 const ENV_FILE_LINE_MAX = 60_000;
+
+/** The start of the name of an env-file's directory in the system's temporary directory. */
+const ENV_FILE_DIR_PREFIX = 'ares1-env-';
 
 /** How long `docker rm -f` has to remove the container of a command killed, in ms. */
 const CONTAINER_REMOVE_TIMEOUT_MS = 30_000;
@@ -452,7 +456,7 @@ export function writeEnvFile(vars: Readonly<Record<string, string>>): EnvFile {
       lines.push(line);
     }
   }
-  const dir = mkdtempSync(join(tmpdir(), 'ares1-env-'));
+  const dir = mkdtempSync(join(tmpdir(), ENV_FILE_DIR_PREFIX));
   const file = join(dir, 'env');
   try {
     writeFileSync(file, lines.length > 0 ? `${lines.join('\n')}\n` : '', { mode: 0o600 });
@@ -462,6 +466,49 @@ export function writeEnvFile(vars: Readonly<Record<string, string>>): EnvFile {
   }
   const args = ['--env-file', file, ...Object.keys(byName).flatMap((name) => ['--env', name])];
   return { dir, args, byName };
+}
+
+/** How old a directory of an env-file (`writeEnvFile`) is when `sweepEnvFileDirs` removes it. */
+export const ENV_FILE_DIR_MAX_AGE_MS = 24 * 3_600_000;
+
+/**
+ * Removes the directories of env-files (`writeEnvFile`) left in `root`, the system's temporary
+ * directory, and returns their paths: the entries named `ares1-env-*` that are directories
+ * themselves (`lstat`: a symbolic link is left, and so is what it points to), that belong to this
+ * machine's user (when the platform has user ids) and were last modified over `maxAgeMs` before
+ * `now`. An entry that cannot be looked at or removed is skipped; only failing to list `root`
+ * throws.
+ *
+ * docker reads an env-file only when it starts the container, and each command and service
+ * removes its own once it is over (a command after the probe of a 125, which reads it again,
+ * within the command's timeout, 20 minutes by default). So one still there a day later was left by
+ * a Master that did not stop as it should (killed, or the machine lost power), or is another
+ * Master's of the same user (a dev one beside the stable one, say) whose docker read it long ago:
+ * neither is read again, and the variables' values it holds should not stay on the disk.
+ */
+export async function sweepEnvFileDirs(
+  opts: { root?: string; now?: number; maxAgeMs?: number } = {},
+): Promise<string[]> {
+  const root = opts.root ?? tmpdir();
+  const before = (opts.now ?? Date.now()) - (opts.maxAgeMs ?? ENV_FILE_DIR_MAX_AGE_MS);
+  const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+  const removed: string[] = [];
+  // Read a batch at a time rather than whole: a temporary directory can hold millions of entries.
+  for await (const entry of await opendir(root, { bufferSize: 1024 })) {
+    if (!entry.name.startsWith(ENV_FILE_DIR_PREFIX)) continue;
+    const path = join(root, entry.name);
+    try {
+      const stat = await lstat(path);
+      if (!stat.isDirectory()) continue;
+      if (uid !== null && stat.uid !== uid) continue;
+      if (stat.mtimeMs >= before) continue;
+      await rm(path, { recursive: true, force: true });
+      removed.push(path);
+    } catch {
+      // Gone meanwhile, or not this user's to look into or remove: the next sweep sees it again.
+    }
+  }
+  return removed;
 }
 
 /** docker's `--user` for this machine's user, so that files the container writes are theirs. */

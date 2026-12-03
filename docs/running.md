@@ -267,9 +267,9 @@ ares1-run npm test                # 多个参数：当作程序和它的参数�
   - **服务容器**（`ares1-serve-…`、`ares1-trial-…`）由 Master 自动删掉。时机和「补删遗留的工作目录」一样：Master 启动、恢复完上次没做完的 Run 之后一次，之后每天和原始日志的清理一起一次。Master 用 `docker ps -a --filter label=ares1.home=<本数据目录的哈希> --filter name=ares1- --format '{{.Names}}'` 只列出带自己 label 的容器，从中删掉（`docker rm -f`）名字以 `ares1-serve-` 开头、对应的 Run 不在执行的，和以 `ares1-trial-` 开头、对应的仓库不在试运行的（服务停掉时容器就删了，所以正在执行的 Run、正在跑的试运行以外不会有在用的服务容器）。每删一个之前再看一遍哪些 Run 在执行、哪些仓库在试运行，免得删掉 Run 刚用同一个名字重新起的服务。恢复后已经在执行的 Run，它的容器这时不删，但它这一阶段重新起服务前会先删同名容器，所以也不会留下。清扫只在两种情况下调用 docker：有仓库登记了镜像；或者这个 Master 起过服务容器、还没确认清干净。后一种靠数据库 settings 表里的一个标记 `serviceContainersUsed`：Run 的阶段或试运行每次要在容器里起服务时先设上它，所以仓库去掉镜像、或者被移除之后，它以前留下的服务容器照样会被清掉。没有仓库登记镜像时，如果某一轮列出的本数据目录服务容器都删掉了（没有因为属于正在执行的 Run 或正在试运行的仓库而留下，也没有删不掉的，删之前已经自己没了的也算删掉），就清掉这个标记，之后不再调用 docker，直到再有服务在容器里起。除此之外不调用 docker（从来没登记过镜像的 Master 不碰 docker）。本机找不到 docker 时跳过，标记留着。docker 不应答（比如 docker 服务没在运行）时这一轮什么都不删；有容器删不掉时接着删下一个；两种情况都在 Master 的输出里打一行警告，下一轮再试。不记事件。Master 停止时正在进行的 docker 调用被结束，剩下的留给下一个 Master。服务容器删掉后，被留下的 docker CLI 进程也随之退出。
   - **命令容器**（`ares1-<随机 id>`）仍要手动清理：它的名字只是随机 id，也不带 label，看不出是哪个 Master、哪个 Run 的，也看不出它的命令是不是还在跑；同一台机器上可能有别的 Master（另一个数据目录）的命令正在容器里运行，按前缀删会误删它们。没人删时，命令容器会一直运行到它的命令结束（之后 `--rm` 让 docker 自己删掉）；卡住不结束的会一直留着。
   - **Agent 用 `ares1-run` 起的容器**（`ares1-<Run id>-…`）也一样会留下，不带 label，清扫服务容器时不列出它们；这个 Run 下一个编码、评审或验收 Agent 结束时 Master 会删掉它们（见上面的「Agent 用 ares1-run 在容器里运行命令」）。`data/agent-run/` 下留下的目录（env-file 里只有变量名）在 Master 下次启动时删掉。
-  - 系统临时目录里也可能留下 `ares1-env-*` 目录，里面的 env-file 有变量的值（只有运行 Master 的用户读得到），Master 不自动删。
+  - 系统临时目录里也可能留下 `ares1-env-*` 目录，里面的 env-file 有变量的值（只有运行 Master 的用户读得到）。Master 启动时和之后每天（时机和补删服务容器一样）删掉其中最后修改超过一天、属于运行 Master 的用户的目录（只认目录本身，同名的普通文件和符号链接不动，也不跟着链接走）。超过一天就能删：docker 只在容器启动时读 env-file，命令和服务结束时都会删掉自己的那个（命令以 125 退出时等探测结束再删，也在命令的超时之内），超过一天还在的，要么是异常退出的 Master 留下的，要么属于同一个用户的另一个 Master（比如 dev 和 stable 并存），它的 docker 早已读完。删不掉的跳过，下一轮再试；列不出临时目录时在 Master 的输出里打一行警告。不记事件。
 
-  Master 不按 `ares1-` 前缀一概清理容器，因为同一台机器上可能有别的 Master（另一个数据目录）的命令正在容器里运行。要清理时手动查看、删掉：
+  Master 不按 `ares1-` 前缀一概清理容器，因为同一台机器上可能有别的 Master（另一个数据目录）的命令正在容器里运行。要清理时手动查看、删掉；不想等一天、想马上删掉留下的 env-file 目录时，也可以用下面的命令手动删：
 
 ```bash
 # 列出名字带 ares1- 的容器：状态、运行了多久、在跑什么命令（服务容器也在里面，Master 会自己删）
@@ -278,8 +278,8 @@ docker ps -a --filter name=ares1- --format '{{.Names}}\t{{.Status}}\t{{.Command}
 # 确认没有 Master 在用之后删掉
 docker rm -f <容器名> …
 
-# 留下的 env-file 目录（macOS 的临时目录是 $TMPDIR）
-ls -d "${TMPDIR:-/tmp}"/ares1-env-*
+# 留下的 env-file 目录（macOS 的临时目录是 $TMPDIR）；超过一天的 Master 会自己删
+ls -ld "${TMPDIR:-/tmp}"/ares1-env-*
 # 同样确认没有 Master 正在运行命令之后再删
 rm -rf "${TMPDIR:-/tmp}"/ares1-env-*
 ```
