@@ -600,8 +600,45 @@ ${taskReportFormat()}
   });
 }
 
-/** Prompt for a rework attempt that resumes the previous session. */
-export function reworkPrompt(feedback: string): string {
+/**
+ * A short reminder, for a rework that resumes the session, to run the project's commands through
+ * `ares1-run` when the repo registered an image. The session's first prompt said it in full
+ * (`runEnvironmentSection`), but the repo may have registered the image only after that prompt,
+ * while the agent's PATH has `ares1-run` now. '' without an image, or for an agent that may not
+ * run commands, so the prompt stays as it was.
+ */
+function reworkRunEnvironmentSection(
+  env: RepoEnvironment | undefined,
+  permission: AgentPermission | undefined,
+): string {
+  const image = env?.image;
+  if (!image || permission === 'safe') return '';
+  return t({
+    zh: `## 仓库的运行环境
+
+这个仓库登记了容器镜像 \`${image}\` 作为运行环境。项目的命令（安装依赖、构建、测试、lint 等）用 \`ares1-run '<命令>'\` 在它的容器里运行，不要直接在本机跑；git 命令照常在本机运行。
+
+`,
+    en: `## The repository's runtime environment
+
+This repository registers the container image \`${image}\` as its runtime environment. Run the project's commands (installing dependencies, building, testing, linting and so on) in its containers with \`ares1-run '<command>'\`, not directly on this machine; run git on this machine as usual.
+
+`,
+  });
+}
+
+/**
+ * Prompt for a rework attempt that resumes the previous session.
+ * @param opts.repoEnvironment what the agent gets of its repo's environment, as for `taskPrompt`;
+ *   only its image is mentioned, briefly.
+ * @param opts.permission the running agent's permission: a "safe" agent cannot run commands, so
+ *   it is not told of `ares1-run`.
+ */
+export function reworkPrompt(
+  feedback: string,
+  opts: { repoEnvironment?: RepoEnvironment; permission?: AgentPermission } = {},
+): string {
+  const runEnvironment = reworkRunEnvironmentSection(opts.repoEnvironment, opts.permission);
   return t({
     zh: `上一次的结果没有通过验收，请在当前改动的基础上继续修改。
 
@@ -609,7 +646,7 @@ export function reworkPrompt(feedback: string): string {
 
 ${feedback}
 
-${taskReportFormat()}
+${runEnvironment}${taskReportFormat()}
 `,
     en: `The previous result did not pass. Keep working on top of the current changes.
 
@@ -617,7 +654,7 @@ ${taskReportFormat()}
 
 ${feedback}
 
-${taskReportFormat()}
+${runEnvironment}${taskReportFormat()}
 `,
   });
 }

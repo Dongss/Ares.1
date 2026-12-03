@@ -5192,6 +5192,31 @@ describe("engine: commands in a container of the repo's image", () => {
       expect(prompts.get('assessor')).not.toContain('ares1-run');
     });
 
+    it('reminds a rework that resumes the session of ares1-run, when the image was registered only after its first prompt', async () => {
+      await inContainer();
+      const harnessed = h as Harness;
+      // Not yet registered when the session starts.
+      store().updateRepo(harnessed.repo.id, { container: null });
+      let calls = 0;
+      harnessed.scripts.coder = (ctx) => {
+        calls++;
+        // Registered on the dashboard while the first round runs.
+        if (calls === 1) store().updateRepo(harnessed.repo.id, { container: { image: IMAGE } });
+        writeFile(join(ctx.input.workdir, 'feature.txt'), calls === 1 ? 'wrong\n' : 'ok\n');
+        return done();
+      };
+      const run = harnessed.run();
+      await harnessed.waitStatus(run.id, 'waiting_approval');
+      const coder = harnessed.fake.calls.filter((c) => c.model === 'coder');
+      expect(coder).toHaveLength(2);
+      expect(coder[0]?.prompt).not.toContain('ares1-run');
+      expect(coder[1]?.resumeSessionId).toBeTruthy();
+      expect(coder[1]?.prompt).toContain('没有通过验收');
+      expect(coder[1]?.prompt).toContain(
+        `这个仓库登记了容器镜像 \`${IMAGE}\` 作为运行环境。项目的命令（安装依赖、构建、测试、lint 等）用 \`ares1-run '<命令>'\` 在它的容器里运行`,
+      );
+    });
+
     it('removes it, and the containers it started, when the Run is cancelled while its agent runs', async () => {
       seen = new Map();
       paths = new Map();

@@ -764,6 +764,57 @@ describe("the repo's runtime environment (image) in prompts", () => {
     }
   });
 
+  it('reminds a rework that resumes the session to use ares1-run, between the problems and the format', () => {
+    const env = { names: ['FOO'], files: ['.env'], image: IMAGE };
+    const prompt = reworkPrompt('测试没过', { repoEnvironment: env, permission: 'full' });
+    const reminder = `## 仓库的运行环境\n\n这个仓库登记了容器镜像 \`${IMAGE}\` 作为运行环境。项目的命令（安装依赖、构建、测试、lint 等）用 \`ares1-run '<命令>'\` 在它的容器里运行，不要直接在本机跑；git 命令照常在本机运行。\n\n`;
+    expect(prompt).toBe(reworkPrompt('测试没过').replace('## 输出格式', `${reminder}## 输出格式`));
+    expect(prompt.indexOf('## 问题')).toBeLessThan(prompt.indexOf('## 仓库的运行环境'));
+    // Brief: not the first prompt's whole section, nor the variables.
+    expect(prompt).not.toContain('`ares1-run` 用 `docker run`');
+    expect(prompt).not.toContain('FOO');
+  });
+
+  it('leaves the rework prompt as it was without an image, or for an agent that may not run commands', () => {
+    const before = reworkPrompt('tests failed');
+    const variants = {
+      noOptions: reworkPrompt('tests failed', {}),
+      noEnvironment: reworkPrompt('tests failed', { permission: 'full' }),
+      noImage: reworkPrompt('tests failed', {
+        repoEnvironment: { names: ['FOO'], files: ['.env'] },
+        permission: 'full',
+      }),
+      emptyImage: reworkPrompt('tests failed', {
+        repoEnvironment: { names: [], files: [], image: '' },
+        permission: 'full',
+      }),
+      safe: reworkPrompt('tests failed', {
+        repoEnvironment: { names: [], files: [], image: IMAGE },
+        permission: 'safe',
+      }),
+    };
+    for (const [name, prompt] of Object.entries(variants)) expect(prompt, name).toBe(before);
+    expect(before).not.toContain('ares1-run');
+  });
+
+  it('reminds a rework in English too, with no Chinese left', () => {
+    setLang('en');
+    const prompt = reworkPrompt('tests failed', {
+      repoEnvironment: { names: [], files: [], image: IMAGE },
+      permission: 'full',
+    });
+    expect(prompt).not.toMatch(CJK);
+    expect(prompt).toContain(
+      `## The repository's runtime environment\n\nThis repository registers the container image \`${IMAGE}\` as its runtime environment. Run the project's commands (installing dependencies, building, testing, linting and so on) in its containers with \`ares1-run '<command>'\`, not directly on this machine; run git on this machine as usual.\n\n## Output format`,
+    );
+    expect(
+      reworkPrompt('tests failed', {
+        repoEnvironment: { names: [], files: [], image: IMAGE },
+        permission: 'safe',
+      }),
+    ).toBe(reworkPrompt('tests failed'));
+  });
+
   it('writes it in English, with no Chinese left', () => {
     setLang('en');
     const p = prompts(IMAGE);

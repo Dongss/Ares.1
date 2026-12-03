@@ -2924,7 +2924,10 @@ export class Engine {
         ? task.sessionId
         : undefined;
     const prompt = resume
-      ? reworkPrompt(task.pendingFeedback ?? '')
+      ? reworkPrompt(task.pendingFeedback ?? '', {
+          repoEnvironment: ctx.repoEnvironment,
+          permission: agent.permission,
+        })
       : taskPrompt(
           ctx,
           task.pendingFeedback,
