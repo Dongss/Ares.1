@@ -110,6 +110,12 @@ export interface FakeDocker {
   bin: string;
   /** The directory holding it as `docker`, to put first in PATH. */
   dir: string;
+  /**
+   * A file, not there at first: while it is, every `run` fails as docker's does when its daemon
+   * is not running, with 125, once the call is recorded. A command run through it may create it,
+   * to have docker fail from then on.
+   */
+  daemonDown: string;
   /** Its calls so far, oldest first. */
   calls(): FakeDockerCall[];
   /** The `docker run` calls so far, with what they ran. */
@@ -150,9 +156,10 @@ export interface FakeDockerRun {
  * `-w`, with only the variables of `--env-file` and `--env` (a bare NAME, on either, from its own
  * environment) and PATH `path` (the image's; default `/usr/bin:/bin`), and exits with its exit
  * code; the image `FAKE_DOCKER_MISSING_IMAGE` fails with 125 and `FAKE_DOCKER_NO_SHELL_IMAGE`
- * with 127, as docker does. A service's container (`-p 127.0.0.1:P:P`) listens on this machine:
- * the `PORT` of its env-file is P, so it is at 127.0.0.1:P as the published port would be. It
- * runs in the docker CLI's process group, so stopping that stops it too. A `run` with `--network
+ * with 127, as docker does, and any image with 125 while the file `daemonDown` is there. A
+ * service's container (`-p 127.0.0.1:P:P`) listens on this machine: the `PORT` of its env-file
+ * is P, so it is at 127.0.0.1:P as the published port would be. It runs in the docker CLI's
+ * process group, so stopping that stops it too. A `run` with `--network
  * container:<name>` whose container is not on its list (below) fails as docker's does, with 125
  * and `No such container: <name>.`, once the call is recorded: a service's container is on it
  * while the service runs, and goes with `--rm` when it ends by itself.
@@ -171,6 +178,7 @@ export function fakeDocker(opts: { path?: string } = {}): FakeDocker {
   const bin = join(dir, 'docker');
   const log = join(dir, 'calls.jsonl');
   const listDir = join(dir, 'containers');
+  const daemonDown = join(dir, 'daemon-down');
   mkdirSync(listDir);
   const script = `#!${process.execPath}
 const fs = process.getBuiltinModule('node:fs');
@@ -178,6 +186,7 @@ const path = process.getBuiltinModule('node:path');
 const { spawnSync } = process.getBuiltinModule('node:child_process');
 const LOG = ${JSON.stringify(log)};
 const LIST = ${JSON.stringify(listDir)};
+const DOWN = ${JSON.stringify(daemonDown)};
 const IMAGE_PATH = ${JSON.stringify(opts.path ?? '/usr/bin:/bin')};
 const MISSING = ${JSON.stringify(FAKE_DOCKER_MISSING_IMAGE)};
 const NO_SHELL = ${JSON.stringify(FAKE_DOCKER_NO_SHELL_IMAGE)};
@@ -282,6 +291,10 @@ for (const entry of named) {
   }
 }
 fs.appendFileSync(LOG, JSON.stringify(call) + '\\n');
+if (fs.existsSync(DOWN)) {
+  process.stderr.write('docker: Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\\n');
+  process.exit(125);
+}
 if (image === MISSING) {
   process.stderr.write("Unable to find image '" + image + "' locally\\ndocker: Error response from daemon: pull access denied for " + image + '\\n');
   process.exit(125);
@@ -347,6 +360,7 @@ process.exit(ran.status ?? 1);
   return {
     bin,
     dir,
+    daemonDown,
     calls,
     runs: () =>
       calls()

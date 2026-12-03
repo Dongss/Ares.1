@@ -4410,14 +4410,17 @@ describe("engine: commands in a container of the repo's image", () => {
       expect(coder[1]?.prompt).toContain('服务在阶段中途退出了');
       expect(coder[1]?.prompt).toContain('crash: the service exits by itself');
 
-      // The client tried to join the gone container; the container was removed all the same.
+      // The client tried to join the gone container, and so did the probe after its 125; the
+      // container was removed all the same.
       const client = docker.runs().find((r) => r.script === s.client());
       expect(client?.network).toBe(`container:${name}`);
-      expect(callsOf(docker).slice(0, 5)).toEqual([
+      expect(docker.runs().find((r) => r.script === ':')?.network).toBe(`container:${name}`);
+      expect(callsOf(docker).slice(0, 6)).toEqual([
         `rm -f ${name}`,
         `run ${s.startCommand}`,
         `run ${first}`,
         `run ${s.client()}`,
+        'run :',
         `rm -f ${name}`,
       ]);
       // The next round's service answered the client.
@@ -4452,11 +4455,15 @@ describe("engine: commands in a container of the repo's image", () => {
       }
     });
 
-    it('still blocks on the image for a 125 while the service runs', async () => {
+    it('still blocks on the image when docker fails while the service runs', async () => {
       const s = serviceScripts();
-      const docker = await inContainer({
+      const docker = fakeDocker();
+      // The first command has docker's daemon go down: the client and its probe exit 125.
+      const breaks = `touch ${docker.daemonDown}`;
+      await inContainer({
+        fake: docker,
         verifyCommands: [],
-        workflow: serveCommands('exit 125', s.client()),
+        workflow: serveCommands(breaks, s.client()),
       });
       setServe(s.startCommand);
       const run = (h as Harness).run();
@@ -4475,7 +4482,43 @@ describe("engine: commands in a container of the repo's image", () => {
       expect(callsOf(docker)).toEqual([
         `rm -f ${name}`,
         `run ${s.startCommand}`,
-        'run exit 125',
+        `run ${breaks}`,
+        `run ${s.client()}`,
+        'run :',
+        `rm -f ${name}`,
+      ]);
+      expect(s.services().every(serviceGone)).toBe(true);
+    });
+
+    it('goes back to on_fail for a 125 a command exits with by itself while the service runs', async () => {
+      const s = serviceScripts();
+      const once = join(s.dir, 'once');
+      const first = `if [ ! -f ${once} ]; then touch ${once}; exit 125; fi`;
+      const docker = await inContainer({
+        verifyCommands: [],
+        workflow: serveCommands(first, s.client()),
+      });
+      setServe(s.startCommand);
+      const run = (h as Harness).run();
+      const completed = await (h as Harness).waitStatus(run.id, 'completed');
+      expect(completed.blocked).toBeNull();
+      expect(types(run.id)).not.toContain('run.blocked');
+      const rounds = store()
+        .listStageRuns(run.id)
+        .filter((sr) => sr.stageId === 'e2e');
+      expect(rounds.map((sr) => sr.status)).toEqual(['failed', 'passed']);
+      expect(rounds[0]).toMatchObject({ failReason: 'check' });
+      expect(rounds[0]?.failFeedback).toContain(`检查命令 \`${first}\` 未通过（退出码 125）`);
+      expect(rounds[0]?.failFeedback).not.toContain('服务在阶段中途退出了');
+      // `:` ran on the service's network, which it joined while the service ran.
+      const name = serviceContainerName(run.id, rounds[0]?.id as string);
+      const probe = docker.runs().find((r) => r.script === ':');
+      expect(probe?.network).toBe(`container:${name}`);
+      expect(callsOf(docker).slice(0, 5)).toEqual([
+        `rm -f ${name}`,
+        `run ${s.startCommand}`,
+        `run ${first}`,
+        'run :',
         `rm -f ${name}`,
       ]);
       expect(s.services().every(serviceGone)).toBe(true);
@@ -4776,6 +4819,34 @@ describe("engine: commands in a container of the repo's image", () => {
       },
     ]);
     expect(types(run.id)).toContain('task.verify_resumed');
+  });
+
+  it('reworks rather than blocks when a verify command exits 125 by itself, the image running `:`', async () => {
+    const docker = await inContainer({
+      verifyCommands: ['grep -q ok feature.txt || exit 125'],
+    });
+    let calls = 0;
+    (h as Harness).scripts.coder = (ctx) => {
+      writeFile(join(ctx.input.workdir, 'feature.txt'), ++calls === 1 ? 'wrong\n' : 'ok\n');
+      return done();
+    };
+    const run = (h as Harness).run();
+    await (h as Harness).waitStatus(run.id, 'waiting_approval');
+    expect(calls).toBe(2);
+    const [task] = store().listRunTasks(run.id) as [Task];
+    expect(task).toMatchObject({ status: 'passed', retries: 1 });
+    expect(types(run.id)).not.toContain('run.blocked');
+    const rework = store()
+      .listEvents(run.id)
+      .find((e) => e.type === 'task.rework');
+    expect(String(rework?.data.feedback)).toContain(
+      '检查命令 `grep -q ok feature.txt || exit 125` 未通过（退出码 125）',
+    );
+    expect(docker.runs().map((r) => r.script)).toEqual([
+      'grep -q ok feature.txt || exit 125',
+      ':',
+      'grep -q ok feature.txt || exit 125',
+    ]);
   });
 
   it('blocks on the environment when the image lacks the program, whether or not this machine has it', async () => {

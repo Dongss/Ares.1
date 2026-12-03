@@ -4720,8 +4720,13 @@ stages:
       expect(noImage).toContain(
         lang === 'zh' ? '处理好后下一轮检查会自动再合并' : 'Once that is fixed',
       );
-      // Tried each round, without an agent.
-      expect(docker.runs()).toHaveLength(2);
+      // Tried each round, without an agent: the command, then `:` failing alike.
+      expect(docker.runs().map((r) => r.script)).toEqual([
+        'test -f theirs.txt',
+        ':',
+        'test -f theirs.txt',
+        ':',
+      ]);
       expect(t.master.store.listRuns()).toHaveLength(0);
       expect(events(t, 'github.diverged_run')).toHaveLength(0);
       expect(head(t)).toBe(local);

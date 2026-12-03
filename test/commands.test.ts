@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AGENT_GH_TOKEN, agentEnv } from '../src/adapters/process.js';
@@ -439,7 +439,8 @@ describe('runCommand in a container', () => {
     ]);
 
     // With the service's container gone (`--rm` once it ended), docker exits 125, which the
-    // command alone cannot tell from an image docker cannot run.
+    // command alone cannot tell from an image docker cannot run, nor can the probe after it,
+    // which joins the same network.
     const gone = fakeDocker();
     const orphan = await runCommand(
       command,
@@ -452,7 +453,9 @@ describe('runCommand in a container', () => {
       environment: { kind: 'image', missing: 'node:24' },
     });
     expect(orphan.outputTail).toContain(`No such container: ${network}.`);
-    expect(gone.runs()).toHaveLength(1);
+    const orphanRuns = gone.runs();
+    expect(orphanRuns.map((r) => r.script)).toEqual([command, ':']);
+    expect(orphanRuns[1]?.network).toBe(`container:${network}`);
 
     // Without one, the arguments are those of any command.
     const alone = fakeDocker();
@@ -553,9 +556,122 @@ describe('runCommand in a container', () => {
     expect(result.passed).toBe(false);
     expect(result.environment).toEqual({ kind: 'image', missing: FAKE_DOCKER_MISSING_IMAGE });
     expect(environmentProblem(result, process.env)).toBe(FAKE_DOCKER_MISSING_IMAGE);
-    expect(result.outputTail).toContain('Unable to find image');
-    // No look for the program: docker ran nothing.
-    expect(docker.runs()).toHaveLength(1);
+    // The command's output only: the probe's, the same error, is not in it.
+    expect(result.outputTail.match(/Unable to find image/g)).toHaveLength(1);
+    // `:` with the same options failed too; no look for the program: docker ran nothing.
+    const runs = docker.runs();
+    expect(runs.map((r) => r.script)).toEqual(['npm test', ':']);
+    expect(runs[1]?.image).toBe(FAKE_DOCKER_MISSING_IMAGE);
+    const log = readFileSync(join(dir, 'logs', 'verify.log'), 'utf8');
+    expect(log).toContain("\n[probe: ':' with the same docker run options, exit 125]\n");
+    expect(log).toMatch(/\n\[exit 125\]\n$/);
+  });
+
+  it('leaves a 125 the command exits with by itself to the code, once `:` runs with the same options', async () => {
+    const docker = fakeDocker();
+    const dir = tmpDir();
+    const network = 'ares1-serve-run-0123456789-stage-0123456789';
+    docker.addContainer(network);
+    const token = 'sk-probe-0123456789';
+    const multiline = 'first line\nsecond-line-9876543210';
+    const command = 'echo "own failure $TOKEN"; exit 125';
+    const result = await runCommand(
+      command,
+      dir,
+      opts(dir, {
+        secrets: [token, multiline],
+        container: { ...container(docker, { TOKEN: token, MULTI: multiline }), network },
+      }),
+    );
+    expect(result).toMatchObject({
+      passed: false,
+      exitCode: 125,
+      timedOut: false,
+      image: 'node:24',
+    });
+    expect(result.environment).toBeUndefined();
+    expect(environmentProblem(result, process.env)).toBeNull();
+    expect(result.outputTail.trim()).toBe('own failure ***');
+    expect(formatCommandFailure(result)).toContain('退出码 125');
+
+    // The probe: the command's options exactly, its own name and `:` aside, on the same
+    // network, with the same env-file, still there as it ran, and the same variables by name.
+    const [run, probe] = docker.runs();
+    if (!run?.envFile || !probe?.envFile) throw new Error('no env-file');
+    expect(docker.runs()).toHaveLength(2);
+    expect(probe.script).toBe(':');
+    expect(probe.name).not.toBe(run.name);
+    const options = (args: string[], name: string) =>
+      args.slice(0, -1).map((arg) => (arg === name ? '<name>' : arg));
+    expect(options(probe.args, probe.name)).toEqual(options(run.args, run.name));
+    expect(probe.network).toBe(`container:${network}`);
+    expect(probe.envFile).toEqual(run.envFile);
+    expect(probe.byName).toEqual({ MULTI: multiline });
+    // Gone once the probe is over.
+    expect(existsSync(dirname(run.envFile.path))).toBe(false);
+
+    // A line of the log says what the probe found; its output is no part of the command's.
+    const log = readFileSync(join(dir, 'logs', 'verify.log'), 'utf8');
+    expect(log).not.toContain(token);
+    expect(log).toContain("\n[probe: ':' with the same docker run options, exit 0]\n[exit 125]\n");
+  });
+
+  it('tells the image when the probe after a 125 cannot tell: stopped or out of time', async () => {
+    const dir = tmpDir();
+    const bin = join(tmpDir('ares1-docker-'), 'docker');
+    const probing = join(dir, 'probing');
+    // Exits 125 for the command; hangs for the probe, `:` being its last argument.
+    writeFileSync(
+      bin,
+      `#!/bin/sh\nfor arg; do last=$arg; done\nif [ "$last" = ":" ]; then touch ${JSON.stringify(probing)}; exec sleep 30; fi\nexit 125\n`,
+    );
+    chmodSync(bin, 0o755);
+    const hanging = { image: 'node:24', bin, env: { TOKEN: 'x' } };
+
+    const controller = new AbortController();
+    const running = runCommand(
+      'npm test',
+      dir,
+      opts(dir, { timeoutMs: 120_000, signal: controller.signal, container: hanging }),
+    );
+    await waitFor(() => existsSync(probing), 'the probe to start');
+    controller.abort();
+    const stopped = await running;
+    expect(stopped).toMatchObject({
+      passed: false,
+      exitCode: 125,
+      timedOut: false,
+      environment: { kind: 'image', missing: 'node:24' },
+    });
+    expect(stopped.durationMs).toBeLessThan(10_000);
+    const log = readFileSync(join(dir, 'logs', 'verify.log'), 'utf8');
+    expect(log).toContain("\n[probe: ':' with the same docker run options, stopped]\n");
+
+    // Within the command's timeout, though not the command's: it ended by itself.
+    const timedOut = await runCommand(
+      'npm test',
+      dir,
+      opts(dir, { timeoutMs: 1000, container: hanging }),
+    );
+    expect(timedOut).toMatchObject({
+      passed: false,
+      exitCode: 125,
+      timedOut: false,
+      environment: { kind: 'image', missing: 'node:24' },
+    });
+    expect(timedOut.durationMs).toBeLessThan(10_000);
+
+    // Stopped before the probe: none.
+    rmSync(probing);
+    const before = new AbortController();
+    before.abort();
+    const aborted = await runCommand(
+      'npm test',
+      dir,
+      opts(dir, { signal: before.signal, container: hanging }),
+    );
+    expect(aborted.environment).toEqual({ kind: 'image', missing: 'node:24' });
+    expect(existsSync(probing)).toBe(false);
   });
 
   it('tells a program the image does not have (exit code 127), whatever this machine has', async () => {

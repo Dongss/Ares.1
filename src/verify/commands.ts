@@ -47,9 +47,13 @@ export interface CommandResult {
  * fix the code for it:
  * - `docker`: this machine has no docker executable, the configured one (`missing`) not found
  *   (`missingProgram`), so nothing ran;
- * - `image`: docker could not run a container of the image (`missing`): it exited 125, as when
- *   the image cannot be pulled or docker itself fails. A command of the container exiting 125 by
- *   itself cannot be told from that;
+ * - `image`: docker could not run a container of the image (`missing`), as when the image cannot
+ *   be pulled or docker itself fails: it exited 125, and so did a probe running `:` with the very
+ *   same `docker run` options (or the probe could not tell: it failed to start, was killed or
+ *   stopped). A probe that exits 0 shows the image runs: the 125 is the command's own exit code,
+ *   a failure of the code. The probe joins the command's network, so a command that could not
+ *   join a service's container gone meanwhile is still told as `image` (the engine looks for that
+ *   service's exit). A service's start command is judged without the probe (`startService`);
  * - `program`: the program the command starts first (`firstProgram`; `missing`) is not in the
  *   image: the command exited 127 and a look in the image (`command -v`) did not find it. Or the
  *   image has no /bin/sh (`missing`: `/bin/sh`), which docker answers with 127 too.
@@ -78,7 +82,8 @@ export interface CommandContainer {
    * image. Then 127.0.0.1:P in the command's container is the service, as it is on this machine
    * through the port docker publishes, so the same ARES1_SERVICE_URL reaches it from both.
    * Unset, the container gets docker's default network. The look for a missing program in the
-   * image (`missingInImage`) never joins it.
+   * image (`missingInImage`) never joins it; the probe after a 125 (`runInContainer`) does, as it
+   * runs with the command's options.
    */
   network?: string;
 }
@@ -146,10 +151,13 @@ const ENV_FILE_LINE_MAX = 60_000;
 /** How long `docker rm -f` has to remove the container of a command killed, in ms. */
 const CONTAINER_REMOVE_TIMEOUT_MS = 30_000;
 
-/** How long the look for a program in an image (`programInImage`) may take, in ms. */
+/**
+ * How long a probe of an image may take, in ms: the look for a program in it (`missingInImage`),
+ * or whether it runs at all after a 125 (`runInContainer`).
+ */
 const PROBE_TIMEOUT_MS = 60_000;
 
-/** The exit code of a probe that did not find the program it looked for (`programInImage`). */
+/** The exit code of a probe that did not find the program it looked for (`missingInImage`). */
 const PROBE_NOT_FOUND = 3;
 
 /** The exit code of `docker run` when docker itself failed: it ran no container. */
@@ -250,6 +258,13 @@ function commandOutput(command: string, opts: CommandOptions) {
       const masked = log.write(text);
       if (masked) appendFileSync(opts.logPath, masked);
     },
+    /**
+     * A line of the log alone, not of the output: something the Master did about the command,
+     * before the exit line (`end`), which starts a line of its own.
+     */
+    note(text: string) {
+      appendFileSync(opts.logPath, `${log.flush()}\n[${maskSecrets(text, secrets)}]`);
+    },
     /** Ends the log with the exit line; the result, its output's end masked. */
     end(exitCode: number | null, timedOut: boolean): CommandResult {
       appendFileSync(
@@ -310,7 +325,11 @@ export async function runCommand(
  * (`--env NAME`), from the docker CLI's environment. On the timeout or `signal`, the docker CLI
  * is killed, which leaves its container running, so the container is removed (`docker rm -f`)
  * before the result is given: nothing writes in `cwd` once the caller has it back. A failure for
- * the environment is told in `environment` (`ContainerProblem`).
+ * the environment is told in `environment` (`ContainerProblem`). A 125, docker's exit code when
+ * it failed itself as well as any the command may exit with, is looked into with a probe: the
+ * same `docker run`, image, mounts, working directory, network and env-file, running `:`, its
+ * output kept out of the command's (a line of the log says how it ended), within the command's
+ * timeout and `PROBE_TIMEOUT_MS` and ending with `signal`; the env-file goes once it is over.
  */
 async function runInContainer(
   command: string,
@@ -340,21 +359,24 @@ async function runInContainer(
     output.write(`\n${(err as Error).message}`);
     return result(null, false);
   }
+  const dockerEnv = { ...opts.env, ...envFile.byName };
+  const run = (script: string, timeoutMs: number, onOutput: (text: string) => void) =>
+    dockerRun(container, script, cwd, dockerEnv, {
+      timeoutMs,
+      signal: opts.signal,
+      onOutput,
+      envArgs: envFile.args,
+    });
   let ran: GroupEnd;
+  // After a 125, how `:` ended with the same options: whether docker can run them at all.
+  let probe: GroupEnd | undefined;
   try {
-    ran = await dockerRun(
-      container,
-      command,
-      cwd,
-      { ...opts.env, ...envFile.byName },
-      {
-        timeoutMs: opts.timeoutMs,
-        signal: opts.signal,
-        onOutput: output.write,
-        envArgs: envFile.args,
-      },
-    );
+    ran = await run(command, opts.timeoutMs, output.write);
+    if (!ran.error && !ran.killed && ran.exitCode === DOCKER_FAILED && !opts.signal?.aborted) {
+      probe = await run(':', Math.min(PROBE_TIMEOUT_MS, opts.timeoutMs), () => {});
+    }
   } finally {
+    // Only once the probe is over: it reads the same env-file.
     rmSync(envFile.dir, { recursive: true, force: true });
   }
 
@@ -369,6 +391,9 @@ async function runInContainer(
   }
   if (ran.killed) return result(ran.exitCode, ran.timedOut);
   if (ran.exitCode === DOCKER_FAILED) {
+    if (probe) output.note(`probe: ':' with the same docker run options, ${groupEndText(probe)}`);
+    const imageRuns = probe !== undefined && !probe.error && !probe.killed && probe.exitCode === 0;
+    if (imageRuns) return result(ran.exitCode, false);
     return result(ran.exitCode, false, { kind: 'image', missing: container.image });
   }
   if (ran.exitCode === COMMAND_NOT_FOUND && !opts.signal?.aborted) {
@@ -380,6 +405,14 @@ async function runInContainer(
     return result(ran.exitCode, false, missing ? { kind: 'program', missing } : undefined);
   }
   return result(ran.exitCode, false);
+}
+
+/** How a process run by `runGroup` ended, for a line of a log. */
+function groupEndText(end: GroupEnd): string {
+  if (end.error) return `error: ${end.error.message}`;
+  if (end.timedOut) return 'timeout';
+  if (end.killed) return 'stopped';
+  return `exit ${end.exitCode}`;
 }
 
 /** Why there is no running a command in a container without docker, and what to do. */

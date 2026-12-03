@@ -581,7 +581,8 @@ interface StageCommands {
  * from a failure of the image before the service is stopped. A command joining the network of a
  * service's container (`CommandContainer.network`) exits 125 also when the service ended by
  * itself meanwhile, a crash say, its container gone with it (`--rm`), which `runInContainer`
- * cannot tell from an image docker cannot run. When the last result is such a 125 and the
+ * cannot tell from an image docker cannot run: its probe joins the same network and exits 125
+ * too, so the result says `image`. When the last result is such a 125 and the
  * service has ended by itself, or does within `SERVICE_EXIT_WAIT_MS`, it is the code's failure:
  * the result loses its `environment`, and `serviceExited` says how the service ended. Without a
  * service in a container, with the service still running, or otherwise, the results as they are.
@@ -4436,7 +4437,8 @@ export class Engine {
    * service has ended by itself, that is the code's failure (`serviceExitedUnder`), and the stage
    * fails like a failed command, with the service's exit and the end of its output as feedback
    * (`formatServiceExited`) and a failed check saying the service exited; with the service still
-   * running, the Run blocks on the image as for any 125. A service that does not become ready
+   * running, the Run blocks on the image as for any 125 its probe could not run past
+   * (`runInContainer`). A service that does not become ready
    * fails the stage like a failed command, and its commands do not run (`serviceNotReady`). A
    * repo that registers no start command gets `stage.no_service`, and the commands run without a
    * service. A stage with nothing to run starts none.

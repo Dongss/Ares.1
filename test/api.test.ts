@@ -6616,9 +6616,9 @@ describe('trying a repo’s commands', () => {
         },
       ]);
       expect(over.results[0]?.outputTail).toContain('pull access denied');
-      // The verify commands did not run.
+      // The verify commands did not run: the setup command and its probe did, `:` failing too.
       expect(over.results).toHaveLength(1);
-      expect(docker.runs()).toHaveLength(1);
+      expect(docker.runs().map((r) => r.script)).toEqual(['true', ':']);
       expect(trialDirs()).toEqual([]);
       const texts = dashboardTexts(over).join('\n');
       expect(texts).toContain(`docker 运行不了镜像 ${FAKE_DOCKER_MISSING_IMAGE}`);
@@ -6820,11 +6820,13 @@ describe('trying a repo’s commands', () => {
       const [service] = docker.runs();
       if (!service) throw new Error('no service container');
       const name = containerOf(service.args[service.args.indexOf('-w') + 1] as string);
+      // No probe after the service's 125, which a taken port gives too; the command's has one.
       expect(callsOf(docker)).toEqual([
         `rm -f ${name}`,
         'run npm start',
         `rm -f ${name}`,
         'run true',
+        'run :',
       ]);
       const texts = serviceTexts(image);
       expect(texts[0]).toBe(`docker 运行不了镜像 ${FAKE_DOCKER_MISSING_IMAGE}`);

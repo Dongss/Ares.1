@@ -711,6 +711,14 @@ describe('startService in a container', () => {
     );
     expect(callsOf(pull)).toEqual([`rm -f ${NAME}`, 'run npm start', `rm -f ${NAME}`]);
 
+    // A start command's own 125 counts the same: no probe running `:`, which could not tell a
+    // taken port (also 125) from the image either.
+    const own = fakeDocker();
+    const exited = await start127(own, 'exit 125');
+    expect(exited.exitCode).toBe(125);
+    expect(exited.environment).toEqual({ kind: 'image', missing: 'node:24' });
+    expect(callsOf(own)).toEqual([`rm -f ${NAME}`, 'run exit 125', `rm -f ${NAME}`]);
+
     const shell = fakeDocker();
     const noShell = await start127(shell, 'npm start', FAKE_DOCKER_NO_SHELL_IMAGE);
     expect(noShell.exitCode).toBe(127);

@@ -176,7 +176,8 @@ export interface ServiceFailure {
    * Why it did not start for the environment rather than for the code, found only for a service
    * meant for a container (`image` set), as for a command (`CommandResult.environment`): no
    * docker executable, so nothing started (`docker`); `docker run` exited 125 before the service
-   * answered (`image`); or it exited 127 and the program the start command runs first, or
+   * answered (`image`; a taken port too, which no probe can tell apart, unlike a command's 125);
+   * or it exited 127 and the program the start command runs first, or
    * /bin/sh, is not in the image (`program`).
    */
   environment?: ContainerProblem;
@@ -689,6 +690,10 @@ export async function startService(opts: ServiceOptions): Promise<ServiceResult>
     if ((code === 'ENOENT' || code === 'EACCES') && missingProgram(container.bin, opts.env)) {
       return { kind: 'docker', missing: container.bin };
     }
+    // No probe running `:` as a command's 125 gets (`runInContainer`): the service's container
+    // publishes its port (`-p`), and docker exits 125 also when that port is taken. A probe with
+    // the same options fails for the port as well, and one without `-p` runs whether the port is
+    // free or not, so `:` cannot tell a taken port from an image docker cannot run.
     if (exitCode === DOCKER_FAILED) return { kind: 'image', missing: container.image };
     if (exitCode !== COMMAND_NOT_FOUND || opts.signal?.aborted) return undefined;
     try {
