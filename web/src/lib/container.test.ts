@@ -15,6 +15,7 @@ import {
   containerLabel,
   containerNoSuggestionNote,
   containerPatch,
+  containerSaveDisabled,
   containerSaveLabel,
   containerSaveTryLabel,
   containerSuggestionAdopted,
@@ -22,6 +23,7 @@ import {
   containerSuggestionLead,
   containerSummary,
   containerTrialRunningNote,
+  containerTryDisabled,
   emptyContainerForm,
 } from './container.js';
 
@@ -206,6 +208,38 @@ describe('the texts of the runtime environment form', () => {
     );
   });
 
+  describe('buttons', () => {
+    const idle = { changed: false, problem: null, busy: false, trying: false };
+
+    it('try the registered environment unchanged, where saving has nothing to do', () => {
+      expect(containerSaveDisabled(idle)).toBe(true);
+      expect(containerTryDisabled(idle)).toBe(false);
+      expect(containerSaveTryLabel(idle.changed)).toBe('试运行');
+    });
+
+    it('save, and save and try, once changed', () => {
+      const changed = { ...idle, changed: true };
+      expect(containerSaveDisabled(changed)).toBe(false);
+      expect(containerTryDisabled(changed)).toBe(false);
+      expect(containerSaveTryLabel(changed.changed)).toBe('保存并试运行');
+    });
+
+    it('cannot try with a problem, while saving or while a trial is under way, changed or not', () => {
+      for (const changed of [false, true]) {
+        expect(containerTryDisabled({ ...idle, changed, problem: '镜像名不能含空白' })).toBe(true);
+        expect(containerTryDisabled({ ...idle, changed, busy: true })).toBe(true);
+        expect(containerTryDisabled({ ...idle, changed, trying: true })).toBe(true);
+      }
+    });
+
+    it('cannot save with a problem or while saving, but can while a trial is under way', () => {
+      const changed = { ...idle, changed: true };
+      expect(containerSaveDisabled({ ...changed, problem: '镜像名不能含空白' })).toBe(true);
+      expect(containerSaveDisabled({ ...changed, busy: true })).toBe(true);
+      expect(containerSaveDisabled({ ...changed, trying: true })).toBe(false);
+    });
+  });
+
   const labels = () => [
     containerLabel(),
     containerFormTitle(),
@@ -214,8 +248,10 @@ describe('the texts of the runtime environment form', () => {
     containerSuggestionAdoptedNote(),
     containerSaveLabel(false),
     containerSaveLabel(true),
-    containerSaveTryLabel(),
-    containerTrialRunningNote(),
+    containerSaveTryLabel(true),
+    containerSaveTryLabel(false),
+    containerTrialRunningNote(true),
+    containerTrialRunningNote(false),
   ];
 
   it('have their labels in both languages', () => {
@@ -228,7 +264,9 @@ describe('the texts of the runtime environment form', () => {
       '保存',
       '保存中…',
       '保存并试运行',
+      '试运行',
       '试运行还没结束，等它跑完再保存并试运行，或者先只保存',
+      '试运行还没结束，等它跑完再试运行',
     ]);
     setLang('en');
     expect(labels()).toEqual([
@@ -240,7 +278,9 @@ describe('the texts of the runtime environment form', () => {
       'Save',
       'Saving…',
       'Save and try',
+      'Try',
       'A trial is still under way: wait for it to end to save and try, or only save for now',
+      'A trial is still under way: wait for it to end to try again',
     ]);
   });
 

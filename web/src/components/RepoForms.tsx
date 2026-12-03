@@ -33,6 +33,7 @@ import {
   containerImageLabel,
   containerNoSuggestionNote,
   containerPatch,
+  containerSaveDisabled,
   containerSaveLabel,
   containerSaveTryLabel,
   containerSuggestionAdopted,
@@ -40,6 +41,7 @@ import {
   containerSuggestionLead,
   containerSummary,
   containerTrialRunningNote,
+  containerTryDisabled,
   emptyContainerForm,
 } from '../lib/container.js';
 import { useAction, useReloadOn, useResource, useTick } from '../lib/hooks.js';
@@ -509,9 +511,9 @@ export type TrialState = ReturnType<typeof useTrial>;
  * The trial button and the repo's latest trial: each command's state and the service's, with the
  * end of the output of what failed. `trial`: the trial's state, which the caller holds
  * (`useTrial`) so that something else there can start a trial that shows here, such as the card's
- * runtime environment form saving and trying. `commands`: the commands and service of the edit
- * form to try instead of the saved ones (nothing is saved); omitted on the card, which tries the
- * saved ones.
+ * runtime environment form trying, after saving or as it is. `commands`: the commands and service
+ * of the edit form to try instead of the saved ones (nothing is saved); omitted on the card, which
+ * tries the saved ones.
  */
 export function TrialPanel(props: {
   repo: Repo;
@@ -1214,8 +1216,9 @@ function ContainerSuggestionBox(props: {
  * A repo's runtime environment on its card: the image its commands and service run in, or that
  * they run in this machine's shell, with the link that opens the form setting, changing or
  * clearing it. `detection`: what detecting from the project files found (`useRepoDetection`),
- * whose image the form suggests; `trial`: the card's trial, which saving and trying starts and
- * shows. `onChanged`: after saving, with the repo as the Master answers, to reload the repos.
+ * whose image the form suggests; `trial`: the card's trial, which the form's second button starts
+ * and the card shows. `onChanged`: after saving, with the repo as the Master answers, to reload
+ * the repos.
  */
 export function ContainerSetting(props: {
   repo: RepoView;
@@ -1268,7 +1271,9 @@ export function ContainerSetting(props: {
 
 /**
  * The card's runtime environment form: saved, or saved and then the saved commands tried in the
- * environment saved (the card's trial), or cancelled.
+ * environment saved (the card's trial), or cancelled. Unchanged, its second button tries them in
+ * the environment the repo registered without saving, so that trying the image again needs no
+ * edit.
  */
 function ContainerEditor(props: {
   repo: RepoView;
@@ -1279,14 +1284,28 @@ function ContainerEditor(props: {
 }) {
   const { repo, detection, trial } = props;
   const container = useContainerForm(repo);
-  const trying = trial.running || trial.busy;
-  const unsaved = container.busy || !container.changed || container.problem !== null;
+  const state = {
+    changed: container.changed,
+    problem: container.problem,
+    busy: container.busy,
+    trying: trial.running || trial.busy,
+  };
   const save = async (andTry: boolean) => {
     const saved = await container.save();
     if (!saved) return;
     // A trial runs what the repo registered as it starts: the environment just saved.
     if (andTry) void trial.start();
     props.onSaved(saved);
+  };
+  const tryIt = () => {
+    if (state.changed) {
+      void save(true);
+      return;
+    }
+    // Nothing to save: the trial runs the environment the repo registered, and the form closes
+    // as cancelled, the repo unchanged; the card shows the trial.
+    void trial.start();
+    props.onCancel();
   };
   const submit = (e: FormEvent) => {
     e.preventDefault();
@@ -1302,17 +1321,17 @@ function ContainerEditor(props: {
         skipped={detection?.imageSkipped ?? []}
       />
       <div className="form-actions">
-        <button type="submit" className="btn-primary" disabled={unsaved}>
+        <button type="submit" className="btn-primary" disabled={containerSaveDisabled(state)}>
           {containerSaveLabel(container.busy)}
         </button>
-        <button type="button" onClick={() => void save(true)} disabled={unsaved || trying}>
-          {containerSaveTryLabel()}
+        <button type="button" onClick={tryIt} disabled={containerTryDisabled(state)}>
+          {containerSaveTryLabel(state.changed)}
         </button>
         <button type="button" onClick={props.onCancel} disabled={container.busy}>
           {t({ zh: '取消', en: 'Cancel' })}
         </button>
       </div>
-      {trying && container.changed && <p className="hint">{containerTrialRunningNote()}</p>}
+      {state.trying && <p className="hint">{containerTrialRunningNote(state.changed)}</p>}
     </form>
   );
 }

@@ -167,15 +167,54 @@ export function containerSaveLabel(busy: boolean): string {
   return busy ? t({ zh: '保存中…', en: 'Saving…' }) : t({ zh: '保存', en: 'Save' });
 }
 
-/** The button that saves the form, then tries the saved commands in the environment saved. */
-export function containerSaveTryLabel(): string {
-  return t({ zh: '保存并试运行', en: 'Save and try' });
+/** Where the card's form stands, which its buttons go by. */
+export interface ContainerButtonsState {
+  /** Saving the form would change the image the repo registered (`containerFormChanged`). */
+  changed: boolean;
+  /** What keeps the form from being saved (`containerFormProblem`). */
+  problem: string | null;
+  /** The form is being saved. */
+  busy: boolean;
+  /** The repo's latest trial is still under way, or being started. */
+  trying: boolean;
 }
 
-/** Why saving and trying cannot be chosen while the repo's latest trial is still under way. */
-export function containerTrialRunningNote(): string {
-  return t({
-    zh: '试运行还没结束，等它跑完再保存并试运行，或者先只保存',
-    en: 'A trial is still under way: wait for it to end to save and try, or only save for now',
-  });
+/**
+ * Whether the save button cannot be clicked: there is nothing to save, or it cannot be saved. A
+ * trial under way does not stop it.
+ */
+export function containerSaveDisabled(state: ContainerButtonsState): boolean {
+  return state.busy || !state.changed || state.problem !== null;
+}
+
+/**
+ * Whether the second button cannot be clicked. Unlike saving, it does not need the form to have
+ * changed: unchanged, it tries the environment the repo registered without saving.
+ */
+export function containerTryDisabled(state: ContainerButtonsState): boolean {
+  return state.busy || state.trying || state.problem !== null;
+}
+
+/**
+ * The second button's text. `changed`: it saves the form, then tries the saved commands in the
+ * environment saved; otherwise it only tries them in the environment the repo registered.
+ */
+export function containerSaveTryLabel(changed: boolean): string {
+  return changed ? t({ zh: '保存并试运行', en: 'Save and try' }) : t({ zh: '试运行', en: 'Try' });
+}
+
+/**
+ * Why the second button cannot be clicked while the repo's latest trial is still under way;
+ * `changed` as for its text (`containerSaveTryLabel`).
+ */
+export function containerTrialRunningNote(changed: boolean): string {
+  return changed
+    ? t({
+        zh: '试运行还没结束，等它跑完再保存并试运行，或者先只保存',
+        en: 'A trial is still under way: wait for it to end to save and try, or only save for now',
+      })
+    : t({
+        zh: '试运行还没结束，等它跑完再试运行',
+        en: 'A trial is still under way: wait for it to end to try again',
+      });
 }
