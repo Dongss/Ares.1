@@ -1,5 +1,8 @@
-// Recognizing "out of quota / rate-limited" in a CLI's own error text, for CLIs that do not
-// report it as a structured event. Pure logic: shared by the adapters.
+// Recognizing the failures that pass on their own in a CLI's own error text, for CLIs that do not
+// report them as structured events: "out of quota / rate-limited" and "the API could not be
+// reached". Pure logic: shared by the adapters.
+
+import type { AgentResult } from './types.js';
 
 /**
  * Phrases that mean a quota or a rate limit was hit. Kept narrow on purpose: a failure taken
@@ -51,6 +54,78 @@ export function rateLimitFromText(
   const reset = resetFromText(text, now);
   if (reset === undefined || reset <= now || reset - now > MAX_RESET_AHEAD_MS) return {};
   return { retryAt: new Date(reset).toISOString() };
+}
+
+/**
+ * Phrases that mean an agent's request never reached its API, or the API did not handle it: the
+ * network or region was refused, no connection could be made or kept, or the service was
+ * overloaded or down. Kept narrow on purpose, narrower than the rate limits: such a failure is
+ * not counted as an error, and the task waits in place until the API answers again, so a text
+ * taken for one by mistake (a login error, a bad request) would wait for good; a missed one only
+ * costs a retry.
+ */
+const UNREACHABLE_PATTERNS: RegExp[] = [
+  // Claude Code when the network is refused: "API Error: Request blocked before it reached
+  // Anthropic's API (HTTP 403) · the network this request came from isn't allowed …".
+  /\brequest\s+blocked\s+before\s+it\s+reached\b[^\n]{0,60}?\bapi\b/i,
+  /\bnetwork\b[^\n.]{0,60}?\b(?:isn['’]t|is\s+not|not)\s+allowed\b/i,
+  // Socket and DNS errors: refused, reset, timed out, no such host, DNS not answering.
+  /\b(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN)\b/i,
+  // Node's fetch, Rust's reqwest (Codex) and Codex's response stream.
+  /\bfetch\s+failed\b/i,
+  /\berror\s+sending\s+request\s+for\s+url\b/i,
+  /\bstream\s+disconnected\s+before\s+completion\b/i,
+  // The API clients' connection errors, as Claude Code prints them ("API Error: Connection
+  // error.", "API Error: Request timed out.") or by class name (APIConnectionError,
+  // APIConnectionTimeoutError). A bare "connection error" could be anything's.
+  /\bapi[\s_-]*error\s*:?\s*(?:connection\s+error|request\s+timed\s+out)\b/i,
+  /\bapi[\s_-]*connection(?:[\s_-]*timeout)?[\s_-]*error\b/i,
+  // Claude's API overloaded (HTTP 529): "overloaded_error", "Repeated 529 Overloaded errors".
+  /\boverloaded[\s_-]?errors?\b/i,
+  // 529, 502, 503 or 504 only right after HTTP, status or API Error, as 429 above, so that line
+  // numbers, ids or 5290 are not taken for it: "HTTP 503", "unexpected status 503 Service
+  // Unavailable", "API Error: 529 {…}", "statusCode":502.
+  /(?:\bhttp(?:\/[\d.]+)?(?:[\s_-]?(?:code|error))?|status(?:[\s_-]?code)?|\bapi[\s_-]?error)[\s:=("']*(?:529|50[234])(?!\d)/i,
+];
+
+/**
+ * Login errors: a human has to act on them, so a text that has one is never taken for an
+ * unreachable API, even with a network error beside it.
+ */
+const LOGIN_PATTERNS: RegExp[] = [
+  /\binvalid[\s_-]*(?:x[\s_-]*)?api[\s_-]*key\b/i,
+  /\bunauthori[sz]ed\b/i,
+  /\bauthentication[\s_-]*(?:error|failed|required)\b/i,
+  /\bnot\s+logged\s+in\b/i,
+  /(?:\bhttp(?:\/[\d.]+)?|status|\bapi[\s_-]?error)(?:[\s_-]?code)?[\s:=("']*401(?!\d)/i,
+];
+
+/**
+ * Whether a CLI's error text says the agent's request never reached its API, or the API did not
+ * handle it (network refused, no connection, overloaded or down). That passes on its own, so the
+ * Master waits for the API in place instead of counting it as an agent error. The rules are
+ * narrow on purpose: better to miss one than to wait for good on a failure a human has to fix.
+ * A quota or a rate limit is not one (`rateLimitFromText` wins), nor is a bare 401 or 403, or a
+ * login or permission error. Only for the CLI's own error message of a failed run: an agent's
+ * reply may well talk about networks.
+ */
+export function unreachableFromText(text: string | undefined): boolean {
+  if (!text?.trim()) return false;
+  if (rateLimitFromText(text) !== undefined) return false;
+  if (LOGIN_PATTERNS.some((p) => p.test(text))) return false;
+  return UNREACHABLE_PATTERNS.some((p) => p.test(text));
+}
+
+/**
+ * The kind of failure a CLI's own error text of a failed run tells, as the adapters report it: a
+ * quota or a rate limit first (with its reset time), else an unreachable API, else none.
+ */
+export function failureFromText(
+  text: string | undefined,
+): Pick<AgentResult, 'errorKind' | 'retryAt'> {
+  const limit = rateLimitFromText(text);
+  if (limit) return { errorKind: 'rate_limited', ...limit };
+  return unreachableFromText(text) ? { errorKind: 'unreachable' } : {};
 }
 
 /**

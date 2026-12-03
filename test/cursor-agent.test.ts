@@ -26,6 +26,10 @@ process.stdin.on('end', () => {
     process.stderr.write('Error: request failed with HTTP 429 Too Many Requests\\n');
     process.exit(1);
   }
+  if (input.includes('MODE=offline')) {
+    process.stderr.write('ConnectError: [unavailable] getaddrinfo ENOTFOUND api2.cursor.sh\\n');
+    process.exit(1);
+  }
   if (input.includes('MODE=stderrlimit')) {
     const reset = /AT=(\\S+)/.exec(input)[1];
     process.stderr.write("You've hit your usage limit. It resets at " + reset + '.\\n');
@@ -42,11 +46,17 @@ process.stdin.on('end', () => {
   out({ type: 'tool_call', subtype: 'started', call_id: 'c1', tool_call: { editToolCall: { args: { path: '/w/a.txt', streamContent: 'x' } } }, session_id: sid });
   out({ type: 'tool_call', subtype: 'started', call_id: 'c2', tool_call: { shellToolCall: { args: { command: 'npm test', workingDirectory: '' } } }, session_id: sid });
   out({ type: 'tool_call', subtype: 'completed', call_id: 'c1', tool_call: { editToolCall: { args: {}, result: { success: {} } } }, session_id: sid });
-  // TALK: the agent's own reply talks about rate limits.
-  const last = input.includes('TALK') ? 'Hit a rate limit (HTTP 429, usage limit reached), retried.' : 'all done';
+  // TALK: the agent's own reply talks about rate limits; NETTALK about network errors.
+  const last = input.includes('NETTALK')
+    ? 'The server was down (HTTP 503, ECONNREFUSED, fetch failed), retried.'
+    : input.includes('TALK') ? 'Hit a rate limit (HTTP 429, usage limit reached), retried.' : 'all done';
   out({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: last }] }, session_id: sid });
   if (input.includes('MODE=error')) {
     out({ type: 'result', subtype: 'error', is_error: true, result: 'usage limit reached', session_id: sid });
+    return;
+  }
+  if (input.includes('MODE=reset')) {
+    out({ type: 'result', subtype: 'error', is_error: true, result: 'ConnectError: [internal] read ECONNRESET', session_id: sid });
     return;
   }
   if (input.includes('MODE=fail')) {
@@ -206,6 +216,38 @@ describe('CursorAgentAdapter', () => {
     expect(result.error).toContain('Cannot use this model: grok-4.7-high');
     expect(result.exitCode).toBe(1);
     expect(result).not.toHaveProperty('errorKind');
+  });
+
+  it('reports an API it cannot reach as unreachable, in an error result or on stderr', async () => {
+    const { adapter, input } = setup();
+    const reset = await adapter.start(input('MODE=reset')).result;
+    expect(reset).toMatchObject({
+      status: 'failed',
+      error: 'ConnectError: [internal] read ECONNRESET',
+      errorKind: 'unreachable',
+    });
+    expect(reset).not.toHaveProperty('retryAt');
+
+    const offline = await adapter.start(input('MODE=offline')).result;
+    expect(offline).toMatchObject({
+      status: 'failed',
+      error: 'ConnectError: [unavailable] getaddrinfo ENOTFOUND api2.cursor.sh',
+      errorKind: 'unreachable',
+      exitCode: 1,
+    });
+  });
+
+  it("does not take the agent's own talk of network errors for one", async () => {
+    const { adapter, input } = setup();
+    const ok = await adapter.start(input('MODE=ok NETTALK')).result;
+    expect(ok.status).toBe('completed');
+    expect(ok.finalMessage).toContain('ECONNREFUSED');
+    expect(ok).not.toHaveProperty('errorKind');
+
+    const failed = await adapter.start(input('MODE=fail NETTALK')).result;
+    expect(failed.status).toBe('failed');
+    expect(failed.error).toBe('Internal server error');
+    expect(failed).not.toHaveProperty('errorKind');
   });
 
   it("does not take the agent's own talk of rate limits for one", async () => {

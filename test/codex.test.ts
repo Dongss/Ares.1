@@ -31,6 +31,10 @@ process.stdin.on('end', () => {
     process.stderr.write('Error: unexpected status 429 Too Many Requests\\n');
     process.exit(1);
   }
+  if (input.includes('MODE=stderr503')) {
+    process.stderr.write('Error: unexpected status 503 Service Unavailable\\n');
+    process.exit(1);
+  }
   const resumed = argv.indexOf('resume') >= 0 ? at('resume') : undefined;
   out({ type: 'thread.started', thread_id: resumed || '01a20c78-3767-7240-a106-4046bc470bec' });
   if (input.includes('MODE=warn')) {
@@ -48,12 +52,22 @@ process.stdin.on('end', () => {
     out({ type: 'turn.failed', error: { message: msg } });
     process.exit(1);
   }
+  const disconnected = 'stream disconnected before completion: error sending request for url (https://chatgpt.com/backend-api/codex/responses)';
+  if (input.includes('MODE=disconnected')) {
+    for (let i = 1; i <= 5; i++) out({ type: 'error', message: 'Reconnecting... ' + i + '/5 (' + disconnected + ')' });
+    out({ type: 'error', message: disconnected });
+    out({ type: 'turn.failed', error: { message: disconnected } });
+    process.exit(1);
+  }
   if (input.includes('MODE=hang')) {
     setInterval(() => {}, 1000);
     return;
   }
   if (input.includes('MODE=reconnect')) {
     out({ type: 'error', message: 'Reconnecting... 1/5 (unexpected status 429 Too Many Requests)' });
+  }
+  if (input.includes('MODE=netreconnect')) {
+    out({ type: 'error', message: 'Reconnecting... 1/5 (' + disconnected + ')' });
   }
   out({ type: 'item.completed', item: { id: 'item_0', type: 'reasoning', text: '**Reading the file**' } });
   out({ type: 'item.completed', item: { id: 'item_1', type: 'agent_message', text: '先看文件。' } });
@@ -64,8 +78,10 @@ process.stdin.on('end', () => {
   out({ type: 'item.completed', item: { id: 'item_4', type: 'mcp_tool_call', server: 'docs', tool: 'search', arguments: { query: 'sandbox' }, status: 'completed' } });
   out({ type: 'item.completed', item: { id: 'item_5', type: 'web_search', query: 'codex exec json' } });
   out({ type: 'item.updated', item: { id: 'item_6', type: 'todo_list', items: [{ text: 'read', completed: true }] } });
-  // TALK: the agent's own reply talks about rate limits.
-  const talk = input.includes('TALK') ? 'Hit a rate limit (HTTP 429, usage limit reached), retried.' : null;
+  // TALK: the agent's own reply talks about rate limits; NETTALK about network errors.
+  const talk = input.includes('NETTALK')
+    ? 'The server was down (HTTP 503, ECONNREFUSED, fetch failed), retried.'
+    : input.includes('TALK') ? 'Hit a rate limit (HTTP 429, usage limit reached), retried.' : null;
   const last = schema
     ? JSON.stringify({ summary: 'fine', issues: [{ severity: 'must', file: null, description: 'x' }, { severity: 'suggestion', file: 'a.ts', description: 'y' }] })
     : talk || 'all done';
@@ -323,6 +339,47 @@ describe('CodexAdapter', () => {
     const result = await adapter.start(input('MODE=stderr429')).result;
     expect(result).toMatchObject({ status: 'failed', errorKind: 'rate_limited', exitCode: 1 });
     expect(result.error).toBe('Error: unexpected status 429 Too Many Requests');
+  });
+
+  it('reports an API it cannot reach as unreachable, in a failed turn or on stderr', async () => {
+    const { adapter, input } = setup();
+    const disconnected = await adapter.start(input('MODE=disconnected')).result;
+    expect(disconnected).toMatchObject({
+      status: 'failed',
+      sessionId: THREAD,
+      error:
+        'stream disconnected before completion: error sending request for url (https://chatgpt.com/backend-api/codex/responses)',
+      errorKind: 'unreachable',
+      exitCode: 1,
+    });
+    expect(disconnected).not.toHaveProperty('retryAt');
+
+    const r503 = await adapter.start(input('MODE=stderr503')).result;
+    expect(r503).toMatchObject({
+      status: 'failed',
+      error: 'Error: unexpected status 503 Service Unavailable',
+      errorKind: 'unreachable',
+      exitCode: 1,
+    });
+  });
+
+  it("does not take the agent's own talk of network errors, or reconnects on the way, for one", async () => {
+    const { adapter, input } = setup();
+    const ok = await adapter.start(input('MODE=ok NETTALK')).result;
+    expect(ok.status).toBe('completed');
+    expect(ok.finalMessage).toContain('ECONNREFUSED');
+    expect(ok).not.toHaveProperty('errorKind');
+
+    const failed = await adapter.start(input('MODE=fail NETTALK')).result;
+    expect(failed.status).toBe('failed');
+    expect(failed.error).toBe('stream error: Internal server error');
+    expect(failed).not.toHaveProperty('errorKind');
+
+    // A disconnect the CLI reconnected past: the turn finished.
+    const reconnected = await adapter.start(input('MODE=netreconnect')).result;
+    expect(reconnected.status).toBe('completed');
+    expect(reconnected.error).toBeUndefined();
+    expect(reconnected).not.toHaveProperty('errorKind');
   });
 
   it('reports a failed resume (stderr only) as failed, not as a rate limit', async () => {

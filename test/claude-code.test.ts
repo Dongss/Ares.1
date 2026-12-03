@@ -24,13 +24,23 @@ process.stdin.on('end', () => {
     process.stderr.write('boom: not logged in\\n');
     process.exit(1);
   }
+  if (input.includes('MODE=offline')) {
+    process.stderr.write('Error: getaddrinfo ENOTFOUND api.anthropic.com\\n');
+    process.exit(1);
+  }
   out({ type: 'system', subtype: 'init', session_id: sid, model: 'claude-' + at('--model') + '-9' });
+  if (input.includes('MODE=blocked')) {
+    out({ type: 'result', subtype: 'success', is_error: true, result: "API Error: Request blocked before it reached Anthropic's API (HTTP 403) · the network this request came from isn't allowed ...", session_id: sid, usage: {}, permission_denials: [] });
+    process.exit(1);
+  }
   if (input.includes('MODE=hang')) {
     setInterval(() => {}, 1000);
     return;
   }
   out({ type: 'assistant', session_id: sid, message: { content: [{ type: 'tool_use', name: 'Write', input: { file_path: 'a.txt', content: 'x' } }] } });
-  out({ type: 'assistant', session_id: sid, message: { content: [{ type: 'text', text: 'all done' }] } });
+  // TALK: the agent's own reply talks about network errors.
+  const reply = input.includes('TALK') ? 'Retried on ECONNREFUSED and fetch failed (HTTP 503).' : 'all done';
+  out({ type: 'assistant', session_id: sid, message: { content: [{ type: 'text', text: reply }] } });
   if (input.includes('MODE=limit')) {
     out({ type: 'rate_limit_event', session_id: sid, rate_limit_info: { status: 'allowed_warning', resetsAt: 1900000000, rateLimitType: 'seven_day' } });
     out({ type: 'rate_limit_event', session_id: sid, rate_limit_info: { status: 'rejected', resetsAt: 1800000000, rateLimitType: 'five_hour' } });
@@ -46,7 +56,7 @@ process.stdin.on('end', () => {
     process.exit(1);
   }
   out({
-    type: 'result', subtype: 'success', is_error: false, result: 'all done', session_id: sid,
+    type: 'result', subtype: 'success', is_error: false, result: reply, session_id: sid,
     total_cost_usd: 0.0123,
     usage: { input_tokens: 10, cache_creation_input_tokens: 5, cache_read_input_tokens: 100, output_tokens: 20 },
     permission_denials: [{ tool_name: 'Bash', tool_input: { command: 'python3 x.py' } }],
@@ -217,6 +227,32 @@ describe('ClaudeCodeAdapter', () => {
     const result = await adapter.start(input('MODE=crash')).result;
     expect(result.status).toBe('failed');
     expect(result.error).toContain('not logged in');
+    expect(result).not.toHaveProperty('errorKind');
+  });
+
+  it('reports an API it cannot reach as unreachable, with the CLI message', async () => {
+    const { adapter, input } = setup();
+    const blocked = await adapter.start(input('MODE=blocked')).result;
+    expect(blocked).toMatchObject({ status: 'failed', errorKind: 'unreachable', exitCode: 1 });
+    expect(blocked.error).toContain("Request blocked before it reached Anthropic's API");
+    expect(blocked).not.toHaveProperty('retryAt');
+
+    // No result: the reason on stderr.
+    const offline = await adapter.start(input('MODE=offline')).result;
+    expect(offline).toMatchObject({
+      status: 'failed',
+      error: 'Error: getaddrinfo ENOTFOUND api.anthropic.com',
+      errorKind: 'unreachable',
+      exitCode: 1,
+    });
+  });
+
+  it("does not take the agent's own talk of network errors for one", async () => {
+    const { adapter, input } = setup();
+    const ok = await adapter.start(input('MODE=ok TALK')).result;
+    expect(ok.status).toBe('completed');
+    expect(ok.finalMessage).toContain('ECONNREFUSED');
+    expect(ok).not.toHaveProperty('errorKind');
   });
 
   it('can be stopped, and times out', async () => {
@@ -316,6 +352,28 @@ describe('StreamJsonParser: rate limits', () => {
       result({ is_error: true, result: `Claude AI usage limit reached|${reset}` }),
     );
     expect(both.retryAt).toBe(AT);
+  });
+
+  it('takes the error text of a failed result for an unreachable API; a limit event wins', () => {
+    for (const text of [
+      'API Error: Connection error.',
+      'API Error: Request timed out.',
+      'API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}',
+    ]) {
+      const r = parse(result({ is_error: true, result: text }));
+      expect(r, text).toMatchObject({ status: 'failed', error: text, errorKind: 'unreachable' });
+      expect(r).not.toHaveProperty('retryAt');
+    }
+    const both = parse(
+      limit({ status: 'rejected', resetsAt: SECONDS }),
+      result({ is_error: true, result: 'API Error: Connection error.' }),
+    );
+    expect(both).toMatchObject({ errorKind: 'rate_limited', retryAt: AT });
+
+    // A finished turn that went through a connection error on the way.
+    const finished = parse(result({ result: 'API Error: Connection error. Retried, all done.' }));
+    expect(finished.status).toBe('completed');
+    expect(finished).not.toHaveProperty('errorKind');
   });
 
   it('does not take other failures, or a finished turn that talks about limits, for one', () => {

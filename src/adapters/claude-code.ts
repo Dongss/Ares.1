@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { t } from '../i18n.js';
 import { runProcess } from './process.js';
-import { rateLimitFromText, resetTime } from './rate-limit.js';
+import { failureFromText, resetTime, unreachableFromText } from './rate-limit.js';
 import { summarizeToolInput } from './tool-summary.js';
 import {
   type AgentAdapter,
@@ -71,7 +71,8 @@ export class ClaudeCodeAdapter implements AgentAdapter {
 
     const result = proc.done.then((outcome): AgentResult => {
       const parsed = parser.toResult(outcome.exitCode);
-      // Not started, stopped or timed out: a limit the CLI hit on the way is not why it ended.
+      // Not started, stopped or timed out: a limit or a network error the CLI hit on the way is
+      // not why it ended.
       const { errorKind: _kind, retryAt: _at, ...ended } = parsed;
       const base = outcome.ended === 'exit' ? parsed : ended;
       if (outcome.ended === 'spawn_error') {
@@ -89,14 +90,17 @@ export class ClaudeCodeAdapter implements AgentAdapter {
         return { ...base, status: 'timeout', error: t({ zh: '执行超时', en: 'Timed out' }) };
       }
       if (base.status === 'failed' && !base.error) {
+        // No result: the CLI's own reason, if any, is on stderr.
+        const stderr = outcome.stderrTail.trim();
         return {
           ...base,
           error:
-            outcome.stderrTail.trim() ||
+            stderr ||
             t({
               zh: `进程退出码 ${outcome.exitCode}，没有输出结果`,
               en: `The process exited with code ${outcome.exitCode} and no result`,
             }),
+          ...(unreachableFromText(stderr) ? { errorKind: 'unreachable' as const } : {}),
         };
       }
       return base;
@@ -200,17 +204,17 @@ export class StreamJsonParser {
 
   /**
    * Marks a failure as a rate limit when a limit was hit on the way, with its reset time. Without
-   * a rate limit event, the CLI's error text of the failed result may still say so.
+   * a rate limit event, the CLI's error text of the failed result may still say so, or say that
+   * the API could not be reached.
    */
-  private limitFields(errorText?: string): Pick<AgentResult, 'errorKind' | 'retryAt'> {
+  private failureFields(errorText?: string): Pick<AgentResult, 'errorKind' | 'retryAt'> {
     if (this.rateLimited) {
       return {
         errorKind: 'rate_limited',
         ...(this.resetAt !== undefined ? { retryAt: new Date(this.resetAt).toISOString() } : {}),
       };
     }
-    const limit = rateLimitFromText(errorText);
-    return limit ? { errorKind: 'rate_limited', ...limit } : {};
+    return failureFromText(errorText);
   }
 
   toResult(exitCode: number | null): AgentResult {
@@ -226,7 +230,7 @@ export class StreamJsonParser {
         error: this.rateLimited
           ? t({ zh: '额度用尽或被限流', en: 'Out of quota or rate-limited' })
           : undefined,
-        ...this.limitFields(),
+        ...this.failureFields(),
       };
     }
     const usage: AgentUsage = {
@@ -235,7 +239,8 @@ export class StreamJsonParser {
       cachedTokens: r.usage?.cache_read_input_tokens ?? 0,
     };
     const failed = r.is_error === true || (r.subtype !== undefined && r.subtype !== 'success');
-    // The CLI's own error text; only that of a failed turn is looked at for a rate limit.
+    // The CLI's own error text; only that of a failed turn is looked at for a rate limit or an
+    // unreachable API.
     const errorText = failed ? [r.result, ...(r.errors ?? [])].filter(Boolean).join('\n') : '';
     return {
       status: failed ? 'failed' : 'completed',
@@ -252,7 +257,7 @@ export class StreamJsonParser {
         ? errorText || t({ zh: `失败（${r.subtype}）`, en: `Failed (${r.subtype})` })
         : undefined,
       // A limit hit on the way does not matter once the turn finished.
-      ...(failed ? this.limitFields(errorText) : {}),
+      ...(failed ? this.failureFields(errorText) : {}),
     };
   }
 }

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative } from 'node:path';
 import { t } from '../i18n.js';
 import { runProcess } from './process.js';
-import { rateLimitFromText } from './rate-limit.js';
+import { failureFromText } from './rate-limit.js';
 import { summarizeToolInput } from './tool-summary.js';
 import {
   type AgentAdapter,
@@ -94,7 +94,8 @@ export class CodexAdapter implements AgentAdapter {
       if (schemaDir) rmSync(schemaDir, { recursive: true, force: true });
       const parsed = parser.toResult(outcome.exitCode, input.outputSchema);
       if (!parsed.sessionId && resumed) parsed.sessionId = resumed;
-      // Not started, stopped or timed out: a limit the CLI reported on the way is not why it ended.
+      // Not started, stopped or timed out: a limit or a network error the CLI reported on the way
+      // is not why it ended.
       const { errorKind: _kind, retryAt: _at, ...ended } = parsed;
       const base = outcome.ended === 'exit' ? parsed : ended;
       if (outcome.ended === 'spawn_error') {
@@ -118,7 +119,6 @@ export class CodexAdapter implements AgentAdapter {
       if (base.status === 'failed' && !base.error) {
         // No error event: e.g. a bad argument, exit code 2, the reason on stderr.
         const stderr = outcome.stderrTail.trim();
-        const limit = rateLimitFromText(stderr);
         return {
           ...base,
           error:
@@ -127,7 +127,7 @@ export class CodexAdapter implements AgentAdapter {
               zh: `进程退出码 ${outcome.exitCode}，没有输出结果`,
               en: `The process exited with code ${outcome.exitCode} and no result`,
             }),
-          ...(limit ? { errorKind: 'rate_limited' as const, ...limit } : {}),
+          ...failureFromText(stderr),
         };
       }
       return base;
@@ -395,11 +395,12 @@ export class CodexJsonParser {
   toResult(exitCode: number | null, outputSchema?: object): AgentResult {
     const failed = !this.completed || this.turnFailed;
     // The CLI's own error texts; the agent's replies are never looked at, they may well talk
-    // about rate limits.
+    // about rate limits or networks. Error events of a turn that completed (retries on the way)
+    // are not looked at either.
     const errorText = failed
       ? [...new Set([this.failure, this.lastError].filter((e): e is string => !!e))].join('\n')
       : '';
-    const limit = failed ? rateLimitFromText(errorText) : undefined;
+    const failure = failed ? failureFromText(errorText) : {};
     return {
       status: failed ? 'failed' : 'completed',
       sessionId: this.sessionId,
@@ -409,7 +410,7 @@ export class CodexJsonParser {
       permissionDenials: [],
       exitCode,
       error: errorText || undefined,
-      ...(limit ? { errorKind: 'rate_limited' as const, ...limit } : {}),
+      ...failure,
     };
   }
 
