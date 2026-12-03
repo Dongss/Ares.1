@@ -133,6 +133,30 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
         en: `${what} was gone (deleted when switching Node versions, say), so no checks could run; restarting with a usable node${on}`,
       });
     }
+    case 'master.keep_awake_unavailable': {
+      const program = str(d.program);
+      const platform = str(d.platform);
+      const why =
+        d.reason === 'program_missing'
+          ? program
+            ? t({ zh: `PATH 里找不到 ${program}`, en: `${program} is not on the PATH` })
+            : t({
+                zh: 'PATH 里找不到需要的程序',
+                en: 'the program it needs is not on the PATH',
+              })
+          : d.reason === 'unsupported_platform'
+            ? platform
+              ? t({
+                  zh: `只支持 macOS 和 Linux，这台机器是 ${platform}`,
+                  en: `only macOS and Linux are supported, and this machine runs ${platform}`,
+                })
+              : t({ zh: '只支持 macOS 和 Linux', en: 'only macOS and Linux are supported' })
+            : null;
+      return t({
+        zh: `这台机器上没法阻止睡眠${why ? `（${why}）` : ''}：工作开关开着时机器照样会按系统的设置睡眠，睡着时 Master 什么也做不了`,
+        en: `Cannot keep this machine from sleeping${why ? ` (${why})` : ''}: it sleeps by the system's settings even with work switched on, and the Master does nothing while it sleeps`,
+      });
+    }
     case 'master.working':
       if (d.on === true) {
         return t({
@@ -942,6 +966,8 @@ export function globalEventTone(event: GlobalEvent): Tone {
       return 'danger';
     case 'master.restarted':
     case 'master.node_missing':
+    // Work stops whenever the machine sleeps.
+    case 'master.keep_awake_unavailable':
     case 'store.backup_restored':
     case 'github.diverged':
     case 'github.pull_blocked':

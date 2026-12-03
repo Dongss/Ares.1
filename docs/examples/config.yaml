@@ -196,3 +196,9 @@ notify:
 # 失败自动回退到旧版本。Master 要从稳定副本的构建（dist/cli.js）启动，见 docs/running.md
 upgrade:
   auto: false                  # 默认 false；只想用 Master 开发别的项目、不跟着上游更新时保持 false
+
+# 防止机器睡眠：工作开关开着时，Master 向系统申请「不要睡眠」，开关关掉或 Master 退出时放开。
+# macOS 起 caffeinate -i -s -w <Master 的 pid>，Linux 起 systemd-inhibit；其他平台、或者找不到这两个程序时
+# 不报错，在看板「事件」页记一条 master.keep_awake_unavailable。合盖或用电池时 macOS 不管有没有这个锁都会睡眠：
+# 要让 Master 晚上和周末也干活，就插上电、不合盖放着，或者跑在一台常开的机器上（见 docs/running.md 的「防止机器睡眠」）
+keep_awake: true               # 默认 true；false = 不申请，机器照系统的设置睡眠

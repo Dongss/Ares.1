@@ -109,6 +109,7 @@ import type {
   GitHubStatus,
   HealthView,
   IterationView,
+  KeepAwakeView,
   KeptWorkspace,
   LiveAgentEvent,
   LiveNotice,
@@ -176,6 +177,8 @@ export interface ApiDeps {
   reposChanged?: () => Promise<void>;
   /** The CLIs the Master has an adapter for; omitted = none told. */
   clis?: readonly CliInfo[];
+  /** Whether the Master keeps the machine from sleeping now, and why not (`KeepAwake.state`). */
+  keepAwake: () => KeepAwakeView;
   /**
    * Writes where the repo named `repo` takes its requirements from into config.yaml and loads
    * the configuration again (`saveRepoSource`): throws a SourceEditInvalid or a
@@ -587,6 +590,7 @@ export function createApi(deps: ApiDeps): Hono {
       // Only whether there is one: the address and headers may carry tokens.
       webhookNotify: config().master.notify.webhook !== undefined,
       version,
+      keepAwake: deps.keepAwake(),
     };
   };
 

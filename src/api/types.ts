@@ -852,7 +852,34 @@ export interface HealthView {
   webhookNotify: boolean;
   /** Commit of the running Master's install directory; the dashboard reloads when it changes. */
   version: string | null;
+  /** Whether the Master keeps the machine from sleeping now (config.yaml's keep_awake), and why not. */
+  keepAwake: KeepAwakeView;
 }
+
+/**
+ * Why the Master holds no lock against sleep though it could on this machine: `disabled` =
+ * config.yaml's keep_awake is false; `not_working` = the work switch is off; `restarting` = the
+ * program holding it ended by itself, and is started again after a wait; `stopped` = the Master
+ * is shutting down.
+ */
+export type KeepAwakeOffReason = 'disabled' | 'not_working' | 'restarting' | 'stopped';
+
+/**
+ * Why the Master cannot keep this machine from sleeping: `unsupported_platform` = neither macOS
+ * nor Linux; `program_missing` = the program it would use (caffeinate, systemd-inhibit) is not on
+ * the PATH.
+ */
+export type KeepAwakeUnavailableReason = 'unsupported_platform' | 'program_missing';
+
+/**
+ * Whether the Master keeps the machine from sleeping (src/host/keep-awake.ts). The dashboard
+ * words it from these fields.
+ */
+export type KeepAwakeView =
+  /** The program holding the lock runs: the machine does not sleep on its own (lid and battery aside). */
+  | { state: 'active'; reason: null; program: string }
+  | { state: 'off'; reason: KeepAwakeOffReason; program: string | null }
+  | { state: 'unavailable'; reason: KeepAwakeUnavailableReason; program: string | null };
 
 /**
  * GET /api/outages items: an agent of agents.yaml whose outage goes on. It could not reach its

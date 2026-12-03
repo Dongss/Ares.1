@@ -75,10 +75,12 @@ src/
     iterations.ts     iterations whatever the source: where their children stand, blocked or not,
                       turned down, a scout's change to the plan, cost and time, the summary once
                       done, the review suggestions the closing step goes through
-  host/               the code host, whatever the platform:
+  host/               the code host, whatever the platform, and the machine the Master runs on:
     code-host.ts      the platform-neutral code host interface (CodeHost) and its types
     factory.ts        the code host's client for the config, by platform: GhCli for GitHub, GlabCli
                       for GitLab
+    keep-awake.ts     the lock against the machine sleeping while work is switched on (keep_awake):
+                      caffeinate on macOS, systemd-inhibit on Linux
   github/
     client.ts         GitHub through the gh CLI, implementing CodeHost: GitHub's fields turned into
                       the neutral ones (trust, review verdict, failed checks) (FakeGitHub in tests)

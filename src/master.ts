@@ -29,6 +29,7 @@ import { ConfigWatcher } from './config/watch.js';
 import { Engine } from './engine/engine.js';
 import { IssueBridge } from './github/bridge.js';
 import type { CodeHost } from './host/code-host.js';
+import { KeepAwake, type KeepAwakeSystem } from './host/keep-awake.js';
 import { type Lang, lang, setLang, t } from './i18n.js';
 import { RawLogPruner } from './logs/prune.js';
 import { type ExecFile, type SendNotice, SystemNotifier } from './notify/system.js';
@@ -142,6 +143,12 @@ export interface MasterOptions {
    * omitted = the default. After that, config.yaml's `language` is the one in use.
    */
   language?: Lang;
+  /**
+   * Stand-ins for what the lock against sleep (keep_awake) uses of the system: the platform, how
+   * its program is found and started, the timers (tests never start caffeinate or
+   * systemd-inhibit). Omitted parts are the real ones.
+   */
+  keepAwake?: Partial<KeepAwakeSystem>;
 }
 
 /**
@@ -247,9 +254,11 @@ export class Master {
   private server: Server | undefined;
   /** Token of the mark this Master left in the data directory (`runningFile`). */
   private runningToken: string | undefined;
-  /** A target branch moved, merged into or pulled: the templates it keeps may have changed. */
   private readonly onEvent = (e: EventRow) => {
+    // A target branch moved, merged into or pulled: the templates it keeps may have changed.
     if (targetBranchMovedBy(e.type)) void this.repoWorkflows.refresh();
+    // The work switch or keep_awake may have changed: take the lock against sleep or let it go.
+    if (e.type === 'master.working' || e.type === 'config.reloaded') this.keepAwake.refresh();
   };
   /** The sweeps of leftover service containers: `close` kills their docker call and waits. */
   private readonly containerSweeps = new StoppableWork();
@@ -279,6 +288,8 @@ export class Master {
     readonly trials: RepoTrials,
     /** The dashboard's registrations cloning or making their repo. */
     readonly newRepos: StoppableWork,
+    /** The lock against the machine sleeping while work is switched on (keep_awake). */
+    readonly keepAwake: KeepAwake,
     readonly app: Hono,
   ) {}
 
@@ -439,6 +450,14 @@ export class Master {
     const version = installDir ? await revParse(installDir, 'HEAD').catch(() => null) : null;
     const trials = new RepoTrials({ store, paths, config });
     const newRepos = new StoppableWork();
+    const keepAwake = new KeepAwake({
+      enabled: () => watcher.current.master.keep_awake,
+      working: () => store.working,
+      unavailable: (data) => {
+        store.event(null, 'master.keep_awake_unavailable', data);
+      },
+      system: opts.keepAwake,
+    });
     const app = createApi({
       store,
       engine,
@@ -465,6 +484,7 @@ export class Master {
         cli: a.cli,
         readOnly: a.supportsReadOnly === true,
       })),
+      keepAwake: () => keepAwake.state(),
     });
     // Leftover worktrees of failed and cancelled Runs, and of trials a Master stopped in, go with
     // the raw logs: at start, once the engine has recovered the Runs, and then daily; so do the
@@ -520,6 +540,7 @@ export class Master {
       logPruner,
       trials,
       newRepos,
+      keepAwake,
       app,
     );
     // Before the engine recovers the Runs the last Master left, so that the event comes first.
@@ -530,6 +551,8 @@ export class Master {
     await refreshTemplates();
     started = true;
     store.bus.on('event', master.onEvent);
+    // As the work switch and keep_awake are; after an upgrade or a restart, the new Master's.
+    keepAwake.refresh();
     await engine.start();
     // Before the polls, which may start scouts: the scouts the last Master left are put to rest.
     await scouting.start();
@@ -558,8 +581,9 @@ export class Master {
   }
 
   /**
-   * Graceful shutdown: stop the active agents (their Runs are requeued), let the webhook
-   * notifications already sent finish (at most the webhook's timeout), close server and database.
+   * Graceful shutdown: let the lock against sleep go, stop the active agents (their Runs are
+   * requeued), let the webhook notifications already sent finish (at most the webhook's timeout),
+   * close server and database.
    */
   async close(): Promise<void> {
     if (this.closing) return this.closing;
@@ -571,6 +595,7 @@ export class Master {
 
   private async doClose(): Promise<void> {
     this.store.bus.off('event', this.onEvent);
+    this.keepAwake.stop();
     this.configWatcher.stop();
     this.upgrader.stop();
     this.logPruner.stop();

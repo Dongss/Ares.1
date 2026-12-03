@@ -282,6 +282,12 @@ export const MasterConfigSchema = z.object({
     .prefault({}),
   /** Upgrade the Master's own install directory when its git origin moves on. */
   upgrade: z.strictObject({ auto: z.boolean().default(false) }).prefault({}),
+  /**
+   * Keep the machine from sleeping while the work switch is on (src/host/keep-awake.ts):
+   * `caffeinate` on macOS, `systemd-inhibit` on Linux; elsewhere, or without the program, an
+   * event says it cannot. Neither keeps a Mac with its lid closed or on battery awake.
+   */
+  keep_awake: z.boolean().default(true),
 });
 export type MasterConfig = z.infer<typeof MasterConfigSchema>;
 

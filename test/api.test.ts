@@ -112,6 +112,7 @@ import {
   FakeGitHub,
   FakeGitLab,
   fakeDocker,
+  fakeKeepAwake,
   git,
   type Harness,
   hangingSsh,
@@ -1451,6 +1452,42 @@ describe('HTTP API', () => {
     expect(health.json).toMatchObject({ webhookNotify: true, systemNotify: false });
     expect(health.text).not.toContain('ntfy');
     expect(health.text).not.toContain('tk_');
+  });
+
+  it('reports whether the machine is kept from sleeping, and why not', async () => {
+    const keepAwake = fakeKeepAwake();
+    h = await harness({ master: { keepAwake: keepAwake.system, watchConfig: false } });
+    const t = h;
+    const state = async () => ((await call('GET', '/api/health')).json as HealthView).keepAwake;
+    expect(await state()).toEqual({ state: 'active', reason: null, program: 'caffeinate' });
+    t.master.engine.setWorking(false);
+    expect(await state()).toEqual({ state: 'off', reason: 'not_working', program: 'caffeinate' });
+    t.master.engine.setWorking(true);
+    writeFile(join(t.home, 'config.yaml'), 'keep_awake: false\n');
+    expect(t.master.configWatcher.reload()).toBe(true);
+    expect(await state()).toEqual({ state: 'off', reason: 'disabled', program: 'caffeinate' });
+    // The program ended by itself: waiting to start it again.
+    writeFile(join(t.home, 'config.yaml'), 'keep_awake: true\n');
+    expect(t.master.configWatcher.reload()).toBe(true);
+    keepAwake.running()[0]?.exit(1);
+    expect(await state()).toEqual({ state: 'off', reason: 'restarting', program: 'caffeinate' });
+    await t.close();
+    h = undefined;
+
+    h = await harness({ master: { keepAwake: fakeKeepAwake({ platform: 'win32' }).system } });
+    expect(await state()).toEqual({
+      state: 'unavailable',
+      reason: 'unsupported_platform',
+      program: null,
+    });
+    await h.close();
+    h = undefined;
+    h = await harness({ master: { keepAwake: fakeKeepAwake({ findProgram: () => null }).system } });
+    expect(await state()).toEqual({
+      state: 'unavailable',
+      reason: 'program_missing',
+      program: 'caffeinate',
+    });
   });
 
   it('reports every executing Run, one per repo, and the first as activeRun', async () => {

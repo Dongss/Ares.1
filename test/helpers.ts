@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import {
   chmodSync,
   existsSync,
@@ -26,11 +27,88 @@ import {
   type ReviewState,
   type ReviewVerdict,
 } from '../src/host/code-host.js';
+import type { KeepAwakeSystem } from '../src/host/keep-awake.js';
 import { Master, type MasterOptions } from '../src/master.js';
 import type { Repo, Run, RunStatus } from '../src/store/types.js';
 
 export function tmpDir(prefix = 'ares1-test-'): string {
   return mkdtempSync(join(tmpdir(), prefix));
+}
+
+/**
+ * A process that never was, standing in for caffeinate or systemd-inhibit: `kill` ends it as a
+ * signal would, `exit` as if it ended by itself.
+ */
+export class FakeKeepAwakeChild extends EventEmitter {
+  /** The signal it was killed with; null when it was not. */
+  killedWith: NodeJS.Signals | null = null;
+  running = true;
+  constructor(
+    readonly command: string,
+    readonly args: string[],
+  ) {
+    super();
+  }
+  kill(signal: NodeJS.Signals = 'SIGTERM'): boolean {
+    if (!this.running) return false;
+    this.running = false;
+    this.killedWith = signal;
+    queueMicrotask(() => this.emit('exit', null, signal));
+    return true;
+  }
+  /** Ends by itself, with `code`. */
+  exit(code = 1): void {
+    if (!this.running) return;
+    this.running = false;
+    this.emit('exit', code, null);
+  }
+}
+
+/**
+ * Stand-ins for what the lock against sleep uses of the system (MasterOptions.keepAwake): a macOS
+ * with caffeinate whose processes are FakeKeepAwakeChild, never started for real, and timers the
+ * test fires itself (`fire`).
+ */
+export function fakeKeepAwake(over: Partial<KeepAwakeSystem> = {}) {
+  const children: FakeKeepAwakeChild[] = [];
+  const timers: { fn: () => void; ms: number; cleared: boolean }[] = [];
+  const system: Partial<KeepAwakeSystem> = {
+    platform: 'darwin',
+    pid: 4242,
+    env: { PATH: '/fake/bin' },
+    findProgram: (name) => `/fake/bin/${name}`,
+    spawn: (command, args) => {
+      const child = new FakeKeepAwakeChild(command, args);
+      children.push(child);
+      return child;
+    },
+    setTimer: (fn, ms) => {
+      const timer = { fn, ms, cleared: false };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimer: (timer) => {
+      (timer as { cleared: boolean }).cleared = true;
+    },
+    warn: () => {},
+    ...over,
+  };
+  return {
+    system,
+    children,
+    timers,
+    /** The children not ended yet. */
+    running: () => children.filter((c) => c.running),
+    /** The waits to start the program again not cleared nor fired yet. */
+    pending: () => timers.filter((t) => !t.cleared),
+    /** Fires the pending waits. */
+    fire: () => {
+      for (const timer of timers.filter((t) => !t.cleared)) {
+        timer.cleared = true;
+        timer.fn();
+      }
+    },
+  };
 }
 
 export function git(cwd: string, ...args: string[]): string {
@@ -708,6 +786,8 @@ export async function harness(opts: HarnessOptions = {}): Promise<Harness> {
     // Not the system's temporary directory: going through all of it at each Master the tests
     // open slows them down, and its leftovers are not theirs to remove.
     envFileRoot: home,
+    // Never caffeinate or systemd-inhibit for real.
+    keepAwake: fakeKeepAwake().system,
     ...opts.master,
   });
   const repoDir = opts.repoDir ?? initRepo();

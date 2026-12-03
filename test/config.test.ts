@@ -250,8 +250,8 @@ defaults:
     expect(cfg.master.notify.system).toBe(false);
     expect(cfg.master.defaults).toEqual({ timeout_minutes: 60, command_timeout_minutes: 10 });
     expect(cfg.warnings['config.yaml']).toEqual([
-      '未知的配置项 upgarde，已忽略（是不是写错了？可用：language、port、bins、defaults、concurrency、github、gitlab、backlog、notify、upgrade）',
-      '未知的配置项 notfy，已忽略（是不是写错了？可用：language、port、bins、defaults、concurrency、github、gitlab、backlog、notify、upgrade）',
+      '未知的配置项 upgarde，已忽略（是不是写错了？可用：language、port、bins、defaults、concurrency、github、gitlab、backlog、notify、upgrade、keep_awake）',
+      '未知的配置项 notfy，已忽略（是不是写错了？可用：language、port、bins、defaults、concurrency、github、gitlab、backlog、notify、upgrade、keep_awake）',
       '未知的配置项 defaults.timeout_minute，已忽略（是不是写错了？可用：timeout_minutes、command_timeout_minutes）',
     ]);
     expect(cfg.errors).toEqual({});
@@ -336,6 +336,24 @@ upgrade: { auto: true }
     }
     writeFile(paths.configFile, 'concurrency: { per_rep: 2 }\n');
     expect(() => loadConfig(paths, ['claude-code'])).toThrow(/per_rep/);
+  });
+
+  it('keeps the machine awake unless keep_awake is false, as the default config.yaml shows', () => {
+    const paths = home();
+    expect(loadConfig(paths, ['claude-code']).master.keep_awake).toBe(true);
+    for (const language of ['zh', 'en'] as const) {
+      setLang(language);
+      const text = defaultConfigYaml();
+      // Shown commented out, set the other way round.
+      expect(text.split('\n')).toContain('# keep_awake: false');
+      writeFile(paths.configFile, text.replace('# keep_awake: false', 'keep_awake: false'));
+      const cfg = loadConfig(paths, ['claude-code'], ['claude-code']);
+      expect(cfg.master.keep_awake).toBe(false);
+      expect(cfg.warnings).toEqual({});
+    }
+    setLang('zh');
+    writeFile(paths.configFile, 'keep_awake: "no"\n');
+    expect(() => loadConfig(paths, ['claude-code'])).toThrow(/keep_awake/);
   });
 
   it('limits Runs across repos only with concurrency.max_runs', () => {

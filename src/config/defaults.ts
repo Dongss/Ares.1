@@ -97,6 +97,10 @@ defaults:
 # 稳定副本落后于它的 origin（开发仓库）时，Master 自动升级并重启，失败自动回退；Master 要从稳定副本的构建（dist/cli.js）启动
 # upgrade:
 #   auto: true
+
+# 工作开关开着时不让机器睡眠（默认 true）：macOS 用 caffeinate，Linux 用 systemd-inhibit；其他平台做不到，看板上会写明。
+# 合盖或用电池时 macOS 照样睡眠，要让 Master 晚上和周末也干活，就插上电、不合盖放着，或者跑在一台常开的机器上
+# keep_awake: false
 `,
     en: `# ${brandName()} global configuration. Changes apply on their own; the port and CLI paths (bins) need a Master restart.
 
@@ -188,6 +192,10 @@ defaults:
 # When the stable copy falls behind its origin (the development repo), the Master upgrades and restarts itself, rolling back on failure; the Master must run from the stable copy's build (dist/cli.js)
 # upgrade:
 #   auto: true
+
+# Keep the machine from sleeping while work is switched on (default true): caffeinate on macOS, systemd-inhibit on Linux; other platforms cannot, and the dashboard says so.
+# A Mac with its lid closed or on battery sleeps anyway: to have the Master work nights and weekends, keep it plugged in with the lid open, or run it on a machine that stays on
+# keep_awake: false
 `,
   });
 }

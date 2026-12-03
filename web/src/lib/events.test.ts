@@ -22,6 +22,11 @@ const text = (type: string, data: Record<string, unknown> = {}) =>
 const SAMPLES: [string, Record<string, unknown>][] = [
   ['master.restarted', { pid: 4242, startedAt: STARTED }],
   ['master.node_missing', { node: '/opt/node/bin/node', commit: 'abcdef1234567890' }],
+  [
+    'master.keep_awake_unavailable',
+    { platform: 'darwin', reason: 'program_missing', program: 'caffeinate' },
+  ],
+  ['master.keep_awake_unavailable', { platform: 'win32', reason: 'unsupported_platform' }],
   ['master.working', { on: true }],
   ['master.working', { on: false }],
   ['logs.pruned', { runs: 3, scouts: 2, files: 12, bytes: 5 * 1024 * 1024 }],
@@ -302,6 +307,25 @@ describe('globalEventText', () => {
     setLang('en');
     expect(text('master.restarted', { pid: 4242, startedAt: STARTED })).toBe(
       `The previous Master (pid 4242, started ${at}) stopped without shutting down (it crashed, was killed or the machine restarted); this Master started after it and carries on with the unfinished Runs`,
+    );
+  });
+
+  it('says the machine cannot be kept from sleeping, and why', () => {
+    const missing = { platform: 'linux', reason: 'program_missing', program: 'systemd-inhibit' };
+    const unsupported = { platform: 'win32', reason: 'unsupported_platform' };
+    expect(text('master.keep_awake_unavailable', missing)).toBe(
+      '这台机器上没法阻止睡眠（PATH 里找不到 systemd-inhibit）：工作开关开着时机器照样会按系统的设置睡眠，睡着时 Master 什么也做不了',
+    );
+    expect(text('master.keep_awake_unavailable', unsupported)).toMatch(
+      /^这台机器上没法阻止睡眠（只支持 macOS 和 Linux，这台机器是 win32）：/,
+    );
+    expect(text('master.keep_awake_unavailable', {})).toMatch(/^这台机器上没法阻止睡眠：/);
+    setLang('en');
+    expect(text('master.keep_awake_unavailable', missing)).toBe(
+      "Cannot keep this machine from sleeping (systemd-inhibit is not on the PATH): it sleeps by the system's settings even with work switched on, and the Master does nothing while it sleeps",
+    );
+    expect(text('master.keep_awake_unavailable', unsupported)).toMatch(
+      /^Cannot keep this machine from sleeping \(only macOS and Linux are supported, and this machine runs win32\): /,
     );
   });
 
@@ -1114,6 +1138,7 @@ describe('globalEventTone', () => {
     for (const type of [
       'master.restarted',
       'master.node_missing',
+      'master.keep_awake_unavailable',
       'store.backup_restored',
       'scout.update_dropped',
     ]) {

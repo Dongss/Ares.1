@@ -18,7 +18,7 @@ node dist/cli.js      # 数据目录 ~/.ares1（或 $ARES1_HOME），端口 4870
 
 | 路径 | 内容 |
 |---|---|
-| `config.yaml` | 全局配置：语言、端口、同时执行几个 Run、GitHub、GitLab、本地提案池、通知、自动升级 |
+| `config.yaml` | 全局配置：语言、端口、同时执行几个 Run、GitHub、GitLab、本地提案池、通知、自动升级、防止机器睡眠（`keep_awake`） |
 | `agents.yaml` | Agent 定义（CLI + 模型 + 运行参数） |
 | `workflows/` | 流程模板（仓库也可以自带，见「仓库自带的流程模板」） |
 | `data/ares1.db` | 运行状态（SQLite），升级迁移前自动备份成 `ares1.db.bak-v<版本>-<时间>`，只保留最近 5 份，更早的在迁移成功后自动删掉；旧版本遇到比自己新的库时恢复备份，较新的库改名成 `ares1.db.newer-v<版本>-<时间>` 留着（见「稳定副本和自动升级」） |
@@ -48,12 +48,12 @@ Agent CLI 的原始输出（stream-json）带着工具调用的完整结果：�
 
 ### 全局事件
 
-Master 把不属于任何 Run 的事记成全局事件（事件的 Run 为空）：上一个 Master 异常退出（`master.restarted`）、清理原始日志（`logs.pruned`）、恢复数据库备份（`store.backup_restored`）、node 不见了（`master.node_missing`）、打开或关闭工作开关（`master.working`）、配置重新加载（`config.reloaded`、`config.reload_failed`）、访问 GitHub 出错（`github.error`，同一串连续失败里同一个错误只记一次，见「通知」）、webhook 通知发送失败（`notify.webhook_failed`）、系统通知发送失败（`notify.system_failed`）、推送目标分支（`github.pushed`）、从 GitHub 拉取目标分支（`github.pulled`、`github.merged_remote`、`github.diverged`、`github.diverged_run`、`github.pull_blocked`，见「拉取 GitHub 上的新提交」）、自动采纳提案（`issue.auto_accepted`）、人写需求、人修改本地提案、本地提案的采纳、拒绝、失败后的重做和重新开始（`proposal.created`、`proposal.edited`、`proposal.auto_accepted`、`proposal.accepted`、`proposal.rejected`、`proposal.redo_scheduled`、`proposal.redone`、`proposal.failed`、`proposal.restarted`，见「不用 GitHub 时」）、迭代（`iteration.auto_accepted`、`iteration.accepted`、`iteration.child_status`、`iteration.blocked`、`iteration.unblocked`、`iteration.adjusted`、`iteration.completed`、`iteration.cancelled`，见「迭代」）、侦察（`scout.started`、`scout.completed`、`scout.failed`、`scout.rate_limited`、`scout.unreachable`、`scout.update_dropped`）、Agent 连不上 API 超过 30 分钟和恢复（`agent.unreachable`、`agent.reachable`，见「Agent 出错时」）和升级（`upgrade.started`、`upgrade.done`、`upgrade.failed`）。这篇文档里说「事件列表里记一条」这些事件的地方，都指这里。
+Master 把不属于任何 Run 的事记成全局事件（事件的 Run 为空）：上一个 Master 异常退出（`master.restarted`）、清理原始日志（`logs.pruned`）、恢复数据库备份（`store.backup_restored`）、node 不见了（`master.node_missing`）、这台机器上没法阻止睡眠（`master.keep_awake_unavailable`，见「防止机器睡眠」）、打开或关闭工作开关（`master.working`）、配置重新加载（`config.reloaded`、`config.reload_failed`）、访问 GitHub 出错（`github.error`，同一串连续失败里同一个错误只记一次，见「通知」）、webhook 通知发送失败（`notify.webhook_failed`）、系统通知发送失败（`notify.system_failed`）、推送目标分支（`github.pushed`）、从 GitHub 拉取目标分支（`github.pulled`、`github.merged_remote`、`github.diverged`、`github.diverged_run`、`github.pull_blocked`，见「拉取 GitHub 上的新提交」）、自动采纳提案（`issue.auto_accepted`）、人写需求、人修改本地提案、本地提案的采纳、拒绝、失败后的重做和重新开始（`proposal.created`、`proposal.edited`、`proposal.auto_accepted`、`proposal.accepted`、`proposal.rejected`、`proposal.redo_scheduled`、`proposal.redone`、`proposal.failed`、`proposal.restarted`，见「不用 GitHub 时」）、迭代（`iteration.auto_accepted`、`iteration.accepted`、`iteration.child_status`、`iteration.blocked`、`iteration.unblocked`、`iteration.adjusted`、`iteration.completed`、`iteration.cancelled`，见「迭代」）、侦察（`scout.started`、`scout.completed`、`scout.failed`、`scout.rate_limited`、`scout.unreachable`、`scout.update_dropped`）、Agent 连不上 API 超过 30 分钟和恢复（`agent.unreachable`、`agent.reachable`，见「Agent 出错时」）和升级（`upgrade.started`、`upgrade.done`、`upgrade.failed`）。这篇文档里说「事件列表里记一条」这些事件的地方，都指这里。
 
 Master 大部分时间没人看着，人回来时在看板的「事件」页查这段时间发生过什么：
 
 - 最新的在前，每页 200 条，底部「加载更早的」往前翻；有新的全局事件时自动刷新。
-- 每条有时间、类型和一句说明：比如删了几个原始日志、多大，上一个 Master 的 pid 和启动时间，恢复了哪个备份、较新的库移到了哪里。出错的（`github.error`、`notify.webhook_failed`、`notify.system_failed`、`config.reload_failed`、`upgrade.failed`、`scout.failed`，以及多次失败后放弃的本地提案 `proposal.failed`）标成红色，值得留意的（`master.restarted`、`master.node_missing`、`store.backup_restored`、`github.diverged`、`github.pull_blocked`、`iteration.blocked`、`scout.update_dropped`、`agent.unreachable`，有无效配置项的 `config.reloaded`）标成橙色，其余的（包括建了合并 Run 的 `github.diverged_run`：要留意的分叉由同时记的 `github.diverged` 标出）不标颜色。分叉交给 Run 处理时，`github.diverged` 的说明写「已交给 Run <id> 处理」，不再要你手动合并。升级失败带着脚本输出末尾时可以展开看。鼠标悬停在说明上能看到原始数据。
+- 每条有时间、类型和一句说明：比如删了几个原始日志、多大，上一个 Master 的 pid 和启动时间，恢复了哪个备份、较新的库移到了哪里。出错的（`github.error`、`notify.webhook_failed`、`notify.system_failed`、`config.reload_failed`、`upgrade.failed`、`scout.failed`，以及多次失败后放弃的本地提案 `proposal.failed`）标成红色，值得留意的（`master.restarted`、`master.node_missing`、`master.keep_awake_unavailable`、`store.backup_restored`、`github.diverged`、`github.pull_blocked`、`iteration.blocked`、`scout.update_dropped`、`agent.unreachable`，有无效配置项的 `config.reloaded`）标成橙色，其余的（包括建了合并 Run 的 `github.diverged_run`：要留意的分叉由同时记的 `github.diverged` 标出）不标颜色。分叉交给 Run 处理时，`github.diverged` 的说明写「已交给 Run <id> 处理」，不再要你手动合并。升级失败带着脚本输出末尾时可以展开看。鼠标悬停在说明上能看到原始数据。
 - 迭代的事件带着去这个迭代的页面（`#/iterations/<id>`）的链接；侦察、自动采纳和拒绝本地提案的事件带着去「需求」页的链接；交给 Run 的 `github.diverged` 和 `github.diverged_run`，以及采纳本地提案建出了 Run 的 `proposal.accepted`、`proposal.auto_accepted`，重做本地提案建出了新 Run 的 `proposal.redone` 和重新开始本地提案建出了新 Run 的 `proposal.restarted` 带着去这个 Run 的链接；`agent.unreachable`、`agent.reachable` 带着去「Agent」页的链接。
 - 看板还不认识的事件类型（以后新加的）照样列出，显示类型名和原始数据。
 - 每个 Run 自己的事件不在这里，在 Run 详情页。
@@ -2305,6 +2305,35 @@ PATH=/usr/local/bin:/usr/bin:/bin
 ```
 
 cron 不会在任务结束后结束它启动的进程。停掉时把这一行注释掉。机器重启后 cron 起来就会接着调用。
+
+## 防止机器睡眠
+
+保活只管 Master 停了把它拉起来，管不了机器睡眠：机器睡着时 Master 还在，但什么也做不了，Run 停在半路，睡眠时间也被算进 Run 的用时里。跑在一台每天晚上和周末都睡眠的笔记本上，Master 一天大部分时间都停着。所以工作开关开着时，Master 自己向系统申请「不要睡眠」。
+
+规则：
+
+- 只在三件事同时成立时持有这个锁：`config.yaml` 的 `keep_awake` 开着（默认开）、工作开关开着、Master 在运行。关掉工作开关、把 `keep_awake` 改成 `false`（保存后随配置重新加载立即生效，不用重启）或者 Master 退出时放开；重新打开时立即再申请。
+- 锁由 Master 起的一个子进程持有，结束这个子进程就放开。子进程跟着 Master 的 pid：Master 崩溃或被 `kill -9`，它也会自己退出，不会留下一直不让睡眠的锁。
+- 子进程意外退出（不是 Master 结束它的）时，Master 在输出里记一行（以 `[防睡眠]` 开头，英文为 `[keep awake]`），等一会儿再起：第一次等 5 秒，之后每次翻倍，最多 5 分钟；一次连续运行满 5 分钟后再退出，又从 5 秒算起。等的期间配置重新加载不会提前重起；关掉工作开关会取消这次等待，再打开时立即重新申请。
+- 自动升级或重启后，新的 Master 启动时按当时的配置和工作开关重新申请，旧 Master 的子进程随它一起退出。
+
+各个平台的做法：
+
+- macOS：起 `caffeinate -i -s -w <Master 的 pid>`。`-i` 防止空闲睡眠，`-s` 插着电源时防止系统睡眠，`-w` 让它在 Master 退出时跟着退出。`caffeinate` 是系统自带的。
+- Linux：起 `systemd-inhibit --what=idle:sleep --who=ares1 --why=<说明> --mode=block /bin/sh -c '<循环>'`，阻止空闲和睡眠（`systemd-inhibit --list` 能看到它）。循环每 10 秒看一次 Master 和 `systemd-inhibit` 自己还在不在，有一个不在就退出，锁随之放开；不用 `sleep infinity`，否则 Master 被 `kill -9` 后锁会一直留着。需要 systemd（logind）：没有 systemd 的机器（比如容器里）上 `systemd-inhibit` 起来就失败，Master 按上面的规则隔一会儿重起，`master.out` 里会一直有 `[防睡眠]` 的记录，这时把 `keep_awake` 设成 `false`。
+- 其他平台，或者 PATH 里找不到 `caffeinate`、`systemd-inhibit`：不报错，Master 照常工作，在事件列表里记一条全局事件 `master.keep_awake_unavailable`（看板「事件」页能看到，标成橙色，写明「这台机器上没法阻止睡眠」和原因；见上面的「全局事件」），数据是 `{ platform, reason, program }`：`platform` 是 Node 的平台名（如 `win32`），`reason` 是 `unsupported_platform`（不是 macOS 或 Linux）或 `program_missing`（找不到程序，这时 `program` 是程序名）。每次 Master 启动最多记一条；装好程序后，下次打开工作开关或配置重新加载时就会用上。
+
+`/api/health` 的 `keepAwake` 说明现在的情况，看板据此显示：
+
+- `state`：`active`（持有锁）、`off`（这台机器能阻止睡眠，但现在没有持有）或 `unavailable`（这台机器上做不到）。
+- `reason`：`active` 时为 `null`；`off` 时是 `disabled`（`keep_awake: false`）、`not_working`（工作开关关着）、`restarting`（子进程意外退出，等着重起）或 `stopped`（Master 正在退出）；`unavailable` 时是 `unsupported_platform` 或 `program_missing`。
+- `program`：这台机器上用的程序（`caffeinate` 或 `systemd-inhibit`），其他平台为 `null`。
+
+软件做不到的部分：
+
+- macOS 合上盖子（没有接外接显示器时）或者用电池时，不管有没有这个锁都会睡眠，`-s` 只在插着电源时有效，软件绕不过去。
+- 要让 Master 晚上和周末也干活，就把机器插上电、不合盖放着（或者合盖接外接显示器），或者把 Master 跑在一台常开的机器上（台式机、服务器）。
+- 锁只阻止睡眠，不阻止关机、重启和注销；那之后靠「保活」把 Master 拉起来。
 
 ## 手动升级
 

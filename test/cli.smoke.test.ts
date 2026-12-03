@@ -1,6 +1,6 @@
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, readFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { HealthView } from '../src/api/types.js';
@@ -41,10 +41,39 @@ function cliArgs(): { label: string; args: string[] } {
   return { label: 'src/cli.ts (tsx)', args: ['--import', 'tsx', join(root, 'src', 'cli.ts')] };
 }
 
-function startMaster(args: string[], home: string): MasterProcess {
+/**
+ * Stand-ins for caffeinate and systemd-inhibit, first on the Master's PATH so that the real ones
+ * never start: each writes its pid and arguments to `calls.log`, then lives as long as the
+ * process that started it.
+ */
+function fakeKeepAwakeBin(): { dir: string; log: string } {
+  const dir = tmpDir('ares1-smoke-bin-');
+  const log = join(dir, 'calls.log');
+  for (const name of ['caffeinate', 'systemd-inhibit']) {
+    const file = join(dir, name);
+    writeFileSync(
+      file,
+      `#!/bin/sh\necho "$$ $*" >> '${log}'\nwhile kill -0 $PPID 2>/dev/null; do sleep 0.2; done\n`,
+    );
+    chmodSync(file, 0o755);
+  }
+  return { dir, log };
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function startMaster(args: string[], home: string, binDir: string): MasterProcess {
   const env: NodeJS.ProcessEnv = { ...process.env, LANG: 'zh_CN.UTF-8', LC_ALL: 'zh_CN.UTF-8' };
   delete env.ARES1_HOME;
   delete env.LC_MESSAGES;
+  env.PATH = `${binDir}${delimiter}${env.PATH ?? ''}`;
   // An empty home has no `github` section and automatic upgrades off: nothing reaches the network.
   const proc = spawn(process.execPath, [...args, '--home', home, '--port', '0'], {
     cwd: root,
@@ -118,6 +147,7 @@ async function waitForExit(m: MasterProcess): Promise<Exit> {
 
 let started: MasterProcess | undefined;
 let home: string | undefined;
+let bin: string | undefined;
 
 afterEach(async () => {
   // Also after a failed assertion: no Master is left running.
@@ -126,16 +156,42 @@ afterEach(async () => {
     await started.exited;
   }
   started = undefined;
-  if (home) rmSync(home, { recursive: true, force: true });
+  for (const dir of [home, bin]) if (dir) rmSync(dir, { recursive: true, force: true });
   home = undefined;
+  bin = undefined;
 });
+
+/** The pid and arguments of each start of the fake caffeinate or systemd-inhibit. */
+function keepAwakeCalls(log: string): { pid: number; args: string }[] {
+  if (!existsSync(log)) return [];
+  return readFileSync(log, 'utf8')
+    .split('\n')
+    .filter((line) => line !== '')
+    .map((line) => {
+      const at = line.indexOf(' ');
+      return { pid: Number(line.slice(0, at)), args: line.slice(at + 1) };
+    });
+}
+
+async function until(check: () => boolean, ms: number): Promise<boolean> {
+  const deadline = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > deadline) return false;
+    await sleep(50);
+  }
+  return true;
+}
 
 describe('CLI smoke test', () => {
   const { label, args } = cliArgs();
+  /** Where the Master can keep the machine from sleeping (keep_awake, on by default). */
+  const keepsAwake = process.platform === 'darwin' || process.platform === 'linux';
 
   it(`${label} starts on an empty home, serves the API and the dashboard, exits 0 on SIGTERM`, async () => {
     home = tmpDir('ares1-smoke-');
-    const m = startMaster(args, home);
+    const fakes = fakeKeepAwakeBin();
+    bin = fakes.dir;
+    const m = startMaster(args, home, fakes.dir);
     started = m;
 
     const deadline = Date.now() + STARTUP_MS;
@@ -150,6 +206,18 @@ describe('CLI smoke test', () => {
       webhookNotify: false,
     });
     expect(health.version === null || typeof health.version === 'string', m.output()).toBe(true);
+
+    // Work is on in a new home: the lock against sleep is taken through the fake program, with
+    // the Master's pid.
+    if (keepsAwake) {
+      expect(health.keepAwake, m.output()).toMatchObject({ state: 'active', reason: null });
+      await until(() => keepAwakeCalls(fakes.log).length > 0, 5_000);
+      const calls = keepAwakeCalls(fakes.log);
+      expect(calls, m.output()).toHaveLength(1);
+      const pid = String(m.proc.pid);
+      if (process.platform === 'darwin') expect(calls[0]?.args).toBe(`-i -s -w ${pid}`);
+      else expect(calls[0]?.args).toContain(`kill -0 ${pid} `);
+    }
 
     // First start writes the default configuration.
     for (const file of ['config.yaml', 'agents.yaml', join('workflows', 'self-dev.yaml')]) {
@@ -167,5 +235,10 @@ describe('CLI smoke test', () => {
     m.proc.kill('SIGTERM');
     const exit = await waitForExit(m);
     expect(exit, m.output()).toEqual({ code: 0, signal: null });
+
+    // Let go on closing: the program holding the lock is gone.
+    for (const { pid } of keepAwakeCalls(fakes.log)) {
+      expect(await until(() => !alive(pid), 5_000), `pid ${pid} still there`).toBe(true);
+    }
   }, 60_000);
 });
