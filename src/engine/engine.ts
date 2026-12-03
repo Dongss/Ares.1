@@ -132,6 +132,8 @@ import {
   type RunScript,
   removeRunScript,
   runScriptDir,
+  runScriptUsed,
+  usedRunScripts,
   writeRunScript,
 } from '../verify/run-script.js';
 import {
@@ -805,6 +807,13 @@ export class Engine {
    * `restoreConflictWaits`), dropped once it ends.
    */
   private readonly outlasted = new Map<string, Set<string>>();
+  /**
+   * The Runs whose `ares1-run` the last Master left with its mark (`usedRunScripts`), read by
+   * `start` before it removes them: containers of theirs may be left too. The next agent of each
+   * that gets `ares1-run` looks for them once it ends whether it ran it or not, then the Run is
+   * dropped from here (`removeAgentRunScript`).
+   */
+  private readonly leftRunContainers = new Set<string>();
   private readonly store: Store;
   private readonly now: () => number;
   private readonly backoff: Backoff;
@@ -839,7 +848,12 @@ export class Engine {
    */
   async start(): Promise<void> {
     // What `ares1-run` an agent of the last Master had is left only when that Master did not get
-    // to remove it; whichever agent runs next is given its own.
+    // to remove it; whichever agent runs next is given its own. Those that started a container
+    // may have left it: noted, without asking docker now, which would hold the start up and could
+    // remove the container of an agent that starts meanwhile. The Run's next agent looks for them.
+    for (const runId of usedRunScripts(this.deps.paths.agentRunDir)) {
+      this.leftRunContainers.add(runId);
+    }
     removeRunScript(this.deps.paths.agentRunDir);
     for (const run of this.store.listRuns({ status: 'running' })) {
       for (const attempt of this.store.listRunAttempts(run.id, 'running')) {
@@ -3849,7 +3863,7 @@ export class Engine {
     try {
       return await this.runAgent(run, task, agent, adapter, opts, script?.binDir);
     } finally {
-      if (script) await this.removeAgentRunScript(script);
+      if (script) await this.removeAgentRunScript(run, script);
     }
   }
 
@@ -3885,11 +3899,17 @@ export class Engine {
   /**
    * Removes `ares1-run` once its agent ended, and then every container it started (by its name,
    * `RunScript.prefix`) that is still there: one the agent left running in the background, or
-   * whose docker CLI was killed. Through the same docker executable, with the environment of the
-   * docker CLI of the Run's commands (`commandEnv`): none of the repo's variables.
+   * whose docker CLI was killed. Only when the script left its mark (`RunScript.marker`), which it
+   * does before it starts any container, or the last Master left the Run's with one
+   * (`leftRunContainers`): an agent that never ran it waits for no docker. Through the same docker
+   * executable, with the environment of the docker CLI of the Run's commands (`commandEnv`): none
+   * of the repo's variables.
    */
-  private async removeAgentRunScript(script: RunScript): Promise<void> {
+  private async removeAgentRunScript(run: Run, script: RunScript): Promise<void> {
+    const left = this.leftRunContainers.delete(run.id);
+    const used = runScriptUsed(script.dir);
     removeRunScript(script.dir);
+    if (!used && !left) return;
     await removeContainersNamed(
       script.bin,
       script.prefix,

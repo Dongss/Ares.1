@@ -11,6 +11,8 @@ import {
   runContainerPrefix,
   runEnvFileText,
   runScriptDir,
+  runScriptUsed,
+  usedRunScripts,
   writeRunScript,
 } from '../src/verify/run-script.js';
 import { fakeDocker, tmpDir, writeFile } from './helpers.js';
@@ -141,10 +143,38 @@ describe('ares1-run', () => {
   });
 
   it('says how to use it when given nothing, without running docker', () => {
-    const { docker, run } = setup();
+    const { docker, script, run } = setup();
     const ran = run('');
     expect(ran.status).toBe(2);
     expect(ran.stderr).toContain("usage: ares1-run '<command line>'");
+    expect(docker.calls()).toEqual([]);
+    expect(existsSync(script.marker)).toBe(false);
+  });
+
+  it("leaves its mark in the Run's directory before it starts a container", () => {
+    const { docker, script, run } = setup();
+    expect(script.marker).toBe(join(script.dir, 'used'));
+    expect(existsSync(script.marker)).toBe(false);
+    expect(runScriptUsed(script.dir)).toBe(false);
+    // Whether the command passes or not: the container was started.
+    expect(run(`'exit 3'`).status).toBe(3);
+    expect(docker.runs()).toHaveLength(1);
+    expect(existsSync(script.marker)).toBe(true);
+    expect(runScriptUsed(script.dir)).toBe(true);
+    // Beside the script, not in the directory put in PATH, nor in the worktree.
+    expect(readdirSync(script.binDir)).toEqual(['ares1-run']);
+  });
+
+  it('starts no container when it cannot leave its mark, and says why', () => {
+    const { docker, script, run } = setup();
+    // A directory in its place: not even root can write it as a file.
+    mkdirSync(script.marker);
+    const ran = run(`'echo never'`);
+    expect(ran.status).toBe(1);
+    expect(ran.stdout).toBe('');
+    expect(ran.stderr).toContain(
+      `ares1-run: could not write ${script.marker}, which Ares.1 looks for to remove this Run's containers once the agent ends; no container was started`,
+    );
     expect(docker.calls()).toEqual([]);
   });
 
@@ -236,7 +266,9 @@ describe('ares1-run', () => {
   });
 
   it('writes it anew each time, and removes it', () => {
-    const { script } = setup({ vars: { OLD: 'x' } });
+    const { script, run } = setup({ vars: { OLD: 'x' } });
+    expect(run('true').status).toBe(0);
+    expect(runScriptUsed(script.dir)).toBe(true);
     writeFile(join(script.dir, 'stray'), 'x');
     const again = writeRunScript({
       dir: script.dir,
@@ -248,7 +280,9 @@ describe('ares1-run', () => {
       service: false,
       env: process.env,
     });
+    // The last agent's mark gone with the rest: the new one has not run it yet.
     expect(readdirSync(again.dir).sort()).toEqual(['bin', 'env']);
+    expect(runScriptUsed(again.dir)).toBe(false);
     expect(readFileSync(again.envFile, 'utf8')).toBe(`NEW\n${CONSTANTS}`);
     removeRunScript(again.dir);
     expect(existsSync(again.dir)).toBe(false);
@@ -267,6 +301,19 @@ describe('ares1-run', () => {
     expect(isDockerCliVar('MY_DOCKER_HOST')).toBe(false);
     expect(runContainerPrefix('run-ab12')).toBe('ares1-run-ab12-');
     expect(runContainerPrefix('run/x y')).toBe('ares1-run-x-y-');
+  });
+
+  it('lists the Runs whose ares1-run left its mark, none when there is no directory', () => {
+    const root = join(tmpDir('ares1-data-'), 'agent-run');
+    expect(usedRunScripts(root)).toEqual([]);
+    for (const runId of ['run-b', 'run-a', 'run-c']) {
+      mkdirSync(join(runScriptDir(root, runId), 'bin'), { recursive: true });
+    }
+    writeFile(join(runScriptDir(root, 'run-b'), 'used'), '');
+    writeFile(join(runScriptDir(root, 'run-a'), 'used'), '');
+    // A stray file beside the Runs' directories is no Run.
+    writeFile(join(root, 'stray'), '');
+    expect(usedRunScripts(root)).toEqual(['run-a', 'run-b']);
   });
 });
 

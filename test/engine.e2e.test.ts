@@ -4044,15 +4044,13 @@ describe("engine: commands in a container of the repo's image", () => {
         `    serve: true\n    verify:\n      commands: [${JSON.stringify(command)}]\n`,
       );
     /**
-     * The fake docker's calls in short: `run <script>`, or the arguments (`rm -f <name>`). Without
-     * the look for the containers of the agents' `ares1-run` (`ps -aq --filter name=ares1-<Run
-     * id>-`) after each coding, review and acceptance agent, which `ares1-run for the agents`
-     * covers: it never matches a service's container.
+     * The fake docker's calls in short: `run <script>`, or the arguments (`rm -f <name>`). The
+     * agents here never run `ares1-run`, so none of them has docker look for its containers
+     * (`ps -aq --filter name=ares1-<Run id>-`) once it ends: that is `ares1-run for the agents`'.
      */
     const callsOf = (docker: FakeDocker) =>
       docker
         .calls()
-        .filter((call) => !(call.args[0] === 'ps' && call.args[1] === '-aq'))
         .map((call) => (call.args[0] === 'run' ? `run ${call.args.at(-1)}` : call.args.join(' ')));
     /** GET `url` on a connection of its own: the status and the body. */
     const httpGet = (url: string) =>
@@ -5163,7 +5161,7 @@ describe("engine: commands in a container of the repo's image", () => {
       // The Master's checks ran in containers of their own.
       expect(docker.runs().some((r) => r.script === 'grep -q ok feature.txt')).toBe(true);
 
-      // Gone once each agent ended, its containers looked for and removed by name.
+      // Gone once each agent ended, its containers looked for and removed by name: each ran it.
       expect(existsSync(dir)).toBe(false);
       const swept = docker.calls().filter((c) => c.args[0] === 'ps');
       expect(swept.map((c) => c.args)).toEqual(
@@ -5225,6 +5223,106 @@ describe("engine: commands in a container of the repo's image", () => {
       writeFile(join(left, 'ares1-run'), '#!/bin/sh\n');
       h = await harness({ home });
       expect(existsSync(join(home, 'data', 'agent-run'))).toBe(false);
+    });
+
+    /**
+     * docker's looks for the containers of agents' `ares1-run` (`removeContainersNamed`), of any
+     * Run: not the sweep of service containers, which lists them by label.
+     */
+    const lookups = (docker: FakeDocker) =>
+      docker.calls().filter((c) => c.args[0] === 'ps' && c.args[1] === '-aq');
+    /** `lookups` of the Run's. */
+    const looksFor = (docker: FakeDocker, runId: string) =>
+      lookups(docker).filter((c) => c.args.join(' ') === `ps -aq --filter name=ares1-${runId}-`)
+        .length;
+
+    it('looks for the containers once an agent ends only when it ran ares1-run', async () => {
+      seen = new Map();
+      paths = new Map();
+      const docker = await inContainer({
+        scripts: {
+          coder: (ctx) => {
+            callRun('coder', ctx, CODER);
+            return done();
+          },
+          // It has ares1-run too, and never runs it.
+          reviewer: (ctx) => {
+            callRun('reviewer', ctx);
+            return review();
+          },
+        },
+      });
+      const run = (h as Harness).run();
+      await (h as Harness).waitStatus(run.id, 'waiting_approval');
+      const dir = runScriptDir((h as Harness).master.paths.agentRunDir, run.id);
+      expect(seen.get('coder')?.status).toBe(0);
+      expect(paths.get('reviewer')?.split(delimiter)[0]).toBe(join(dir, 'bin'));
+      // Once, after the coder: not after the reviewer.
+      expect(looksFor(docker, run.id)).toBe(1);
+      expect(lookups(docker)).toHaveLength(1);
+      expect(existsSync(dir)).toBe(false);
+    });
+
+    it("after a restart, looks for them once the Run's next agent ends when the last Master left its mark", async () => {
+      paths = new Map();
+      let started = 0;
+      const docker = await inContainer({
+        scripts: {
+          // Stopped with the Master the first time.
+          coder: async (ctx) => {
+            started += 1;
+            await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve));
+            return done();
+          },
+          reviewer: () => review(),
+        },
+      });
+      const first = h as Harness;
+      const run = first.run();
+      const other = first.run('另一个目标');
+      await waitFor(() => started === 1, 'the coder to start');
+      const dir = runScriptDir(first.master.paths.agentRunDir, run.id);
+      const otherDir = runScriptDir(first.master.paths.agentRunDir, other.id);
+      await first.close();
+      h = undefined;
+      // The coder never ran ares1-run: nothing looked for.
+      expect(looksFor(docker, run.id)).toBe(0);
+      // What a Master that died while ares1-run ran leaves: the directory, with the mark for the
+      // first Run; without it for the second, whose ares1-run never started a container.
+      for (const left of [dir, otherDir]) {
+        mkdirSync(join(left, 'bin'), { recursive: true });
+        writeFile(join(left, 'bin', 'ares1-run'), '#!/bin/sh\n');
+      }
+      writeFile(join(dir, 'used'), '');
+
+      const coded: string[] = [];
+      h = await harness({
+        home: first.home,
+        repoDir: first.repoDir,
+        scripts: {
+          coder: (ctx) => {
+            callRun('coder', ctx);
+            coded.push(ctx.input.workdir);
+            writeFile(join(ctx.input.workdir, 'feature.txt'), 'ok\n');
+            return done();
+          },
+          reviewer: (ctx) => {
+            callRun('reviewer', ctx);
+            return review();
+          },
+        },
+      });
+      // Not at the start: docker is not asked for them then.
+      expect(lookups(docker)).toEqual([]);
+      expect(existsSync((h as Harness).master.paths.agentRunDir)).toBe(false);
+      await (h as Harness).waitStatus(run.id, 'waiting_approval');
+      await (h as Harness).waitStatus(other.id, 'waiting_approval');
+      expect(coded).toHaveLength(2);
+      // Once for the Run the mark was left for, after its coder though it never ran ares1-run;
+      // not after its reviewer, nor for the other Run.
+      expect(looksFor(docker, run.id)).toBe(1);
+      expect(looksFor(docker, other.id)).toBe(0);
+      expect(lookups(docker)).toHaveLength(1);
     });
 
     it('adds nothing to the agents of a repo that registered no image', async () => {

@@ -12,14 +12,21 @@
  * writing in the worktree. Neither file holds a value of the repo's variables, nor any credential:
  * the env-file only names the variables, and docker takes their values from the environment the
  * script runs in, the agent's, which has them (`prepareAgentEnv`).
+ *
+ * The script leaves a mark beside them (`RunScript.marker`) before it starts any container, so that
+ * docker is asked for the Run's containers only after the agents that ran it, not after every one:
+ * a docker that hangs then holds up none of the others.
  */
-import { mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { isEnvName, isReservedEnvName } from '../config/flow.js';
 import { COMMAND_ENV, CONTAINER_HOME, dockerRunArgs, findInPath } from './commands.js';
 
 /** The command an agent runs the project's commands with. */
 export const RUN_SCRIPT_NAME = 'ares1-run';
+
+/** The mark `ares1-run` leaves in the Run's directory before it starts a container. */
+const MARKER_NAME = 'used';
 
 /** The variables a service gives the stage it runs for (`ServiceEnv`), passed on by name. */
 const SERVICE_NAMES = ['PORT', 'ARES1_SERVICE_URL'] as const;
@@ -64,11 +71,37 @@ export interface RunScript {
   bin: string;
   /** What the names of its containers start with (`runContainerPrefix`). */
   prefix: string;
+  /**
+   * The file the script makes in `dir` before it starts a container, and fails without: whether
+   * it is there tells whether the agent may have left a container of the Run (`runScriptUsed`).
+   * Written anew with the script, so it says so of the agent the script was written for alone.
+   */
+  marker: string;
 }
 
 /** The Run's directory for `ares1-run` under `root` (`HomePaths.agentRunDir`). */
 export function runScriptDir(root: string, runId: string): string {
   return join(root, runId);
+}
+
+/** Whether `ares1-run` written in `dir` (`RunScript.dir`) started a container, or was about to. */
+export function runScriptUsed(dir: string): boolean {
+  return existsSync(join(dir, MARKER_NAME));
+}
+
+/**
+ * The ids of the Runs whose `ares1-run` under `root` (`HomePaths.agentRunDir`) started a container,
+ * or was about to (`runScriptUsed`): what a Master that stopped without removing them left, whose
+ * containers may be left too. None when `root` is not there.
+ */
+export function usedRunScripts(root: string): string[] {
+  let entries: string[];
+  try {
+    entries = readdirSync(root);
+  } catch {
+    return [];
+  }
+  return entries.filter((runId) => runScriptUsed(runScriptDir(root, runId))).sort();
 }
 
 /**
@@ -128,7 +161,9 @@ const WORKDIR_ARG = '\0workdir';
  * else in the worktree's root, and named `prefix`, the script's pid and the time, on the network
  * of the service's container `network` when it is given (`RunScriptOptions.network`). docker runs
  * as `bin`, without the repo's variables `unset` (`isDockerCliVar`), and in its place (`exec`), so
- * that a signal to the script reaches docker, which passes it on to the container.
+ * that a signal to the script reaches docker, which passes it on to the container. Before that it
+ * makes the file `marker` (`RunScript.marker`), and when it cannot, says so and exits 1 without
+ * starting docker: there is never a container of the script's without the mark.
  */
 export function runScriptText(opts: {
   runId: string;
@@ -138,6 +173,7 @@ export function runScriptText(opts: {
   image: string;
   envFile: string;
   prefix: string;
+  marker: string;
   unset: readonly string[];
   network?: string;
 }): string {
@@ -186,6 +222,14 @@ export function runScriptText(opts: {
         ]
       : []),
     `name=${shellWord(opts.prefix)}$$-$(date +%s)`,
+    '# The mark that a container of the Run may be left once the agent ends, by which Ares.1 knows',
+    '# to look for it then: no container without it. `true`, not `:`, whose failed redirection',
+    '# would end the shell before it could say why.',
+    `marker=${shellWord(opts.marker)}`,
+    'if ! true > "$marker"; then',
+    `  echo "${RUN_SCRIPT_NAME}: could not write $marker, which Ares.1 looks for to remove this Run's containers once the agent ends; no container was started" >&2`,
+    '  exit 1',
+    'fi',
     `exec ${shellWord(opts.bin)} ${docker.join(' ')} "$@"`,
     '',
   ].join('\n');
@@ -214,6 +258,7 @@ export function writeRunScript(opts: RunScriptOptions): RunScript {
   const envFile = join(dir, 'env');
   writeFileSync(envFile, runEnvFileText(opts.names, opts.service), { mode: 0o600 });
   const path = join(binDir, RUN_SCRIPT_NAME);
+  const marker = join(dir, MARKER_NAME);
   const text = runScriptText({
     runId: opts.runId,
     workdir,
@@ -222,11 +267,12 @@ export function writeRunScript(opts: RunScriptOptions): RunScript {
     image: opts.image,
     envFile,
     prefix,
+    marker,
     unset: [...new Set(opts.names)].filter(isDockerCliVar).sort(),
     network: opts.network,
   });
   writeFileSync(path, text, { mode: 0o700 });
-  return { dir, binDir, path, envFile, bin, prefix };
+  return { dir, binDir, path, envFile, bin, prefix, marker };
 }
 
 /** Removes the Run's directory of `ares1-run` (`RunScript.dir`), or all of them (the root). */
