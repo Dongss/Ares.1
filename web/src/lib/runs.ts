@@ -30,6 +30,7 @@ import {
   verdictLabel,
 } from '../../../src/engine/discussion.js';
 import { join, t } from '../../../src/i18n.js';
+import { enRemote, eventHost, zhRemote } from '../../../src/notify/notice.js';
 import {
   type AssessmentEntry,
   DIFFICULTIES,
@@ -1442,11 +1443,18 @@ export function eventText(
   if (pr !== null) return pr;
   if (event.type === 'run.merge_remote_obsolete') {
     const { remote, target } = event.data;
-    const host = platformName(platform);
     if (typeof remote === 'string' && typeof target === 'string') {
+      const sha = shortSha(remote);
+      // A local backlog repo's merge Run merges a commit of its git remote (platform: 'git'),
+      // named as the data has it; the others go by the code host the Run goes with.
+      const from = eventHost(event.data);
+      const git = from.platform === 'git' ? from : null;
+      const host = platformName(platform);
+      // 「要合并的 GitHub 提交 abc1234」, 「要合并的远端仓库 origin 上的提交 abc1234」.
+      const commit = git ? zhRemote(git.remoteName, `上的提交 ${sha}`) : ` ${host} 提交 ${sha}`;
       return t({
-        zh: `${target} 已经有了这个 Run 要合并的 ${host} 提交 ${shortSha(remote)}（Master 自己合并了，或者别的 Run 合并了进去），没什么要合并的了：不再启动 Agent，Run 直接完成`,
-        en: `${target} has the commit ${shortSha(remote)} from ${host} this Run was to merge already (the Master merged it by itself, or another Run did), so nothing is left to merge: the Run completed without starting another agent`,
+        zh: `${target} 已经有了这个 Run 要合并的${commit}（Master 自己合并了，或者别的 Run 合并了进去），没什么要合并的了：不再启动 Agent，Run 直接完成`,
+        en: `${target} has the commit ${sha} from ${git ? enRemote(git.remoteName) : host} this Run was to merge already (the Master merged it by itself, or another Run did), so nothing is left to merge: the Run completed without starting another agent`,
       });
     }
   }

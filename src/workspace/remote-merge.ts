@@ -17,7 +17,7 @@ import { readRepoSecrets } from '../config/repo-env.js';
 import type { WorkflowTemplate } from '../config/schema.js';
 import type { Engine } from '../engine/engine.js';
 import { redactForGitHub } from '../github/redact.js';
-import { join as joinList, t } from '../i18n.js';
+import { join as joinList, t, zhAfter } from '../i18n.js';
 import type { Store } from '../store/store.js';
 import { type ContainerProblemKind, FINISHED_RUN_STATUSES, type Repo } from '../store/types.js';
 import { tail } from '../util.js';
@@ -58,7 +58,7 @@ export function mergeRemoteMessage(
 ): string {
   return redactForGitHub(
     t({
-      zh: `合并 ${host} 上 ${branch} 的新提交`,
+      zh: `合并${zhAfter(host)} 上 ${branch} 的新提交`,
       en: `Merge new commits from ${branch} on ${host}`,
     }),
     undefined,
@@ -150,7 +150,7 @@ export function mergeRemoteGoal(input: {
   const r = remote.slice(0, 7);
   const l = local.slice(0, 7);
   const title = t({
-    zh: `合并 ${host} 上 ${branch} 的提交 ${r}`,
+    zh: `合并${zhAfter(host)} 上 ${branch} 的提交 ${r}`,
     en: `Merge commit ${r} from ${branch} on ${host}`,
   });
   const trouble =
@@ -158,16 +158,16 @@ export function mergeRemoteGoal(input: {
       ? t({ zh: '合并后检查没通过', en: 'failed the checks' })
       : t({ zh: '有冲突', en: 'conflicted' });
   const intro = t({
-    zh: `这是 Master 自动建的合并任务，不来自 issue。本地目标分支 ${branch} 和 ${host} 上的 ${branch} 已经分叉，各有对方没有的提交；Master 自己合并两边时${trouble}，所以交给这个 Run 处理。合并进来之前，Master 不会把 ${branch} 推送到 ${host}。`,
+    zh: `这是 Master 自动建的合并任务，不来自 issue。本地目标分支 ${branch} 和${zhAfter(host)} 上的 ${branch} 已经分叉，各有对方没有的提交；Master 自己合并两边时${trouble}，所以交给这个 Run 处理。合并进来之前，Master 不会把 ${branch} 推送到${zhAfter(host)}。`,
     en: `The Master created this merge task by itself; it comes from no issue. The local target branch ${branch} and ${branch} on ${host} have diverged, each with commits the other lacks, and the Master's own merge of the two ${trouble}, so this Run takes it over. Until it is merged in, the Master pushes nothing of ${branch} to ${host}.`,
   });
   const task = t({
-    zh: `要做的：把 ${host} 上 ${branch} 的提交 ${r}（完整的是 ${remote}）合并进本地目标分支 ${branch}（Master 合并时在 ${l}，完整的是 ${local}）。编码阶段开始时，Master 会在工作目录里执行 git merge --no-ff --no-commit ${remote}，把冲突留在文件里交给编码 Agent；合并提交由 Master 完成。`,
+    zh: `要做的：把${zhAfter(host)} 上 ${branch} 的提交 ${r}（完整的是 ${remote}）合并进本地目标分支 ${branch}（Master 合并时在 ${l}，完整的是 ${local}）。编码阶段开始时，Master 会在工作目录里执行 git merge --no-ff --no-commit ${remote}，把冲突留在文件里交给编码 Agent；合并提交由 Master 完成。`,
     en: `What to do: merge commit ${r} (in full, ${remote}) from ${branch} on ${host} into the local target branch ${branch} (at ${l} when the Master merged, in full ${local}). When the coding stage starts, the Master runs git merge --no-ff --no-commit ${remote} in the working directory and leaves the conflicts in the files for the coding agent; the Master makes the merge commit.`,
   });
   const rules = t({
     zh: `要求：
-- 冲突时两边的改动都要保留：本地 ${branch} 上的和 ${host} 上的都不能丢，把两边的意图合在一起，删掉所有冲突标记。
+- 冲突时两边的改动都要保留：本地 ${branch} 上的和${zhAfter(host)} 上的都不能丢，把两边的意图合在一起，删掉所有冲突标记。
 - 合并后仓库的检查命令要能通过。
 - 只做这次合并需要的改动，不做别的需求。`,
     en: `Requirements:

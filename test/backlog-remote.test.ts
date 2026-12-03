@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { setLang } from '../src/i18n.js';
 import { noticeFor } from '../src/notify/notice.js';
 import type { EventRow, Run } from '../src/store/types.js';
 import {
@@ -44,6 +45,7 @@ let gh: FakeGitHub;
 afterEach(async () => {
   await h?.close();
   h = undefined;
+  setLang('zh');
 });
 
 /**
@@ -519,12 +521,14 @@ describe('local backlog: a target branch diverged from its git remote', () => {
     // The merge Run's coding agent keeps both sides, once let go.
     let coding = 0;
     const seen: string[] = [];
+    const prompts: string[] = [];
     let release = () => {};
     const held = new Promise<void>((resolve) => {
       release = resolve;
     });
     t.scripts.coder = async (ctx) => {
       coding++;
+      prompts.push(ctx.input.prompt);
       const file = join(ctx.input.workdir, 'README.md');
       seen.push(readFileSync(file, 'utf8'));
       await held;
@@ -626,6 +630,19 @@ describe('local backlog: a target branch diverged from its git remote', () => {
     // The agent merges, and the Run is reviewed and merged by itself (auto_merge).
     release();
     await t.waitStatus(run.id, 'completed');
+    // What the coding agent was told and the merge check name the git remote, not GitHub.
+    const short = theirs.slice(0, 7);
+    expect(prompts[0]).toContain(
+      `这个 Run 要把远端仓库 origin 上 main 的提交 ${short} 合并进本地的 main`,
+    );
+    expect(prompts[0]).toContain('本地 main 上的和远端仓库 origin 上的都不能丢');
+    expect(prompts[0]).not.toContain('GitHub 上');
+    const mergeChecks = t.master.store
+      .listChecks(run.id)
+      .filter((c) => c.kind === 'merge' && c.attemptId !== null);
+    expect(mergeChecks.map((c) => [c.name, c.passed])).toEqual([
+      [`合并远端仓库 origin 上 main 的提交 ${short}`, true],
+    ]);
     const head = git(t.repoDir, 'rev-parse', 'main');
     expect(git(t.repoDir, 'show', 'main:README.md')).toBe('# ours\n# theirs');
     expect(hasCommit(t.repoDir, theirs)).toBe(true);
@@ -739,5 +756,59 @@ describe('local backlog: a target branch diverged from its git remote', () => {
     expect(eventsOf(t, 'github.diverged')).toHaveLength(4);
     expect(checks()).toBe(3);
     expect(t.master.backlog.status().lastError).toBeNull();
+  });
+
+  it("names the git remote when a merge Run's commit is missing, and when the target branch has it already", async () => {
+    const { t } = await start();
+    const mergeRun = (commit: string) =>
+      t.master.engine.createRun({
+        repo: 'demo',
+        template: 'dev',
+        goal: '合并远端仓库 origin 上的提交',
+        mergeRemote: commit,
+      });
+
+    const missing = '0123456789abcdef0123456789abcdef01234567';
+    const failed = await t.waitStatus(mergeRun(missing).id, 'failed');
+    expect(failed.error).toContain(
+      `要合并的远端仓库 origin 上 main 的提交 ${missing} 在仓库里找不到`,
+    );
+    expect(failed.error).toContain('请手动合并远端仓库 origin 上的 main');
+    expect(failed.error).not.toContain('GitHub');
+
+    // The target branch has the commit: the Run completes, its event naming the remote.
+    const head = git(t.repoDir, 'rev-parse', 'main');
+    const obsolete = mergeRun(head);
+    await t.waitStatus(obsolete.id, 'completed');
+    const recorded = t.master.store
+      .listEvents(obsolete.id)
+      .filter((e) => e.type === 'run.merge_remote_obsolete');
+    expect(recorded.map((e) => e.data)).toEqual([
+      {
+        remote: head,
+        target: 'main',
+        targetHead: head,
+        stageId: null,
+        platform: 'git',
+        remoteName: 'origin',
+      },
+    ]);
+    expect(gh.calls).toEqual([]);
+  });
+
+  it("names the git remote in English when a merge Run's commit is missing", async () => {
+    const { t } = await start(`language: en\n${config()}`);
+    const missing = '0123456789abcdef0123456789abcdef01234567';
+    const run = t.master.engine.createRun({
+      repo: 'demo',
+      template: 'dev',
+      goal: 'Merge a commit from the remote origin',
+      mergeRemote: missing,
+    });
+    const failed = await t.waitStatus(run.id, 'failed');
+    expect(failed.error).toContain(`Commit ${missing} from main on the remote origin`);
+    expect(failed.error).toContain('Merge main from the remote origin by hand');
+    expect(failed.error).not.toContain('GitHub');
+    expect(failed.error).not.toMatch(/[一-鿿]/);
   });
 });

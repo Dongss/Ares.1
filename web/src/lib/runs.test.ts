@@ -1094,6 +1094,28 @@ describe('a merge Run whose commit the target branch had already', () => {
     expect(text).toContain('from GitLab this Run was to merge');
     expect(text).not.toMatch(/[一-鿿]/);
   });
+
+  it("names the git remote for a Run of a local backlog repo's (platform: git)", () => {
+    const data = { ...obsolete, platform: 'git', remoteName: 'origin' };
+    const event = { type: 'run.merge_remote_obsolete', data };
+    // The data names the remote, whatever the Run's platform.
+    expect(eventText(event)).toBe(
+      'main 已经有了这个 Run 要合并的远端仓库 origin 上的提交 01234567（Master 自己合并了，或者别的 Run 合并了进去），没什么要合并的了：不再启动 Agent，Run 直接完成',
+    );
+    const { remoteName: _, ...unnamed } = data;
+    expect(eventText({ type: 'run.merge_remote_obsolete', data: unnamed })).toContain(
+      '要合并的远端仓库上的提交 01234567（',
+    );
+    setLang('en');
+    const text = eventText(event);
+    expect(text).toBe(
+      'main has the commit 01234567 from the remote origin this Run was to merge already (the Master merged it by itself, or another Run did), so nothing is left to merge: the Run completed without starting another agent',
+    );
+    expect(text).not.toMatch(/[一-鿿]/);
+    expect(eventText({ type: 'run.merge_remote_obsolete', data: unnamed })).toContain(
+      'from the remote repository this Run',
+    );
+  });
 });
 
 describe('the code host a Run goes with', () => {

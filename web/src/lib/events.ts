@@ -67,6 +67,17 @@ function gitRemoteOf(event: GlobalEvent): { remoteName: string | null } | null {
 }
 
 /**
+ * The host of a `github.*` event right after a Chinese word, followed by `after`: 「 GitHub 上的」,
+ * spaced off the word; a git remote run on, 「远端仓库 origin 上的」 (`zhRemote`).
+ */
+function zhOnHost(event: GlobalEvent, after = ''): string {
+  const git = gitRemoteOf(event);
+  if (git) return zhRemote(git.remoteName, after);
+  const host = hostOf(event);
+  return after === '' ? ` ${host}` : ` ${host} ${after}`;
+}
+
+/**
  * A field of a proposal a human edited, as the `fields` of a `proposal.edited` event name it, in
  * words; a name it does not know as it is.
  */
@@ -394,11 +405,13 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
       const runId = str(d.runId);
       const local = str(d.local);
       const remote = str(d.remote);
+      // Beside the local commit, a git remote goes by its name alone: 「origin cccc3333」.
+      const short = hostShort(eventHost(d));
       const at =
         local && remote
           ? t({
-              zh: `（本地 ${shortSha(local)}，${host} ${shortSha(remote)}）`,
-              en: ` (local ${shortSha(local)}, ${host} ${shortSha(remote)})`,
+              zh: `（本地 ${shortSha(local)}，${short} ${shortSha(remote)}）`,
+              en: ` (local ${shortSha(local)}, ${short} ${shortSha(remote)})`,
             })
           : '';
       const run = runId
@@ -406,12 +419,12 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
         : t({ zh: '一个 Run', en: 'a Run' });
       const commit = remote
         ? t({
-            zh: `${host} 上的提交 ${shortSha(remote)}`,
+            zh: zhOnHost(event, `上的提交 ${shortSha(remote)}`),
             en: `commit ${shortSha(remote)} from ${host}`,
           })
-        : t({ zh: `${host} 上的新提交`, en: `the new commits from ${host}` });
+        : t({ zh: zhOnHost(event, '上的新提交'), en: `the new commits from ${host}` });
       return t({
-        zh: `${branchOf(event)} 和 ${host} 上的分叉了${at}，Master 自己没能合并，建了${run}：由编码 Agent 合并 ${commit}，评审并合并后推送到 ${host}`,
+        zh: `${branchOf(event)} 和${zhOnHost(event, '上的分叉了')}${at}，Master 自己没能合并，建了${run}：由编码 Agent 合并${commit}，评审并合并后推送到${zhOnHost(event)}`,
         en: `Diverged from ${host}: the Master could not merge ${branchOf(event)}${at} by itself, so it created ${run}, whose coding agent merges ${commit}; pushed to ${host} once the Run is reviewed and merged`,
       });
     }
@@ -419,15 +432,16 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
       const merge = str(d.merge);
       const local = str(d.local);
       const remote = str(d.remote);
+      const short = hostShort(eventHost(d));
       const at =
         merge && local && remote
           ? t({
-              zh: `（本地 ${shortSha(local)} 和 ${host} ${shortSha(remote)} → ${shortSha(merge)}）`,
-              en: ` (local ${shortSha(local)} and ${host} ${shortSha(remote)} → ${shortSha(merge)})`,
+              zh: `（本地 ${shortSha(local)} 和 ${short} ${shortSha(remote)} → ${shortSha(merge)}）`,
+              en: ` (local ${shortSha(local)} and ${short} ${shortSha(remote)} → ${shortSha(merge)})`,
             })
           : '';
       return t({
-        zh: `${branchOf(event)} 和 ${host} 上的分叉了，Master 自己合并了 ${host} 上的新提交，仓库的检查通过后把分支快进到合并提交${at}，随后推送到 ${host}`,
+        zh: `${branchOf(event)} 和${zhOnHost(event, '上的分叉了')}，Master 自己合并了${zhOnHost(event, '上的新提交')}，仓库的检查通过后把分支快进到合并提交${at}，随后推送到${zhOnHost(event)}`,
         en: `${branchOf(event)} had diverged from ${host}: the Master merged the new commits from ${host}, and with the repo's checks passing, fast-forwarded the branch to the merge${at}, to be pushed to ${host}`,
       });
     }
