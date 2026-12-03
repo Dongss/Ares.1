@@ -732,6 +732,126 @@ describe('an iteration that got blocked', () => {
   });
 });
 
+describe('an agent that cannot reach its API', () => {
+  afterEach(() => setLang('zh'));
+  const BLOCKED =
+    "API Error: Request blocked before it reached Anthropic's API (HTTP 403) · the network this request came from isn't allowed";
+  // In local time, which the notification shows.
+  const since = new Date(2026, 11, 2, 21, 25).toISOString();
+  const reachableAt = new Date(2026, 11, 2, 23, 46).toISOString();
+  const outage = (type: string, data: Record<string, unknown>) => ({
+    id: 12,
+    runId: null,
+    ts: '2026-12-02T16:00:00.000Z',
+    type,
+    data: { agentId: 'claude-coder', since, ...data },
+  });
+  const unreachable = (data: Record<string, unknown> = {}) =>
+    outage('agent.unreachable', { error: `${BLOCKED}\n  at fetch`, scope: 'run', ...data });
+  const reachable = (data: Record<string, unknown> = {}) =>
+    outage('agent.reachable', { reachableAt, ...data });
+
+  it('is told with the agent, when it began and the first line of the error', () => {
+    expect(noticeFor(unreachable(), undefined)).toEqual({
+      kind: 'unreachable',
+      title: 'Agent 连不上 API：claude-coder',
+      body: `从 2026-12-02 21:25 起连不上它的 API，Run 和侦察都在原地等它恢复，不消耗重试和重做次数。报错：${BLOCKED}`,
+      runId: null,
+      about: 'master',
+    });
+    // From a scout alike; a long error is cut, none is left out.
+    expect(noticeFor(unreachable({ scope: 'scout' }), undefined)?.title).toBe(
+      'Agent 连不上 API：claude-coder',
+    );
+    expect(noticeFor(unreachable({ error: 'x'.repeat(300) }), undefined)?.body).toMatch(
+      new RegExp(`。报错：${'x'.repeat(200)}…$`),
+    );
+    expect(noticeFor(unreachable({ error: null }), undefined)?.body).toBe(
+      '从 2026-12-02 21:25 起连不上它的 API，Run 和侦察都在原地等它恢复，不消耗重试和重做次数。',
+    );
+    expect(
+      noticeFor(unreachable({ since: undefined, agentId: undefined }), undefined),
+    ).toMatchObject({
+      title: 'Agent 连不上 API',
+      body: expect.stringMatching(/^连不上它的 API，/),
+    });
+  });
+
+  it('is told once more when it is over, with how long it lasted', () => {
+    expect(noticeFor(reachable(), undefined)).toEqual({
+      kind: 'unreachable',
+      title: 'Agent 又连上了 API：claude-coder',
+      body: '从 2026-12-02 21:25 到 2026-12-02 23:46，连不上了 2 小时 21 分钟；等着它的 Run 和侦察接着做',
+      runId: null,
+      about: 'master',
+    });
+    const lastedFor = (minutes: number) =>
+      noticeFor(
+        reachable({ reachableAt: new Date(Date.parse(since) + minutes * 60_000).toISOString() }),
+        undefined,
+      )?.body;
+    expect(lastedFor(45)).toMatch(/，连不上了 45 分钟；/);
+    expect(lastedFor(120)).toMatch(/，连不上了 2 小时；/);
+    expect(noticeFor(reachable({ since: undefined }), undefined)?.body).toBe(
+      '它的 API 又有回应了；等着它的 Run 和侦察接着做',
+    );
+  });
+
+  it('is told in English without Chinese', () => {
+    setLang('en');
+    expect(noticeFor(unreachable(), undefined)).toMatchObject({
+      kind: 'unreachable',
+      title: 'Agent cannot reach its API: claude-coder',
+      body: `It has not reached its API since 2026-12-02 21:25; Runs and scouts wait for it in place, using up no retry or attempt. The error: ${BLOCKED}`,
+    });
+    expect(noticeFor(reachable(), undefined)).toMatchObject({
+      kind: 'unreachable',
+      title: 'Agent reaches its API again: claude-coder',
+      body: 'It could not reach its API from 2026-12-02 21:25 to 2026-12-02 23:46, for 2 hours 21 minutes; the Runs and scouts waiting for it go on',
+    });
+    const one = noticeFor(
+      reachable({ reachableAt: new Date(Date.parse(since) + 61 * 60_000).toISOString() }),
+      undefined,
+    );
+    expect(one?.body).toMatch(/, for 1 hour 1 minute;/);
+    const texts = [
+      noticeFor(unreachable({ error: null, since: undefined }), undefined),
+      noticeFor(reachable({ since: undefined }), undefined),
+      one,
+    ].map((n) => `${n?.title}\n${n?.body}`);
+    texts.push(`${NOTICE_KINDS.unreachable.label}\n${NOTICE_KINDS.unreachable.when}`);
+    for (const text of texts) expect(text).not.toMatch(/[一-鿿]/);
+  });
+
+  it('says when it is sent: after 30 minutes, once each way', () => {
+    expect(NOTICE_KINDS.unreachable.when).toContain('持续了 30 分钟以上');
+    expect(NOTICE_KINDS.unreachable.when).toContain('每次故障只通知这一对');
+  });
+
+  it('goes to the webhook like any other notification', async () => {
+    const hook = await startHook();
+    h = await harness({ config: webhookYaml(hook.url) });
+    const { store, webhook } = h.master;
+    store.event(null, 'agent.unreachable', unreachable().data);
+    store.event(null, 'agent.reachable', reachable().data);
+    await webhook.idle();
+    expect(hook.received.map((r) => JSON.parse(r.body))).toEqual([
+      expect.objectContaining({
+        kind: 'unreachable',
+        title: 'Agent 连不上 API：claude-coder',
+        runId: null,
+        about: 'master',
+        eventType: 'agent.unreachable',
+      }),
+      expect.objectContaining({
+        kind: 'unreachable',
+        title: 'Agent 又连上了 API：claude-coder',
+        eventType: 'agent.reachable',
+      }),
+    ]);
+  });
+});
+
 describe('the target branch cannot take the commits on GitHub', () => {
   afterEach(() => setLang('zh'));
   const ev = (type: string, data: Record<string, unknown>) => ({

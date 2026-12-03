@@ -122,6 +122,11 @@ export interface MasterOptions {
   /** How long a Run waits for its agent's API after it could not reach it (tests shorten it). */
   unreachableWait?: Backoff;
   /**
+   * How long an agent's outage (it could not reach its API) lasts before a human is told
+   * (tests shorten it).
+   */
+  agentUnreachableNotifyAfterMs?: number;
+  /**
    * How often a Run blocked on uncommitted changes on its target branch looks again whether they
    * are gone (tests shorten it).
    */
@@ -375,6 +380,7 @@ export class Master {
       agentRetryBackoff: opts.agentRetryBackoff,
       rateLimitWait: opts.rateLimitWait,
       unreachableWait: opts.unreachableWait,
+      agentUnreachableNotifyAfterMs: opts.agentUnreachableNotifyAfterMs,
       dirtyTargetCheckMs: opts.dirtyTargetCheckMs,
       nodeMissing,
     });

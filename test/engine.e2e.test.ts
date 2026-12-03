@@ -40,7 +40,7 @@ import { runDigest } from '../src/github/scout.js';
 import { setLang } from '../src/i18n.js';
 import { noticeFor } from '../src/notify/notice.js';
 import { NotFoundError } from '../src/store/store.js';
-import type { BlockInfo, Run, StageRun, Task } from '../src/store/types.js';
+import type { BlockInfo, EventRow, Run, StageRun, Task } from '../src/store/types.js';
 import { runScriptDir } from '../src/verify/run-script.js';
 import { serviceContainerLabels } from '../src/verify/serve.js';
 import {
@@ -6375,6 +6375,111 @@ stages:
     await h.master.issues.sync();
     expect(h.master.store.listRuns().filter((r) => r.issue?.number === 1)).toHaveLength(1);
     expect(gh.get(1).labels).not.toContain(LABELS.failed);
+  });
+
+  describe("telling a human of the agent's outage", () => {
+    /** The agent.unreachable and agent.reachable events, oldest first. */
+    const outageEvents = (t: Harness = h as Harness) =>
+      t.master.store
+        .listGlobalEvents({ limit: 500 })
+        .filter((e) => e.type === 'agent.unreachable' || e.type === 'agent.reachable')
+        .reverse();
+
+    it('tells it once when it has lasted, then once more when it is over', async () => {
+      h = await harness({
+        workflow: WORKFLOW,
+        master: { unreachableWait: { firstMs: 10, maxMs: 25 }, agentUnreachableNotifyAfterMs: 50 },
+      });
+      let calls = 0;
+      h.scripts.coder = (ctx) => (++calls <= 5 ? unreachable() : writeFeature(ctx));
+      const run = h.run();
+      await h.waitStatus(run.id, 'completed');
+      const attempts = h.master.store.listRunAttempts(run.id);
+      expect(attempts.map((a) => a.outcome)).toEqual([...Array(5).fill('unreachable'), 'passed']);
+      // Since the end of the first attempt that could not reach the API; over with the one that
+      // got an answer.
+      const since = attempts[0]?.endedAt;
+      const [unreachableEvent, reachableEvent, ...more] = outageEvents();
+      expect(more).toEqual([]);
+      expect(unreachableEvent).toMatchObject({
+        runId: null,
+        type: 'agent.unreachable',
+        data: { agentId: 'coder', since, error: BLOCKED, scope: 'run' },
+      });
+      expect(reachableEvent).toMatchObject({
+        runId: null,
+        type: 'agent.reachable',
+        data: { agentId: 'coder', since, reachableAt: attempts[5]?.endedAt },
+      });
+      // Not before it had lasted: 50 ms here, 30 minutes by default.
+      expect(Date.parse(unreachableEvent?.ts ?? '') - Date.parse(since ?? '')).toBeGreaterThan(49);
+      // Both notify, with the agent in the title.
+      expect(noticeFor(unreachableEvent as EventRow, undefined)).toMatchObject({
+        kind: 'unreachable',
+        title: 'Agent 连不上 API：coder',
+        runId: null,
+      });
+      expect(noticeFor(reachableEvent as EventRow, undefined)).toMatchObject({
+        kind: 'unreachable',
+        title: 'Agent 又连上了 API：coder',
+      });
+    });
+
+    it('tells nothing of an outage over before it lasted', async () => {
+      h = await harness({
+        workflow: WORKFLOW,
+        master: { unreachableWait: { firstMs: 10, maxMs: 25 } },
+      });
+      let calls = 0;
+      h.scripts.coder = (ctx) => (++calls <= 3 ? unreachable() : writeFeature(ctx));
+      const run = h.run();
+      await h.waitStatus(run.id, 'completed');
+      expect(calls).toBe(4);
+      expect(outageEvents()).toEqual([]);
+    });
+
+    it('is the same outage after a Master restart: told once, and once more when it is over', async () => {
+      const told = { ...LONG, agentUnreachableNotifyAfterMs: 0 };
+      const first = await harness({ workflow: WORKFLOW, master: told });
+      h = first;
+      first.scripts.coder = () => unreachable();
+      const run = first.run();
+      await waitFor(() => eventData(run.id, 'task.unreachable').length === 1, 'the API outage');
+      await first.waitStatus(run.id, 'queued');
+      const since = first.master.store.listRunAttempts(run.id)[0]?.endedAt;
+      expect(outageEvents(first).map((e) => [e.type, e.data.since])).toEqual([
+        ['agent.unreachable', since],
+      ]);
+      await first.close();
+
+      let now = Date.now();
+      h = await harness({
+        workflow: WORKFLOW,
+        home: first.home,
+        repoDir: first.repoDir,
+        master: { ...told, now: () => now },
+      });
+      let reachable = false;
+      h.scripts.coder = (ctx) => (reachable ? writeFeature(ctx) : unreachable());
+      now = Date.parse(eventData(run.id, 'task.unreachable')[0]?.retryAt as string) + 1000;
+      h.master.engine.kick();
+      await waitFor(
+        () => eventData(run.id, 'task.unreachable').length === 2,
+        'the API outage after the restart',
+      );
+      // Still the outage told before the restart: not told again.
+      expect(outageEvents().map((e) => e.type)).toEqual(['agent.unreachable']);
+
+      reachable = true;
+      now = Date.parse(eventData(run.id, 'task.unreachable')[1]?.retryAt as string) + 1000;
+      h.master.engine.kick();
+      await h.waitStatus(run.id, 'completed');
+      const attempts = h.master.store.listRunAttempts(run.id);
+      expect(outageEvents().map((e) => [e.type, e.data])).toEqual([
+        ['agent.unreachable', { agentId: 'coder', since, error: BLOCKED, scope: 'run' }],
+        ['agent.reachable', { agentId: 'coder', since, reachableAt: attempts[2]?.endedAt }],
+      ]);
+    });
   });
 
   describe('across a Master restart', () => {

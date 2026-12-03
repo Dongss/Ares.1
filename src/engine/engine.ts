@@ -24,6 +24,7 @@ import {
   type AgentSelection,
   type AgentWaitKind,
   agentWaitEvent,
+  attemptApiContact,
   type Backoff,
   backoffMs,
   type ChangeRequestTerms,
@@ -204,6 +205,7 @@ import {
   takeAssessment,
   waitText,
 } from './discussion.js';
+import { AgentOutages } from './outages.js';
 import { planSteps } from './plan.js';
 import {
   acceptancePrompt,
@@ -240,6 +242,11 @@ export interface EngineDeps {
    * `UNREACHABLE_WAIT`.
    */
   unreachableWait?: Backoff;
+  /**
+   * How long an agent's outage (it could not reach its API) lasts before `agent.unreachable` tells
+   * a human; default `AGENT_UNREACHABLE_NOTIFY_AFTER_MS`.
+   */
+  agentUnreachableNotifyAfterMs?: number;
   /**
    * How often a Run blocked on uncommitted changes on its target branch looks again whether they
    * are gone; default `DIRTY_TARGET_CHECK_MS`.
@@ -796,6 +803,11 @@ export class Engine {
   private readonly backoff: Backoff;
   private readonly limitWait: RateLimitWait;
   private readonly unreachableWait: Backoff;
+  /**
+   * The agents' outages, told once they last and once they are over: the engine records its
+   * attempts there, and so do the scouts (src/backlog/scouting.ts).
+   */
+  readonly outages: AgentOutages;
 
   constructor(private readonly deps: EngineDeps) {
     this.store = deps.store;
@@ -803,6 +815,7 @@ export class Engine {
     this.backoff = deps.agentRetryBackoff ?? AGENT_RETRY_BACKOFF;
     this.limitWait = deps.rateLimitWait ?? RATE_LIMIT_WAIT;
     this.unreachableWait = deps.unreachableWait ?? UNREACHABLE_WAIT;
+    this.outages = new AgentOutages(deps.store, deps.agentUnreachableNotifyAfterMs);
   }
 
   private get cfg(): LoadedConfig {
@@ -3998,6 +4011,9 @@ export class Engine {
         costUsd: cost,
         error: result.error,
       });
+      // The API answered: the end of an outage of the agent a human was told of. One that hit a
+      // limit or could not reach the API is told in waitForAgent, once its outcome says so.
+      if (attemptApiContact(a) === 'answered') this.outages.answered(agent.id, 'run');
       return a;
     });
     this.checkAbort(opts.signal);
@@ -4177,7 +4193,8 @@ export class Engine {
    * backoff of `UNREACHABLE_WAIT` over the times in a row the task's agent could not reach it, as
    * long as it takes. The wait is in `limitWaits`, and its `task.rate_limited` or
    * `task.unreachable` event keeps it across a Master restart (`restoreLimitWaits`), with when the
-   * series of waits began (`since`) and the CLI's error.
+   * series of waits began (`since`) and the CLI's error. An outage of the agent that lasts, across
+   * its Runs and scouts, is told to a human once, and once more when it is over (`outages`).
    */
   private waitForAgent(
     run: Run,
@@ -4190,6 +4207,9 @@ export class Engine {
     const error = result.error ?? null;
     const wait = this.store.tx((): RunLimitWait => {
       this.store.updateAttempt(attempt.id, { outcome: kind });
+      // An outage of the agent told once it lasts; a limit is an answer of its API, ending one.
+      if (kind === 'unreachable') this.outages.unreachable(attempt.agentId, 'run');
+      else this.outages.answered(attempt.agentId, 'run');
       // The attempts of the task in a row that hit the same, this one included.
       const series = outcomesInARow(this.store.listAttempts(task.id), kind);
       const since = series.since ?? attempt.startedAt;

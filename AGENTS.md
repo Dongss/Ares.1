@@ -66,6 +66,8 @@ src/
     discussion.ts     an assessment's conclusion and discussion (shared with the dashboard)
     times.ts          how a Run's time is split into parts (shared with the dashboard)
     plan.ts           which step of its round's plan a task is (shared with the dashboard)
+    outages.ts        agents' outages (they could not reach their API) across Runs and scouts, and
+                      the agent.unreachable / agent.reachable events that tell a human of them
   backlog/            where requirements come from, whatever the source (GitHub or local):
     scouting.ts       the AI scout's scheduling and runs, filing through a ProposalSource
     local.ts          the local backlog of repos without GitHub: polling, proposals, accepting
@@ -181,7 +183,10 @@ test/
     agent is and how it is read back after a restart (`recordedLimitWait`, by `outcomesInARow`),
     which scouts wait for their agent instead of failing and how long the automatic scout waits
     after them (`scoutWaitKind` / `limitedScout` / `scoutLimitWait`), the scouts the back-off and
-    the failures in a row count (`scoutBackoff` / `scoutFailureStreak`),
+    the failures in a row count (`scoutBackoff` / `scoutFailureStreak`), an agent's outage across
+    its Runs and scouts, when it begins and ends (`agentOutage`, by what an attempt or a scout says
+    of the API: `attemptApiContact` / `scoutApiContact`), and which of its events is due
+    (`outageEventDue` after `AGENT_UNREACHABLE_NOTIFY_AFTER_MS`, `outageTold`),
     the redo wait of issues and local proposals (`redoDelayMs` / `redoDueAfter` / `redoDueAt` /
     `proposalRedoDueAt`), how many Runs a requirement gets (`attemptsAllowed`), which local
     proposals a human may start over (`proposalRestartable`) or edit (`proposalEditable`), which local proposals are a

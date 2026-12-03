@@ -914,6 +914,14 @@ describe('notifications', () => {
         ev('iteration.blocked', { repo: 'demo', issue: 1, child: 2, reason: 'failed' }, null),
       ],
       ['scout', ev('scout.failed', { repo: 'demo', message: 'x', streak: 3 }, null)],
+      [
+        'unreachable',
+        ev(
+          'agent.unreachable',
+          { agentId: 'coder', since: '2026-11-18T23:00:00.000Z', error: 'x', scope: 'run' },
+          null,
+        ),
+      ],
       ['github', ev('github.error', { message: 'x' }, null)],
       ['pull', ev('github.diverged', { repo: 'demo', local: 'a', remote: 'b' }, null)],
       ['upgrade', ev('upgrade.failed', { message: 'x' }, null)],
@@ -935,6 +943,14 @@ describe('notifications', () => {
     expect(noticeFor(ev('scout.completed', { pending: 2 }, null), 'g')?.title).toBe(
       '有提案等你决定：2 条',
     );
+    // An agent's outage: told once it lasts, and once more, of the same kind, when it is over.
+    expect(noticeFor(ev('agent.reachable', { agentId: 'coder' }, null), 'g')).toMatchObject({
+      kind: 'unreachable',
+      title: 'Agent 又连上了 API：coder',
+    });
+    const handle = noticeRows().find((r) => r.kind === 'unreachable')?.handle;
+    expect(handle).toContain('等着的 Run 和侦察按 1、2、4、8 分钟、之后每 15 分钟自己再试');
+    expect(handle).toContain('暂停再恢复等着的 Run');
   });
 
   it('explains ares1:auto by the auto_accept setting', () => {

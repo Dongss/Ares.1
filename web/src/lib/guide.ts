@@ -883,14 +883,22 @@ function scoutQuotaCondition(): string {
 }
 
 /**
+ * The waits of UNREACHABLE_WAIT in minutes: the ones that grow (`steps`: 1, 2, 4, 8), then the
+ * longest (`max`: 15).
+ */
+function unreachableWaits(): { steps: string[]; max: number } {
+  const w = UNREACHABLE_WAIT;
+  const steps: string[] = [];
+  for (let k = 1; backoffMs(w, k) < w.maxMs; k++) steps.push(String(backoffMs(w, k) / 60_000));
+  return { steps, max: w.maxMs / 60_000 };
+}
+
+/**
  * The condition of not waiting for the scout's agent to reach its API again, with the waits of
  * UNREACHABLE_WAIT: "1、2、4、8 分钟，之后每次 15 分钟".
  */
 function scoutUnreachableCondition(): string {
-  const w = UNREACHABLE_WAIT;
-  const steps: string[] = [];
-  for (let k = 1; backoffMs(w, k) < w.maxMs; k++) steps.push(String(backoffMs(w, k) / 60_000));
-  const max = w.maxMs / 60_000;
+  const { steps, max } = unreachableWaits();
   return t({
     zh: `不在等侦察的 Agent 连上 API：连不上 API（网络被拒、连不上、服务过载）不算失败，也不计入退避和连续失败的通知；从那次侦察结束时起，按连续连不上的次数等 ${join(steps)} 分钟，之后每次 ${max} 分钟，直到连上`,
     en: `Not waiting for the scout's agent to reach its API: an API it cannot reach (the network refusing or dropping the request, or the API overloaded) is no failure and counts toward neither the back-off nor the notice of failures in a row; from the end of that scout it waits ${join(steps)} minutes for the times in a row, then every ${max} ${max === 1 ? 'minute' : 'minutes'}, until it gets through`,
@@ -1074,6 +1082,13 @@ function noticeHandling(kind: NoticeKind): string {
         zh: '去「需求」页看这个仓库侦察的错误和日志，常见原因是 Agent 配置失效、超时或输出不符合约定；修好后自动侦察照常继续，也可以点「让 AI 找活」马上试一次',
         en: 'See the repo\'s scout errors and logs on the Issues page; common causes are a broken agent config, a timeout or output not in the agreed format. Once fixed, automatic scouting goes on as before; click "Let the AI find work" to try right away',
       });
+    case 'unreachable': {
+      const { steps, max } = unreachableWaits();
+      return t({
+        zh: `不用重试，也不会用掉次数：等着的 Run 和侦察按 ${join(steps)} 分钟、之后每 ${max} 分钟自己再试，连上后接着做。看正文里的报错原文判断原因：网络或地区被拒（比如换了网络，或者代理、VPN 的出口不被允许），本机断网或 DNS 出错，或者服务商那边过载、故障（可以看它的状态页）。修好网络后想马上再试，暂停再恢复等着的 Run，或者在「需求」页点「让 AI 找活」。收到「Agent 又连上了 API」就是恢复了`,
+        en: `No retry is needed and no attempt is used up: the Runs and scouts waiting try again by themselves after ${join(steps)} minutes, then every ${max}, and go on once it gets through. Tell the cause from the error in the body: the network or region refused (another network, or a proxy or VPN exit that is not allowed), no network or DNS on this machine, or the provider overloaded or down (see its status page). To try at once after fixing the network, pause and resume a waiting Run, or click "Let the AI find work" on the Issues page. "Agent reaches its API again" says it is over`,
+      });
+    }
     case 'github':
       return t({
         zh: '看「需求」页 GitHub 或 GitLab 一节的错误信息，多半是 gh 或 glab 没登录、账号没有权限（比如推送受保护的分支）、网络不通或推送不能快进；修好后下次检查会自动重试',

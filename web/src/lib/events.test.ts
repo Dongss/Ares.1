@@ -232,6 +232,20 @@ const SAMPLES: [string, Record<string, unknown>][] = [
     { scoutId: 's-1', repo: 'demo', agentId: 'claude', error: 'API Error: 529 overloaded_error' },
   ],
   ['scout.unreachable', { scoutId: 's-1', repo: 'demo' }],
+  [
+    'agent.unreachable',
+    {
+      agentId: 'claude',
+      since: '2026-11-23T10:00:00Z',
+      error: 'API Error: 529 overloaded_error',
+      scope: 'run',
+    },
+  ],
+  ['agent.unreachable', { agentId: 'claude', since: '2026-11-23T10:00:00Z', scope: 'scout' }],
+  [
+    'agent.reachable',
+    { agentId: 'claude', since: '2026-11-23T10:00:00Z', reachableAt: '2026-11-23T11:21:00Z' },
+  ],
   ['upgrade.started', { from: 'aaaaaaaa1111', to: 'bbbbbbbb2222' }],
   ['upgrade.started', { from: 'aaaaaaaa1111', to: 'aaaaaaaa1111', reason: 'node_missing' }],
   ['upgrade.done', { from: 'aaaaaaaa1111', to: 'bbbbbbbb2222' }],
@@ -684,6 +698,39 @@ describe('globalEventText', () => {
     expect(text('scout.unreachable', { repo: 'demo' })).toBe(
       'The agent scouting demo could not reach its API; not a failure and no back-off, scouting again once it is back',
     );
+  });
+
+  it("says an agent's outage was told, since when and the CLI's error, and that it is over", () => {
+    const since = '2026-11-23T10:00:00Z';
+    const told = { agentId: 'claude', since, error: 'fetch failed', scope: 'run' };
+    const over = { agentId: 'claude', since, reachableAt: '2026-11-23T11:21:00Z' };
+    const [from, to] = [formatTime(since, NOW), formatTime(over.reachableAt, NOW)];
+    expect(text('agent.unreachable', told)).toBe(
+      `Agent claude 从 ${from} 起一直连不上它的 API，已通知你；Run 和侦察都在原地等它恢复，不消耗重试和重做次数：fetch failed`,
+    );
+    expect(text('agent.reachable', over)).toBe(
+      `Agent claude 又连上了 API：从 ${from} 到 ${to}，连不上了 1 小时 21 分；等着它的 Run 和侦察接着做`,
+    );
+    expect(text('agent.unreachable', {})).toBe(
+      'Agent ? 一直连不上它的 API，已通知你；Run 和侦察都在原地等它恢复，不消耗重试和重做次数',
+    );
+    expect(text('agent.reachable', { agentId: 'claude' })).toBe(
+      'Agent claude 又连上了 API；等着它的 Run 和侦察接着做',
+    );
+    // Worth a look while it lasts, not an error: nothing failed. Both lead to the Agents page.
+    expect(globalEventTone(ev('agent.unreachable', told))).toBe('attention');
+    expect(globalEventTone(ev('agent.reachable', over))).toBe('neutral');
+    const agents = { href: '#/agents', label: '查看 Agent' };
+    expect(globalEventLink(ev('agent.unreachable', told))).toEqual(agents);
+    expect(globalEventLink(ev('agent.reachable', over))).toEqual(agents);
+    setLang('en');
+    expect(text('agent.unreachable', told)).toBe(
+      `Agent claude has not reached its API since ${from}, and you were told; Runs and scouts wait for it in place, using up no retry or attempt: fetch failed`,
+    );
+    expect(text('agent.reachable', over)).toBe(
+      `Agent claude reaches its API again: it could not from ${from} to ${to}, for 1h 21m; the Runs and scouts waiting for it go on`,
+    );
+    expect(globalEventLink(ev('agent.reachable', over))?.label).toBe('See the agents');
   });
 
   it('says a change to the plan was dropped and why, the rest of the scout taken', () => {

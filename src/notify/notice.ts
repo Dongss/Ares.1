@@ -1,9 +1,18 @@
 // When a human needs to know: shared by the Master's system notifications and the
 // dashboard's browser notifications. Pure; the dashboard imports this file.
 
-import { changeRequestTerms, SCOUT_FAILURE_NOTIFY_AFTER } from '../config/flow.js';
+import {
+  AGENT_UNREACHABLE_NOTIFY_AFTER_MS,
+  changeRequestTerms,
+  SCOUT_FAILURE_NOTIFY_AFTER,
+} from '../config/flow.js';
 import { join, type Lang, t } from '../i18n.js';
 import type { BlockKind, ContainerProblemKind, EventRow, HostPlatform } from '../store/types.js';
+
+/** How long an agent's outage lasts before it is told, in minutes. */
+function outageMinutes(): number {
+  return Math.round(AGENT_UNREACHABLE_NOTIFY_AFTER_MS / 60_000);
+}
 
 /**
  * A record whose values are picked in the language in use each time they are read, so that a
@@ -101,6 +110,7 @@ export type NoticeKind =
   | 'proposals'
   | 'iteration'
   | 'scout'
+  | 'unreachable'
   | 'github'
   | 'pull'
   | 'upgrade';
@@ -183,6 +193,16 @@ export const NOTICE_KINDS: Record<NoticeKind, { label: string; when: string }> =
     en: {
       label: 'Scout keeps failing',
       when: `Scouts of a repo (automatic or by hand) failed ${SCOUT_FAILURE_NOTIFY_AFTER} times in a row, e.g. an agent error or timeout, output not in the agreed format, or no temporary working directory, with the repo after the title; scouts out of quota, rate-limited, unable to reach their agent's API or stopped by the Master neither count nor end the streak. Each streak is notified once; a scout that ends normally starts the count over`,
+    },
+  },
+  unreachable: {
+    zh: {
+      label: 'Agent 连不上 API',
+      when: `一个 Agent 连不上它的 API（网络或地区被拒、连不上、连接中断、服务过载）持续了 ${outageMinutes()} 分钟以上，标题后面写着 Agent 的名字，正文是报错原文的第一行和从什么时候开始。按 Agent 算，从它第一次连不上算起，Run 里的执行和侦察都算；这期间 Run 和侦察都原地等它恢复，不消耗重试和重做次数。它再拿到 API 的回应时，再通知一次「Agent 又连上了 API」，写明连不上了多久。每次故障只通知这一对，不到 ${outageMinutes()} 分钟就恢复的两条都不发`,
+    },
+    en: {
+      label: 'Agent cannot reach its API',
+      when: `An agent could not reach its API (the network or region refused, no connection, the connection dropped, the service overloaded) for over ${outageMinutes()} minutes, with the agent after the title, and the first line of the error and when it began in the body. Counted per agent from the first time it could not, its executions in Runs and its scouts alike; meanwhile Runs and scouts wait for it in place, using up no retry or attempt. Once its API answers again, "Agent reaches its API again" says how long it lasted. Each outage is notified only this pair of times, and one over within ${outageMinutes()} minutes not at all`,
     },
   },
   github: {
@@ -463,6 +483,88 @@ function localIterationBlockedNotice(event: EventRow): Notice {
 
 const capitalize = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
+const pad = (n: number) => String(n).padStart(2, '0');
+
+/** "2026-12-02 13:25", in the local time of whoever is notified; null for no valid time. */
+function localTime(iso: string | null): string | null {
+  const ms = iso === null ? Number.NaN : Date.parse(iso);
+  if (Number.isNaN(ms)) return null;
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** 「2 小时 21 分钟」 / "2 hours 21 minutes", in whole minutes, at least one. */
+function outageSpan(ms: number): string {
+  const total = Math.max(1, Math.round(ms / 60_000));
+  const h = Math.floor(total / 60);
+  const m = total % 60;
+  const minutes = t({ zh: `${m} 分钟`, en: `${m} ${m === 1 ? 'minute' : 'minutes'}` });
+  if (h === 0) return minutes;
+  const hours = t({ zh: `${h} 小时`, en: `${h} ${h === 1 ? 'hour' : 'hours'}` });
+  return m === 0 ? hours : `${hours} ${minutes}`;
+}
+
+/**
+ * An agent's outage has lasted (`agent.unreachable`): since when it could not reach its API, and
+ * the first line of the CLI's error. Titled with the agent.
+ */
+function agentUnreachableNotice(event: EventRow): Notice {
+  const d = event.data;
+  const since = localTime(text(d.since));
+  const error = text(d.error);
+  const head = since
+    ? t({
+        zh: `从 ${since} 起连不上它的 API`,
+        en: `It has not reached its API since ${since}`,
+      })
+    : t({ zh: '连不上它的 API', en: 'It cannot reach its API' });
+  const waits = t({
+    zh: '，Run 和侦察都在原地等它恢复，不消耗重试和重做次数',
+    en: '; Runs and scouts wait for it in place, using up no retry or attempt',
+  });
+  const said = error
+    ? t({ zh: `。报错：${firstLine(error, 200)}`, en: `. The error: ${firstLine(error, 200)}` })
+    : t({ zh: '。', en: '.' });
+  return {
+    kind: 'unreachable',
+    title: titleOf('unreachable', text(d.agentId) ?? undefined),
+    body: `${head}${waits}${said}`,
+    runId: null,
+    about: 'master',
+  };
+}
+
+/**
+ * An agent's outage a human was told of is over (`agent.reachable`): from when to when, and how
+ * long it lasted. Titled with the agent, as the notice of its start.
+ */
+function agentReachableNotice(event: EventRow): Notice {
+  const d = event.data;
+  const sinceIso = text(d.since);
+  const atIso = text(d.reachableAt) ?? event.ts;
+  const since = localTime(sinceIso);
+  const at = localTime(atIso);
+  const agent = text(d.agentId);
+  const label = t({ zh: 'Agent 又连上了 API', en: 'Agent reaches its API again' });
+  const lasted =
+    sinceIso && since && at
+      ? t({
+          zh: `从 ${since} 到 ${at}，连不上了 ${outageSpan(Date.parse(atIso) - Date.parse(sinceIso))}`,
+          en: `It could not reach its API from ${since} to ${at}, for ${outageSpan(Date.parse(atIso) - Date.parse(sinceIso))}`,
+        })
+      : t({ zh: '它的 API 又有回应了', en: 'Its API answers again' });
+  return {
+    kind: 'unreachable',
+    title: withDetail(label, agent ?? undefined),
+    body: t({
+      zh: `${lasted}；等着它的 Run 和侦察接着做`,
+      en: `${lasted}; the Runs and scouts waiting for it go on`,
+    }),
+    runId: null,
+    about: 'master',
+  };
+}
+
 /** Where to decide the proposals a scout left for a human, on the code host its issues are on. */
 function proposalsOnHostText(host: HostName): string {
   return t({
@@ -475,8 +577,9 @@ function proposalsOnHostText(host: HostName): string {
  * The notification for an event, or null when nobody has to act. Only things that wait for a
  * human: approvals, stuck or failed Runs, proposals the Master may not accept by itself, an
  * iteration blocked by a step that failed or was dropped, failures of the Master's own
- * automation (GitHub or GitLab, upgrades, a scout that keeps failing), and a target branch that
- * cannot take the new commits on its code host by itself.
+ * automation (GitHub or GitLab, upgrades, a scout that keeps failing), an agent that has not
+ * reached its API for long (and once more when it does again), and a target branch that cannot
+ * take the new commits on its code host by itself.
  * Finished Runs are not announced.
  */
 export function noticeFor(event: EventRow, goal: string | undefined): Notice | null {
@@ -557,6 +660,12 @@ export function noticeFor(event: EventRow, goal: string | undefined): Notice | n
         runId: null,
         about: 'issues',
       };
+    case 'agent.unreachable':
+      // Recorded once per outage, once it has lasted (see outageEventDue).
+      return agentUnreachableNotice(event);
+    case 'agent.reachable':
+      // Recorded only for an outage that was told, once it is over.
+      return agentReachableNotice(event);
     case 'github.error':
       return {
         kind: 'github',

@@ -48,13 +48,13 @@ Agent CLI 的原始输出（stream-json）带着工具调用的完整结果：�
 
 ### 全局事件
 
-Master 把不属于任何 Run 的事记成全局事件（事件的 Run 为空）：上一个 Master 异常退出（`master.restarted`）、清理原始日志（`logs.pruned`）、恢复数据库备份（`store.backup_restored`）、node 不见了（`master.node_missing`）、打开或关闭工作开关（`master.working`）、配置重新加载（`config.reloaded`、`config.reload_failed`）、访问 GitHub 出错（`github.error`，同一串连续失败里同一个错误只记一次，见「通知」）、webhook 通知发送失败（`notify.webhook_failed`）、系统通知发送失败（`notify.system_failed`）、推送目标分支（`github.pushed`）、从 GitHub 拉取目标分支（`github.pulled`、`github.merged_remote`、`github.diverged`、`github.diverged_run`、`github.pull_blocked`，见「拉取 GitHub 上的新提交」）、自动采纳提案（`issue.auto_accepted`）、人写需求、人修改本地提案、本地提案的采纳、拒绝、失败后的重做和重新开始（`proposal.created`、`proposal.edited`、`proposal.auto_accepted`、`proposal.accepted`、`proposal.rejected`、`proposal.redo_scheduled`、`proposal.redone`、`proposal.failed`、`proposal.restarted`，见「不用 GitHub 时」）、迭代（`iteration.auto_accepted`、`iteration.accepted`、`iteration.child_status`、`iteration.blocked`、`iteration.unblocked`、`iteration.adjusted`、`iteration.completed`、`iteration.cancelled`，见「迭代」）、侦察（`scout.started`、`scout.completed`、`scout.failed`、`scout.rate_limited`、`scout.unreachable`、`scout.update_dropped`）和升级（`upgrade.started`、`upgrade.done`、`upgrade.failed`）。这篇文档里说「事件列表里记一条」这些事件的地方，都指这里。
+Master 把不属于任何 Run 的事记成全局事件（事件的 Run 为空）：上一个 Master 异常退出（`master.restarted`）、清理原始日志（`logs.pruned`）、恢复数据库备份（`store.backup_restored`）、node 不见了（`master.node_missing`）、打开或关闭工作开关（`master.working`）、配置重新加载（`config.reloaded`、`config.reload_failed`）、访问 GitHub 出错（`github.error`，同一串连续失败里同一个错误只记一次，见「通知」）、webhook 通知发送失败（`notify.webhook_failed`）、系统通知发送失败（`notify.system_failed`）、推送目标分支（`github.pushed`）、从 GitHub 拉取目标分支（`github.pulled`、`github.merged_remote`、`github.diverged`、`github.diverged_run`、`github.pull_blocked`，见「拉取 GitHub 上的新提交」）、自动采纳提案（`issue.auto_accepted`）、人写需求、人修改本地提案、本地提案的采纳、拒绝、失败后的重做和重新开始（`proposal.created`、`proposal.edited`、`proposal.auto_accepted`、`proposal.accepted`、`proposal.rejected`、`proposal.redo_scheduled`、`proposal.redone`、`proposal.failed`、`proposal.restarted`，见「不用 GitHub 时」）、迭代（`iteration.auto_accepted`、`iteration.accepted`、`iteration.child_status`、`iteration.blocked`、`iteration.unblocked`、`iteration.adjusted`、`iteration.completed`、`iteration.cancelled`，见「迭代」）、侦察（`scout.started`、`scout.completed`、`scout.failed`、`scout.rate_limited`、`scout.unreachable`、`scout.update_dropped`）、Agent 连不上 API 超过 30 分钟和恢复（`agent.unreachable`、`agent.reachable`，见「Agent 出错时」）和升级（`upgrade.started`、`upgrade.done`、`upgrade.failed`）。这篇文档里说「事件列表里记一条」这些事件的地方，都指这里。
 
 Master 大部分时间没人看着，人回来时在看板的「事件」页查这段时间发生过什么：
 
 - 最新的在前，每页 200 条，底部「加载更早的」往前翻；有新的全局事件时自动刷新。
-- 每条有时间、类型和一句说明：比如删了几个原始日志、多大，上一个 Master 的 pid 和启动时间，恢复了哪个备份、较新的库移到了哪里。出错的（`github.error`、`notify.webhook_failed`、`notify.system_failed`、`config.reload_failed`、`upgrade.failed`、`scout.failed`，以及多次失败后放弃的本地提案 `proposal.failed`）标成红色，值得留意的（`master.restarted`、`master.node_missing`、`store.backup_restored`、`github.diverged`、`github.pull_blocked`、`iteration.blocked`、`scout.update_dropped`，有无效配置项的 `config.reloaded`）标成橙色，其余的（包括建了合并 Run 的 `github.diverged_run`：要留意的分叉由同时记的 `github.diverged` 标出）不标颜色。分叉交给 Run 处理时，`github.diverged` 的说明写「已交给 Run <id> 处理」，不再要你手动合并。升级失败带着脚本输出末尾时可以展开看。鼠标悬停在说明上能看到原始数据。
-- 迭代的事件带着去这个迭代的页面（`#/iterations/<id>`）的链接；侦察、自动采纳和拒绝本地提案的事件带着去「需求」页的链接；交给 Run 的 `github.diverged` 和 `github.diverged_run`，以及采纳本地提案建出了 Run 的 `proposal.accepted`、`proposal.auto_accepted`，重做本地提案建出了新 Run 的 `proposal.redone` 和重新开始本地提案建出了新 Run 的 `proposal.restarted` 带着去这个 Run 的链接。
+- 每条有时间、类型和一句说明：比如删了几个原始日志、多大，上一个 Master 的 pid 和启动时间，恢复了哪个备份、较新的库移到了哪里。出错的（`github.error`、`notify.webhook_failed`、`notify.system_failed`、`config.reload_failed`、`upgrade.failed`、`scout.failed`，以及多次失败后放弃的本地提案 `proposal.failed`）标成红色，值得留意的（`master.restarted`、`master.node_missing`、`store.backup_restored`、`github.diverged`、`github.pull_blocked`、`iteration.blocked`、`scout.update_dropped`、`agent.unreachable`，有无效配置项的 `config.reloaded`）标成橙色，其余的（包括建了合并 Run 的 `github.diverged_run`：要留意的分叉由同时记的 `github.diverged` 标出）不标颜色。分叉交给 Run 处理时，`github.diverged` 的说明写「已交给 Run <id> 处理」，不再要你手动合并。升级失败带着脚本输出末尾时可以展开看。鼠标悬停在说明上能看到原始数据。
+- 迭代的事件带着去这个迭代的页面（`#/iterations/<id>`）的链接；侦察、自动采纳和拒绝本地提案的事件带着去「需求」页的链接；交给 Run 的 `github.diverged` 和 `github.diverged_run`，以及采纳本地提案建出了 Run 的 `proposal.accepted`、`proposal.auto_accepted`，重做本地提案建出了新 Run 的 `proposal.redone` 和重新开始本地提案建出了新 Run 的 `proposal.restarted` 带着去这个 Run 的链接；`agent.unreachable`、`agent.reachable` 带着去「Agent」页的链接。
 - 看板还不认识的事件类型（以后新加的）照样列出，显示类型名和原始数据。
 - 每个 Run 自己的事件不在这里，在 Run 详情页。
 
@@ -838,7 +838,7 @@ stages:
 
 侦察的 Agent 额度用尽或被限流（怎么识别见下面的「Agent 出错时」）不算失败，和 Run 遇到限流的处理一致（见下面的「Agent 出错时」）：侦察记为「额度用尽/限流」（`rate_limited`），`error` 里写明预计什么时候恢复额度（CLI 给了重置时间时），费用照常记录，事件列表里记一条 `scout.rate_limited`（看板「事件」页能看到；数据里有 `scoutId`、`repo`，CLI 给了重置时间时还有 `retryAt`），不发系统通知。这样的侦察既不计入上面的连续次数，也不打断已有的连续计数，也不占用 `interval_minutes` 的间隔（间隔从最近一次既没被限流、也没连不上 API 的侦察开始时间算起）。最近一次侦察（被 Master 停止打断的不算）被限流时，自动侦察先等额度恢复：CLI 给了额度重置时间就等到那时再多等 1 分钟，没给就从那次侦察结束时起，按连续被限流的侦察次数等 5、10、20、40 分钟，之后每次 1 小时。到时间后的下一轮检查就会侦察。这个等待和退避、`interval_minutes` 同时生效，取最晚的时间，看板上写明「侦察遇到额度用尽或限流，等额度恢复」和预计时间。重置时间从那次侦察的 `scout.rate_limited` 事件里取，所以 Master 重启（自动升级、保活脚本拉起、崩溃）后照样等到重置时间再多等 1 分钟；只取最近那次被限流的侦察的，更早的侦察给过的重置时间不算。在看板上手动触发侦察不受这个等待限制；手动侦察正常结束或失败后，等待就解除了。
 
-侦察的 Agent 连不上它的 API（网络或地区被拒、连不上、服务过载，怎么识别见下面的「Agent 出错时」）同样不算失败，和 Run 连不上 API 的处理一致：侦察记为「连不上 API」（`unreachable`），`error` 是 CLI 的报错原文（CLI 什么都没说时写「侦察的 Agent 连不上 API」），费用照常记录，事件列表里记一条 `scout.unreachable`（数据里有 `scoutId`、`repo`、`agentId` 和报错原文 `error`），不记 `scout.failed`。这样的侦察既不计入上面退避的连续次数，也不计入「侦察连续失败」通知的连续次数，两者都不会被它打断；也不占用 `interval_minutes` 的间隔。几个小时的网络故障里侦察连不上多少次，都不会留下退避，也不会发「侦察连续失败」的通知。最近一次侦察（被 Master 停止打断的不算）连不上 API 时，自动侦察从那次侦察结束时起，按连续连不上的侦察次数等 1、2、4、8 分钟，之后每次 15 分钟，次数不限，到时间后的下一轮检查就再侦察，直到连上为止（检查本身每 `poll_minutes` 分钟一次）。连不上和额度用尽分开计数：最近一次是额度用尽，就按上一段等额度。这个等待和退避、`interval_minutes` 同时生效，取最晚的时间，看板上写明「侦察的 Agent 连不上 API，等它恢复」和预计时间。等待从侦察记录里算出来，Master 重启后照样接着等。手动触发侦察不受这个等待限制；手动侦察连上了（不论正常结束还是失败），等待就解除了。
+侦察的 Agent 连不上它的 API（网络或地区被拒、连不上、服务过载，怎么识别见下面的「Agent 出错时」）同样不算失败，和 Run 连不上 API 的处理一致：侦察记为「连不上 API」（`unreachable`），`error` 是 CLI 的报错原文（CLI 什么都没说时写「侦察的 Agent 连不上 API」），费用照常记录，事件列表里记一条 `scout.unreachable`（数据里有 `scoutId`、`repo`、`agentId` 和报错原文 `error`），不记 `scout.failed`。这样的侦察既不计入上面退避的连续次数，也不计入「侦察连续失败」通知的连续次数，两者都不会被它打断；也不占用 `interval_minutes` 的间隔。几个小时的网络故障里侦察连不上多少次，都不会留下退避，也不会发「侦察连续失败」的通知；故障持续 30 分钟以上时，按 Agent 发一次「Agent 连不上 API」，恢复时再发一次「Agent 又连上了 API」，和 Run 里的执行一起算（见「Agent 出错时」和「通知」）。最近一次侦察（被 Master 停止打断的不算）连不上 API 时，自动侦察从那次侦察结束时起，按连续连不上的侦察次数等 1、2、4、8 分钟，之后每次 15 分钟，次数不限，到时间后的下一轮检查就再侦察，直到连上为止（检查本身每 `poll_minutes` 分钟一次）。连不上和额度用尽分开计数：最近一次是额度用尽，就按上一段等额度。这个等待和退避、`interval_minutes` 同时生效，取最晚的时间，看板上写明「侦察的 Agent 连不上 API，等它恢复」和预计时间。等待从侦察记录里算出来，Master 重启后照样接着等。手动触发侦察不受这个等待限制；手动侦察连上了（不论正常结束还是失败），等待就解除了。
 
 ### 侦察提什么
 
@@ -1084,7 +1084,7 @@ github:
 
 - 失败时，issue 上的评论写明失败原因和「第 n/N 次尝试」，标签保持 `ares1:running`。新 Run 的目标仍然从 issue 读（期间改过 issue 就用改过的），之前每次失败的原因和失败的阶段会写进需求评估和编码的提示词，提醒 Agent 避开同样的问题。
 - 重做不是马上开始，两次尝试之间先等一会儿：第 n 次失败后等 `poll_minutes × 2^(n-1)` 分钟，最长 2 小时，从失败的 Run 结束时算起（`poll_minutes` 为 5 时依次等 5、10、20 分钟……）。Agent 的 API 宕机、过载或本机断网时，重试和换 Agent 会一起失败（默认的几个 Agent 都是 Claude Code），不等的话几分钟就会用完 `max_run_attempts`、把 issue 关掉；等一会儿，几十分钟以内的故障就不会消耗掉需求。代码本身每次都会失败的需求只是晚一点关闭，尝试次数和花费不变。
-  - CLI 报错能认出是额度用尽、限流或者连不上 API（网络或地区被拒、连不上、服务过载）时，Run 根本不会失败：它原地等到额度恢复或者 API 能连上，再接着做同一个 Task，不消耗重试次数，也不消耗 `max_run_attempts`，故障持续几个小时也一样（见下面的「Agent 出错时」）。上面的等待只兜住没认出来的故障。
+  - CLI 报错能认出是额度用尽、限流或者连不上 API（网络或地区被拒、连不上、服务过载）时，Run 根本不会失败：它原地等到额度恢复或者 API 能连上，再接着做同一个 Task，不消耗重试次数，也不消耗 `max_run_attempts`，故障持续几个小时也一样（见下面的「Agent 出错时」）。连不上 API 持续 30 分钟以上时通知你一次，恢复时再通知一次，不用你重做什么。上面的等待只兜住没认出来的故障。
   - 失败评论里写明预计什么时候重做：「约 N 分钟后（HH:mm UTC+08:00 左右）开始第 n/N 次尝试」，时间是 Master 所在时区，带上时差，方便别的时区的人看。事件列表里记一条 `issue.redo_scheduled`（数据里有 `repo`、`issue`、下一次的 `attempt`、`maxAttempts` 和 `redoAt`）。Run 详情页写明「预计 HH:mm 自动重做，开始第 n 次尝试」，API（`GET /api/runs/:id`）的 `redoAt` 字段给出这个时间（ISO），不在等重做时为 `null`。
   - 时间只从 Run 的记录算，不另外保存，Master 重启后照样成立，到时间时已经过了的会在下一轮检查时重做。Master 在最早到期的时间自己同步一次，不用等下一轮检查。等待不算用掉一次，多个 issue 各等各的，互不阻挡。
 - 自动重做的 Run 计入当天的自动花费（`daily_budget_usd`）。花费已达上限时先不重做，issue 上会说明，第二天预算恢复后再做；等待不算用掉一次。工作开关关着时也不重做，打开后再做。这两种等待和上面的等待同时生效，取较晚的时间。
@@ -1447,6 +1447,7 @@ backlog:
 - 人写需求（`proposal.created`）、人修改提案（`proposal.edited`），采纳、自动采纳和拒绝提案或迭代，以及重新开始失败的提案（`proposal.restarted`）都不通知：要么是人自己做的，要么不需要人。迭代完成也不通知。
 - 迭代受阻时通知「迭代受阻：<仓库名>」，正文说明有一步没做成（Run 用完重做次数后仍然失败、被终止，或需求评估结论为不做）、侦察下次会换个做法替换它，也可以在看板上终止这个迭代；点开是迭代页。
 - 侦察连续失败 3 次时通知「侦察连续失败：<仓库名>」，和 GitHub 仓库一样。
+- Agent 连不上 API 超过 30 分钟时通知「Agent 连不上 API：<Agent>」，恢复时通知「Agent 又连上了 API：<Agent>」，和 GitHub 仓库一样：按 Agent 算，不分仓库。
 - 从提案建出的 Run 和别的 Run 一样：等审批、卡住、失败时通知（每次失败都通知，自动重做的也是）。安排重做、重做和多次失败后放弃提案（`proposal.redo_scheduled`、`proposal.redone`、`proposal.failed`）不另外通知：失败本身已经通知过，放弃的提案在「需求」页和事件页标成红色。
 
 ### 本地提案池的 API
@@ -1582,6 +1583,9 @@ defaults:
   - 看板上：首页排队的卡片写明「Agent X 连不上 API（从 HH:mm 起），预计 HH:mm 再试」（额度用尽时是「额度用尽或被限流，预计 HH:mm 继续」）；Run 详情页同样写明，再说明这不算出错、不消耗重试和重做次数、不换 Agent，恢复后从同一个 Task 接着做，并贴出最后一次的报错原文；事件列表里的 `task.unreachable` 写明这次等多久、预计什么时候再试。
   - Master 重启（自动升级、保活脚本拉起、崩溃）后从 `task.unreachable` 事件里取回等待，照样等到 `retryAt` 再试，`since` 不变；重启后再连不上，等待接着按连续的次数算。暂停后再恢复、终止，和额度用尽时一样会解除等待：恢复后马上再试，重启后也不会再等；终止的 Run 不再重试。
   - 侦察连不上 API 时按同样的间隔等待再侦察，不算失败，不计入侦察的退避，也不计入「侦察连续失败」通知的连续次数，见上面「接入 GitHub」里侦察退避之后的两段。
+  - 故障按 Agent 算，Run 里的执行和侦察一起看，按它们结束的先后排：从这个 Agent 第一次连不上 API 的执行或侦察结束时算起，到它之后第一次拿到 API 回应的执行或侦察为止，算一次故障。拿到回应指执行跑完了（`completed`，不论通过、要返工还是输出不合约定）或者额度用尽、被限流，侦察正常结束（`completed`）或者额度用尽、被限流；被停止、中断、超时的，以及别的出错，既不开始故障，也不结束故障。
+  - 一次故障从开始到最近一次连不上已经过了 30 分钟时，记一条全局事件 `agent.unreachable`（数据里有 `agentId`、故障开始的时间 `since`、最后一次的报错原文 `error`，以及这次连不上的是 Run 的执行还是侦察：`scope` 为 `run` 或 `scout`），并通知「Agent 连不上 API：<Agent>」。这条事件和那次执行或侦察的记录在同一个事务里写下。故障记过 `agent.unreachable` 后，它下一次拿到 API 的回应时记一条 `agent.reachable`（数据里有 `agentId`、`since` 和恢复的时间 `reachableAt`），并通知「Agent 又连上了 API：<Agent>」，写明连不上了多久。每次故障只记、只通知这一对；不到 30 分钟就恢复的短暂抖动两条都不记，也不通知，Run 和侦察自己等过去就好。见下面的「通知」。
+  - 故障是否在进行、记没记过这两条事件，每次都从执行、侦察的记录和这两种事件里推出来，不另外保存：Master 重启后照样接着算，同一次故障不会重复记或重复通知。
   - 怎么认出连不上：和限流一样，只看 CLI 自己的报错，不看 Agent 的回答（Agent 讨论网络时不会被误判），成功的结果也不看；超时、被停止或没能启动的不算。Claude Code 看失败结果里的错误文字，没有结果时看 stderr 的末尾；cursor-agent 看失败的 `result` 事件里的文字，没有 `result` 事件时看 stderr 的末尾；Codex CLI 看 `turn.failed` 事件和最后一个 `error` 事件里的文字，没有这些事件时看 stderr 的末尾（中途重连后这一轮完成了的，不算失败）。
   - 错误文字的规则（不区分大小写）：`Request blocked before it reached … API`，network … isn't allowed（网络或地区被拒，比如 `API Error: Request blocked before it reached Anthropic's API (HTTP 403) · the network this request came from isn't allowed`）；`ECONNREFUSED`、`ECONNRESET`、`ETIMEDOUT`、`ENOTFOUND`、`EAI_AGAIN`；`fetch failed`、`error sending request for url`、`stream disconnected before completion`；紧跟在 API Error 后面的 `Connection error`、`Request timed out`，以及 `APIConnectionError`、`APIConnectionTimeoutError`；`overloaded_error`（Claude 的服务过载）；紧跟在 HTTP、status 或 API Error 后面的 529、502、503、504（比如 `HTTP 503`、`unexpected status 503`、`API Error: 529`；5290、行号之类的数字不算）。同时像限流的算限流。单独的 401、403，以及 invalid api key、unauthorized、authentication failed、not logged in 这类登录和权限错误不算，文字里同时有网络错误也不算：那要人来处理。认错了 Run 会一直等下去，所以规则宁紧勿松：没认出来的照常按出错处理，只是多用一次重试。
 
@@ -1971,9 +1975,11 @@ Agent 出错且重试、换 Agent 都用完，Agent 不可用且没有可换的 
 
 ## 通知
 
-只在需要你做点什么时通知：Run 卡住或失败、等审批、提案等人决定、迭代受阻、侦察连续失败、推送或升级失败、目标分支没能拉取 GitHub 或 GitLab 上的新提交；Run 完成、侦察完成、迭代完成、拉取成功都不通知。通过 PR 交付（GitHub 的 `deliver: pr`）或 MR 交付（GitLab 的 `deliver: mr`）时，等 PR 或 MR 合并不通知（GitHub、GitLab 会通知评审者），PR 或 MR 上要求修改、CI 或流水线没过、冲突时 Run 回去返工也不通知（issue 上有评论），返工用完 `max_loops` 后按 `on_exhausted` 停下来或失败时照常通知，PR 或 MR 没合并就被关掉按「Run 失败了」通知；Run 没做完就结束后 Master 关掉还开着的 PR 或 MR 也不另发通知。
+只在需要你做点什么时通知：Run 卡住或失败、等审批、提案等人决定、迭代受阻、侦察连续失败、Agent 连不上 API 超过 30 分钟（以及它恢复时）、推送或升级失败、目标分支没能拉取 GitHub 或 GitLab 上的新提交；Run 完成、侦察完成、迭代完成、拉取成功都不通知。通过 PR 交付（GitHub 的 `deliver: pr`）或 MR 交付（GitLab 的 `deliver: mr`）时，等 PR 或 MR 合并不通知（GitHub、GitLab 会通知评审者），PR 或 MR 上要求修改、CI 或流水线没过、冲突时 Run 回去返工也不通知（issue 上有评论），返工用完 `max_loops` 后按 `on_exhausted` 停下来或失败时照常通知，PR 或 MR 没合并就被关掉按「Run 失败了」通知；Run 没做完就结束后 Master 关掉还开着的 PR 或 MR 也不另发通知。
 
 侦察失败（Agent 出错或超时、输出不符合约定、建临时工作目录失败等）时，事件列表里记一条 `scout.failed`（看板「事件」页能看到，标成红色），数据里有 `scoutId`、`repo`、`message`（错误信息）和 `streak`：这个仓库从最近一次侦察往回数连续失败的次数（包括这一次；自动和手动触发的都算）。额度用尽或被限流的、连不上 API 的（它们记的是 `scout.rate_limited`、`scout.unreachable`，不记 `scout.failed`）、被 Master 停止打断的、还在进行的侦察既不计数，也不打断计数，所以几个小时的网络故障不会让侦察报「连续失败」；正常结束的侦察（哪怕没找到需求）让计数从头开始。`streak` 正好到 3 时通知一次「侦察连续失败：<仓库名>」，正文是错误信息的第一行，点开是「需求」页；之后接着失败不再通知，直到有侦察正常结束、又连续失败 3 次。被 Master 停止打断的侦察也记 `scout.failed`，但不带 `streak`，不通知。
+
+Agent 连不上它的 API（网络或地区被拒、连不上、连接中断、服务过载）时，Run 和侦察都原地等它恢复，不消耗次数，所以单次连不上不通知。按 Agent 算，从它第一次连不上起（Run 里的执行和侦察都算）持续了 30 分钟以上时，事件列表里记一条 `agent.unreachable`（看板「事件」页标成橙色，带着去「Agent」页的链接），并通知「Agent 连不上 API：<Agent>」，正文写明从什么时候开始连不上、Run 和侦察都在等它恢复，以及报错原文的第一行（最多 200 个字），点开是首页。之后它第一次拿到 API 的回应时记一条 `agent.reachable`，并通知「Agent 又连上了 API：<Agent>」，正文写明从几点到几点、连不上了多久。每次故障只通知这一对；不到 30 分钟就恢复的不记也不通知。两条通知的种类都是 `unreachable`。故障怎么算见「Agent 出错时」。
 
 迭代的一个子 issue 用完重做次数后以失败关闭，或者被人关成不做，又没有别的子 issue 替换它时，迭代进入「受阻」，事件列表里记一条 `iteration.blocked`（看板「事件」页能看到，标成橙色），数据里有 `repo`、`iterationId`、`issue`（迭代 issue）、`position` 和 `child`（是计划里的第几步、哪个子 issue）、`reason`（`failed` 是用完重做次数，`dropped` 是被人关掉），并通知「迭代受阻：<仓库名>」，点开是看板上这个迭代的页面（`#/iterations/<id>`）。每次进入受阻通知一次；那个子 issue 被重新打开、或者侦察换个做法补了一个子 issue 替换它之后，迭代回到进行中（`iteration.unblocked`），之后再受阻会再通知。
 
@@ -2035,7 +2041,7 @@ notify:
   }
   ```
 
-  `kind` 是通知的种类（`approval`、`discussion`、`blocked`、`failed`、`proposals`、`iteration`、`scout`、`github`、`pull`、`upgrade`；只由脚本在 Master 停了、起不来时发的 `master_down`，见下面；以及人在看板上点「发一条测试通知」时发的 `test`，见下面的「测试通知」），`title`、`body` 是通知的标题和正文（按 `language` 的语言），`text` 是「标题\n正文」，`runId` 是相关的 Run（没有时为 `null`），`about` 说明点开该去哪里（`run` 是 Run 详情页，`issues` 是「需求」页，`master` 没有特定页面），`eventType` 是引起通知的事件类型，`at` 是事件发生的时间。Slack 的入站 webhook 会显示 `text`、忽略其他字段，可以直接接。
+  `kind` 是通知的种类（`approval`、`discussion`、`blocked`、`failed`、`proposals`、`iteration`、`scout`、`unreachable`、`github`、`pull`、`upgrade`；只由脚本在 Master 停了、起不来时发的 `master_down`，见下面；以及人在看板上点「发一条测试通知」时发的 `test`，见下面的「测试通知」），`title`、`body` 是通知的标题和正文（按 `language` 的语言），`text` 是「标题\n正文」，`runId` 是相关的 Run（没有时为 `null`），`about` 说明点开该去哪里（`run` 是 Run 详情页，`issues` 是「需求」页，`master` 没有特定页面），`eventType` 是引起通知的事件类型，`at` 是事件发生的时间。Slack 的入站 webhook 会显示 `text`、忽略其他字段，可以直接接。
 - `format: text`：`Content-Type: text/plain; charset=utf-8`，正文就是「标题\n正文」，适合 ntfy 这类直接显示正文的服务。
 - 飞书、钉钉的机器人 webhook 要求固定的消息格式，不能直接接：要经过一层转发（自己的小服务把正文改成它们要的格式），或者先发到 ntfy 这类服务。
 - 发出去的标题、正文和 `text` 都先把用户目录下的路径换成 `~`（和发到 GitHub 的文字一样，见「发到 GitHub 的文字不带用户目录」），不把系统用户名发给外部服务；仓库登记的环境变量的值和私密文件的内容换成 `***`：关于某个 Run 的通知按它所在仓库的，其他的按所有已登记仓库的（见「仓库的环境变量」和「仓库的私密文件」的「打码」）。

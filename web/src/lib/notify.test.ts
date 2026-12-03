@@ -150,6 +150,35 @@ describe('noticeFor automation', () => {
       },
     );
   });
+
+  it("notifies an agent's outage and its end, leading Home", () => {
+    const since = '2026-11-19T00:00:00.000Z';
+    expect(
+      noticeFor(
+        ev('agent.unreachable', { agentId: 'claude', since, error: 'fetch failed' }, null),
+        undefined,
+      ),
+    ).toMatchObject({
+      title: 'Agent 连不上 API：claude',
+      body: expect.stringMatching(/。报错：fetch failed$/),
+      href: '#/',
+      tag: 'ares1-event-42',
+    });
+    expect(
+      noticeFor(
+        ev(
+          'agent.reachable',
+          { agentId: 'claude', since, reachableAt: '2026-11-19T00:40:00.000Z' },
+          null,
+        ),
+        undefined,
+      ),
+    ).toMatchObject({
+      title: 'Agent 又连上了 API：claude',
+      body: expect.stringMatching(/，连不上了 40 分钟；/),
+      href: '#/',
+    });
+  });
 });
 
 describe('notifyState', () => {

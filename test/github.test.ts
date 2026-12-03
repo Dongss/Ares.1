@@ -1623,6 +1623,43 @@ describe('issues: scout', () => {
       });
     });
 
+    it("tells the agent's outage once it has lasted 30 minutes, and once more when it is over", async () => {
+      const t = await autoScouts((n) => (n <= 3 ? unreachable() : nothing));
+      const first = await pollNewScout(t);
+      expect(first.status).toBe('unreachable');
+      // A minute is a blip: the scout waits it out without telling anybody.
+      expect(events(t, 'agent.unreachable')).toEqual([]);
+      elapse(t, 29 * MIN);
+      expect((await pollNewScout(t)).status).toBe('unreachable');
+      expect(events(t, 'agent.unreachable')).toEqual([]);
+
+      // 31 minutes since the first could not reach the API: told, from when it began.
+      elapse(t, 2 * MIN);
+      expect((await pollNewScout(t)).status).toBe('unreachable');
+      const since = t.master.store.getScout(first.id).endedAt;
+      expect(events(t, 'agent.unreachable')).toEqual([
+        { agentId: 'scout', since, error: BLOCKED, scope: 'scout' },
+      ]);
+      expect(events(t, 'agent.reachable')).toEqual([]);
+
+      // Over with the next scout that got an answer: told once more, and only once.
+      elapse(t, 4 * MIN);
+      const answered = await pollNewScout(t);
+      expect(answered.status).toBe('completed');
+      expect(events(t, 'agent.reachable')).toEqual([
+        {
+          agentId: 'scout',
+          since: t.master.store.getScout(first.id).endedAt,
+          reachableAt: answered.endedAt,
+        },
+      ]);
+      await manualScout(t);
+      expect(events(t, 'agent.unreachable')).toHaveLength(1);
+      expect(events(t, 'agent.reachable')).toHaveLength(1);
+      // Neither is a scout's failure.
+      expect(events(t, 'scout.failed')).toEqual([]);
+    });
+
     it('does not count an unreachable scout toward interval_minutes', async () => {
       const t = await autoScouts((n) => (n === 1 ? unreachable() : nothing), 120);
       expect((await pollNewScout(t)).status).toBe('unreachable');

@@ -3,6 +3,9 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { defaultConfigYaml } from '../src/config/defaults.js';
 import {
+  AGENT_UNREACHABLE_NOTIFY_AFTER_MS,
+  agentOutage,
+  attemptApiContact,
   attemptsAllowed,
   authorDecides,
   backoffMs,
@@ -31,6 +34,8 @@ import {
   MAX_ITERATION_CHILDREN,
   MAX_TOUCHES,
   normalizeTouches,
+  outageEventDue,
+  outageTold,
   outcomesInARow,
   plansStage,
   proposalAwaitingRedo,
@@ -52,6 +57,7 @@ import {
   runsAgent,
   runsNoCommands,
   SERVICE_CONTAINER_PREFIX,
+  scoutApiContact,
   scoutBackoff,
   scoutFailureStreak,
   scoutLimitWait,
@@ -4570,6 +4576,211 @@ describe('outcomesInARow', () => {
       ),
     ).toEqual({ count: 1, since: at(2) });
     expect(outcomesInARow([], 'unreachable')).toEqual({ count: 0, since: null });
+  });
+});
+
+describe('agent outages', () => {
+  const at = (minute: number) => new Date(Date.UTC(2026, 11, 2, 13, minute)).toISOString();
+  const BLOCKED =
+    "API Error: Request blocked before it reached Anthropic's API (HTTP 403) · the network this request came from isn't allowed";
+  /** An attempt that ended at `minute`, having started a minute before. */
+  const attempt = (
+    status: Attempt['status'],
+    outcome: Attempt['outcome'],
+    minute: number,
+    error: string | null = null,
+  ) => ({ status, outcome, error, startedAt: at(minute - 1), endedAt: at(minute) });
+  const unreachable = (minute: number, error: string | null = BLOCKED) =>
+    attempt('failed', 'unreachable', minute, error);
+  const scout = (status: Scout['status'], minute: number, error: string | null = null) => ({
+    status,
+    error,
+    startedAt: at(minute - 1),
+    endedAt: at(minute),
+  });
+  const event = (type: string, minute: number) => ({ type, ts: at(minute) });
+
+  it('reads what attempts and scouts say of the API', () => {
+    expect(attemptApiContact({ status: 'failed', outcome: 'unreachable' })).toBe('unreachable');
+    // Ran to the end, whatever came of it: the API answered.
+    for (const outcome of ['passed', 'rework', 'agent_error', null] as const) {
+      expect(attemptApiContact({ status: 'completed', outcome })).toBe('answered');
+    }
+    // A limit is an answer of the API.
+    expect(attemptApiContact({ status: 'failed', outcome: 'rate_limited' })).toBe('answered');
+    // Neither: stopped, interrupted, timed out, any other error, still running.
+    for (const status of ['stopped', 'interrupted', 'timeout', 'running'] as const) {
+      expect(attemptApiContact({ status, outcome: null })).toBeNull();
+    }
+    expect(attemptApiContact({ status: 'failed', outcome: 'agent_error' })).toBeNull();
+    expect(attemptApiContact({ status: 'timeout', outcome: 'agent_error' })).toBeNull();
+
+    expect(scoutApiContact({ status: 'unreachable' })).toBe('unreachable');
+    expect(scoutApiContact({ status: 'completed' })).toBe('answered');
+    expect(scoutApiContact({ status: 'rate_limited' })).toBe('answered');
+    for (const status of ['failed', 'interrupted', 'running'] as const) {
+      expect(scoutApiContact({ status })).toBeNull();
+    }
+  });
+
+  it('has none for an agent that always reached its API', () => {
+    expect(agentOutage([], [], [])).toBeNull();
+    expect(
+      agentOutage(
+        [attempt('completed', 'passed', 1), attempt('failed', 'agent_error', 2)],
+        [scout('completed', 3)],
+        [],
+      ),
+    ).toBeNull();
+  });
+
+  it('begins with the first that could not reach the API, the latest error kept', () => {
+    const outage = agentOutage(
+      [
+        attempt('completed', 'passed', 0),
+        unreachable(5, 'connect ECONNREFUSED 1.2.3.4:443'),
+        unreachable(9),
+        // Nothing said: the error of the one before stays.
+        unreachable(20, null),
+      ],
+      [],
+      [],
+    );
+    expect(outage).toEqual({
+      since: at(5),
+      lastAt: at(20),
+      error: BLOCKED,
+      endedAt: null,
+      unreachableRecorded: false,
+      reachableRecorded: false,
+    });
+  });
+
+  it('is over with the first that got an answer after it, a limit included', () => {
+    const attempts = [unreachable(5), unreachable(9), attempt('completed', 'rework', 40)];
+    expect(agentOutage(attempts, [], [])).toMatchObject({
+      since: at(5),
+      lastAt: at(9),
+      endedAt: at(40),
+    });
+    expect(
+      agentOutage([unreachable(5), attempt('failed', 'rate_limited', 12)], [], []),
+    ).toMatchObject({ since: at(5), endedAt: at(12) });
+    // A new outage after it is the latest.
+    expect(agentOutage([...attempts, unreachable(45, 'fetch failed')], [], [])).toEqual({
+      since: at(45),
+      lastAt: at(45),
+      error: 'fetch failed',
+      endedAt: null,
+      unreachableRecorded: false,
+      reachableRecorded: false,
+    });
+  });
+
+  it('is neither begun nor ended by an attempt stopped, interrupted, timed out or failing otherwise', () => {
+    const others = [
+      attempt('stopped', null, 10),
+      attempt('interrupted', null, 11),
+      attempt('timeout', 'agent_error', 12),
+      attempt('failed', 'agent_error', 13, 'boom'),
+    ];
+    expect(
+      agentOutage(others, [scout('failed', 14, 'bad output'), scout('interrupted', 15)], []),
+    ).toBeNull();
+    expect(agentOutage([unreachable(5), ...others, unreachable(20)], [], [])).toMatchObject({
+      since: at(5),
+      lastAt: at(20),
+      error: BLOCKED,
+      endedAt: null,
+    });
+  });
+
+  it('goes by attempts and scouts together, in the order they ended', () => {
+    // The scout could not reach it first; an attempt that ended later still could not; a scout
+    // got an answer last. An attempt that started first but ended last is taken at its end.
+    const outage = agentOutage(
+      [unreachable(9), { ...attempt('completed', 'passed', 50), startedAt: at(1) }],
+      [scout('unreachable', 5, 'overloaded_error'), scout('completed', 30)],
+      [],
+    );
+    expect(outage).toMatchObject({ since: at(5), lastAt: at(9), error: BLOCKED, endedAt: at(30) });
+    // In any order given.
+    expect(
+      agentOutage(
+        [attempt('completed', 'passed', 30), unreachable(5)],
+        [scout('unreachable', 9)],
+        [],
+      ),
+    ).toMatchObject({ since: at(5), lastAt: at(9), endedAt: at(30) });
+  });
+
+  it('tells which events were recorded for it, not for an outage before', () => {
+    const attempts = [
+      unreachable(0),
+      unreachable(31),
+      attempt('completed', 'passed', 35),
+      unreachable(40),
+      unreachable(55),
+    ];
+    // The previous outage's pair does not go with this one.
+    const before = [event('agent.unreachable', 31), event('agent.reachable', 35)];
+    expect(agentOutage(attempts, [], before)).toMatchObject({
+      since: at(40),
+      unreachableRecorded: false,
+      reachableRecorded: false,
+    });
+    const told = [...before, event('agent.unreachable', 55)];
+    expect(agentOutage(attempts, [], told)).toMatchObject({ unreachableRecorded: true });
+    const over = [...attempts, attempt('completed', 'passed', 59)];
+    expect(agentOutage(over, [], told)).toMatchObject({
+      endedAt: at(59),
+      unreachableRecorded: true,
+      reachableRecorded: false,
+    });
+    expect(agentOutage(over, [], [...told, event('agent.reachable', 59)])).toMatchObject({
+      reachableRecorded: true,
+    });
+  });
+
+  it('is due agent.unreachable once it has lasted, once; agent.reachable only after that', () => {
+    expect(AGENT_UNREACHABLE_NOTIFY_AFTER_MS).toBe(30 * 60_000);
+    const outage = (
+      attempts: ReturnType<typeof attempt>[],
+      events = [] as { type: string; ts: string }[],
+    ) => agentOutage(attempts, [], events);
+    expect(outageEventDue(null)).toBeNull();
+    // 29 minutes is a blip: nothing is due, and nothing when it is over.
+    expect(outageEventDue(outage([unreachable(0), unreachable(29)]))).toBeNull();
+    expect(
+      outageEventDue(outage([unreachable(0), unreachable(29), attempt('completed', 'passed', 30)])),
+    ).toBeNull();
+    // 30 minutes from its start to the latest that could not reach the API.
+    const lasting = [unreachable(0), unreachable(30)];
+    expect(outageEventDue(outage(lasting))).toBe('agent.unreachable');
+    expect(outageEventDue(outage(lasting, [event('agent.unreachable', 30)]))).toBeNull();
+    // Shorter when asked.
+    expect(outageEventDue(outage([unreachable(0)]), 0)).toBe('agent.unreachable');
+    expect(outageEventDue(outage([unreachable(0), unreachable(5)]), 10 * 60_000)).toBeNull();
+
+    const over = [...lasting, attempt('completed', 'passed', 45)];
+    expect(outageEventDue(outage(over))).toBeNull();
+    expect(outageEventDue(outage(over, [event('agent.unreachable', 30)]))).toBe('agent.reachable');
+    expect(
+      outageEventDue(outage(over, [event('agent.unreachable', 30), event('agent.reachable', 45)])),
+    ).toBeNull();
+  });
+
+  it('tells whether a human was told of an outage whose end is not recorded', () => {
+    expect(outageTold([])).toBe(false);
+    expect(outageTold([{ type: 'agent.unreachable' }])).toBe(true);
+    expect(outageTold([{ type: 'agent.unreachable' }, { type: 'agent.reachable' }])).toBe(false);
+    expect(
+      outageTold([
+        { type: 'agent.unreachable' },
+        { type: 'agent.reachable' },
+        { type: 'agent.unreachable' },
+      ]),
+    ).toBe(true);
   });
 });
 

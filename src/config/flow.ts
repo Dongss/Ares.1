@@ -7,9 +7,11 @@
 // many failed scouts in a row a human is notified, how long a failed Run of an issue or a local
 // proposal waits before it is redone (and whether a step of an iteration still is), how long a
 // Run or a scout waits for an agent that is out of quota or rate-limited, and how long a Run
-// waits for an agent that could not reach its API, how long the raw output of agents is kept, which worktrees of failed or cancelled Runs of
-// issues are left over for the Master to remove, where a repo's requirements come from (GitHub,
-// GitLab or the local backlog) and how often that source is polled, whether a repo delivers
+// waits for an agent that could not reach its API, when a human is told of an agent's outage (it
+// could not reach its API) and of its end, how long the raw output of agents is kept, which
+// worktrees of failed or cancelled Runs of issues are left over for the Master to remove, where a
+// repo's requirements come from (GitHub, GitLab or the local backlog) and how often that source is
+// polled, whether a repo delivers
 // through pull requests (GitHub's) or merge requests (GitLab's) and what each is called, which
 // code host a Run goes with, what a repo's entry in a source of requirements takes for the fields
 // it leaves out, the defaults and limits of a repo's service settings, which names a repo's
@@ -1643,6 +1645,172 @@ export function scoutFailureStreak(scouts: Pick<Scout, 'status'>[]): number {
     count++;
   }
   return count;
+}
+
+/**
+ * How long an agent's outage (it could not reach its API, in Runs and scouts alike) lasts before a
+ * human is told, once (`agent.unreachable`); once it is over they are told once more
+ * (`agent.reachable`). Runs and scouts wait out an outage by themselves, so a shorter one is
+ * neither recorded nor told: only one that lasts is worth a look (a network that refuses the
+ * requests, the provider down for hours).
+ */
+export const AGENT_UNREACHABLE_NOTIFY_AFTER_MS = 30 * 60_000;
+
+/** The events that tell a human of an agent's outage: it lasts, then it is over. */
+export type AgentOutageEvent = 'agent.unreachable' | 'agent.reachable';
+
+/**
+ * What an attempt or a scout says of its agent's API, as an outage goes by it (`agentOutage`):
+ * - `unreachable`: the agent could not reach it;
+ * - `answered`: the API answered, whatever the answer was;
+ * - null: neither (stopped, interrupted, timed out, any other error, still running): it neither
+ *   begins an outage nor ends one.
+ */
+export type ApiContact = 'answered' | 'unreachable';
+
+/**
+ * What an attempt says of its agent's API (`ApiContact`): `unreachable` for one that could not
+ * reach it; `answered` for one that ran to the end (`completed`: passed, sent back for rework, or
+ * output not in the agreed format alike), or that hit a quota or rate limit (the API answered with
+ * the limit).
+ */
+export function attemptApiContact(a: Pick<Attempt, 'status' | 'outcome'>): ApiContact | null {
+  if (a.outcome === 'unreachable') return 'unreachable';
+  if (a.status === 'completed' || a.outcome === 'rate_limited') return 'answered';
+  return null;
+}
+
+/**
+ * What a scout says of its agent's API (`ApiContact`): `unreachable` for one that could not reach
+ * it; `answered` for one that completed or hit a quota or rate limit.
+ */
+export function scoutApiContact(s: Pick<Scout, 'status'>): ApiContact | null {
+  if (s.status === 'unreachable') return 'unreachable';
+  if (s.status === 'completed' || s.status === 'rate_limited') return 'answered';
+  return null;
+}
+
+/**
+ * The latest outage of an agent: a time it could not reach its API, counted over its attempts in
+ * Runs and its scouts together.
+ */
+export interface AgentOutage {
+  /**
+   * When it began (ISO): the end of the agent's first attempt or scout that could not reach its
+   * API after the last one that got an answer.
+   */
+  since: string;
+  /** When the latest of its attempts or scouts that could not reach the API ended (ISO). */
+  lastAt: string;
+  /** The CLI's error of the latest of them that gave one, as it said it; null when none did. */
+  error: string | null;
+  /**
+   * When it was over (ISO): the end of the agent's first attempt or scout after it that got an
+   * answer; null while it goes on.
+   */
+  endedAt: string | null;
+  /** Whether `agent.unreachable` was recorded for it. */
+  unreachableRecorded: boolean;
+  /** Whether `agent.reachable` was recorded for it. */
+  reachableRecorded: boolean;
+}
+
+/** When an attempt or a scout ended, as outages order them; its start while it has no end. */
+const contactAt = (r: { startedAt: string; endedAt: string | null }) =>
+  Date.parse(r.endedAt ?? r.startedAt);
+
+/**
+ * The agent's latest outage, from its attempts in Runs and its scouts (`attempts`, `scouts`: the
+ * agent's, in any order) and the `agent.unreachable` / `agent.reachable` events recorded for it
+ * (`events`: the agent's). Taken in the order they ended, as `attemptApiContact` and
+ * `scoutApiContact` read them:
+ * - an outage begins with the first one that could not reach the API (none going on);
+ * - it is over with the first one after it that got an answer;
+ * - the others (stopped, interrupted, timed out, any other error) neither begin nor end one.
+ * An `agent.unreachable` recorded from its start on (and not after its end) was recorded for it;
+ * an `agent.reachable` recorded from its end on, too: each is recorded in the transaction of the
+ * attempt or scout that makes it due (`outageEventDue`), so neither goes with another outage.
+ * null: the agent never had one.
+ */
+export function agentOutage(
+  attempts: readonly Pick<Attempt, 'status' | 'outcome' | 'error' | 'startedAt' | 'endedAt'>[],
+  scouts: readonly Pick<Scout, 'status' | 'error' | 'startedAt' | 'endedAt'>[],
+  events: readonly Pick<EventRow, 'type' | 'ts'>[],
+): AgentOutage | null {
+  const contacts = [
+    ...attempts.map((a) => ({ contact: attemptApiContact(a), at: contactAt(a), record: a })),
+    ...scouts.map((s) => ({ contact: scoutApiContact(s), at: contactAt(s), record: s })),
+  ]
+    .filter((c) => c.contact !== null && !Number.isNaN(c.at))
+    .sort((a, b) => a.at - b.at);
+  let since: number | null = null;
+  let lastAt = 0;
+  let error: string | null = null;
+  let endedAt: number | null = null;
+  for (const c of contacts) {
+    if (c.contact === 'unreachable') {
+      if (since === null || endedAt !== null) {
+        since = c.at;
+        endedAt = null;
+        error = null;
+      }
+      lastAt = c.at;
+      error = c.record.error?.trim() ? c.record.error : error;
+    } else if (since !== null && endedAt === null) {
+      endedAt = c.at;
+    }
+  }
+  if (since === null) return null;
+  const from = since;
+  const recorded = (type: AgentOutageEvent, after: number, until: number | null) =>
+    events.some((e) => {
+      if (e.type !== type) return false;
+      const at = Date.parse(e.ts);
+      return at >= after && (until === null || at <= until);
+    });
+  return {
+    since: new Date(from).toISOString(),
+    lastAt: new Date(lastAt).toISOString(),
+    error,
+    endedAt: endedAt === null ? null : new Date(endedAt).toISOString(),
+    unreachableRecorded: recorded('agent.unreachable', from, endedAt),
+    reachableRecorded: endedAt !== null && recorded('agent.reachable', endedAt, null),
+  };
+}
+
+/**
+ * The event an agent's latest outage (`agentOutage`) is due, recorded once per outage:
+ * - `agent.unreachable` while it goes on, once it has lasted `notifyAfterMs`
+ *   (AGENT_UNREACHABLE_NOTIFY_AFTER_MS) from its start to the latest attempt or scout that could
+ *   not reach the API;
+ * - `agent.reachable` once it is over, only when `agent.unreachable` was recorded for it: an
+ *   outage too short to be told is not told to be over either.
+ * null: nothing is due.
+ */
+export function outageEventDue(
+  outage: AgentOutage | null,
+  notifyAfterMs = AGENT_UNREACHABLE_NOTIFY_AFTER_MS,
+): AgentOutageEvent | null {
+  if (!outage) return null;
+  if (outage.endedAt !== null) {
+    return outage.unreachableRecorded && !outage.reachableRecorded ? 'agent.reachable' : null;
+  }
+  if (outage.unreachableRecorded) return null;
+  const lasted = Date.parse(outage.lastAt) - Date.parse(outage.since);
+  return lasted >= notifyAfterMs ? 'agent.unreachable' : null;
+}
+
+/**
+ * Whether a human was told of an outage of the agent whose end is not recorded yet: of its
+ * `agent.unreachable` and `agent.reachable` events (`events`: the agent's, in the order they were
+ * recorded), the latest is `agent.unreachable`. Only then can an answer from its API make
+ * `agent.reachable` due (`outageEventDue`).
+ */
+export function outageTold(events: readonly Pick<EventRow, 'type'>[]): boolean {
+  const latest = events.findLast(
+    (e) => e.type === 'agent.unreachable' || e.type === 'agent.reachable',
+  );
+  return latest?.type === 'agent.unreachable';
 }
 
 /**

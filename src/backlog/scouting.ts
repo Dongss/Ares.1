@@ -838,6 +838,8 @@ export class Scouting {
       const iteration = filed.iteration;
       store.tx(() => {
         store.updateScout(scout.id, { status: 'completed', proposals, endedAt: nowIso() });
+        // The API answered: the end of an outage of the agent a human was told of.
+        this.deps.engine.outages.answered(scout.agentId, 'scout');
         if (dropped.length > 0) {
           store.event(null, 'scout.update_dropped', {
             scoutId: scout.id,
@@ -911,6 +913,8 @@ export class Scouting {
         costUsd: cost,
         endedAt: nowIso(),
       });
+      // A limit is an answer of the API: it ends an outage of the agent a human was told of.
+      this.deps.engine.outages.answered(scout.agentId, 'scout');
       store.event(null, 'scout.rate_limited', {
         scoutId: scout.id,
         repo: repo.name,
@@ -926,6 +930,8 @@ export class Scouting {
    * the scout has not failed: it neither counts toward the back-off nor toward the failures in a
    * row a human is notified of (no `scout.failed`), and the automatic scout tries again with the
    * backoff of an unreachable API (see scoutLimitWait). The error is the CLI's own, as it said it.
+   * An outage of the agent that lasts, across its scouts and Runs, is told to a human once, and
+   * once more when it is over (the engine's `outages`).
    */
   private scoutUnreachable(
     scout: Scout,
@@ -948,6 +954,8 @@ export class Scouting {
         agentId: scout.agentId,
         error,
       });
+      // Told once the agent's outage lasts, across its Runs and scouts.
+      this.deps.engine.outages.unreachable(scout.agentId, 'scout');
     });
   }
 }

@@ -1,7 +1,7 @@
 import { join, t } from '../../../src/i18n.js';
 import { divergedCause } from '../../../src/notify/notice.js';
 import type { EventRow } from '../../../src/store/types.js';
-import { formatBytes, formatTime, shortSha, type Tone } from './format.js';
+import { formatBytes, formatSpan, formatTime, shortSha, type Tone } from './format.js';
 import { platformName } from './issues.js';
 import { href } from './router.js';
 
@@ -853,6 +853,38 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
             en: `The agent scouting ${repoOf(event)} could not reach its API; not a failure and no back-off, scouting again once it is back${withMessage(d.error)}`,
           });
     }
+    case 'agent.unreachable': {
+      // Recorded once per outage, once it has lasted; the CLI's error as it said it.
+      const agent = str(d.agentId) ?? '?';
+      const since = str(d.since);
+      const head = since
+        ? t({
+            zh: `Agent ${agent} 从 ${formatTime(since, now)} 起一直连不上它的 API`,
+            en: `Agent ${agent} has not reached its API since ${formatTime(since, now)}`,
+          })
+        : t({
+            zh: `Agent ${agent} 一直连不上它的 API`,
+            en: `Agent ${agent} keeps failing to reach its API`,
+          });
+      return t({
+        zh: `${head}，已通知你；Run 和侦察都在原地等它恢复，不消耗重试和重做次数${withMessage(d.error)}`,
+        en: `${head}, and you were told; Runs and scouts wait for it in place, using up no retry or attempt${withMessage(d.error)}`,
+      });
+    }
+    case 'agent.reachable': {
+      const agent = str(d.agentId) ?? '?';
+      const since = str(d.since);
+      const at = str(d.reachableAt);
+      return since && at
+        ? t({
+            zh: `Agent ${agent} 又连上了 API：从 ${formatTime(since, now)} 到 ${formatTime(at, now)}，连不上了 ${formatSpan(since, at)}；等着它的 Run 和侦察接着做`,
+            en: `Agent ${agent} reaches its API again: it could not from ${formatTime(since, now)} to ${formatTime(at, now)}, for ${formatSpan(since, at)}; the Runs and scouts waiting for it go on`,
+          })
+        : t({
+            zh: `Agent ${agent} 又连上了 API；等着它的 Run 和侦察接着做`,
+            en: `Agent ${agent} reaches its API again; the Runs and scouts waiting for it go on`,
+          });
+    }
     case 'upgrade.started': {
       if (d.reason === 'node_missing') {
         const from = str(d.from);
@@ -916,6 +948,8 @@ export function globalEventTone(event: GlobalEvent): Tone {
     case 'iteration.blocked':
     // The plan stays as it was: a blocked iteration waits for the next scout to change it.
     case 'scout.update_dropped':
+    // Nothing of that agent goes on until it is over, though nothing fails meanwhile either.
+    case 'agent.unreachable':
       return 'attention';
     case 'config.reloaded':
       return (num(event.data.errors) ?? 0) > 0 ? 'attention' : 'neutral';
@@ -937,7 +971,7 @@ export interface EventLink {
  * Where to see more about the event: an iteration on its own page; scouts, the issues they propose
  * and the local proposals on the Issues page (a failed one with every reason, one waiting to be
  * redone with when); a divergence handed to a Run, and an accepted, redone or restarted local
- * proposal, on that Run's page.
+ * proposal, on that Run's page; an agent's outage on the Agents page, with its latest error.
  */
 export function globalEventLink(event: GlobalEvent): EventLink | null {
   const iterationId = str(event.data.iterationId);
@@ -957,6 +991,9 @@ export function globalEventLink(event: GlobalEvent): EventLink | null {
     event.type === 'proposal.restarted';
   if (toRun && runId) {
     return { href: href.run(runId), label: t({ zh: '查看 Run', en: 'See the Run' }) };
+  }
+  if (event.type === 'agent.unreachable' || event.type === 'agent.reachable') {
+    return { href: href.agents, label: t({ zh: '查看 Agent', en: 'See the agents' }) };
   }
   if (
     event.type.startsWith('scout.') ||

@@ -1166,6 +1166,55 @@ export class Store {
   }
 
   /**
+   * What an agent's attempts in Runs and its scouts say of its API, which its outages are read
+   * from (`agentOutage` in src/config/flow.ts): their status, outcome, error and times, oldest
+   * first, without the prompts and outputs. Read-only.
+   */
+  agentApiRecords(agentId: string): {
+    attempts: Pick<Attempt, 'status' | 'outcome' | 'error' | 'startedAt' | 'endedAt'>[];
+    scouts: Pick<Scout, 'status' | 'error' | 'startedAt' | 'endedAt'>[];
+  } {
+    const attempts = this.db
+      .prepare(
+        `SELECT status, outcome, error, started_at, ended_at FROM attempts WHERE agent_id = ?
+         ORDER BY COALESCE(ended_at, started_at), rowid`,
+      )
+      .all(agentId) as {
+      status: Attempt['status'];
+      outcome: Attempt['outcome'];
+      error: string | null;
+      started_at: string;
+      ended_at: string | null;
+    }[];
+    const scouts = this.db
+      .prepare(
+        `SELECT status, error, started_at, ended_at FROM scouts WHERE agent_id = ?
+         ORDER BY COALESCE(ended_at, started_at), rowid`,
+      )
+      .all(agentId) as {
+      status: Scout['status'];
+      error: string | null;
+      started_at: string;
+      ended_at: string | null;
+    }[];
+    return {
+      attempts: attempts.map((a) => ({
+        status: a.status,
+        outcome: a.outcome,
+        error: a.error,
+        startedAt: a.started_at,
+        endedAt: a.ended_at,
+      })),
+      scouts: scouts.map((s) => ({
+        status: s.status,
+        error: s.error,
+        startedAt: s.started_at,
+        endedAt: s.ended_at,
+      })),
+    };
+  }
+
+  /**
    * Executions in Runs per agent, over everything on record, by agent id.
    * Read-only. Unknown costs follow `isCostUnknown` (src/api/cost.ts): no cost and not running.
    */
