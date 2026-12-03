@@ -150,6 +150,7 @@ describe('what the source form starts from', () => {
       dailyBudgetUsd: '',
       push: false,
       byRequest: false,
+      remote: 'origin',
     });
     expect(sourceFormInit(view({ templates: [], repoTemplates: [] }), 'app').template).toBe('');
   });
@@ -180,19 +181,32 @@ describe('what the source form starts from', () => {
       dailyBudgetUsd: '12.5',
       push: true,
       byRequest: true,
+      remote: 'origin',
     });
 
     const backlog = view({
-      repoSources: { app: { source: 'backlog', settings: { ...settings, scout: null } } },
+      repoSources: {
+        app: {
+          source: 'backlog',
+          settings: { ...settings, scout: null, push: true, remote: 'upstream' },
+        },
+      },
     });
     expect(sourceFormInit(backlog, 'app')).toMatchObject({
       platform: 'backlog',
       issuesRepo: '',
       scoutAgent: '',
       scoutAuto: true,
-      push: false,
+      push: true,
       byRequest: false,
+      remote: 'upstream',
     });
+    const quiet = view({
+      repoSources: {
+        app: { source: 'backlog', settings: { ...settings, push: false, remote: 'origin' } },
+      },
+    });
+    expect(sourceFormInit(quiet, 'app')).toMatchObject({ push: false, remote: 'origin' });
 
     const gitlab = view({
       repoSources: {
@@ -209,6 +223,7 @@ describe('what the source form starts from', () => {
       issuesRepo: 'grp/app',
       push: true,
       byRequest: false,
+      remote: 'origin',
     });
   });
 });
@@ -230,6 +245,19 @@ describe('the request the source form sends', () => {
       platform: 'backlog',
       template: 'dev',
       scout: { agent: 'coder' },
+    });
+    // The default remote, or none typed, is left out too.
+    expect(sourceRequest(form({ push: true, remote: ' origin ' }))).toEqual({
+      platform: 'backlog',
+      template: 'dev',
+      scout: null,
+      push: true,
+    });
+    expect(sourceRequest(form({ push: true, remote: '  ' }))).toEqual({
+      platform: 'backlog',
+      template: 'dev',
+      scout: null,
+      push: true,
     });
   });
 
@@ -256,6 +284,12 @@ describe('the request the source form sends', () => {
       daily_budget_usd: 12.5,
     };
     expect(sourceRequest(form(changed))).toEqual({ platform: 'backlog', ...fields });
+    expect(sourceRequest(form({ ...changed, push: true, remote: ' upstream ' }))).toEqual({
+      platform: 'backlog',
+      ...fields,
+      push: true,
+      remote: 'upstream',
+    });
     expect(
       sourceRequest(
         form({
@@ -282,11 +316,18 @@ describe('the request the source form sends', () => {
 
   it('sends only the fields of the platform chosen', () => {
     const hosted = { issuesRepo: 'me/app', push: true, byRequest: true };
+    // push is every platform's; remote the local backlog's only.
     expect(sourceRequest(form({ ...hosted, platform: 'backlog' }))).toEqual({
       platform: 'backlog',
       template: 'dev',
       scout: null,
+      push: true,
     });
+    for (const platform of ['github', 'gitlab'] as const) {
+      expect(
+        sourceRequest(form({ platform, issuesRepo: 'grp/app', push: true, remote: 'upstream' })),
+      ).not.toHaveProperty('remote');
+    }
     // GitHub works the issues' repo out by itself; GitLab always says it.
     expect(sourceRequest(form({ platform: 'github', issuesRepo: '  ' }))).not.toHaveProperty(
       'issues_repo',
@@ -317,6 +358,43 @@ describe('the request the source form sends', () => {
       push: true,
       deliver: 'pr',
     });
+
+    const backlog = (push: boolean) =>
+      view({
+        repoSources: {
+          app: { source: 'backlog', settings: { ...settings, push, remote: 'upstream' } },
+        },
+      });
+    const entry = {
+      template: 'e2e',
+      scout: { agent: 'codexer', auto: false, interval_minutes: 30, max_proposals: 2 },
+      auto_accept: { max_risk: 'low', max_size: 'M', max_per_day: 4 },
+      auto_merge: true,
+      max_run_attempts: 1,
+      daily_budget_usd: 12.5,
+    };
+    expect(sourceRequest(sourceFormInit(backlog(true), 'app'))).toEqual({
+      platform: 'backlog',
+      ...entry,
+      push: true,
+      remote: 'upstream',
+    });
+    // Turning push off keeps the remote the entry names, for when it is turned on again.
+    expect(sourceRequest(sourceFormInit(backlog(false), 'app'))).toEqual({
+      platform: 'backlog',
+      ...entry,
+      remote: 'upstream',
+    });
+  });
+
+  it('leaves out a remote that is not valid while push is off, its box hidden', () => {
+    expect(sourceRequest(form({ remote: 'a b' }))).toEqual({
+      platform: 'backlog',
+      template: 'dev',
+      scout: null,
+    });
+    // With push it is sent, though the form tells of it before.
+    expect(sourceRequest(form({ push: true, remote: 'a b' }))).toMatchObject({ remote: 'a b' });
   });
 });
 
@@ -329,6 +407,26 @@ describe('what the source form tells before sending', () => {
     expect(sourceFormProblems(form({ platform: 'none', template: '' }), agents)).toEqual([]);
     // The backlog has no push to need.
     expect(sourceFormProblems(form({ byRequest: true }), agents)).toEqual([]);
+    // No remote typed: the default; without push the remote is not used, and its box is hidden.
+    expect(sourceFormProblems(form({ push: true, remote: ' ' }), agents)).toEqual([]);
+    expect(sourceFormProblems(form({ push: true, remote: ' my-remote.2 ' }), agents)).toEqual([]);
+    expect(sourceFormProblems(form({ remote: '-x' }), agents)).toEqual([]);
+    // Code hosts have no remote.
+    expect(
+      sourceFormProblems(form({ platform: 'github', push: true, remote: '-x' }), agents),
+    ).toEqual([]);
+  });
+
+  it("tells a local backlog repo's push to a remote whose name git would not take", () => {
+    const told = (remote: string) => sourceFormProblems(form({ push: true, remote }), agents);
+    expect(told('a b')).toEqual(['远端名 "a b" 不合法：只能包含英文字母、数字和 . _ -']);
+    expect(told('team/origin')).toEqual([
+      '远端名 "team/origin" 不合法：只能包含英文字母、数字和 . _ -',
+    ]);
+    expect(told('-x')).toEqual(['远端名 "-x" 不合法：不能以 - 或 . 开头']);
+    expect(told('a..b')).toEqual(['远端名 "a..b" 不合法：不能包含 ..']);
+    expect(told('x.lock')).toEqual(['远端名 "x.lock" 不合法：不能以 .lock 结尾']);
+    expect(told('x'.repeat(101))).toEqual(['远端名太长：最多 100 个字符']);
   });
 
   it('tells GitLab without issues_repo, a PR or MR without push, no template, a scout that cannot', () => {
@@ -397,8 +495,12 @@ describe('the source form in English', () => {
         scoutAgentOptions(view(), 'cursor'),
       ),
       ...sourceFormProblems(form({ platform: 'github', byRequest: true }), []),
+      ...sourceFormProblems(form({ push: true, remote: '../x' }), []),
       sourceSaveFailure(new ApiError('x', 400, ['p'])).error,
     ];
+    expect(texts).toContain(
+      '"../x" is not a valid remote name: it may only contain letters, digits, ., _ and -',
+    );
     expect(texts).toContain(
       "deliver: mr needs push: a merge request needs the Run's branch pushed to GitLab",
     );

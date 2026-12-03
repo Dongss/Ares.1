@@ -710,7 +710,7 @@ export type RepoSourceView =
       issuesRepo: string;
       settings: RepoHostSettings<GitLabRepoConfig['deliver']>;
     }
-  | { source: 'backlog'; settings: RepoSourceSettings };
+  | { source: 'backlog'; settings: RepoBacklogSettings };
 
 /**
  * A repo's entry in the source its requirements come from, as loaded: the schema's defaults
@@ -733,6 +733,20 @@ export interface RepoSourceSettings {
 export interface RepoHostSettings<Deliver extends string> extends RepoSourceSettings {
   push: boolean;
   deliver: Deliver;
+}
+
+/**
+ * The settings of a local backlog repo: also whether it keeps its target branch in step with a
+ * plain git remote, and which.
+ */
+export interface RepoBacklogSettings extends RepoSourceSettings {
+  /**
+   * Push the target branch to `remote` after each merge, and pull it from there at the start of
+   * each round, fast-forwarding the local target branch.
+   */
+  push: boolean;
+  /** The git remote of the repo's local clone it pushes to and pulls from, by name. */
+  remote: string;
 }
 
 /**
@@ -783,7 +797,13 @@ export type RepoSourceInput =
       push?: boolean;
       deliver?: 'push' | 'mr';
     } & RepoSourceFieldsInput)
-  | ({ platform: 'backlog' } & RepoSourceFieldsInput)
+  | ({
+      platform: 'backlog';
+      /** Push to and pull from the git remote `remote` (`RepoBacklogSettings.push`). */
+      push?: boolean;
+      /** The git remote's name, as `git remote` lists it; left out: origin. */
+      remote?: string;
+    } & RepoSourceFieldsInput)
   | { platform: 'none' };
 
 /**

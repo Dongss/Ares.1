@@ -48,7 +48,7 @@ Agent CLI 的原始输出（stream-json）带着工具调用的完整结果：�
 
 ### 全局事件
 
-Master 把不属于任何 Run 的事记成全局事件（事件的 Run 为空）：上一个 Master 异常退出（`master.restarted`）、清理原始日志（`logs.pruned`）、恢复数据库备份（`store.backup_restored`）、node 不见了（`master.node_missing`）、这台机器上没法阻止睡眠（`master.keep_awake_unavailable`，见「防止机器睡眠」）、机器睡眠了一段时间（`master.slept`，见「记录机器睡眠」）、打开或关闭工作开关（`master.working`）、配置重新加载（`config.reloaded`、`config.reload_failed`）、访问 GitHub 出错（`github.error`，同一串连续失败里同一个错误只记一次，见「通知」）、webhook 通知发送失败（`notify.webhook_failed`）、系统通知发送失败（`notify.system_failed`）、推送目标分支（`github.pushed`）、从 GitHub 拉取目标分支（`github.pulled`、`github.merged_remote`、`github.diverged`、`github.diverged_run`、`github.pull_blocked`，见「拉取 GitHub 上的新提交」）、自动采纳提案（`issue.auto_accepted`）、人写需求、人修改本地提案、本地提案的采纳、拒绝、失败后的重做和重新开始（`proposal.created`、`proposal.edited`、`proposal.auto_accepted`、`proposal.accepted`、`proposal.rejected`、`proposal.redo_scheduled`、`proposal.redone`、`proposal.failed`、`proposal.restarted`，见「不用 GitHub 时」）、迭代（`iteration.auto_accepted`、`iteration.accepted`、`iteration.child_status`、`iteration.blocked`、`iteration.unblocked`、`iteration.adjusted`、`iteration.completed`、`iteration.cancelled`，见「迭代」）、侦察（`scout.started`、`scout.completed`、`scout.failed`、`scout.rate_limited`、`scout.unreachable`、`scout.update_dropped`）、Agent 连不上 API 超过 30 分钟和恢复（`agent.unreachable`、`agent.reachable`，见「Agent 出错时」）和升级（`upgrade.started`、`upgrade.done`、`upgrade.failed`）。这篇文档里说「事件列表里记一条」这些事件的地方，都指这里。
+Master 把不属于任何 Run 的事记成全局事件（事件的 Run 为空）：上一个 Master 异常退出（`master.restarted`）、清理原始日志（`logs.pruned`）、恢复数据库备份（`store.backup_restored`）、node 不见了（`master.node_missing`）、这台机器上没法阻止睡眠（`master.keep_awake_unavailable`，见「防止机器睡眠」）、机器睡眠了一段时间（`master.slept`，见「记录机器睡眠」）、打开或关闭工作开关（`master.working`）、配置重新加载（`config.reloaded`、`config.reload_failed`）、访问 GitHub 出错（`github.error`，同一串连续失败里同一个错误只记一次，见「通知」）、webhook 通知发送失败（`notify.webhook_failed`）、系统通知发送失败（`notify.system_failed`）、推送目标分支（`github.pushed`）、从 GitHub 拉取目标分支（`github.pulled`、`github.merged_remote`、`github.diverged`、`github.diverged_run`、`github.pull_blocked`，见「拉取 GitHub 上的新提交」；GitLab 的和本地提案池仓库的 git 远端的也记这些类型，数据里分别带 `platform: 'gitlab'` 和 `platform: 'git'`，见「推送到 git 远端」）、自动采纳提案（`issue.auto_accepted`）、人写需求、人修改本地提案、本地提案的采纳、拒绝、失败后的重做和重新开始（`proposal.created`、`proposal.edited`、`proposal.auto_accepted`、`proposal.accepted`、`proposal.rejected`、`proposal.redo_scheduled`、`proposal.redone`、`proposal.failed`、`proposal.restarted`，见「不用 GitHub 时」）、迭代（`iteration.auto_accepted`、`iteration.accepted`、`iteration.child_status`、`iteration.blocked`、`iteration.unblocked`、`iteration.adjusted`、`iteration.completed`、`iteration.cancelled`，见「迭代」）、侦察（`scout.started`、`scout.completed`、`scout.failed`、`scout.rate_limited`、`scout.unreachable`、`scout.update_dropped`）、Agent 连不上 API 超过 30 分钟和恢复（`agent.unreachable`、`agent.reachable`，见「Agent 出错时」）和升级（`upgrade.started`、`upgrade.done`、`upgrade.failed`）。这篇文档里说「事件列表里记一条」这些事件的地方，都指这里。
 
 Master 大部分时间没人看着，人回来时在看板的「事件」页查这段时间发生过什么：
 
@@ -670,11 +670,14 @@ API：
 | `max_risk`、`max_size`、`max_per_day` | `auto_accept.*` | `max_per_day` 留空表示不限 |
 | `auto_merge`、`max_run_attempts` | 同名 | |
 | `daily_budget_usd` | `daily_budget_usd` | 留空表示不限 |
-| `push`、`deliver` | 同名 | 只有 GitHub、GitLab 有；`deliver` 在 GitHub 上是 `push` 或 `pr`，在 GitLab 上是 `push` 或 `mr` |
+| `push` | `push` | GitHub、GitLab：合并后把目标分支推送到 GitHub、GitLab；本地提案池：合并后推送到 git 远端，每轮先从它拉取、快进 |
+| `remote` | `remote` | 只有本地提案池有，勾上 `push` 才显示：本机仓库的 git 远端名（`git remote` 列出的），留空就是 `origin` |
+| `deliver` | `deliver` | 只有 GitHub、GitLab 有；在 GitHub 上是 `push` 或 `pr`，在 GitLab 上是 `push` 或 `mr` |
 
-- 只把和默认值不同的项写进文件（默认值：`auto_accept.max_risk: none`、`auto_accept.max_size: L`、`auto_merge: false`、`max_run_attempts: 3`、`scout.auto: true`、`scout.interval_minutes: 0`、`scout.max_proposals: 5`、`push: false`、`deliver: push`），留空的数字也不写，`config.yaml` 保持简洁；效果和写上默认值一样。
+- 只把和默认值不同的项写进文件（默认值：`auto_accept.max_risk: none`、`auto_accept.max_size: L`、`auto_merge: false`、`max_run_attempts: 3`、`scout.auto: true`、`scout.interval_minutes: 0`、`scout.max_proposals: 5`、`push: false`、`deliver: push`、`remote: origin`），留空的数字和留空的 `remote` 也不写，`config.yaml` 保持简洁；效果和写上默认值一样。
 - 换平台时表单里填过的其他项都留着，换回来还在；只是保存时只带选定平台有的字段。
-- 有些问题在发出去之前就能看出来，表单上用提醒色逐条列出，并且「保存」按钮不能点：选了 GitLab 却没填 `issues_repo`、`deliver` 选了 `pr` / `mr` 却没勾 `push`、没有模板可选、已经设置的侦察 Agent 不能只读运行或已不存在。
+- 本地提案池取消勾选 `push` 时 `remote` 输入框隐藏，条目里原来的 `remote` 照样写回文件，再勾上时还在；这时填的不是合法远端名的不写。
+- 有些问题在发出去之前就能看出来，表单上用提醒色逐条列出，并且「保存」按钮不能点：选了 GitLab 却没填 `issues_repo`、`deliver` 选了 `pr` / `mr` 却没勾 `push`、本地提案池勾了 `push` 而 `remote` 不是合法的 git 远端名（只能有英文字母、数字和 `.` `_` `-`，不能以 `-` 或 `.` 开头等，和 `config.yaml` 的校验一样）、没有模板可选、已经设置的侦察 Agent 不能只读运行或已不存在。本机仓库有没有这个远端要 Master 查，保存时才知道。
 - 保存成功后表单收起，仓库列表和配置都重新读取，「需求来源」一行显示新的来源。
 - Master 拒绝时（400）表单不收起，`problems` 逐条列在表单上；配置当前就加载不了（409）时显示 Master 给的原因，先去「配置」页看是哪里出错、手动改好。
 
@@ -701,7 +704,7 @@ API 是 `PUT /api/repos/:id/source`（`:id` 是仓库的 id 或名字），请�
   - 三种来源都有：`template`（必填）、`scout`、`auto_accept`、`auto_merge`、`max_run_attempts`、`daily_budget_usd`。`scout` 是 `{ agent, auto?, interval_minutes?, max_proposals? }`，传 `null` 或不传就是不侦察；`auto_accept` 是 `{ max_risk?, max_size?, max_per_day? }`。
   - `github` 另有 `issues_repo`（可选，`owner/name`）、`push`、`deliver`（`push` 或 `pr`）。
   - `gitlab` 另有 `issues_repo`（必填，`group/name` 或 `group/subgroup/name`）、`push`、`deliver`（`push` 或 `mr`）。
-  - `backlog` 没有 `issues_repo`、`push`、`deliver`。
+  - `backlog` 另有 `push`、`remote`（git 远端名，校验和 `config.yaml` 一样），没有 `issues_repo`、`deliver`。
   - `none` 只有 `platform`。
 - 每个字段的校验（取值范围、格式）和 `config.yaml` 里的一样，报错文字也一样。
 - 请求体是这个仓库条目的全部内容：只写带了的字段，没带的不写进文件，由 schema 补默认值，和手改时不写一样；条目里原来有、这次没带的字段删掉。
@@ -717,7 +720,7 @@ Master 这样改写 `config.yaml`：
 换上去之前，Master 把改好的文件按加载规则完整加载一遍（用现在的 `agents.yaml`、数据目录的 `workflows/` 和各仓库自带的模板），有下面这些问题时返回 400，`config.yaml` 不变：
 
 - 整个 `config.yaml` 校验不通过。
-- 这个仓库在 `github.repos`、`gitlab.repos`、`backlog.repos` 任何一处下有错：模板不存在（仓库自带的模板也算，见「仓库自带的流程模板」），侦察用的 Agent 不存在或没启用，`deliver: pr` / `deliver: mr` 没有 `push: true`，`gitlab` 少了 `issues_repo` 等。
+- 这个仓库在 `github.repos`、`gitlab.repos`、`backlog.repos` 任何一处下有错：模板不存在（仓库自带的模板也算，见「仓库自带的流程模板」），侦察用的 Agent 不存在或没启用，`deliver: pr` / `deliver: mr` 没有 `push: true`，`gitlab` 少了 `issues_repo`，本地提案池 `push: true` 而本机仓库没有 `remote` 这个远端等。
 - 侦察用的 Agent 不能以只读方式运行（它的 CLI 不支持只读，比如 cursor-agent）：手改时这样的配置能加载，侦察时才失败，这里提前拦下。
 
 只拦这个仓库的问题；别的仓库或文件里原来就有的错误和警告不拦，照旧显示在「配置」页上。
@@ -1251,7 +1254,7 @@ GitLab 仓库按作者对项目的权限判断：Developer 及以上（Developer
 
 - `GET /api/gitlab`：GitLab 一侧的状态，格式和 `GET /api/github` 相同：`platform` 是 `gitlab`，`host` 是 `gitlab.host`（GitHub 的 `platform` 是 `github`，`host` 为 `null`），`enabled` 表示 `config.yaml` 有 `gitlab` 一节，`account` 是 `gitlab.account`，`pollMinutes` 是 `gitlab.poll_minutes`，`lastPollAt`、`lastError` 是这一侧上一轮检查的时间和最近一次失败，`repos` 按 `gitlab.repos` 的顺序列出每个仓库（`issuesRepo` 是 `issues_repo`，`deliver` 是 `push` 或 `mr`，其余字段和 `GET /api/github` 的一样）。
 - `POST /api/gitlab/poll`：马上检查一轮 GitLab，不等下一轮；返回检查后的状态，格式同上。
-- `GET /api/config` 的 `repoSources` 按仓库名给出需求来源：`{ source: 'github', issuesRepo, settings }`（`issuesRepo` 没写时为 `null`）、`{ source: 'gitlab', host, issuesRepo, settings }` 或 `{ source: 'backlog', settings }`；同一个仓库名出现在多个来源时取第一个（github → gitlab → backlog），不在其中的仓库没有需求来源。`settings` 是这个仓库在生效来源里的条目，按加载后的值给出（没写的项已经补上默认值），字段名和 `config.yaml` 一样：`template`、`scout`（`{ agent, auto, interval_minutes, max_proposals }`，不侦察时为 `null`）、`auto_accept`（`{ max_risk, max_size, max_per_day }`，`max_per_day` 没写时为 `null`）、`auto_merge`、`max_run_attempts`、`daily_budget_usd`（没写时为 `null`）；github 和 gitlab 的还有 `push`、`deliver`。看板「仓库」页的设置表单从它预填。条目有错误（比如模板不存在）时也照样给出，错误在 `errors` 里。
+- `GET /api/config` 的 `repoSources` 按仓库名给出需求来源：`{ source: 'github', issuesRepo, settings }`（`issuesRepo` 没写时为 `null`）、`{ source: 'gitlab', host, issuesRepo, settings }` 或 `{ source: 'backlog', settings }`；同一个仓库名出现在多个来源时取第一个（github → gitlab → backlog），不在其中的仓库没有需求来源。`settings` 是这个仓库在生效来源里的条目，按加载后的值给出（没写的项已经补上默认值），字段名和 `config.yaml` 一样：`template`、`scout`（`{ agent, auto, interval_minutes, max_proposals }`，不侦察时为 `null`）、`auto_accept`（`{ max_risk, max_size, max_per_day }`，`max_per_day` 没写时为 `null`）、`auto_merge`、`max_run_attempts`、`daily_budget_usd`（没写时为 `null`）；github 和 gitlab 的还有 `push`、`deliver`，backlog 的还有 `push`、`remote`。看板「仓库」页的设置表单从它预填。条目有错误（比如模板不存在）时也照样给出，错误在 `errors` 里。
 - `POST /api/scouts`：手动侦察，`gitlab.repos` 里的仓库在 GitLab 上建 issue（见「本地提案池的 API」）。
 - 从 GitLab issue 建的 Run，`issue` 里多一个 `platform: 'gitlab'`，`repo` 是项目路径；`deliver: mr` 的 Run，`pr` 是它的 MR（`{ number, url }`，`number` 是 MR 在项目里的编号，也就是 `!N` 里的 N）。GitLab 的迭代 `source` 是 `gitlab`（GitHub 的是 `github`，本地提案池的是 `local`）。
 
@@ -1279,27 +1282,108 @@ backlog:
       auto_merge: false        # true = 采纳的提案建出的 Run 合并前不等人审批（模板里其他阶段的审批照旧）；默认 false
       daily_budget_usd: 10     # 当天侦察、自动采纳的 Run 和自动重做的 Run 一共花到这么多（美元）后停止这些自动行为，第二天恢复；不写 = 不限
       max_run_attempts: 3      # 一条提案最多跑几次 Run（含第一次），失败后自动重做；不写也是 3；1 = 不重做
+      push: false              # true = 合并后把目标分支推送到 git 远端，每轮先从它拉取、快进；默认 false（见「推送到 git 远端」）
+      remote: origin           # push 用本机仓库的哪个 git 远端（git remote 列出的名字），默认 origin
 ```
 
 - `repos` 的键是看板「仓库」页登记的仓库名，必须和那里的一模一样。写在这里但没登记的仓库什么都不做，看板上写明「没有在看板上登记」。也可以在看板「仓库」页设置，Master 替你写进 `config.yaml`，效果相同（见「在看板上设置仓库的需求来源」）。
-- `template`、`scout`、`auto_accept`、`auto_merge`、`daily_budget_usd`、`max_run_attempts` 的含义、默认值和校验都和 `github.repos`、`gitlab.repos` 里的同名字段一样（三种来源用同一份格式定义），模板也一样先在数据目录的 `workflows/` 里找，再在仓库自带的 `.ares1/workflows/` 里找（见「仓库自带的流程模板」）。`max_run_attempts` 在这里管的是一条提案最多跑几次 Run，见下面的「本地提案失败后自动重做」。`issues_repo`、`push`、`deliver` 是 GitHub 和 GitLab 才有的，写在这里和写错的键一样，`config.yaml` 校验不通过。
+- `template`、`scout`、`auto_accept`、`auto_merge`、`daily_budget_usd`、`max_run_attempts` 的含义、默认值和校验都和 `github.repos`、`gitlab.repos` 里的同名字段一样（三种来源用同一份格式定义），模板也一样先在数据目录的 `workflows/` 里找，再在仓库自带的 `.ares1/workflows/` 里找（见「仓库自带的流程模板」）。`max_run_attempts` 在这里管的是一条提案最多跑几次 Run，见下面的「本地提案失败后自动重做」。`push` 本地提案池也有，`remote` 只有本地提案池有，含义见下面的「推送到 git 远端」；`issues_repo`、`deliver` 仍然只有 GitHub 和 GitLab 有，写在这里和写错的键一样，`config.yaml` 校验不通过。
 - 一个仓库只能选一种需求来源：同一个仓库名同时写在 `github.repos` 或 `gitlab.repos` 和 `backlog.repos` 里是配置错误，看板「配置」页在 `config.yaml#backlog.repos.<仓库名>` 下写明原因。这时 `backlog.repos` 里的设置不生效，GitHub 或 GitLab 一侧照常工作，手动侦察也按那一侧侦察（见「接入 GitLab」的「一个仓库只能有一种需求来源」）。
-- 某个仓库配置有误（比如模板不存在、侦察用的 Agent 不存在或没启用）时只停用这个仓库，看板「配置」页同样在 `config.yaml#backlog.repos.<仓库名>` 下写明原因，别的仓库照常工作。
+- 某个仓库配置有误（比如模板不存在、侦察用的 Agent 不存在或没启用、`push: true` 而本机仓库没有 `remote` 这个远端）时只停用这个仓库，看板「配置」页同样在 `config.yaml#backlog.repos.<仓库名>` 下写明原因，别的仓库照常工作。
 - 和 `github`、`gitlab` 一样，改了保存后自动生效，不用重启。不写 `backlog` 就不用本地提案池。
-- 合并只合进本地的目标分支，Master 不推送；要推送到内网的服务器，自己 `git push`。托管在 GitLab 上的仓库改接 GitLab（`gitlab.repos`），Master 就能自己推送，目标分支只收 MR 时也能开 MR 交付（`deliver: mr`）。
+- 默认只合进本地的目标分支，Master 不推送也不拉取。写 `push: true` 后，Master 每轮先从 `remote` 指向的 git 远端（默认 `origin`，比如内网的 git 服务器）拉取目标分支并快进，最后把目标分支推送上去，见下面的「推送到 git 远端」。托管在 GitLab 上的仓库也可以改接 GitLab（`gitlab.repos`），这样目标分支只收 MR 时还能开 MR 交付（`deliver: mr`）。
 
 [`docs/examples/config.yaml`](examples/config.yaml) 里也有一个用本地提案池的仓库（`my-intranet-tool`）。
 
+### 推送到 git 远端
+
+托管在 GitHub、GitLab 以外的项目（内网的 Gitea、Gerrit、自建的 git 服务器，另一台机器上的裸仓库等）也要把代码推上去，同事也会往上推。本地提案池的仓库写了 `push: true` 后，Master 用本机的 git 直接和本机仓库的一个 git 远端打交道：每轮先拉取并快进目标分支，这一轮建的 Run 以远端的最新代码为基础；一轮最后把目标分支推送上去，合并了的 Run 就到了远端。拉取、快进和推送的判断和接了 GitHub 的仓库是同一套代码（见「拉取 GitHub 上的新提交」），只是两边分叉时目前不自动合并（见下面的「分叉」）。
+
+#### 配置
+
+```yaml
+backlog:
+  repos:
+    my-local-repo:
+      template: self-dev
+      push: true               # 默认 false
+      remote: origin           # 默认 origin
+```
+
+- `push`：默认 `false`，Run 只合进本地目标分支，Master 不拉取也不推送。`true` 时按下面说的拉取和推送。
+- `remote`：本机仓库（看板「仓库」页登记的路径）的 git 远端名，就是 `git remote` 列出的名字，默认 `origin`。Master 只认名字，地址由本机仓库自己的 git 配置决定（`git remote get-url <远端名>` 看得到），要换地址用 `git remote set-url`。名字只能有英文字母、数字和 `.` `_` `-`，不能以 `-` 或 `.` 开头，不能有 `..`，不能以 `.lock` 结尾，最多 100 个字符；不合法时 `config.yaml` 校验不通过。`push: false` 时 `remote` 不起作用，但写了照样校验。
+- 也可以在看板「仓库」页设置：本地提案池的表单有 `push` 勾选框，勾上后填 `remote`（见「在看板上设置仓库的需求来源」）。
+- 改了保存后自动生效，不用重启。仓库去掉 `push`、换了 `remote`、从 `backlog.repos` 里删掉或者在看板上重新登记时，Master 忘掉之前记下的推送和受阻状态，再打开时从头开始（第一轮照样推送一次）。
+
+#### 远端不存在时
+
+`push: true` 而本机仓库没有 `remote` 这个远端时，只停用这个仓库（不侦察、不采纳、不建 Run，也不拉取、不推送），看板「配置」页在 `config.yaml#backlog.repos.<仓库名>` 下写明原因，列出本机仓库现有的远端；别的仓库照常工作。在看板上设置需求来源时保存就被拦下，返回 400，`config.yaml` 不变（见「在看板上设置仓库的需求来源」的「API」）。
+
+用 `git remote add <远端名> <地址>` 加上这个远端（或者把 `remote` 改成已有的远端名）后，下一轮检查开始时就恢复：Master 在启动时、每轮检查（GitHub、GitLab 和本地提案池的都算）开始时、目标分支动了之后，以及在看板「仓库」页增加、修改或删除仓库之后，和重新读仓库自带的模板一起重新读各仓库的远端；`push: true` 的仓库的远端变了时配置重新加载，事件列表里记一条 `config.reloaded`。远端读不出来（目录没了、git 出错）的仓库这时不检查，由别的问题（比如目标分支读不出来）报出来。
+
+#### 凭据
+
+拉取和推送是 Master 自己运行的 git，用的是运行 Master 的用户在本机的 git 凭据：SSH 密钥和 ssh-agent，git 的凭据助手（credential helper）。它不经过 Agent 的环境（见「Agent 拿不到 GitHub 和 GitLab 凭据」），也不用 gh 或 glab。
+
+Master 没人照看，不能停下来等人输密码，所以这些 git 命令设了 `GIT_TERMINAL_PROMPT=0`（不在终端上问用户名和密码）和 `GCM_INTERACTIVE=never`（Git Credential Manager 不弹窗），ssh 加上 `-o BatchMode=yes`（`GIT_SSH_COMMAND` 或仓库的 `core.sshCommand` 里原有的选项保留）：要输入密码或密钥口令时直接失败，不会挂住。每条命令最多 120 秒，超时后连同它启动的 ssh 等子进程一起结束。失败时记 `github.error`（见下面的「事件和通知」），下一轮再试；报错里去掉了地址中的用户名和密码。
+
+所以要提前配好不用交互的凭据，用运行 Master 的用户在这台机器上试一次 `git fetch <远端名>` 和 `git push <远端名> <目标分支>`，不问任何东西就能成功才行：
+
+- SSH 地址（`git@host:group/repo.git`、`ssh://…`）：用不带口令的密钥，或者把带口令的密钥先放进 ssh-agent（`ssh-add`；macOS 上可以用 `ssh-add --apple-use-keychain`，配合 `~/.ssh/config` 的 `UseKeychain yes` 重启后也不用再输）。Master 由保活脚本在后台启动时，要确保它也拿得到 ssh-agent（`SSH_AUTH_SOCK`）。远端主机的指纹要先在 `~/.ssh/known_hosts` 里（手动连一次），否则 BatchMode 下 ssh 拒绝连接。
+- HTTPS 地址：配一个凭据助手，比如 macOS 的 `osxkeychain`、Git Credential Manager，或 `git config credential.helper store`（明文存在 `~/.git-credentials`），先手动推送一次让它记住。
+- 本机路径或 `file://` 地址（比如另一块磁盘上的裸仓库）不需要凭据。
+
+#### 每轮怎么做
+
+本地提案池每轮检查（见下面的「侦察怎么调度」）对 `push: true`、配置没问题、已在看板登记的仓库：
+
+1. **先拉取**：在重做、跟踪迭代、自动采纳之前，`git fetch <远端名> refs/heads/<目标分支>`。有 Run 正在执行合并阶段时，这个仓库这一轮不拉取，免得和合并抢目标分支；等审批合并的 Run 不算。拉取只把提交取到本地仓库（写进 `FETCH_HEAD`），不动任何分支；再把远端跟踪分支 `<远端名>/<目标分支>` 更新到远端的提交，`git status` 能看出两边的差别。然后按远端的提交和本地目标分支的关系处理，规则和「拉取 GitHub 上的新提交」一样：
+   - 两边一样，或者本地领先（有合并了、还没推送的提交）：什么都不改，这一轮最后推送。
+   - 远端还没有这个分支（新建的空仓库，或者分支被人删了）：按本地领先处理，不记 `github.error`、不通知，这一轮最后的推送在远端建出这个分支（记 `github.pushed`）。拉取失败后 Master 再用 `git ls-remote --heads` 问一次远端有没有这个分支，问得到、回答没有才算这种情况；超时的不再问。
+   - 本地落后：把本地目标分支快进过去，记 `github.pulled`，不通知。目标分支没检出时直接移动分支，检出在干净的工作目录里时在那里 `git merge --ff-only`。远端已经有这些提交，不会再推送一次。有仓库快进了，Master 再读一次仓库自带的模板，这一轮建的 Run 用的就是新的。
+   - 本地落后，但检出在有未提交改动的工作目录里：见下面的「受阻」。
+   - 两边分叉：见下面的「分叉」。
+2. 这一轮的其他步骤照常做，拉取失败时也是。
+3. **最后推送**：这一轮的事都做完后，目标分支自上次推送以来动过（比如有 Run 合并了）就 `git push <远端名> <目标分支>`，记 `github.pushed`，并把远端跟踪分支更新到推送的提交。不强制推送：远端在这期间又有了新提交时推送被拒绝，记 `github.error`，下一轮先拉取再说。两边分叉、拉取受阻期间不推送。
+
+工作开关关着时也拉取和推送，和接了 GitHub 的仓库一样。Run 合并进本地目标分支后，最晚在下一轮检查（`backlog.poll_minutes` 分钟之内）的最后推送上去；不想等，在看板「需求」页的本地提案池卡片上点「立即检查」。记下推送到哪个提交、受阻和分叉的状态只在 Master 的内存里：Master 重启后第一轮重新拉取、再推送一次（远端已经有这个提交时 git 什么都不改，照样记一条 `github.pushed`），还在受阻、分叉或者访问失败的会再记一条、再通知一次。
+
+#### 受阻
+
+本地落后、但目标分支检出在有未提交改动（只看已跟踪的文件）的工作目录里时，不快进，记一条 `github.pull_blocked`（数据里有 `repo`、`branch`、原因 `reason`（目前只有 `dirty`）、检出它的工作目录 `worktree` 和 `git status --porcelain` 列出的改动 `status`），并通知「没能拉取远端仓库上的新提交：<仓库名>」。同一种原因在连续受阻的几轮里只记一次、只通知一次；快进成功、或者有一轮不再受阻后重新开始。提交或丢弃这些改动后，下一轮检查自动拉取。这期间也不推送：远端已经有本地的提交，推送只会因为不能快进被拒绝。
+
+#### 分叉
+
+两边各有对方没有的提交（比如同事往远端推了提交，同时 Master 合并了 Run）时，目前只记录、不自动合并（接了 GitHub、GitLab 的仓库那样的「分叉时自动合并」和「交给 Run 合并」以后再做）：
+
+- 记一条 `github.diverged`（数据里有 `repo`、`branch`，两边的提交 `local`、`remote`），并通知「没能拉取远端仓库上的新提交：<仓库名>」，正文说要你手动合并后推送、在此之前不推送。
+- 之后每轮看到的还是同一对提交时照样记，带 `repeated: true`，不再通知。分叉期间本地或远端又有了新提交（比如又有 Run 合并了），就是新的一对，再记一条不带 `repeated` 的、再通知一次。
+- 分叉期间不推送（推送每轮都会被拒绝）。Master 不动本地目标分支，Run 照常合并进去，等分叉消失后一起推送。
+- 手动合并的做法：在登记的仓库里 `git fetch <远端名>`，再 `git merge <远端名>/<目标分支>`，解决冲突后提交。推送可以自己做，也可以留给 Master：下一轮看到本地领先，分叉就消失了，照常推送；之后再分叉会重新记录、重新通知。
+
+#### 事件和通知
+
+事件沿用接了 GitHub 的仓库的类型，都是全局事件：`github.pushed`（`repo`、`branch`、推送的提交 `head`）、`github.pulled`（`repo`、`branch`，快进前后的提交 `from`、`to`）、`github.pull_blocked`、`github.diverged`（见上面）和 `github.error`（`repo`、错误信息 `message`）。数据里都另有 `platform: 'git'` 和远端名 `remoteName`（注意 `github.diverged` 的 `remote` 是远端的提交，不是远端名）。看板「事件」页按这些写成「把 main 推送到了远端仓库 origin（abc1234）」「从远端仓库 origin 拉取了新提交，main 快进了过去」「访问 my-intranet-tool 的远端仓库 origin 出错：……」这样的文字。
+
+通知按同一套规则（`src/notify/notice.ts`），标题说「远端仓库」，不说 GitHub：
+
+- 拉取或推送失败（连不上、要输入密码、没有权限、推送被拒绝、超时等）：每次都记一条 `github.error`，通知「远端仓库访问失败：<仓库名>」，正文是错误信息的第一行，点开是「需求」页。同一个仓库连续失败时，从第二次起记的带 `repeated: true`，不再通知；有一轮连上了远端（拉取或推送成功）、又没有失败之后重新开始，之后再失败会再通知。看板「需求」页本地提案池卡片上写着上一轮没做成的事，就是最近一次的错误信息，有一轮全部做成后消失。
+- 受阻和分叉：通知「没能拉取远端仓库上的新提交：<仓库名>」，次数见上面。
+- 推送成功、快进成功不通知。
+
 ### 侦察怎么调度
 
-本地提案池有自己的定时器，不管配没配 `github` 都会转：Master 启动约 2 秒后检查一次，之后每 `backlog.poll_minutes` 分钟一次；打开工作开关时马上检查一次。每一轮先重新读各仓库自带的模板（目标分支动了的话），再逐个仓库：
+本地提案池有自己的定时器，不管配没配 `github` 都会转：Master 启动约 2 秒后检查一次，之后每 `backlog.poll_minutes` 分钟一次；打开工作开关时马上检查一次。每一轮先重新读各仓库自带的模板（目标分支动了的话），然后：
 
-1. 配置有误或没在看板上登记的仓库跳过，原因记下来显示在看板上。
-2. 记下提案（包括迭代的子项）的 Run 失败（还有次数就等着重做，用完了就把提案标为失败）；工作开关开着时，重做等待时间已到的（见下面的「本地提案失败后自动重做」）。
-3. 跟踪这个仓库的迭代（见下面的「本地提案池里的迭代」）：按子项的 Run 更新每一步的状态，全部完成的写总结；工作开关开着时，为依赖都完成了的子项建 Run。
-4. 工作开关关着时其余的都不自动做，看板上写明「工作开关已关闭」。
-5. 把还没处理、在自动采纳范围内的提案和迭代按从早到晚自动采纳（见下面的「自动采纳」）。
-6. 看能不能自动侦察，能就开始一次侦察。
+1. 设了 `push: true` 的仓库从 git 远端拉取目标分支，远端有新提交就快进（见上面的「推送到 git 远端」）；有仓库快进了就再读一次模板，这一轮建的 Run 都以远端的最新代码为基础。工作开关关着时也做。
+2. 逐个仓库：
+   1. 配置有误或没在看板上登记的仓库跳过，原因记下来显示在看板上。
+   2. 记下提案（包括迭代的子项）的 Run 失败（还有次数就等着重做，用完了就把提案标为失败）；工作开关开着时，重做等待时间已到的（见下面的「本地提案失败后自动重做」）。
+   3. 跟踪这个仓库的迭代（见下面的「本地提案池里的迭代」）：按子项的 Run 更新每一步的状态，全部完成的写总结；工作开关开着时，为依赖都完成了的子项建 Run。
+   4. 工作开关关着时这个仓库其余的都不自动做，看板上写明「工作开关已关闭」。
+   5. 把还没处理、在自动采纳范围内的提案和迭代按从早到晚自动采纳（见下面的「自动采纳」）。
+   6. 看能不能自动侦察，能就开始一次侦察。
+3. 最后，设了 `push: true` 的仓库把目标分支推送到 git 远端，上一轮之后合并的 Run 都在里面（见上面的「推送到 git 远端」）。工作开关关着时也做。
 
 自动侦察等什么，和 GitHub 仓库的规则完全一样（同一套代码，见「接入 GitHub」）：
 
@@ -1421,7 +1505,7 @@ backlog:
 
 看板「需求」页的「本地提案」一节：
 
-- 最上面一张卡片说明本地提案池怎么转，写着多久检查一次、上次检查的时间，有「立即检查」按钮（不等下一轮，马上自动采纳、该侦察时侦察），上一轮检查有没做成的事时写明原因。
+- 最上面一张卡片说明本地提案池怎么转，写着多久检查一次、上次检查的时间，有「立即检查」按钮（不等下一轮，马上拉取和推送 `push: true` 的仓库的 git 远端、自动采纳、该侦察时侦察），上一轮检查有没做成的事（比如访问 git 远端失败）时写明原因。
 - 每个仓库一张卡片：用的模板和它来自数据目录还是仓库、侦察的 Agent 和调度方式（以及现在为什么没有自动侦察）、自动采纳的范围和今天已经自动采纳了几条、合并前要不要审批、今天的自动花费和预算，以及「让 AI 找活」和「写需求」按钮（见上面的「在看板上写需求」）。只配了 `backlog`、没配 `github` 的仓库也能在这里手动侦察。
 - 卡片下面是这个仓库的提案，待处理的排在前面（新的在前），之后是已经决定的（最近决定的在前）。看板加载全部待处理的提案和最近的 50 条，更早决定的不显示（仍在数据库里，侦察照样看得到）。每条显示状态、标题、风险、类别、大小和提出的时间，人写的需求另外标着「人写的」，被人改过的标着「改过」（鼠标停在上面显示最近一次修改的时间；决定之后也一直标着），点开能看为什么、证据、要做什么和验收标准（没写的几节不显示）。
 - 等人决定的单独提案（「待处理」、不属于迭代）有「修改」按钮：点开和「写需求」相同的表单，填好了提案现在的内容，改完点「保存」（没有改动、标题或要做什么为空、改过的项超长或超条数时不能点，旁边写明原因），「取消」放弃修改；只发送改了的几项。长度和条数上限只查改过的项，和接口一样：侦察的提案里证据或验收标准原本就超过人写需求的上限时，只改标题、风险这些也能保存，没动的列表原样保留，框下面的条数也不变红，写明这一栏没改动、原样保留；动了这一栏才按上限检查。证据和验收标准在表单里每条占一行，保存时按行重新拆分（见上面的「在看板上写需求」）；所以原来的条目里带换行、或者以「1. 」「- 」这类列表记号开头时，这一栏下面会提醒：改动这一栏后换行处会拆成多条、行首的记号会去掉，不动这一栏就原样保留。修改期间「采纳」和「拒绝」不能点。保存后表单收起、列表刷新，卡片上写「改好了」；侦察的提案改到自动采纳范围内、马上被自动采纳的，写明已经自动采纳、建了哪个 Run。仓库已经不在 `backlog.repos` 里或配置有误时「修改」不能点，鼠标停在上面写明原因。已经决定的提案和迭代的子项没有「修改」按钮。
@@ -1456,6 +1540,7 @@ backlog:
 - 迭代受阻时通知「迭代受阻：<仓库名>」，正文说明有一步没做成（Run 用完重做次数后仍然失败、被终止，或需求评估结论为不做）、侦察下次会换个做法替换它，也可以在看板上终止这个迭代；点开是迭代页。
 - 侦察连续失败 3 次时通知「侦察连续失败：<仓库名>」，和 GitHub 仓库一样。
 - Agent 连不上 API 超过 30 分钟时通知「Agent 连不上 API：<Agent>」，恢复时通知「Agent 又连上了 API：<Agent>」，和 GitHub 仓库一样：按 Agent 算，不分仓库。
+- `push: true` 的仓库拉取或推送 git 远端失败时通知「远端仓库访问失败：<仓库名>」，同一个仓库连续失败只通知第一次；目标分支因为检出的工作目录有未提交的改动没能快进，或者和远端分叉了，通知「没能拉取远端仓库上的新提交：<仓库名>」。细节见上面「推送到 git 远端」的「事件和通知」。推送和快进成功不通知。
 - 从提案建出的 Run 和别的 Run 一样：等审批、卡住、失败时通知（每次失败都通知，自动重做的也是）。安排重做、重做和多次失败后放弃提案（`proposal.redo_scheduled`、`proposal.redone`、`proposal.failed`）不另外通知：失败本身已经通知过，放弃的提案在「需求」页和事件页标成红色。
 
 ### 本地提案池的 API
@@ -1985,7 +2070,7 @@ Agent 出错且重试、换 Agent 都用完，Agent 不可用且没有可换的 
 
 ## 通知
 
-只在需要你做点什么时通知：Run 卡住或失败、等审批、提案等人决定、迭代受阻、侦察连续失败、Agent 连不上 API 超过 30 分钟（以及它恢复时）、推送或升级失败、目标分支没能拉取 GitHub 或 GitLab 上的新提交；Run 完成、侦察完成、迭代完成、拉取成功都不通知。通过 PR 交付（GitHub 的 `deliver: pr`）或 MR 交付（GitLab 的 `deliver: mr`）时，等 PR 或 MR 合并不通知（GitHub、GitLab 会通知评审者），PR 或 MR 上要求修改、CI 或流水线没过、冲突时 Run 回去返工也不通知（issue 上有评论），返工用完 `max_loops` 后按 `on_exhausted` 停下来或失败时照常通知，PR 或 MR 没合并就被关掉按「Run 失败了」通知；Run 没做完就结束后 Master 关掉还开着的 PR 或 MR 也不另发通知。
+只在需要你做点什么时通知：Run 卡住或失败、等审批、提案等人决定、迭代受阻、侦察连续失败、Agent 连不上 API 超过 30 分钟（以及它恢复时）、推送或升级失败、目标分支没能拉取 GitHub、GitLab 或 git 远端上的新提交；Run 完成、侦察完成、迭代完成、拉取成功都不通知。通过 PR 交付（GitHub 的 `deliver: pr`）或 MR 交付（GitLab 的 `deliver: mr`）时，等 PR 或 MR 合并不通知（GitHub、GitLab 会通知评审者），PR 或 MR 上要求修改、CI 或流水线没过、冲突时 Run 回去返工也不通知（issue 上有评论），返工用完 `max_loops` 后按 `on_exhausted` 停下来或失败时照常通知，PR 或 MR 没合并就被关掉按「Run 失败了」通知；Run 没做完就结束后 Master 关掉还开着的 PR 或 MR 也不另发通知。
 
 侦察失败（Agent 出错或超时、输出不符合约定、建临时工作目录失败等）时，事件列表里记一条 `scout.failed`（看板「事件」页能看到，标成红色），数据里有 `scoutId`、`repo`、`message`（错误信息）和 `streak`：这个仓库从最近一次侦察往回数连续失败的次数（包括这一次；自动和手动触发的都算）。额度用尽或被限流的、连不上 API 的（它们记的是 `scout.rate_limited`、`scout.unreachable`，不记 `scout.failed`）、被 Master 停止打断的、还在进行的侦察既不计数，也不打断计数，所以几个小时的网络故障不会让侦察报「连续失败」；正常结束的侦察（哪怕没找到需求）让计数从头开始。`streak` 正好到 3 时通知一次「侦察连续失败：<仓库名>」，正文是错误信息的第一行，点开是「需求」页；之后接着失败不再通知，直到有侦察正常结束、又连续失败 3 次。被 Master 停止打断的侦察也记 `scout.failed`，但不带 `streak`，不通知。
 
@@ -1996,6 +2081,8 @@ Agent 连不上它的 API（网络或地区被拒、连不上、连接中断、�
 访问 GitHub 失败（读写 issue、推送目标分支、侦察时搜索 issue 等）时，事件列表里记一条 `github.error`（数据是 `{ message }`，错误信息），并通知「GitHub 访问失败」，正文是错误信息的第一行，点开是「需求」页。一轮轮询要对每个登记的仓库做好几步，每一步都可能失败，所以按「一串连续失败」去重：从第一次失败起，到有一轮轮询对 GitHub 的访问全部成功为止，同一个错误只记一条、只通知一次，哪怕几种错误轮流出现（比如两个仓库一个返回 404、一个返回 502）也是每种各一条，不会每轮都通知。有一轮访问全部成功后重新开始，之后同样的错误再出现会再记、再通知。错误信息里可能带每次都变的内容（比如请求 id），所以一串失败最多记 20 种不同的错误，超过后这串失败不再记新的 `github.error`。看板「需求」页上的「GitHub 调用失败」不去重，始终显示最近一次失败的时间和信息，有一轮访问全部成功后消失。
 
 GitLab 仓库也一样：访问 GitLab 失败记的也是 `github.error`，数据里多一个 `platform: 'gitlab'`，通知的标题写「GitLab 访问失败」；GitLab 和 GitHub 各算各的「一串连续失败」，一边恢复不影响另一边的去重。下面说的拉取 GitHub 上的新提交，对 `push: true` 的 GitLab 仓库也一样，标题写「没能拉取 GitLab 上的新提交」。
+
+本地提案池里 `push: true` 的仓库（见「不用 GitHub 时」的「推送到 git 远端」）拉取或推送它的 git 远端失败时，记的也是 `github.error`，数据里多 `platform: 'git'`、远端名 `remoteName` 和仓库名 `repo`，通知的标题写「远端仓库访问失败：<仓库名>」，正文是错误信息的第一行。它不按上面的「一串连续失败」和错误信息去重，而是按仓库算：每次失败都记，同一个仓库连续失败时从第二次起带 `repeated: true`，不通知；有一轮连上了远端、又没有失败之后重新开始。目标分支因为检出的工作目录有未提交的改动没能快进（`github.pull_blocked`），或者和远端分叉了（`github.diverged`，这时不自动合并，要你手动合并后推送）时，通知「没能拉取远端仓库上的新提交：<仓库名>」，同一种原因、同一对分叉的提交只通知一次。
 
 目标分支和 GitHub 上的分叉了、Master 没能自动合并（`github.diverged`），或者因为检出的工作目录有未提交的改动没能快进（`github.pull_blocked`）时，通知「没能拉取 GitHub 上的新提交：<仓库名>」，正文说明原因和要你做什么：自动合并有冲突（列出冲突的文件）或者合并后哪条命令没通过，已交给 Run <id> 处理（编码 Agent 合并两边，评审并合并后自动推送），点开是这个 Run；建不了 Run，或者这个 Run 被终止、失败了，要你手动合并；检查要用的程序找不到，装好后会自动再合并；或者要处理那些改动。除了交给 Run 的，点开都是「需求」页。同一次分叉里，交给同一个 Run、要你手动合并、同一种原因都只通知一次，细节见「拉取 GitHub 上的新提交」和「交给 Run 合并」。快进成功（`github.pulled`）、分叉后自动合并成功（`github.merged_remote`）、建了合并 Run（`github.diverged_run`，由同时记的 `github.diverged` 通知）和合并 Run 因为目标分支已经有那个提交而直接完成（`run.merge_remote_obsolete`）不通知。
 

@@ -17,6 +17,7 @@ import {
   deliversByPr,
   discussionReplyWait,
   effectiveDependencies,
+  gitRemoteNameProblem,
   holdsScout,
   ITERATION_OPEN_STATUSES,
   isAutoAcceptable,
@@ -31,6 +32,7 @@ import {
   limitedScout,
   loopsExhausted,
   MAX_CONTAINER_IMAGE_LENGTH,
+  MAX_GIT_REMOTE_NAME_LENGTH,
   MAX_ITERATION_CHILDREN,
   MAX_TOUCHES,
   normalizeTouches,
@@ -87,6 +89,7 @@ import {
   initHome,
   type LoadedConfig,
   loadConfig,
+  type RepoRemotes,
   type RepoTemplateSource,
 } from '../src/config/load.js';
 import {
@@ -900,11 +903,16 @@ stages:
   });
 
   describe('backlog', () => {
-    function load(config: string, sources: Record<string, RepoTemplateSource> = {}) {
+    function load(
+      config: string,
+      sources: Record<string, RepoTemplateSource> = {},
+      remotes?: Record<string, RepoRemotes>,
+    ) {
       const paths = home();
       writeFile(paths.configFile, config);
       return loadConfig(paths, ['claude-code'], ['claude-code'], {
         repoSources: new Map(Object.entries(sources)),
+        repoRemotes: remotes && new Map(Object.entries(remotes)),
       });
     }
     /** The reason told when a repo is in both github.repos and backlog.repos. */
@@ -936,6 +944,8 @@ stages:
             auto_accept: { max_risk: 'none', max_size: 'L' },
             auto_merge: false,
             max_run_attempts: 3,
+            push: false,
+            remote: 'origin',
           },
           busy: {
             template: 'self-dev',
@@ -944,6 +954,8 @@ stages:
             auto_merge: true,
             daily_budget_usd: 7.5,
             max_run_attempts: 2,
+            push: false,
+            remote: 'origin',
           },
         },
       });
@@ -959,15 +971,16 @@ stages:
         max_run_attempts: 4,
       };
       const local = BacklogRepoSchema.parse(shared);
-      expect(local).toEqual(ProposalSourceSchema.parse(shared));
+      expect(local).toEqual({
+        ...ProposalSourceSchema.parse(shared),
+        push: false,
+        remote: 'origin',
+      });
       expect(local.max_run_attempts).toBe(4);
       expect(BacklogRepoSchema.parse({ template: 'x' }).max_run_attempts).toBe(3);
-      // GitHub reads the same fields alike, and keeps its own defaults.
-      expect(GitHubRepoSchema.parse(shared)).toEqual({
-        ...local,
-        push: false,
-        deliver: 'push',
-      });
+      // GitHub reads the same fields alike, push too, and keeps its own defaults.
+      const { remote: _remote, ...withoutRemote } = local;
+      expect(GitHubRepoSchema.parse(shared)).toEqual({ ...withoutRemote, deliver: 'push' });
       for (const bad of [
         { template: '' },
         { template: 'x', scout: { agent: 'a', max_proposals: 21 } },
@@ -985,12 +998,17 @@ stages:
         expect(GitHubRepoSchema.safeParse(bad).success, what).toBe(false);
       }
       // What only GitHub does is not a setting of the local backlog.
-      for (const key of ['issues_repo', 'push', 'deliver']) {
+      for (const key of ['issues_repo', 'deliver']) {
         expect(
           () => load(`backlog:\n  repos:\n    app: { template: x, ${key}: 1 }\n`),
           key,
         ).toThrow(new RegExp(`\\b${key}\\b`));
       }
+      // Nor is the local backlog's remote a setting of the code hosts', who push to their own.
+      expect(GitHubRepoSchema.safeParse({ template: 'x', remote: 'origin' }).success).toBe(false);
+      expect(
+        GitLabRepoSchema.safeParse({ template: 'x', issues_repo: 'g/n', remote: 'origin' }).success,
+      ).toBe(false);
       for (const bad of ['poll_minutes: 0', 'poll_minutes: -1', 'pol_minutes: 5']) {
         expect(() => load(`backlog: { ${bad} }\n`), bad).toThrow(ConfigError);
       }
@@ -1030,6 +1048,106 @@ backlog:
       });
       expect(cfg.warnings).toEqual({});
       expect(Object.keys(cfg.master.backlog?.repos ?? {})).toEqual(['app', 'scouted', 'local']);
+    });
+
+    it('reads push and the remote it goes by, and refuses a remote name git may not take', () => {
+      const cfg = load(`backlog:
+  repos:
+    app: { template: self-dev, push: true }
+    fork: { template: self-dev, push: true, remote: my-fork.lan }
+    quiet: { template: self-dev, remote: upstream }
+`);
+      expect(cfg.errors).toEqual({});
+      const repos = cfg.master.backlog?.repos ?? {};
+      expect([repos.app?.push, repos.app?.remote]).toEqual([true, 'origin']);
+      expect([repos.fork?.push, repos.fork?.remote]).toEqual([true, 'my-fork.lan']);
+      expect([repos.quiet?.push, repos.quiet?.remote]).toEqual([false, 'upstream']);
+      for (const [bad, told] of [
+        ['remote: ""', '远端名不能为空'],
+        ['remote: a/b', '只能包含英文字母、数字和 . _ -'],
+        ['remote: "-u"', '不能以 - 或 . 开头'],
+        ['remote: a..b', '不能包含 ..'],
+        ['remote: origin.lock', '不能以 .lock 结尾'],
+        ['remote: 1', 'remote'],
+        ['push: "yes"', 'push'],
+      ]) {
+        expect(
+          () => load(`backlog:\n  repos:\n    app: { template: self-dev, ${bad} }\n`),
+          bad,
+        ).toThrow(told);
+      }
+    });
+
+    it('disables only a repo with push whose clone lacks its remote, saying where and how', () => {
+      const cfg = load(
+        `backlog:
+  repos:
+    app: { template: self-dev, push: true }
+    fork: { template: self-dev, push: true, remote: upstream }
+    bare: { template: self-dev, push: true }
+    broken: { template: nope, push: true }
+    quiet: { template: self-dev }
+    unread: { template: self-dev, push: true }
+`,
+        {},
+        {
+          app: { path: '/repos/app', names: ['upstream', 'backup'] },
+          fork: { path: '/repos/fork', names: ['origin', 'upstream'] },
+          bare: { path: '/repos/bare', names: [] },
+          broken: { path: '/repos/broken', names: ['upstream'] },
+          quiet: { path: '/repos/quiet', names: [] },
+          // `unread`'s remotes could not be read, or it is not registered: it is not checked.
+        },
+      );
+      const missing = (path: string, has: string) =>
+        `push: true 要推送到远端 origin 并从它拉取，但 ${path} 的 git 仓库没有这个远端（${has}）。用 git remote add origin <地址> 加上它，或者把 remote 改成已有的远端名`;
+      expect(cfg.errors).toEqual({
+        [backlogConfigKey('app')]: [missing('/repos/app', '它现有的远端：upstream、backup')],
+        [backlogConfigKey('bare')]: [missing('/repos/bare', '它还没有任何远端')],
+        [backlogConfigKey('broken')]: [
+          '模板 nope 不存在或无效',
+          missing('/repos/broken', '它现有的远端：upstream'),
+        ],
+      });
+      expect(cfg.warnings).toEqual({});
+      // Without any remotes given, nothing is checked.
+      expect(
+        load('backlog:\n  repos:\n    app: { template: self-dev, push: true }\n').errors,
+      ).toEqual({});
+    });
+
+    it('says what remote is missing in English when config.yaml says so', () => {
+      try {
+        const cfg = load(
+          `language: en
+backlog:
+  repos:
+    app: { template: self-dev, push: true, remote: upstream }
+    bare: { template: self-dev, push: true }
+`,
+          {},
+          {
+            app: { path: '/repos/app', names: ['origin', 'backup'] },
+            bare: { path: '/repos/bare', names: [] },
+          },
+        );
+        expect(cfg.errors).toEqual({
+          [backlogConfigKey('app')]: [
+            'push: true pushes to and pulls from the remote upstream, but the git repo at /repos/app has no such remote (its remotes: origin, backup). Add it with git remote add upstream <url>, or set remote to one it has',
+          ],
+          [backlogConfigKey('bare')]: [
+            'push: true pushes to and pulls from the remote origin, but the git repo at /repos/bare has no such remote (it has no remote yet). Add it with git remote add origin <url>, or set remote to one it has',
+          ],
+        });
+        for (const problem of Object.values(cfg.errors).flat()) {
+          expect(problem).not.toMatch(/[一-鿿]/);
+        }
+        expect(() =>
+          load('language: en\nbacklog:\n  repos:\n    app: { template: self-dev, remote: a/b }\n'),
+        ).toThrow('"a/b" is not a valid remote name');
+      } finally {
+        load('port: 4870\n');
+      }
     });
 
     it("finds the repo's own templates, and warns about auto-accepting L it cannot split", () => {
@@ -4366,6 +4484,73 @@ describe('containerImageProblem', () => {
       'The image name "node 24" may not contain whitespace or control characters',
       'The image name "--privileged" may not start with -: docker would take it for an option',
       `The image name is too long: at most ${MAX_CONTAINER_IMAGE_LENGTH} characters`,
+    ]);
+    for (const problem of problems) expect(problem).not.toMatch(/[一-鿿]/);
+  });
+});
+
+describe('gitRemoteNameProblem', () => {
+  it('takes the usual remote names: letters, digits, . _ - inside', () => {
+    for (const name of [
+      'origin',
+      'upstream',
+      'my-fork',
+      'gitea_2',
+      'backup.lan',
+      'a.b-c_d',
+      'Origin9',
+      'x'.repeat(MAX_GIT_REMOTE_NAME_LENGTH),
+    ]) {
+      expect(gitRemoteNameProblem(name), name).toBeNull();
+    }
+  });
+
+  it('says why a name cannot be a remote: empty, odd characters, a leading - or ., .., .lock, too long', () => {
+    expect(gitRemoteNameProblem('')).toBe('远端名不能为空');
+    for (const name of [
+      'a/b',
+      'origin/',
+      'a b',
+      ' origin',
+      'a:b',
+      'a\\b',
+      'ori~gin',
+      'a\nb',
+      '源',
+    ]) {
+      expect(gitRemoteNameProblem(name), JSON.stringify(name)).toContain(
+        '只能包含英文字母、数字和 . _ -',
+      );
+    }
+    for (const name of ['-v', '--upload-pack', '.hidden', '.']) {
+      expect(gitRemoteNameProblem(name), name).toContain('不能以 - 或 . 开头');
+    }
+    expect(gitRemoteNameProblem('a..b')).toContain('不能包含 ..');
+    expect(gitRemoteNameProblem('origin.lock')).toContain('不能以 .lock 结尾');
+    expect(gitRemoteNameProblem('x'.repeat(MAX_GIT_REMOTE_NAME_LENGTH + 1))).toBe(
+      `远端名太长：最多 ${MAX_GIT_REMOTE_NAME_LENGTH} 个字符`,
+    );
+    // The name is shown, quoted, so that a stray character can be seen.
+    expect(gitRemoteNameProblem('a b')).toContain('"a b"');
+  });
+
+  it('says it in English, with no Chinese left', () => {
+    setLang('en');
+    const problems = [
+      gitRemoteNameProblem(''),
+      gitRemoteNameProblem('a/b'),
+      gitRemoteNameProblem('-v'),
+      gitRemoteNameProblem('a..b'),
+      gitRemoteNameProblem('origin.lock'),
+      gitRemoteNameProblem('x'.repeat(MAX_GIT_REMOTE_NAME_LENGTH + 1)),
+    ];
+    expect(problems).toEqual([
+      'The remote name is empty',
+      '"a/b" is not a valid remote name: it may only contain letters, digits, ., _ and -',
+      '"-v" is not a valid remote name: it may not start with - or .',
+      '"a..b" is not a valid remote name: it may not contain ..',
+      '"origin.lock" is not a valid remote name: it may not end in .lock',
+      `The remote name is too long: at most ${MAX_GIT_REMOTE_NAME_LENGTH} characters`,
     ]);
     for (const problem of problems) expect(problem).not.toMatch(/[一-鿿]/);
   });

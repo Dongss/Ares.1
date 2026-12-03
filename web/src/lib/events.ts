@@ -1,13 +1,19 @@
 import { join, t } from '../../../src/i18n.js';
-import { divergedCause } from '../../../src/notify/notice.js';
+import {
+  divergedCause,
+  enRemote,
+  eventHost,
+  hostName,
+  hostShort,
+  zhRemote,
+} from '../../../src/notify/notice.js';
 import type { EventRow } from '../../../src/store/types.js';
 import { formatBytes, formatSpan, formatTime, shortSha, type Tone } from './format.js';
-import { platformName } from './issues.js';
 import { href } from './router.js';
 
 // The Events page: events the Master records outside any Run (restarts, pruned logs, a restored
-// database, upgrades, configuration reloads, GitHub and GitLab errors, failed notifications,
-// scouts...).
+// database, upgrades, configuration reloads, errors of GitHub, GitLab and the local backlog's git
+// remotes, failed notifications, scouts...).
 
 type GlobalEvent = Pick<EventRow, 'type' | 'data'>;
 
@@ -18,6 +24,9 @@ const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFi
 function count(n: number, zh: string, one: string, many: string): string {
   return t({ zh: `${n} ${zh}`, en: `${n} ${n === 1 ? one : many}` });
 }
+
+/** "The remote origin" for "the remote origin", at the start of an English sentence. */
+const capitalize = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
 /** "1 step" / "3 steps", for the English texts. */
 const steps = (n: number) => `${n} ${n === 1 ? 'step' : 'steps'}`;
@@ -43,11 +52,18 @@ function commits(from: unknown, to: unknown): string | null {
 }
 
 /**
- * The code host a `github.*` event is about: the GitLab bridge records its own with
- * `platform: 'gitlab'`, GitHub's go without.
+ * The code host or git remote a `github.*` event is about, as a sentence names it (`eventHost`):
+ * GitHub; GitLab, whose bridge records `platform: 'gitlab'`; the git remote of a repo of the local
+ * backlog (`platform: 'git'`), 「远端仓库 origin」 / "the remote origin".
  */
-function hostOf(event: GlobalEvent): 'GitHub' | 'GitLab' {
-  return platformName(event.data.platform === 'gitlab' ? 'gitlab' : 'github');
+function hostOf(event: GlobalEvent): string {
+  return hostName(eventHost(event.data));
+}
+
+/** The git remote a `github.*` event of the local backlog is about, by its name; else null. */
+function gitRemoteOf(event: GlobalEvent): { remoteName: string | null } | null {
+  const host = eventHost(event.data);
+  return host.platform === 'git' ? host : null;
 }
 
 /**
@@ -274,11 +290,19 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
         zh: `配置文件有错误，重新加载失败，仍在用上一份有效配置${withMessage(d.message)}`,
         en: `The configuration files have errors and could not be reloaded; the last valid configuration stays in use${withMessage(d.message)}`,
       });
-    case 'github.error':
+    case 'github.error': {
+      const git = gitRemoteOf(event);
+      if (git) {
+        return t({
+          zh: `访问 ${repoOf(event)} 的${zhRemote(git.remoteName, '出错')}${withMessage(d.message)}`,
+          en: `A request to ${enRemote(git.remoteName)} of ${repoOf(event)} failed${withMessage(d.message)}`,
+        });
+      }
       return t({
         zh: `访问 ${host} 出错${withMessage(d.message)}`,
         en: `${host} request failed${withMessage(d.message)}`,
       });
+    }
     case 'notify.webhook_failed':
       return t({
         zh: `webhook 通知发送失败${withMessage(d.reason)}；之后的失败不再记录，直到有通知发送成功`,
@@ -295,53 +319,75 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
     case 'github.pushed': {
       const head = str(d.head);
       const at = head ? t({ zh: `（${shortSha(head)}）`, en: ` (${shortSha(head)})` }) : '';
+      const git = gitRemoteOf(event);
       return t({
-        zh: `把 ${branchOf(event)} 推送到了 ${host}${at}`,
+        zh: git
+          ? `把 ${branchOf(event)} 推送到了${zhRemote(git.remoteName)}${at}`
+          : `把 ${branchOf(event)} 推送到了 ${host}${at}`,
         en: `Pushed ${branchOf(event)} to ${host}${at}`,
       });
     }
     case 'github.pulled': {
       const range = commits(d.from, d.to);
       const at = range ? t({ zh: `（${range}）`, en: ` (${range})` }) : '';
+      const git = gitRemoteOf(event);
+      const from = git ? zhRemote(git.remoteName, '拉取了新提交') : ` ${host} 拉取了新提交`;
       return t({
-        zh: `从 ${host} 拉取了新提交，${branchOf(event)} 快进了过去${at}；之后的 Run 以它为基础`,
+        zh: `从${from}，${branchOf(event)} 快进了过去${at}；之后的 Run 以它为基础`,
         en: `Pulled new commits from ${host} and fast-forwarded ${branchOf(event)} to them${at}; later Runs build on them`,
       });
     }
     case 'github.diverged': {
       const local = str(d.local);
       const remote = str(d.remote);
+      const short = hostShort(eventHost(d));
       const at =
         local && remote
           ? t({
-              zh: `（本地 ${shortSha(local)}，${host} ${shortSha(remote)}）`,
-              en: ` (local ${shortSha(local)}, ${host} ${shortSha(remote)})`,
+              zh: `（本地 ${shortSha(local)}，${short} ${shortSha(remote)}）`,
+              en: ` (local ${shortSha(local)}, ${short} ${shortSha(remote)})`,
             })
           : '';
+      const git = gitRemoteOf(event);
+      // 「demo 的 main 和 GitHub 上的已经分叉」, 「… 和远端仓库 origin 上的已经分叉」.
+      const apart = git
+        ? `${branchOf(event)} 和${zhRemote(git.remoteName, '上的已经分叉')}`
+        : `${branchOf(event)} 和 ${host} 上的已经分叉`;
+      // A git remote of the local backlog has no issues to keep open.
+      const until = git
+        ? t({ zh: '在此之前不推送', en: 'until then nothing is pushed' })
+        : t({
+            zh: '在此之前不推送，已完成 Run 的 issue 保持打开',
+            en: 'until then nothing is pushed and the issues of completed Runs stay open',
+          });
+      // What is left to a human: merging, and for a git remote, pushing too.
+      const byHand = git
+        ? t({ zh: '要你手动合并后推送', en: 'Merge them by hand and push' })
+        : t({ zh: '要你手动合并', en: 'Merge them by hand' });
       const cause = divergedCause(d);
       const runId = str(d.runId);
       if (runId) {
         // Handed to a Run the Master created to merge the host's commit: nothing for a human yet.
         return t({
-          zh: `${branchOf(event)} 和 ${host} 上的已经分叉${at}，${cause?.text ?? '两边各有对方没有的提交'}；已交给 Run ${runId} 处理，不用你手动合并：编码 Agent 合并两边，评审并合并后推送；在此之前不推送，已完成 Run 的 issue 保持打开`,
-          en: `Diverged from ${host}: ${branchOf(event)}${at} and the one on ${host} each have commits the other lacks${cause ? `, and ${cause.text}` : ''}. Run ${runId} takes it over, with nothing to merge by hand: its coding agent merges the two, pushed once the Run is reviewed and merged; until then nothing is pushed and the issues of completed Runs stay open`,
+          zh: `${apart}${at}，${cause?.text ?? '两边各有对方没有的提交'}；已交给 Run ${runId} 处理，不用你手动合并：编码 Agent 合并两边，评审并合并后推送；${until}`,
+          en: `Diverged from ${host}: ${branchOf(event)}${at} and the one on ${host} each have commits the other lacks${cause ? `, and ${cause.text}` : ''}. Run ${runId} takes it over, with nothing to merge by hand: its coding agent merges the two, pushed once the Run is reviewed and merged; ${until}`,
         });
       }
       if (cause?.kind === 'environment') {
         return t({
-          zh: `${branchOf(event)} 和 ${host} 上的已经分叉${at}，${cause.text}；${cause.retry}，在此之前不推送，已完成 Run 的 issue 保持打开`,
-          en: `Diverged from ${host}: ${branchOf(event)}${at} and the one on ${host} each have commits the other lacks, and ${cause.text}. ${cause.retry}; until then nothing is pushed and the issues of completed Runs stay open`,
+          zh: `${apart}${at}，${cause.text}；${cause.retry}，${until}`,
+          en: `Diverged from ${host}: ${branchOf(event)}${at} and the one on ${host} each have commits the other lacks, and ${cause.text}. ${cause.retry}; ${until}`,
         });
       }
       if (cause) {
         return t({
-          zh: `${branchOf(event)} 和 ${host} 上的已经分叉${at}，${cause.text}，要你手动合并；在此之前不推送，已完成 Run 的 issue 保持打开`,
-          en: `Diverged from ${host}: ${branchOf(event)}${at} and the one on ${host} each have commits the other lacks, and ${cause.text}. Merge them by hand; until then nothing is pushed and the issues of completed Runs stay open`,
+          zh: `${apart}${at}，${cause.text}，${byHand}；${until}`,
+          en: `Diverged from ${host}: ${branchOf(event)}${at} and the one on ${host} each have commits the other lacks, and ${cause.text}. ${byHand}; ${until}`,
         });
       }
       return t({
-        zh: `${branchOf(event)} 和 ${host} 上的已经分叉${at}，两边各有对方没有的提交，不会自动合并，要你手动合并；在此之前不推送，已完成 Run 的 issue 保持打开`,
-        en: `Diverged from ${host}: ${branchOf(event)}${at} and the one on ${host} each have commits the other lacks, and they are not merged by themselves. Merge them by hand; until then nothing is pushed and the issues of completed Runs stay open`,
+        zh: `${apart}${at}，两边各有对方没有的提交，不会自动合并，${byHand}；${until}`,
+        en: `Diverged from ${host}: ${branchOf(event)}${at} and the one on ${host} each have commits the other lacks, and they are not merged by themselves. ${byHand}; ${until}`,
       });
     }
     case 'github.diverged_run': {
@@ -388,9 +434,11 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
     case 'github.pull_blocked': {
       const worktree = str(d.worktree);
       const where = worktree ? t({ zh: `在 ${worktree} `, en: ` in ${worktree}` }) : '';
+      const git = gitRemoteOf(event);
+      const news = git ? zhRemote(git.remoteName, '上有新提交') : `${host} 上有新提交`;
       return t({
-        zh: `${host} 上有新提交，但 ${branchOf(event)} 检出${where}有未提交的改动，没能快进；提交或丢弃这些改动后，下一轮检查会自动拉取`,
-        en: `${host} has new commits, but ${branchOf(event)} is checked out${where} with uncommitted changes and could not be fast-forwarded; once they are committed or discarded, the next check pulls by itself`,
+        zh: `${news}，但 ${branchOf(event)} 检出${where}有未提交的改动，没能快进；提交或丢弃这些改动后，下一轮检查会自动拉取`,
+        en: `${capitalize(host)} has new commits, but ${branchOf(event)} is checked out${where} with uncommitted changes and could not be fast-forwarded; once they are committed or discarded, the next check pulls by itself`,
       });
     }
     case 'issue.auto_accepted': {

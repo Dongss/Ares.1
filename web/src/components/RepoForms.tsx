@@ -14,6 +14,7 @@ import {
   changeRequestTerms,
   REPO_SERVE_DEFAULTS,
   REPO_SERVE_TIMEOUT_SECONDS,
+  REPO_SOURCE_DEFAULTS,
   targetBranchMovedBy,
 } from '../../../src/config/flow.js';
 import { join, t } from '../../../src/i18n.js';
@@ -1003,22 +1004,46 @@ export function SourceSettings(props: {
             </label>
           </div>
 
-          {host && (
-            <div className="source-row">
-              <label className="choice">
-                <input
-                  type="checkbox"
-                  checked={form.push}
-                  onChange={(e) => set('push', e.target.checked)}
-                />
+          <div className="source-row">
+            <label className="choice">
+              <input
+                type="checkbox"
+                checked={form.push}
+                onChange={(e) => set('push', e.target.checked)}
+              />
+              <span>
+                <code>push</code>{' '}
+                {host
+                  ? t({
+                      zh: `合并后把目标分支推送到 ${terms.host}`,
+                      en: `Push the target branch to ${terms.host} after each merge`,
+                    })
+                  : t({
+                      zh: '合并后把目标分支推送到 git 远端，每轮先从它拉取并快进',
+                      en: 'Push the target branch to a git remote after each merge, pulling and fast-forwarding from it each round',
+                    })}
+              </span>
+            </label>
+            {!host && form.push && (
+              <label className="field">
                 <span>
-                  <code>push</code>{' '}
-                  {t({
-                    zh: `合并后把目标分支推送到 ${terms.host}`,
-                    en: `Push the target branch to ${terms.host} after each merge`,
-                  })}
+                  <code>remote</code>
+                  <span className="hint">
+                    {' '}
+                    {t({
+                      zh: '本机仓库的 git 远端名（git remote 列出的），用本机 git 的凭据推送和拉取',
+                      en: "The git remote of the repo's local clone, as git remote lists it; pushed to and pulled from with this machine's git credentials",
+                    })}
+                  </span>
                 </span>
+                <input
+                  value={form.remote}
+                  onChange={(e) => set('remote', e.target.value)}
+                  placeholder={REPO_SOURCE_DEFAULTS.remote}
+                />
               </label>
+            )}
+            {host && (
               <label className="field">
                 <span>
                   <code>deliver</code>
@@ -1041,8 +1066,8 @@ export function SourceSettings(props: {
                   </option>
                 </select>
               </label>
-            </div>
-          )}
+            )}
+          </div>
         </fieldset>
       )}
 

@@ -1059,6 +1059,98 @@ describe("the code host of GitLab's events", () => {
   });
 });
 
+describe("the git remote of a local backlog repo's events", () => {
+  afterEach(() => setLang('zh'));
+  // A repo of the local backlog with push: true records the same github.* events, with
+  // platform: 'git' and the name of its git remote.
+  const ev = (type: string, data: Record<string, unknown>) => ({
+    id: 10,
+    runId: null,
+    ts: '2026-11-19T00:00:00.000Z',
+    type,
+    data: { repo: 'demo', branch: 'main', platform: 'git', remoteName: 'origin', ...data },
+  });
+  const pair = { local: 'aaaaaaaa1111', remote: 'bbbbbbbb2222' };
+  const pushed = ev('github.pushed', { head: 'cccccccc3333' });
+  const pulled = ev('github.pulled', { from: 'a', to: 'b' });
+  const blocked = ev('github.pull_blocked', { reason: 'dirty', worktree: '/w/demo' });
+  const diverged = ev('github.diverged', pair);
+  const error = ev('github.error', {
+    message: '推送 main 到远端 origin 失败：Permission denied (publickey).\nfatal: Could not read',
+  });
+  const again = <E extends { data: Record<string, unknown> }>(e: E): E => ({
+    ...e,
+    data: { ...e.data, repeated: true },
+  });
+
+  it('names the remote repository, not a code host, and tells each failure in a row once', () => {
+    // A push or a pull goes by itself.
+    expect(noticeFor(pushed, undefined)).toBeNull();
+    expect(noticeFor(pulled, undefined)).toBeNull();
+    expect(noticeFor(blocked, undefined)).toEqual({
+      kind: 'pull',
+      title: '没能拉取远端仓库上的新提交：demo',
+      body: 'main 检出在 /w/demo 有未提交的改动，不能快进到远端仓库 origin 上的新提交；提交或丢弃这些改动后，下一轮检查会自动拉取',
+      runId: null,
+      about: 'issues',
+    });
+    // No issue to keep open, and nothing merges it by itself yet.
+    expect(noticeFor(diverged, undefined)).toEqual({
+      kind: 'pull',
+      title: '没能拉取远端仓库上的新提交：demo',
+      body: 'main 和远端仓库 origin 上的已经分叉（本地 aaaaaaa，origin bbbbbbb），要你手动合并后推送；在此之前不推送',
+      runId: null,
+      about: 'issues',
+    });
+    expect(noticeFor(again(diverged), undefined)).toBeNull();
+    // The title names the repo whose remote failed; the body is the error's first line.
+    expect(noticeFor(error, undefined)).toEqual({
+      kind: 'github',
+      title: '远端仓库访问失败：demo',
+      body: '推送 main 到远端 origin 失败：Permission denied (publickey).',
+      runId: null,
+      about: 'issues',
+    });
+    // The same repo failing again in a row: told the first time only.
+    expect(noticeFor(again(error), undefined)).toBeNull();
+    for (const e of [blocked, diverged, error]) {
+      const notice = noticeFor(e, undefined);
+      const text = `${notice?.title}\n${notice?.body}`;
+      expect(text, e.type).not.toMatch(/GitHub|GitLab|issue/);
+    }
+    // Without the remote's name it still says something.
+    const unnamed = { ...diverged, data: { ...diverged.data, remoteName: undefined } };
+    expect(noticeFor(unnamed, undefined)?.body).toBe(
+      'main 和远端仓库上的已经分叉（本地 aaaaaaa，远端 bbbbbbb），要你手动合并后推送；在此之前不推送',
+    );
+  });
+
+  it('is told in English without Chinese', () => {
+    setLang('en');
+    const english = ev('github.error', {
+      message: 'Pushing main to the remote origin failed: Permission denied (publickey).',
+    });
+    const notices = [blocked, diverged, english].map((e) => noticeFor(e, undefined));
+    expect(notices.map((n) => `${n?.title}\n${n?.body}`)).toEqual([
+      'Could not pull new commits from the remote repository: demo\nmain is checked out in /w/demo with uncommitted changes, so it cannot be fast-forwarded to the new commits on the remote origin; once they are committed or discarded, the next check pulls by itself',
+      'Could not pull new commits from the remote repository: demo\nmain has diverged from the one on the remote origin (local aaaaaaa, origin bbbbbbb); merge the two by hand and push. Until then nothing is pushed',
+      'Remote repository access failed: demo\nPushing main to the remote origin failed: Permission denied (publickey).',
+    ]);
+    expect(noticeFor(again(english), undefined)).toBeNull();
+    expect(noticeFor(again(diverged), undefined)).toBeNull();
+    const texts = [
+      ...notices.map((n) => `${n?.title}\n${n?.body}`),
+      NOTICE_KINDS.github.when,
+      NOTICE_KINDS.pull.when,
+    ];
+    for (const text of texts) expect(text).not.toMatch(/[一-鿿]/);
+    expect(NOTICE_KINDS.github.when).toContain('Remote repository access failed');
+    expect(NOTICE_KINDS.pull.when).toContain(
+      'Could not pull new commits from the remote repository',
+    );
+  });
+});
+
 describe('notifications in English', () => {
   afterEach(() => setLang('zh'));
 

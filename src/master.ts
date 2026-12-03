@@ -392,6 +392,7 @@ export class Master {
     const repoWorkflows = new RepoWorkflows({
       repos: () => store.listRepos(),
       apply: (sources) => watcher.setRepoSources(sources, { notify: started }),
+      applyRemotes: (remotes) => watcher.setRepoRemotes(remotes, { notify: started }),
       warn: (message) => console.warn(message),
     });
     const refreshTemplates = () => repoWorkflows.refresh();

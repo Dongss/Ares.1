@@ -56,7 +56,13 @@ import {
   SCOUT_GOAL_MAX,
   trialServiceContainerName,
 } from '../src/config/flow.js';
-import { findTemplate, githubConfigKey, gitlabConfigKey, homePaths } from '../src/config/load.js';
+import {
+  backlogConfigKey,
+  findTemplate,
+  githubConfigKey,
+  gitlabConfigKey,
+  homePaths,
+} from '../src/config/load.js';
 import {
   readRepoEnv,
   readRepoFiles,
@@ -3353,6 +3359,7 @@ backlog:
   repos:
     local: { template: dev, scout: { agent: reviewer, max_proposals: 3 } }
     lab: { template: dev }
+    mirrored: { template: dev, push: true, remote: upstream }
 `;
     h = await harness({ config, gitlab: new FakeGitLab(), github: new FakeGitHub() });
     const { json } = (await call('GET', '/api/config')) as { json: ConfigView };
@@ -3397,7 +3404,13 @@ backlog:
         settings: {
           ...defaults,
           scout: { agent: 'reviewer', auto: true, interval_minutes: 0, max_proposals: 3 },
+          push: false,
+          remote: 'origin',
         },
+      },
+      mirrored: {
+        source: 'backlog',
+        settings: { ...defaults, push: true, remote: 'upstream' },
       },
     });
     expect(Object.keys(json.errors)).toEqual(
@@ -7208,6 +7221,8 @@ describe('PUT /api/repos/:id/source', () => {
         settings: {
           ...defaults,
           scout: { agent: 'scout', auto: false, interval_minutes: 0, max_proposals: 5 },
+          push: false,
+          remote: 'origin',
         },
       },
     });
@@ -7303,9 +7318,12 @@ describe('PUT /api/repos/:id/source', () => {
     expect(await rejected({ platform: 'gitlab', template: 'dev' })).toEqual([
       expect.stringMatching(/^issues_repo: /),
     ]);
-    expect(await rejected({ platform: 'backlog', template: 'dev', push: true })).toEqual([
-      expect.stringMatching(/^\(body\): .*push/),
+    expect(await rejected({ platform: 'github', template: 'dev', remote: 'origin' })).toEqual([
+      expect.stringMatching(/^\(body\): .*remote/),
     ]);
+    expect(
+      await rejected({ platform: 'backlog', template: 'dev', push: true, remote: '-x' }),
+    ).toEqual(['remote: 远端名 "-x" 不合法：不能以 - 或 . 开头']);
     expect(await rejected({ platform: 'github', template: 'dev', reviewers: 2 })).toEqual([
       expect.stringMatching(/^\(body\): .*reviewers/),
     ]);
@@ -7318,6 +7336,80 @@ describe('PUT /api/repos/:id/source', () => {
     expect(configText()).toBe(before);
     expect(leftovers()).toEqual([]);
     expect(h.master.config.master.backlog?.repos).toEqual({});
+  });
+
+  it("saves a local backlog repo's push and remote, refusing a remote its clone lacks", async () => {
+    const repoDir = initRepo();
+    const bare = tmpDir('ares1-remote-');
+    git(bare, 'init', '-q', '--bare', '-b', 'main');
+    git(repoDir, 'remote', 'add', 'upstream', bare);
+    const t = await harness({ agents: AGENTS, repoDir });
+    h = t;
+    // The remotes of the repo registered after the Master started.
+    await t.master.repoWorkflows.refresh();
+    const defaults = {
+      template: 'dev',
+      scout: null,
+      auto_accept: { max_risk: 'none', max_size: 'L', max_per_day: null },
+      auto_merge: false,
+      max_run_attempts: 3,
+      daily_budget_usd: null,
+    };
+
+    const saved = await put({
+      platform: 'backlog',
+      template: 'dev',
+      push: true,
+      remote: 'upstream',
+    });
+    expect(saved.status).toBe(200);
+    const view = saved.json as ConfigView;
+    expect(view.repoSources).toEqual({
+      demo: { source: 'backlog', settings: { ...defaults, push: true, remote: 'upstream' } },
+    });
+    expect(Object.keys(view.errors)).not.toContain(backlogConfigKey('demo'));
+    expect(parseYaml(configText()).backlog.repos.demo).toEqual({
+      template: 'dev',
+      push: true,
+      remote: 'upstream',
+    });
+    expect(t.master.config.master.backlog?.repos.demo).toMatchObject({
+      push: true,
+      remote: 'upstream',
+    });
+    expect(((await call('GET', '/api/config')).json as ConfigView).repoSources).toEqual(
+      view.repoSources,
+    );
+
+    // A remote the clone does not have, as config.yaml's loading tells it; a name git would not
+    // take, as the body's. config.yaml stays as it was.
+    const before = configText();
+    const missing = await put({ platform: 'backlog', template: 'dev', push: true });
+    expect(missing.status).toBe(400);
+    expect((missing.json as RepoSourceRejected).problems).toEqual([
+      `push: true 要推送到远端 origin 并从它拉取，但 ${t.repo.path} 的 git 仓库没有这个远端（它现有的远端：upstream）。用 git remote add origin <地址> 加上它，或者把 remote 改成已有的远端名`,
+    ]);
+    const invalid = await put({
+      platform: 'backlog',
+      template: 'dev',
+      push: true,
+      remote: 'up/stream',
+    });
+    expect(invalid.status).toBe(400);
+    expect((invalid.json as RepoSourceRejected).problems).toEqual([
+      'remote: 远端名 "up/stream" 不合法：只能包含英文字母、数字和 . _ -',
+    ]);
+    expect(configText()).toBe(before);
+    expect(leftovers()).toEqual([]);
+    expect(t.master.config.master.backlog?.repos.demo).toMatchObject({ remote: 'upstream' });
+
+    // Without push no remote is checked, and the one named is kept.
+    const off = await put({ platform: 'backlog', template: 'dev', remote: 'gone' });
+    expect(off.status).toBe(200);
+    expect((off.json as ConfigView).repoSources).toEqual({
+      demo: { source: 'backlog', settings: { ...defaults, push: false, remote: 'gone' } },
+    });
+    expect(parseYaml(configText()).backlog.repos.demo).toEqual({ template: 'dev', remote: 'gone' });
   });
 
   it('refuses to touch a config.yaml that does not load, and a repo not registered', async () => {
@@ -7350,10 +7442,17 @@ describe('PUT /api/repos/:id/source', () => {
         problems: ['Template nope does not exist or is invalid'],
       },
     });
+    const invalid = await put({ platform: 'backlog', template: 'dev', push: true, remote: '-x' });
+    expect(invalid.status).toBe(400);
+    expect((invalid.json as RepoSourceRejected).problems).toEqual([
+      'remote: "-x" is not a valid remote name: it may not start with - or .',
+    ]);
+    // The repo's remotes read: it has none.
+    await h.master.repoWorkflows.refresh();
     const pushed = await put({ platform: 'backlog', template: 'dev', push: true });
     expect(pushed.status).toBe(400);
     expect((pushed.json as RepoSourceRejected).problems).toEqual([
-      expect.stringMatching(/^\(body\): .*push/),
+      `push: true pushes to and pulls from the remote origin, but the git repo at ${h.repo.path} has no such remote (it has no remote yet). Add it with git remote add origin <url>, or set remote to one it has`,
     ]);
 
     writeFile(join(h.home, 'config.yaml'), 'language: en\nport: abc\n');
@@ -7361,6 +7460,8 @@ describe('PUT /api/repos/:id/source', () => {
     const conflict = await put({ platform: 'backlog', template: 'dev' });
     expect(conflict.status).toBe(409);
     expect(conflict.json.error).toMatch(/^The configuration does not load as it is now/);
-    expect(JSON.stringify([missing.json, pushed.json, conflict.json])).not.toMatch(/[一-鿿]/);
+    expect(JSON.stringify([missing.json, invalid.json, pushed.json, conflict.json])).not.toMatch(
+      /[一-鿿]/,
+    );
   });
 });

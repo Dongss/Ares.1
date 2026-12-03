@@ -70,7 +70,8 @@ src/
                       the agent.unreachable / agent.reachable events that tell a human of them
   backlog/            where requirements come from, whatever the source (GitHub or local):
     scouting.ts       the AI scout's scheduling and runs, filing through a ProposalSource
-    local.ts          the local backlog of repos without GitHub: polling, proposals, accepting
+    local.ts          the local backlog of repos without GitHub: polling, proposals, accepting,
+                      and with push their target branch kept in step with a git remote
     guard.ts          the day's budget and auto-accept limits
     iterations.ts     iterations whatever the source: where their children stand, blocked or not,
                       turned down, a scout's change to the plan, cost and time, the summary once
@@ -109,8 +110,11 @@ src/
     source.ts         which registered repo is the Master's own source
   logs/prune.ts       deletes raw agent output past retention; each round also sweeps worktrees
   workspace/git.ts    git: worktrees, commits, rollback, merge, fast-forward, committed files,
-                      cloning or making the repos registered on the dashboard, writing a repo's
-                      secret files into a worktree and keeping them out of commits
+                      cloning or making the repos registered on the dashboard, fetching from and
+                      pushing to a repo's git remote, writing a repo's secret files into a
+                      worktree and keeping them out of commits
+  workspace/target-sync.ts keeping a repo's target branch in step with a remote, whatever reaches
+                      it: pulling by fast-forward, pushing once it moved, whether a Run merges
   workspace/detect.ts the setup, verify and start commands a repo's root files suggest, and the
                       variables its example env file lists (pure; the rules follow the table of
                       docs/examples/README.md)
@@ -204,7 +208,9 @@ test/
     requirements come from, GitHub, GitLab or the local backlog (`requirementSource`: a name in
     more than one of `github.repos`, `gitlab.repos`, `backlog.repos` is the first's), and how
     often that source is polled (`sourcePollMinutes`), the defaults of a repo's entry there, which
-    the schema fills in and the dashboard's form starts from (`REPO_SOURCE_DEFAULTS`), the
+    the schema fills in and the dashboard's form starts from (`REPO_SOURCE_DEFAULTS`), which git
+    remote names a local backlog repo's `remote` may have, which the schema and the dashboard's
+    form both go by (`gitRemoteNameProblem` / `MAX_GIT_REMOTE_NAME_LENGTH`), the
     defaults and limits of a repo's service settings, which the API and the dashboard's form both
     go by (`REPO_SERVE_DEFAULTS` / `serveReadyPathValid` / `serveReadyTimeoutValid`), which
     container image names a repo may register (`containerImageProblem` /

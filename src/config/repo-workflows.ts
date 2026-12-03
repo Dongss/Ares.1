@@ -1,14 +1,16 @@
 // The workflow templates registered repos keep in their own .ares1/workflows/, read as committed on
 // their target branch and kept in step with it: a refresh looks where each target branch is and
 // reads the files again only for those that moved (or whose branch or path changed), then hands
-// every repo's files to the configuration (`ConfigWatcher.setRepoSources`).
+// every repo's files to the configuration (`ConfigWatcher.setRepoSources`). The same refresh reads
+// each repo's git remotes too (`ConfigWatcher.setRepoRemotes`), which a local backlog repo with
+// push needs: it runs at the same times (startup, each poll, a repo registered).
 
 import { t } from '../i18n.js';
 import type { Repo } from '../store/types.js';
 import { errorMessage } from '../util.js';
-import { committedYamlFiles, revParse } from '../workspace/git.js';
+import { committedYamlFiles, remoteNames, revParse } from '../workspace/git.js';
 import { REPO_WORKFLOWS_DIR } from './flow.js';
-import type { RepoTemplateSource } from './load.js';
+import type { RepoRemotes, RepoTemplateSource } from './load.js';
 
 export interface RepoWorkflowsDeps {
   /** The repos registered now. */
@@ -16,11 +18,32 @@ export interface RepoWorkflowsDeps {
   /** Takes the files read: those of every registered repo, by repo name. */
   apply: (sources: ReadonlyMap<string, RepoTemplateSource>) => void;
   /**
+   * Takes the repos' git remotes, read on each refresh before the files are handed over: those
+   * of every registered repo whose remotes could be read, by repo name. Omitted = not read.
+   */
+  applyRemotes?: (remotes: ReadonlyMap<string, RepoRemotes>) => void;
+  /**
    * Something went wrong, in the Master's language: a repo's target branch could not be read
    * (its directory or branch gone, git failing), told once per streak of the same error, which
    * ends with a refresh that reads it; or the refresh itself failed.
    */
   warn?: (message: string) => void;
+}
+
+/**
+ * The git remotes of each repo, by repo name. A repo whose remotes cannot be read (its directory
+ * gone, git failing) is left out, and so not checked; reading its target branch warns of it.
+ */
+async function readRemotes(
+  repos: readonly Pick<Repo, 'name' | 'path'>[],
+): Promise<Map<string, RepoRemotes>> {
+  const remotes = new Map<string, RepoRemotes>();
+  for (const repo of repos) {
+    try {
+      remotes.set(repo.name, { path: repo.path, names: await remoteNames(repo.path) });
+    } catch {}
+  }
+  return remotes;
 }
 
 /** What was last read of a repo: from where, and the files. */
@@ -80,7 +103,10 @@ export class RepoWorkflows {
         this.cache.delete(name);
         this.warned.delete(name);
       }
-      if (!this.stopped) this.deps.apply(sources);
+      const remotes = this.deps.applyRemotes ? await readRemotes(repos) : undefined;
+      if (this.stopped) return;
+      if (remotes) this.deps.applyRemotes?.(remotes);
+      this.deps.apply(sources);
     } catch (err) {
       this.deps.warn?.(
         t({

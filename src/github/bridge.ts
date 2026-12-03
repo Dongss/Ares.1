@@ -82,13 +82,18 @@ import {
 import {
   addDetachedWorktree,
   dropWorktree,
-  fastForwardBranch,
   isAncestor,
   mergeOrAbort,
   revParse,
   git as runGit,
   writeRepoFiles,
 } from '../workspace/git.js';
+import {
+  repoMerging,
+  runMerging,
+  TargetSync,
+  type TargetTransport,
+} from '../workspace/target-sync.js';
 import {
   type AddedStep,
   type AuthoredCommand,
@@ -788,8 +793,11 @@ export class IssueBridge {
   /** Why no automatic scout started at the last poll, per repo name. */
   private readonly scoutWaiting = new Map<string, ScoutWait | null>();
   private lastPollAt: string | null = null;
-  /** Target branch commit last pushed, per repo path. */
-  private readonly pushed = new Map<string, string>();
+  /**
+   * The pulling and pushing of the target branches, with the commit last pushed and why a
+   * fast-forward was refused; what happens when they diverge stays here (`mergeDiverged`).
+   */
+  private readonly target: TargetSync;
   /**
    * Repos (by id) whose target branch and the one on GitHub each have commits the other lacks,
    * as last seen. Nothing is pushed while it lasts; cleared once the divergence is gone, merged
@@ -798,11 +806,6 @@ export class IssueBridge {
   private readonly diverged = new Map<string, Divergence>();
   /** Aborted when the Master stops: ends the checks of a merge of GitHub's commits. */
   private readonly stopped = new AbortController();
-  /**
-   * Why fast-forwarding the target branch to GitHub's was refused, per repo id, as recorded:
-   * each reason once per streak, which ends with a round the pull is no longer refused in.
-   */
-  private readonly pullBlocked = new Map<string, string>();
   private lastError: { message: string; at: string } | null = null;
   /**
    * The messages recorded as github.error since the last poll whose GitHub calls all went through.
@@ -841,6 +844,14 @@ export class IssueBridge {
   constructor(private readonly deps: BridgeDeps) {
     this.platform = new BridgePlatform(deps.platform ?? 'github', deps.config, deps.host);
     this.scoutSource = this.newScoutSource();
+    this.target = new TargetSync({
+      event: (type, data) => this.hostEvent(null, type, data),
+      merging: (repo) => repoMerging(this.deps.store, repo),
+      diverged: (repo, local, remote) => this.mergeDiverged(repo, repo.name, local, remote),
+      converged: (repo) => {
+        this.diverged.delete(repo.id);
+      },
+    });
   }
 
   private get cfg() {
@@ -1433,14 +1444,32 @@ export class IssueBridge {
     // the code host's (syncTarget).
     if (repoDeliversByPr(cfg)) return true;
     if (this.diverged.has(repo.id)) return false;
-    const head = await revParse(repo.path, repo.targetBranch);
-    if (this.pushed.get(repo.path) === head) return true;
-    const full = await this.issuesRepo(repo, cfg);
-    await this.host().push(repo.path, full, repo.targetBranch);
-    this.pushed.set(repo.path, head);
-    this.hostEvent(null, 'github.pushed', { repo: name, branch: repo.targetBranch, head });
-    await this.trackOrigin(repo, full, head);
+    await this.target.push(repo, this.targetTransport(repo, cfg));
     return true;
+  }
+
+  /**
+   * How the repo's target branch reaches its project on the platform: the client's fetch and
+   * push, and `trackOrigin`. The project is resolved (`issuesRepo`) on the first call that needs
+   * it, as before the fetch or the push.
+   */
+  private targetTransport(repo: Repo, cfg: HostRepoConfig): TargetTransport {
+    let resolved: string | undefined;
+    const project = async () => {
+      resolved ??= await this.issuesRepo(repo, cfg);
+      return resolved;
+    };
+    return {
+      fetch: async (path, branch) => {
+        const full = await project();
+        return this.host().fetch(path, full, branch);
+      },
+      push: async (path, branch) => {
+        const full = await project();
+        await this.host().push(path, full, branch);
+      },
+      track: async (head) => this.trackOrigin(repo, await project(), head),
+    };
   }
 
   /**
@@ -1862,84 +1891,22 @@ export class IssueBridge {
   }
 
   /**
-   * Bring commits others pushed to the target branch on GitHub into the local one, so that later
-   * Runs build on them and the pushes keep fast-forwarding. Only for repos that push (without
-   * `push` the code need not be on GitHub at all), and only while no Run of the repo merges, so
-   * as not to race the engine for the branch (a merge that starts meanwhile is guarded by
-   * fastForwardBranch's compare-and-swap). Runs going on merge the new commits as usual when
-   * they merge. By GitHub's commit (remote) and the local one (local):
-   * - GitHub has no such branch yet (a new, empty repo, or the branch was deleted): as local
-   *   ahead, the push later in the round creates it;
-   * - the same, or local ahead (not pushed yet): nothing to do, the push follows;
-   * - local behind: fast-forwarded (`github.pulled`). GitHub has it, so it is not pushed back,
-   *   nor is the old commit while the fast-forward is refused because the branch is checked
-   *   out with uncommitted changes (`github.pull_blocked`, each reason once per streak);
-   * - diverged: GitHub's commits are merged in by the Master when they merge without conflicts
-   *   and the repo's checks pass on the result (`mergeDiverged`); the push later in the round
-   *   takes the merge to GitHub. Otherwise a Run's agent merges them, or a human does when no
-   *   Run can, and nothing is pushed until then (pushTarget).
+   * Bring commits others pushed to the target branch on GitHub into the local one
+   * (`TargetSync.sync`), so that later Runs build on them and the pushes keep fast-forwarding.
+   * Only for repos that push (without `push` the code need not be on GitHub at all), and only
+   * while no Run of the repo merges. When the two have diverged, GitHub's commits are merged in
+   * by the Master when they merge without conflicts and the repo's checks pass on the result
+   * (`mergeDiverged`); the push later in the round takes the merge to GitHub. Otherwise a Run's
+   * agent merges them, or a human does when no Run can, and nothing is pushed until then
+   * (pushTarget).
    * A fetch that fails is thrown, to be reported like every GitHub error.
    * Returns GitHub's commit of the target branch as fetched: null when GitHub has no such branch,
    * undefined when nothing was fetched (no push, or a Run merges).
    */
   private async syncTarget(name: string): Promise<string | null | undefined> {
     const { repo, cfg } = this.repoSetup(name);
-    if (!cfg.push || this.repoMerging(repo)) return undefined;
-    const branch = repo.targetBranch;
-    const full = await this.issuesRepo(repo, cfg);
-    const remote = await this.host().fetch(repo.path, full, branch);
-    if (remote === null) {
-      this.diverged.delete(repo.id);
-      this.pullBlocked.delete(repo.id);
-      // What was pushed is gone (or never was): the push later in the round creates it again.
-      this.pushed.delete(repo.path);
-      return null;
-    }
-    await this.trackOrigin(repo, full, remote);
-    const local = await revParse(repo.path, branch);
-    if (remote === local || (await isAncestor(repo.path, remote, local))) {
-      this.diverged.delete(repo.id);
-      this.pullBlocked.delete(repo.id);
-      return remote;
-    }
-    if (!(await isAncestor(repo.path, local, remote))) {
-      await this.mergeDiverged(repo, name, local, remote);
-      return remote;
-    }
-    this.diverged.delete(repo.id);
-    // GitHub has the local commit: pushing it would only be refused, as not a fast-forward.
-    this.pushed.set(repo.path, local);
-    // Looked at again: a Run may have started merging while GitHub answered.
-    if (this.repoMerging(repo)) return remote;
-    if (await this.fastForwardTarget(repo, name, remote)) {
-      this.pushed.set(repo.path, remote);
-      this.hostEvent(null, 'github.pulled', { repo: name, branch, from: local, to: remote });
-    }
-    return remote;
-  }
-
-  /**
-   * Fast-forward the target branch to `head` (fastForwardBranch); returns whether it moved. When
-   * the branch moved on meanwhile it is left to the next round; when it is checked out with
-   * uncommitted changes that is recorded (`github.pull_blocked`), each reason once per streak.
-   */
-  private async fastForwardTarget(repo: Repo, name: string, head: string): Promise<boolean> {
-    const ff = await fastForwardBranch(repo.path, repo.targetBranch, head);
-    if (ff.ok) {
-      this.pullBlocked.delete(repo.id);
-      return true;
-    }
-    if (ff.reason === 'diverged') return false;
-    if (this.pullBlocked.get(repo.id) === ff.reason) return false;
-    this.pullBlocked.set(repo.id, ff.reason);
-    this.hostEvent(null, 'github.pull_blocked', {
-      repo: name,
-      branch: repo.targetBranch,
-      reason: ff.reason,
-      worktree: ff.worktree,
-      status: ff.status,
-    });
-    return false;
+    if (!cfg.push) return undefined;
+    return this.target.sync(repo, this.targetTransport(repo, cfg));
   }
 
   /**
@@ -1999,7 +1966,7 @@ export class IssueBridge {
       const result = await this.mergeRemote(repo, local, remote);
       if (result.kind === 'later') return;
       if (result.kind !== 'merged') {
-        this.pullBlocked.delete(repo.id);
+        this.target.clearBlocked(repo);
         const before = divergence.outcome;
         divergence.outcome = result.kind;
         if (result.kind === 'environment') {
@@ -2023,8 +1990,8 @@ export class IssueBridge {
       divergence.merge = merge;
     }
     // Looked at again: a Run may have started merging while the checks ran.
-    if (this.stopping || this.repoMerging(repo)) return;
-    if (!(await this.fastForwardTarget(repo, name, merge))) return;
+    if (this.stopping || repoMerging(this.deps.store, repo)) return;
+    if (!(await this.target.fastForward(repo, merge))) return;
     this.diverged.delete(repo.id);
     this.hostEvent(null, 'github.merged_remote', {
       repo: name,
@@ -2255,15 +2222,6 @@ export class IssueBridge {
     }
   }
 
-  /** Some Run of the repo is merging into its target branch now. */
-  private repoMerging(repo: Repo): boolean {
-    return this.deps.store.listRuns({ status: 'running', repoId: repo.id }).some((run) => {
-      if (!run.currentStageRunId) return false;
-      const sr = this.deps.store.getStageRun(run.currentStageRunId);
-      return sr.status === 'executing' && this.merging(run);
-    });
-  }
-
   private dashboardUrl(): string {
     return `http://127.0.0.1:${this.cfg.master.port}`;
   }
@@ -2336,7 +2294,8 @@ export class IssueBridge {
     // Read again right before terminating it: the Run may have moved on while GitHub answered.
     // Nothing is awaited between this check and the engine stopping it.
     const run = store.getRun(stale.id);
-    if (FINISHED_RUN_STATUSES.includes(run.status) || this.merging(run)) return;
+    // Merging, or waiting for the approval to merge: too late to start it over.
+    if (FINISHED_RUN_STATUSES.includes(run.status) || runMerging(store, run)) return;
     try {
       await this.deps.engine.cancel(run.id);
     } catch (err) {
@@ -2406,13 +2365,6 @@ export class IssueBridge {
       await this.deps.engine.removeGoalChangedWorkspace(run.id, next.id);
     }
     if (errors.length > 0) throw errors[0];
-  }
-
-  /** The Run merges, or waits for the approval to merge: too late to start it over. */
-  private merging(run: Run): boolean {
-    if (!run.currentStageRunId) return false;
-    const sr = this.deps.store.getStageRun(run.currentStageRunId);
-    return run.template.stages.find((s) => s.id === sr.stageId)?.kind === 'merge';
   }
 
   /**

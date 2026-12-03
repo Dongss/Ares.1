@@ -148,6 +148,77 @@ describe('editRepoSource', () => {
     expect(out).not.toContain('where the issues are');
   });
 
+  it("writes a local backlog repo's push and remote after its other fields, keeping comments", () => {
+    const text = [
+      '# mine',
+      'backlog:',
+      '  repos:',
+      '    # the tool',
+      '    tool:',
+      '      template: a         # template of the Runs',
+      '      auto_merge: true    # no approval',
+      '      push: true          # to the remote',
+      '    other: { template: b }',
+      '',
+    ].join('\n');
+    const out = edit(text, 'tool', {
+      platform: 'backlog',
+      remote: 'upstream',
+      push: true,
+      auto_merge: true,
+      template: 'a',
+    });
+    expect(raw(out).backlog?.repos?.tool).toEqual({
+      template: 'a',
+      auto_merge: true,
+      push: true,
+      remote: 'upstream',
+    });
+    expect(Object.keys(raw(out).backlog?.repos?.tool as object)).toEqual([
+      'template',
+      'auto_merge',
+      'push',
+      'remote',
+    ]);
+    for (const comment of [
+      '# mine',
+      '# the tool',
+      'push: true # to the remote',
+      'template: a # template of the Runs',
+      'auto_merge: true # no approval',
+    ]) {
+      expect(out).toContain(comment);
+    }
+    expect(raw(out).backlog?.repos?.other).toEqual({ template: 'b' });
+
+    // Another remote, then push off: the lines that stay keep their comments.
+    const moved = edit(out, 'tool', {
+      platform: 'backlog',
+      template: 'a',
+      auto_merge: true,
+      push: true,
+      remote: 'mirror',
+    });
+    expect(raw(moved).backlog?.repos?.tool).toMatchObject({ push: true, remote: 'mirror' });
+    expect(moved).toContain('push: true # to the remote');
+    const off = edit(moved, 'tool', { platform: 'backlog', template: 'a', auto_merge: true });
+    expect(raw(off).backlog?.repos?.tool).toEqual({ template: 'a', auto_merge: true });
+    expect(off).not.toContain('remote:');
+    expect(off).toContain('template: a # template of the Runs');
+
+    // A new entry, in config.yaml's order whatever the request's.
+    const body: RepoSourceInput = {
+      platform: 'backlog',
+      remote: 'up',
+      push: true,
+      max_run_attempts: 2,
+      template: 'a',
+    };
+    expect(edit('', 'tool', body)).toBe(
+      'backlog:\n  repos:\n    tool:\n      template: a\n      max_run_attempts: 2\n      push: true\n      remote: up\n',
+    );
+  });
+
   it('moves a repo from GitHub to GitLab', () => {
     const out = edit(CONFIG, 'site', {
       platform: 'gitlab',
@@ -371,11 +442,22 @@ describe('RepoSourceInputSchema', () => {
     expect(RepoSourceInputSchema.safeParse({ platform: 'backlog', template: 'a' }).success).toBe(
       true,
     );
+    expect(
+      RepoSourceInputSchema.safeParse({
+        platform: 'backlog',
+        template: 'a',
+        push: true,
+        remote: 'up-stream_2.git',
+      }).success,
+    ).toBe(true);
     expect(RepoSourceInputSchema.safeParse({ platform: 'none' }).success).toBe(true);
   });
 
   it('refuses the fields a platform does not have', () => {
-    expect(refused({ platform: 'backlog', template: 'a', push: true })).toBe(true);
+    expect(refused({ platform: 'github', template: 'a', remote: 'origin' })).toBe(true);
+    expect(
+      refused({ platform: 'gitlab', issues_repo: 'g/app', template: 'a', remote: 'origin' }),
+    ).toBe(true);
     expect(refused({ platform: 'backlog', template: 'a', issues_repo: 'me/app' })).toBe(true);
     expect(refused({ platform: 'backlog', template: 'a', deliver: 'push' })).toBe(true);
     expect(refused({ platform: 'none', template: 'a' })).toBe(true);
@@ -409,6 +491,17 @@ describe('RepoSourceInputSchema', () => {
       template: 'a',
     });
     expect(result.error?.issues[0]?.message).toBe('格式应为 group/name 或 group/subgroup/name');
+    // A local backlog repo's remote, by git's remote name rules, told as config.yaml tells it.
+    expect(refused({ platform: 'backlog', template: 'a', push: 'yes' })).toBe(true);
+    const remote = (name: unknown) =>
+      RepoSourceInputSchema.safeParse({ platform: 'backlog', template: 'a', remote: name }).error
+        ?.issues[0]?.message;
+    expect(remote('')).toBe('远端名不能为空');
+    expect(remote('-x')).toBe('远端名 "-x" 不合法：不能以 - 或 . 开头');
+    expect(remote('team/origin')).toBe(
+      '远端名 "team/origin" 不合法：只能包含英文字母、数字和 . _ -',
+    );
+    expect(remote(3)).toBeDefined();
   });
 });
 

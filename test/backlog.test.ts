@@ -1,8 +1,10 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { ConfigView } from '../src/api/types.js';
 import type { ProposalSource } from '../src/backlog/scouting.js';
 import { REDO_BACKOFF_MAX_HOURS } from '../src/config/flow.js';
+import { backlogConfigKey } from '../src/config/load.js';
 import type { BacklogRepoConfig } from '../src/config/schema.js';
 import { InvalidInputError, InvalidStateError } from '../src/engine/engine.js';
 import { type IterationUpdate, type PlannedIteration, proposalGoal } from '../src/github/scout.js';
@@ -16,9 +18,11 @@ import {
   git,
   type Harness,
   harness,
+  initRepo,
   review,
   type Script,
   TEST_AGENTS_YAML,
+  tmpDir,
   waitFor,
   writeFile,
 } from './helpers.js';
@@ -491,6 +495,57 @@ backlog:
     await expect(t.master.backlog.startScout('nowhere', 'manual')).rejects.toThrow(
       'config.yaml 的 backlog.repos 里没有 nowhere',
     );
+    expect(gh.calls).toEqual([]);
+  });
+
+  it('disables only a repo with push whose clone lacks its remote, until the remote is added', async () => {
+    const t = await start(`
+backlog:
+  repos:
+    demo:
+      template: dev
+      scout: { agent: scout }
+      push: true
+    other:
+      template: dev
+      scout: { agent: scout }
+      push: true
+      remote: upstream
+`);
+    const otherDir = initRepo();
+    git(otherDir, 'remote', 'add', 'upstream', tmpDir('ares1-upstream-'));
+    t.master.store.createRepo({
+      name: 'other',
+      path: otherDir,
+      targetBranch: 'main',
+      verifyCommands: [],
+      setupCommands: [],
+      mergeMode: 'direct',
+    });
+    const key = backlogConfigKey('demo');
+    const missing = `push: true 要推送到远端 origin 并从它拉取，但 ${t.repoDir} 的 git 仓库没有这个远端（它还没有任何远端）。用 git remote add origin <地址> 加上它，或者把 remote 改成已有的远端名`;
+
+    // Each poll reads the repos' remotes first: demo has no origin.
+    t.scripts.scout = () => ({ structured: { gaps: [], proposals: [proposal('一', 'mid')] } });
+    await t.master.backlog.poll();
+    const view = (await (await t.master.app.request('/api/config')).json()) as ConfigView;
+    expect(view.errors).toEqual({ [key]: [missing] });
+    const [demo, other] = t.master.backlog.status().repos;
+    expect(demo?.problems).toEqual([missing]);
+    expect(demo?.scout?.waiting?.reason).toBe(`backlog.repos.demo 配置有误：${missing}`);
+    await expect(t.master.backlog.startScout('demo', 'manual')).rejects.toThrow(InvalidStateError);
+    // The other repo, whose remote is there, works as before: the poll scouted it.
+    expect(other?.problems).toEqual([]);
+    const [scout, ...more] = t.master.store.listScouts();
+    expect(more).toEqual([]);
+    expect(scout?.repoId).toBe(t.master.store.findRepo('other')?.id);
+    expect((await scoutDone(t, scout?.id ?? '')).status).toBe('completed');
+
+    // origin added by hand: the next poll sees it, and demo works again.
+    git(t.repoDir, 'remote', 'add', 'origin', tmpDir('ares1-origin-'));
+    await t.master.backlog.poll();
+    expect(t.master.configWatcher.current.errors).toEqual({});
+    expect(t.master.backlog.status().repos[0]?.problems).toEqual([]);
     expect(gh.calls).toEqual([]);
   });
 

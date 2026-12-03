@@ -166,9 +166,23 @@ export interface RepoTemplates {
   files: TemplateFile[];
 }
 
+/** The git remotes of a registered repo's local clone, as `git remote` lists them. */
+export interface RepoRemotes {
+  /** Where the clone is: the repo's path. */
+  path: string;
+  /** The remotes' names. */
+  names: readonly string[];
+}
+
 export interface LoadOptions {
   /** Each repo's template files, by repo name; repos left out have none. */
   repoSources?: ReadonlyMap<string, RepoTemplateSource>;
+  /**
+   * Each registered repo's git remotes, by repo name: a local backlog repo with push: true whose
+   * clone lacks its `remote` is disabled. Repos left out (not registered, or their remotes could
+   * not be read) are not checked.
+   */
+  repoRemotes?: ReadonlyMap<string, RepoRemotes>;
   /** The configuration loaded before, whose repo templates stand in for files that now fail. */
   previous?: LoadedConfig;
 }
@@ -373,6 +387,12 @@ export function loadConfig(
       continue;
     }
     const problems = checkSource(name, repo);
+    // Pushing and pulling go through the clone's own remote, by name: one it lacks would fail
+    // every round, so the repo is disabled until the remote is added or `remote` names another.
+    const remotes = options.repoRemotes?.get(name);
+    if (repo.push && remotes && !remotes.names.includes(repo.remote)) {
+      problems.push(missingRemote(repo.remote, remotes));
+    }
     if (problems.length > 0) errors[backlogConfigKey(name)] = problems;
   }
   if (repoWarnings.length > 0) {
@@ -622,6 +642,21 @@ export function gitlabConfigKey(repoName: string): string {
 /** Key of a local backlog repo's problems in `errors`. */
 export function backlogConfigKey(repoName: string): string {
   return `config.yaml#backlog.repos.${repoName}`;
+}
+
+/** Why a local backlog repo with push: true is disabled: its clone has no remote `remote`. */
+function missingRemote(remote: string, remotes: RepoRemotes): string {
+  const has =
+    remotes.names.length > 0
+      ? t({
+          zh: `它现有的远端：${joinList(remotes.names)}`,
+          en: `its remotes: ${joinList(remotes.names)}`,
+        })
+      : t({ zh: '它还没有任何远端', en: 'it has no remote yet' });
+  return t({
+    zh: `push: true 要推送到远端 ${remote} 并从它拉取，但 ${remotes.path} 的 git 仓库没有这个远端（${has}）。用 git remote add ${remote} <地址> 加上它，或者把 remote 改成已有的远端名`,
+    en: `push: true pushes to and pulls from the remote ${remote}, but the git repo at ${remotes.path} has no such remote (${has}). Add it with git remote add ${remote} <url>, or set remote to one it has`,
+  });
 }
 
 /**
