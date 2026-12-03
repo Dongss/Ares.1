@@ -13,7 +13,7 @@ import type {
   TemplateFile,
   WorkflowTemplate,
 } from '../config/schema.js';
-import type { RunTimes } from '../engine/times.js';
+import type { Availability, RunTimes } from '../engine/times.js';
 import type { Lang } from '../i18n.js';
 import type {
   AgentAttemptTotals,
@@ -880,6 +880,21 @@ export type KeepAwakeView =
   | { state: 'active'; reason: null; program: string }
   | { state: 'off'; reason: KeepAwakeOffReason; program: string | null }
   | { state: 'unavailable'; reason: KeepAwakeUnavailableReason; program: string | null };
+
+/**
+ * GET /api/availability: how much of the last 24 hours and of the last 7 × 24 hours, both ending
+ * now, the Master could work (the work switch on, the machine awake), and what kept it from
+ * working the rest (`availability` in src/engine/times.ts). Of the Master as a whole: the stats
+ * page's range and repo do not apply.
+ */
+export interface AvailabilityView {
+  /** Now, when the figures were taken (ISO): where both windows end. */
+  at: string;
+  /** The last 24 hours. */
+  day: Availability;
+  /** The last 7 × 24 hours. */
+  week: Availability;
+}
 
 /**
  * GET /api/outages items: an agent of agents.yaml whose outage goes on. It could not reach its

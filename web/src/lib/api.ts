@@ -2,6 +2,7 @@ import type {
   AgentEventRecord,
   AgentOutageView,
   AgentSummary,
+  AvailabilityView,
   BacklogStatus,
   ConfigView,
   DiffView,
@@ -224,6 +225,11 @@ export const api = {
   upgradeCheck: () => request<UpgradeStatus>('POST', '/api/upgrade/check'),
   scouts: () => request<Scout[]>('GET', '/api/scouts'),
   stats: (filter: StatsFilter) => request<StatsView>('GET', `/api/stats?${statsQuery(filter)}`),
+  /**
+   * How much of the last day and week the Master could work (work switched on, the machine
+   * awake); of the Master as a whole, whatever the stats page's range and repo.
+   */
+  availability: () => request<AvailabilityView>('GET', '/api/availability'),
   /**
    * A scout by hand, whichever source the repo's requirements come from (GitHub, GitLab or the
    * backlog); `goal`: a direction it plans its iteration around, refused while the repo has an

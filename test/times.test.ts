@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  availability,
   conflictWaitSpans,
   globalTimeRecordsOf,
   groupedTimeParts,
@@ -672,6 +673,140 @@ describe('sleepsOf', () => {
       workSwitches: [{ ts: at(0), on: false }],
       sleeps: [{ from: at(1), to: at(4) }],
     });
+  });
+});
+
+describe('availability', () => {
+  // Four hours, from minute 0 to minute 240.
+  const window = { from: at(0), to: at(240) };
+  const off = (min: number) => ({ ts: at(min), on: false });
+  const on = (min: number) => ({ ts: at(min), on: true });
+  const sleep = (from: number, to: number) => ({ from: at(from), to: at(to) });
+  /** The parts in minutes, after checking they add up to the total. */
+  const split = (records: Parameters<typeof availability>[1], w = window) => {
+    const a = availability(w, records);
+    expect(a.workingMs + a.switchedOffMs + a.sleptMs).toBe(a.totalMs);
+    expect([a.from, a.to]).toEqual([w.from, w.to]);
+    return {
+      total: a.totalMs / MIN,
+      working: a.workingMs / MIN,
+      off: a.switchedOffMs / MIN,
+      slept: a.sleptMs / MIN,
+    };
+  };
+
+  it('is all working time with the switch never turned off and no sleep', () => {
+    expect(split({})).toEqual({ total: 240, working: 240, off: 0, slept: 0 });
+    expect(split({ workSwitches: [], sleeps: [] })).toEqual(split({}));
+    // Switched on again only: it was on anyway.
+    expect(split({ workSwitches: [on(30)] })).toEqual(split({}));
+  });
+
+  it('tells apart the time the switch was off', () => {
+    expect(split({ workSwitches: [off(60), on(90), off(200)] })).toEqual({
+      total: 240,
+      working: 240 - 30 - 40,
+      off: 30 + 40,
+      slept: 0,
+    });
+    // Turned off twice in a row: off from the first.
+    expect(split({ workSwitches: [off(60), off(70), on(90)] }).off).toBe(30);
+  });
+
+  it('tells apart the time the machine slept with the switch on', () => {
+    expect(split({ sleeps: [sleep(100, 130), sleep(150, 155)] })).toEqual({
+      total: 240,
+      working: 240 - 35,
+      off: 0,
+      slept: 35,
+    });
+  });
+
+  it('counts a sleep with the switch off as switched off', () => {
+    expect(split({ workSwitches: [off(60), on(90)], sleeps: [sleep(70, 80)] })).toEqual({
+      total: 240,
+      working: 210,
+      off: 30,
+      slept: 0,
+    });
+    // Asleep from before the switch went off to after it went on: only the time it was on.
+    expect(split({ workSwitches: [off(60), on(90)], sleeps: [sleep(50, 100)] })).toEqual({
+      total: 240,
+      working: 240 - 30 - 20,
+      off: 30,
+      slept: 10 + 10,
+    });
+  });
+
+  it('cuts sleeps across the ends of the window to the part within it', () => {
+    expect(split({ sleeps: [sleep(-600, 20), sleep(230, 300)] })).toEqual({
+      total: 240,
+      working: 240 - 30,
+      off: 0,
+      slept: 20 + 10,
+    });
+    // Over before the window, or begun after it: none of it.
+    expect(split({ sleeps: [sleep(-60, -10), sleep(240, 300)] }).slept).toBe(0);
+    // Across the whole window.
+    expect(split({ sleeps: [sleep(-60, 300)] })).toEqual({
+      total: 240,
+      working: 0,
+      off: 0,
+      slept: 240,
+    });
+  });
+
+  it('counts sleeps that overlap once', () => {
+    expect(
+      split({ sleeps: [sleep(120, 140), sleep(100, 130), sleep(125, 126), sleep(100, 130)] }),
+    ).toEqual({ total: 240, working: 200, off: 0, slept: 40 });
+  });
+
+  it('goes by the switch before the window for how the window begins', () => {
+    // Turned off yesterday, on again half an hour into the window.
+    expect(split({ workSwitches: [off(-1440), on(30)], sleeps: [sleep(10, 40)] })).toEqual({
+      total: 240,
+      working: 240 - 30 - 10,
+      off: 30,
+      slept: 10,
+    });
+    // Off before the window and never on again: all of it switched off, the sleeps too.
+    expect(split({ workSwitches: [on(-2000), off(-1440)], sleeps: [sleep(10, 40)] })).toEqual({
+      total: 240,
+      working: 0,
+      off: 240,
+      slept: 0,
+    });
+    // On again before the window: none of it.
+    expect(split({ workSwitches: [off(-1440), on(-60)] }).off).toBe(0);
+    // Turned off right as the window begins, and on right as it ends.
+    expect(split({ workSwitches: [off(0), on(240)] }).off).toBe(240);
+  });
+
+  it('splits a window with every kind of time together', () => {
+    // Off 60–90 and from 200 on; asleep 20–40, 80–110 (half off) and 190–260 (mostly off).
+    expect(
+      split({
+        workSwitches: [off(60), on(90), off(200)],
+        sleeps: [sleep(20, 40), sleep(80, 110), sleep(190, 260)],
+      }),
+    ).toEqual({
+      total: 240,
+      working: 240 - 70 - 50,
+      off: 30 + 40,
+      slept: 20 + 20 + 10,
+    });
+  });
+
+  it('is all zeros for a window that ends no later than it begins', () => {
+    const records = { workSwitches: [off(-60)], sleeps: [sleep(-10, 300)] };
+    for (const w of [
+      { from: at(240), to: at(0) },
+      { from: at(60), to: at(60) },
+      { from: 'yesterday', to: at(60) },
+    ]) {
+      expect(split(records, w)).toEqual({ total: 0, working: 0, off: 0, slept: 0 });
+    }
   });
 });
 

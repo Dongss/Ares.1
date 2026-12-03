@@ -48,7 +48,7 @@ import {
   InvalidStateError,
   readAttemptEvents,
 } from '../engine/engine.js';
-import { storedRunTimes } from '../engine/times.js';
+import { availability, globalTimeRecordsOf, storedRunTimes } from '../engine/times.js';
 import type { IssueBridge } from '../github/bridge.js';
 import { join as joinList, t } from '../i18n.js';
 import { type ExecFile, systemNoticeSupported } from '../notify/system.js';
@@ -103,6 +103,7 @@ import { collectStats, STATS_RANGES } from './stats.js';
 import type {
   AgentOutageView,
   AgentSummary,
+  AvailabilityView,
   BacklogStatus,
   CliInfo,
   ConfigView,
@@ -195,6 +196,9 @@ export interface ApiDeps {
 function noBranch(branch: string): string {
   return t({ zh: `分支 ${branch} 不存在`, en: `Branch ${branch} does not exist` });
 }
+
+/** GET /api/availability's shorter window, a day; the longer one is a week of them. */
+const AVAILABILITY_DAY_MS = 24 * 60 * 60_000;
 
 const urlUnsupported = () =>
   t({
@@ -1174,6 +1178,21 @@ export function createApi(deps: ApiDeps): Hono {
     const { range, repo } = query(c, StatsQuery);
     const repoId = repo ? store.getRepo(repo).id : null;
     return c.json(collectStats(store, { range, repoId }) satisfies StatsView);
+  });
+
+  // How much of the last day and week the Master could work. Of the Master as a whole, so neither
+  // the stats page's range nor its repo applies; the work switch and the sleeps are read once.
+  app.get('/api/availability', (c) => {
+    const end = now();
+    const at = new Date(end).toISOString();
+    const records = globalTimeRecordsOf(store);
+    const last = (ms: number) =>
+      availability({ from: new Date(end - ms).toISOString(), to: at }, records);
+    return c.json({
+      at,
+      day: last(AVAILABILITY_DAY_MS),
+      week: last(7 * AVAILABILITY_DAY_MS),
+    } satisfies AvailabilityView);
   });
 
   // ---- the Master upgrading itself --------------------------------------

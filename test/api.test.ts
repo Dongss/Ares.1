@@ -21,6 +21,7 @@ import type {
   AgentEventRecord,
   AgentOutageView,
   AgentSummary,
+  AvailabilityView,
   BacklogRepoStatus,
   BacklogStatus,
   ConfigView,
@@ -5532,6 +5533,67 @@ github:
         ],
       },
     });
+  });
+});
+
+describe('GET /api/availability', () => {
+  const NOW = Date.parse('2026-11-20T12:00:00.000Z');
+  const HOUR = 3_600_000;
+  /** `hours` hours from NOW (negative: before), as ISO. */
+  const hour = (hours: number) => new Date(NOW + hours * HOUR).toISOString();
+  /** An event of no Run, recorded at `hours` from NOW. */
+  const record = (type: string, hours: number, data: Record<string, unknown>) => {
+    const store = (h as Harness).master.store;
+    const e = store.event(null, type, data);
+    store.db.prepare('UPDATE events SET ts = ? WHERE id = ?').run(hour(hours), e.id);
+  };
+
+  it('splits the last day and the last week, both ending now, by the switch and the sleeps', async () => {
+    h = await harness({ master: { now: () => NOW } });
+    // Recorded in the order they happened: each sleep once the machine had been awake a while.
+    record('master.slept', -179, { from: hour(-200), to: hour(-180) });
+    record('master.slept', -159, { from: hour(-170), to: hour(-160) });
+    record('master.working', -100, { on: false });
+    record('master.working', -90, { on: true });
+    record('master.slept', -84, { from: hour(-95), to: hour(-85) });
+    record('master.slept', -19, { from: hour(-30), to: hour(-20) });
+    record('master.working', -10, { on: false });
+    record('master.working', -6, { on: true });
+    record('master.slept', -3, { from: hour(-8), to: hour(-4) });
+
+    const res = await call('GET', '/api/availability');
+    expect(res.status).toBe(200);
+    const view = res.json as AvailabilityView;
+    expect(view).toEqual({
+      at: hour(0),
+      // Off from -10 to -6; asleep from -24 (cut at the window) to -20, and from -6 to -4 (the
+      // rest of that sleep was with the switch off).
+      day: {
+        from: hour(-24),
+        to: hour(0),
+        totalMs: 24 * HOUR,
+        workingMs: (24 - 4 - 6) * HOUR,
+        switchedOffMs: 4 * HOUR,
+        sleptMs: (4 + 2) * HOUR,
+      },
+      // Off from -100 to -90 too; the sleep from -200 to -180 is before it, the one from -170 to
+      // -160 cut at -168, and the one from -95 to -85 half with the switch off.
+      week: {
+        from: hour(-168),
+        to: hour(0),
+        totalMs: 168 * HOUR,
+        workingMs: (168 - 14 - 25) * HOUR,
+        switchedOffMs: (10 + 4) * HOUR,
+        sleptMs: (8 + 5 + 10 + 2) * HOUR,
+      },
+    });
+  });
+
+  it('is all working time without a switch or a sleep recorded', async () => {
+    h = await harness({ master: { now: () => NOW } });
+    const view = (await call('GET', '/api/availability')).json as AvailabilityView;
+    expect(view.day).toMatchObject({ workingMs: 24 * HOUR, switchedOffMs: 0, sleptMs: 0 });
+    expect(view.week).toMatchObject({ workingMs: 168 * HOUR, switchedOffMs: 0, sleptMs: 0 });
   });
 });
 

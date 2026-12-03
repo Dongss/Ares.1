@@ -4,8 +4,9 @@
 // time spent queued behind other Runs, with work switched off, paused, waiting for an approval or
 // a reply, or with the machine asleep is not read as slow agents. The machine's sleeps (the global
 // `master.slept` events) are taken out of every other part first: while it slept, nothing waited
-// for a Run, a human or an agent, it was all stopped. Pure (type imports and src/i18n.ts only):
-// the dashboard imports it.
+// for a Run, a human or an agent, it was all stopped. By the same records, how much of a stretch
+// of time the Master as a whole could work (`availability`), for the stats and home pages. Pure
+// (type imports and src/i18n.ts only): the dashboard imports it.
 
 import { t } from '../i18n.js';
 import type { Approval, Attempt, EventRow, Run, RunStatus } from '../store/types.js';
@@ -383,6 +384,63 @@ export function storedRunTimes(
     events: store.listEvents(run.id),
     ...global,
   });
+}
+
+/**
+ * How a stretch of time went for the Master as a whole: how much of it the Master could work,
+ * and what kept it from working the rest. The three parts add up to the total exactly.
+ */
+export interface Availability {
+  /** Where the stretch begins and ends (ISO). */
+  from: string;
+  to: string;
+  /** From `from` to `to`. */
+  totalMs: number;
+  /**
+   * The work switch on and the machine awake. The time the Master was not running is in it: the
+   * Master cannot tell it apart, as it cannot tell whether the machine slept then.
+   */
+  workingMs: number;
+  /** The work switch off, the machine asleep or not: nothing new would have started anyway. */
+  switchedOffMs: number;
+  /** The machine asleep (`master.slept`) while the work switch was on. */
+  sleptMs: number;
+}
+
+/**
+ * How much of the time from `window.from` to `window.to` the Master could work, by the work
+ * switch and the machine's sleeps. The switch goes first, by the rule the Runs' `stoppedMs` goes
+ * by: before the first switch it was on; within the window, it is as the last switch before
+ * (at the window's start, as the last before the window left it). A sleep while it was off counts
+ * as switched off; one while it was on, as asleep. Sleeps that overlap count once, and only their
+ * part within the window. The rest is working time, the time the Master was not running included:
+ * nothing it records tells it apart. A window that ends no later than it begins is all zeros.
+ */
+export function availability(
+  window: { from: string; to: string },
+  records: GlobalTimeRecords,
+): Availability {
+  const ends = { from: window.from, to: window.to };
+  const from = Date.parse(window.from);
+  const to = Date.parse(window.to);
+  // Also 0 when either time cannot be read: no stretch to split.
+  const totalMs = to > from ? to - from : 0;
+  if (totalMs === 0) return { ...ends, totalMs: 0, workingMs: 0, switchedOffMs: 0, sleptMs: 0 };
+  const switches = records.workSwitches ?? [];
+  const sleeps = merged(
+    (records.sleeps ?? []).map((s) => ({ from: Date.parse(s.from), to: Date.parse(s.to) })),
+  );
+  const switchedOff = switchedOffMs(from, to, switches, (a, b) => b - a);
+  // The sleeps within the window, less those within the time it was switched off.
+  const sleptMs =
+    within(from, to, sleeps) - switchedOffMs(from, to, switches, (a, b) => within(a, b, sleeps));
+  return {
+    ...ends,
+    totalMs,
+    workingMs: totalMs - switchedOff - sleptMs,
+    switchedOffMs: switchedOff,
+    sleptMs,
+  };
 }
 
 /** A part of a Run's time: every field of `RunTimes` but the total. */
