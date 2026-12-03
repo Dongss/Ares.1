@@ -36,6 +36,7 @@ import {
   proposalGroups,
   proposalRedoText,
   type RequirementDraft,
+  remoteSyncOutdatedBy,
   requirementInput,
   resplitOnEdit,
   resplitText,
@@ -100,6 +101,9 @@ function repo(name: string, over: Partial<BacklogRepoStatus> = {}): BacklogRepoS
     budget: { dailyUsd: null, spentToday: 0, reached: false },
     maxRunAttempts: 3,
     pendingProposals: 0,
+    push: false,
+    remote: 'origin',
+    remoteSync: null,
     ...over,
   };
 }
@@ -965,6 +969,16 @@ describe('backlogOutdatedBy', () => {
     for (const type of ['attempt.started', 'github.error', 'upgrade.done', 'run.blocked']) {
       expect(backlogOutdatedBy(type), type).toBe(false);
     }
+  });
+
+  it("reloads what is seen of a repo's git remote on its events, not on a code host's", () => {
+    const git = { platform: 'git', remoteName: 'origin', repo: 'demo' };
+    for (const type of ['github.pushed', 'github.pulled', 'github.diverged', 'github.error']) {
+      expect(remoteSyncOutdatedBy({ type, data: git }), type).toBe(true);
+      expect(remoteSyncOutdatedBy({ type, data: { repo: 'demo' } }), type).toBe(false);
+      expect(remoteSyncOutdatedBy({ type, data: { platform: 'gitlab' } }), type).toBe(false);
+    }
+    expect(remoteSyncOutdatedBy({ type: 'proposal.accepted', data: git })).toBe(false);
   });
 });
 

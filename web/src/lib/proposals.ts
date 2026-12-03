@@ -13,7 +13,12 @@ import {
   REQUIREMENT_TITLE_MAX,
 } from '../../../src/config/flow.js';
 import { join, t } from '../../../src/i18n.js';
-import type { FailedAttempt, ProposalStatus, ScoutProposal } from '../../../src/store/types.js';
+import type {
+  EventRow,
+  FailedAttempt,
+  ProposalStatus,
+  ScoutProposal,
+} from '../../../src/store/types.js';
 import type { ProposalEdit, RequirementInput } from './api.js';
 import { formatTime, type Tone } from './format.js';
 import { type AcceptLimits, badge } from './issues.js';
@@ -788,4 +793,13 @@ export function backlogOutdatedBy(type: string): boolean {
     type === 'run.created' ||
     type === 'run.status'
   );
+}
+
+/**
+ * Whether a live event is about the git remote of a local backlog repo (`github.*` with
+ * `platform: 'git'`: pushed, pulled, diverged, failed), after which what the page shows of the
+ * remote (`BacklogRepoStatus.remoteSync`) is out of date. The code hosts' events are not.
+ */
+export function remoteSyncOutdatedBy(e: Pick<EventRow, 'type' | 'data'>): boolean {
+  return e.type.startsWith('github.') && e.data.platform === 'git';
 }

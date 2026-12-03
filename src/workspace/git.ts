@@ -393,6 +393,42 @@ export async function remoteNames(repo: string): Promise<string[]> {
   return out.split('\n').filter((name) => name !== '');
 }
 
+/** A git remote of a repo: its name, and the URL it fetches from as shown (`remoteUrlShown`). */
+export interface GitRemote {
+  name: string;
+  /** Empty when the remote has no URL. */
+  url: string;
+}
+
+/**
+ * The repo's git remotes in `git remote`'s order, each with the URL it fetches from as
+ * `git remote -v` lists it, without the user, password or token in it (`remoteUrlShown`); throws
+ * GitError when git fails.
+ */
+export async function listRemotes(repo: string): Promise<GitRemote[]> {
+  const names = await remoteNames(repo);
+  const urls = new Map<string, string>();
+  // "<name>\t<url> (fetch)" and "<name>\t<url> (push)"; a path may have spaces.
+  for (const line of (await git(repo, ['remote', '-v'])).split('\n')) {
+    const tab = line.indexOf('\t');
+    const fetched = /^(.*) \(fetch\)$/.exec(line.slice(tab + 1));
+    const name = line.slice(0, tab);
+    if (tab > 0 && fetched && !urls.has(name)) urls.set(name, fetched[1] as string);
+  }
+  return names.map((name) => ({ name, url: remoteUrlShown(urls.get(name) ?? '') }));
+}
+
+/**
+ * A remote's URL as the dashboard shows it, without the user name, password or token in it: of
+ * a URL ("https://me:token@host/x" → "https://host/x") or of the scp-like form
+ * ("me@host:x" → "host:x"). Paths are left as they are.
+ */
+export function remoteUrlShown(url: string): string {
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) return withoutUrlCredentials(url);
+  // git reads "<user>@<host>:<path>" as ssh when no slash comes before the colon.
+  return url.replace(/^[^\s/@]+@(?=[^\s/:@]+:)/, '');
+}
+
 /** How long git may take to fetch from or push to a remote before it is stopped. */
 export const REMOTE_GIT_TIMEOUT_MS = 120_000;
 

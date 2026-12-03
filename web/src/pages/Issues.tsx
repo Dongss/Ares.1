@@ -31,6 +31,7 @@ import { useAction, useReloadOn, useResource } from '../lib/hooks.js';
 import {
   autoAcceptText,
   backlogExample,
+  backlogPushText,
   budgetText,
   CATEGORY,
   deliveryText,
@@ -42,7 +43,9 @@ import {
   issuesUrl,
   platformName,
   pollText,
+  type RemoteSyncLine,
   RISK,
+  remoteSyncLines,
   SCOUT_STATUS,
   scoutGoalBlocker,
   scoutGoalText,
@@ -76,6 +79,7 @@ import {
   proposalRedoText,
   RECENT_PROPOSALS,
   type RequirementDraft,
+  remoteSyncOutdatedBy,
   requirementInput,
   resplitText,
   restartBlocker,
@@ -120,7 +124,7 @@ export function IssuesPage({ config }: { config: ConfigView | undefined }) {
     type === 'run.created';
   useReloadOn(github.reload, (e) => relevant(e.type));
   useReloadOn(gitlab.reload, (e) => relevant(e.type));
-  useReloadOn(backlog.reload, (e) => backlogOutdatedBy(e.type));
+  useReloadOn(backlog.reload, (e) => backlogOutdatedBy(e.type) || remoteSyncOutdatedBy(e));
   useReloadOn(proposals.reload, (e) => backlogOutdatedBy(e.type));
   useReloadOn(scouts.reload, (e) => e.type.startsWith('scout.'));
   const backlogChanged = () => {
@@ -796,7 +800,11 @@ function BacklogRepo(props: {
       {status ? (
         <>
           <Problems problems={status.problems} />
-          <SourceSettings repo={status} config={props.config} />
+          <SourceSettings
+            repo={status}
+            config={props.config}
+            extra={<RemoteSync repo={status} />}
+          />
           {status.scout ? (
             <ScoutAction repo={status} onStarted={props.onScoutStarted} />
           ) : (
@@ -833,6 +841,32 @@ function BacklogRepo(props: {
     </section>
   );
 }
+
+/**
+ * Whether a local backlog repo pushes to a git remote, and with push what was seen of the remote
+ * since the Master started: the last pull and push, a divergence, the latest failure.
+ */
+function RemoteSync({ repo }: { repo: BacklogRepoStatus }) {
+  return (
+    <div className="wide">
+      <dt>{t({ zh: '远端仓库', en: 'Remote' })}</dt>
+      <dd>
+        {backlogPushText(repo)}
+        {remoteSyncLines(repo).map((line) => (
+          <div key={line.text} className={REMOTE_SYNC_CLASS[line.tone]}>
+            {line.text}
+          </div>
+        ))}
+      </dd>
+    </div>
+  );
+}
+
+const REMOTE_SYNC_CLASS: Record<RemoteSyncLine['tone'], string> = {
+  muted: 'muted',
+  attention: 'text-attention',
+  danger: 'text-danger',
+};
 
 /**
  * A requirement a human writes into the repo's local backlog (POST /api/proposals): a button that

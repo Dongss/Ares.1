@@ -37,6 +37,7 @@ import {
   mergeOrAbort,
   pathDiffers,
   pushRemoteBranch,
+  remoteUrlShown,
   removeUntrackedRepoFiles,
   removeWorktree,
   resetHard,
@@ -730,6 +731,29 @@ describe('repos the Master clones or makes', () => {
       'ssh://host/x and https://host/y',
     );
     expect(withoutUrlCredentials('git@github.com:me/repo.git')).toBe('git@github.com:me/repo.git');
+  });
+
+  it("shows a remote's URL without the user name, password or token in it", () => {
+    expect(remoteUrlShown('https://me:ghp_secret@github.com/me/repo.git')).toBe(
+      'https://github.com/me/repo.git',
+    );
+    expect(remoteUrlShown('https://oauth2:token@gitlab.example.com/g/r.git')).toBe(
+      'https://gitlab.example.com/g/r.git',
+    );
+    expect(remoteUrlShown('ssh://git@host:2222/x.git')).toBe('ssh://host:2222/x.git');
+    // The scp-like form loses its user as well.
+    expect(remoteUrlShown('git@github.com:me/repo.git')).toBe('github.com:me/repo.git');
+    expect(remoteUrlShown('me:pw@host:x.git')).toBe('host:x.git');
+    // Without a user, and paths, as they are.
+    for (const url of [
+      'https://github.com/me/repo.git',
+      'github.com:me/repo.git',
+      '/srv/git/a@b:c.git',
+      '../mirror',
+      '',
+    ]) {
+      expect(remoteUrlShown(url), url).toBe(url);
+    }
   });
 
   it('accepts branch names git accepts, never one that looks like an option', async () => {

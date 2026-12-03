@@ -1,4 +1,9 @@
-import type { ConfigView, RepoSourceFieldsInput, RepoSourceInput } from '../../../src/api/types.js';
+import type {
+  ConfigView,
+  RepoGitRemote,
+  RepoSourceFieldsInput,
+  RepoSourceInput,
+} from '../../../src/api/types.js';
 import {
   changeRequestTerms,
   gitRemoteNameProblem,
@@ -341,16 +346,83 @@ function numberOf(text: string): number | undefined {
   return trimmed === '' ? undefined : Number(trimmed);
 }
 
+/** The git remote a local backlog repo's push goes to as the form has it: the default when empty. */
+export function sourceRemote(form: Pick<SourceForm, 'remote'>): string {
+  return form.remote.trim() || REPO_SOURCE_DEFAULTS.remote;
+}
+
+/**
+ * Why a local backlog repo cannot push to the remote the form names: its clone has no remote of
+ * that name, among `remotes` (GET /api/repos/:id/remotes). null when it has, when push is off or
+ * the platform is another, when the name is not valid (`sourceFormProblems` tells that), and
+ * while the remotes are not known (`remotes` undefined: loading, or they could not be read), the
+ * Master checking it on saving then.
+ */
+export function sourceRemoteProblem(
+  form: Pick<SourceForm, 'platform' | 'push' | 'remote'>,
+  remotes: readonly RepoGitRemote[] | undefined,
+): string | null {
+  if (form.platform !== 'backlog' || !form.push || remotes === undefined) return null;
+  const remote = sourceRemote(form);
+  if (gitRemoteNameProblem(remote) !== null) return null;
+  if (remotes.some((r) => r.name === remote)) return null;
+  if (remotes.length === 0) {
+    return t({
+      zh: `本机仓库还没有 git 远端，推送不了：先用 git remote add ${remote} <地址> 加上远端，再开启 push`,
+      en: `The repo's local clone has no git remote yet, so there is nothing to push to: add one with git remote add ${remote} <url> first, then turn push on`,
+    });
+  }
+  const names = join(remotes.map((r) => r.name));
+  return t({
+    zh: `本机仓库没有名为 ${remote} 的远端（现有的：${names}）：从中选一个，或者用 git remote add ${remote} <地址> 加上它`,
+    en: `The repo's local clone has no remote named ${remote} (it has ${names}): choose one of them, or add it with git remote add ${remote} <url>`,
+  });
+}
+
+/** A remote the form offers for `remote`, its URL beside its name. */
+export function remoteOptionLabel(remote: RepoGitRemote): string {
+  return remote.url || t({ zh: '（没有地址）', en: '(no URL)' });
+}
+
+/**
+ * What the form says of the clone's remotes below `remote`: those it has, each with its URL, to
+ * choose from; that they could not be read (`failed`), so the Master checks the remote on
+ * saving. null while they load, and when the clone has none (`sourceRemoteProblem` says so).
+ */
+export function sourceRemotesNote(
+  remotes: readonly RepoGitRemote[] | undefined,
+  failed: boolean,
+): string | null {
+  if (remotes === undefined) {
+    return failed
+      ? t({
+          zh: '读不到本机仓库的 git 远端，保存时由 Master 检查这个远端在不在',
+          en: "Could not read the git remotes of the repo's local clone; the Master checks this one when saving",
+        })
+      : null;
+  }
+  if (remotes.length === 0) return null;
+  const listed = join(
+    remotes.map((r) =>
+      r.url
+        ? t({ zh: `${r.name}（${r.url}）`, en: `${r.name} (${r.url})` })
+        : t({ zh: `${r.name}（没有地址）`, en: `${r.name} (no URL)` }),
+    ),
+  );
+  return t({ zh: `本机仓库的远端：${listed}`, en: `Remotes of the local clone: ${listed}` });
+}
+
 /**
  * What is sure to be refused, told before the form is sent: GitLab without `issues_repo`, a pull
  * or merge request without `push`, no template, a scout agent that cannot scout, and a local
- * backlog repo's push to a remote whose name git would not take (`gitRemoteNameProblem`). The
- * Master checks everything again, so an empty list does not mean it will take the settings: it
- * refuses a remote the repo's clone does not have, say.
+ * backlog repo's push to a remote whose name git would not take (`gitRemoteNameProblem`) or that
+ * its clone does not have, among `remotes` once they are known (`sourceRemoteProblem`). The Master
+ * checks everything again, so an empty list does not mean it will take the settings.
  */
 export function sourceFormProblems(
   form: SourceForm,
   scoutAgents: readonly ScoutAgentOption[],
+  remotes?: readonly RepoGitRemote[],
 ): string[] {
   if (form.platform === 'none') return [];
   const problems: string[] = [];
@@ -379,6 +451,8 @@ export function sourceFormProblems(
     const problem = gitRemoteNameProblem(remote);
     if (problem !== null) problems.push(problem);
   }
+  const missing = sourceRemoteProblem(form, remotes);
+  if (missing !== null) problems.push(missing);
   if (form.platform !== 'backlog' && form.byRequest && !form.push) {
     const terms = changeRequestTerms(form.platform);
     problems.push(

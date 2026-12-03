@@ -137,8 +137,8 @@ export function onboardStepSummary(step: OnboardStep): string {
       });
     case 'source':
       return t({
-        zh: '选需求从哪来：GitHub 或 GitLab 上打了 ares1:ready 标签的 issue，或者 Master 自己保存的本地提案池；再选模板、侦察和自动采纳。Master 把它写进 config.yaml，马上生效。',
-        en: 'Choose where requirements come from: issues labeled ares1:ready on GitHub or GitLab, or the local backlog the Master keeps itself; then the template, the scout and auto-accept. The Master writes it into config.yaml and puts it in use at once.',
+        zh: '选需求从哪来：GitHub 或 GitLab 上打了 ares1:ready 标签的 issue，或者 Master 自己保存的本地提案池；再选模板、侦察和自动采纳。本地提案池的仓库也能推送：勾上 push，从本机仓库现有的 git 远端里选一个（内网的 Gitea、自建的 git 服务器、另一台机器上的裸仓库都行），Master 每轮先从它拉取，合并后推送上去。Master 把它写进 config.yaml，马上生效。',
+        en: "Choose where requirements come from: issues labeled ares1:ready on GitHub or GitLab, or the local backlog the Master keeps itself; then the template, the scout and auto-accept. A local backlog repo can push too: turn push on and pick one of the git remotes of the repo's local clone (an intranet Gitea, a git server of your own, a bare repo on another machine), and each round the Master pulls from it first and pushes what was merged. The Master writes it into config.yaml and puts it in use at once.",
       });
   }
 }

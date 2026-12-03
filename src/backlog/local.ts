@@ -14,7 +14,7 @@
 // instead, through this machine's git and its credentials (target-sync.ts): pulled at the start of
 // each round, pushed at its end.
 
-import type { BacklogStatus } from '../api/types.js';
+import type { BacklogRemoteSync, BacklogStatus } from '../api/types.js';
 import {
   attemptsAllowed,
   authorDecides,
@@ -259,8 +259,9 @@ const CHILD_OVER: readonly IterationChildStatus[] = ['done', 'failed', 'dropped'
 
 /**
  * What the local backlog keeps of a repo whose target branch it keeps in step with a git remote
- * (`push`), besides what `TargetSync` keeps. In memory only: after a restart the first round
- * fetches and pushes again, and tells a divergence or a failure again.
+ * (`push`), besides what `TargetSync` keeps, and shows on the dashboard (`remoteSync`). In memory
+ * only: after a restart the first round fetches and pushes again, and tells a divergence or a
+ * failure again.
  */
 interface RemoteState {
   /** The repo as it was when its remote was first reached: `TargetSync` keys by its id and path. */
@@ -268,14 +269,21 @@ interface RemoteState {
   /** The name of the git remote (`remote`). Another one starts over. */
   remote: string;
   /**
-   * The pair of commits, the target branch's and the remote's, last seen diverged; nothing is
-   * pushed while it is set. Cleared once the two agree again.
+   * The pair of commits, the target branch's and the remote's, last seen diverged, and since
+   * when; nothing is pushed while it is set. Cleared once the two agree again.
    */
-  diverged?: { local: string; remote: string };
-  /** The last fetch or push failed: a failure now goes on the streak (`repeated`). */
-  failing: boolean;
+  diverged?: { local: string; remote: string; since: string };
+  /**
+   * The last fetch or push failed, and why: a failure now goes on the streak (`repeated`).
+   * Cleared by a round that reached the remote with no failure.
+   */
+  error?: { op: 'pull' | 'push'; message: string; at: string };
   /** The round's fetch fast-forwarded the target branch (`github.pulled`). */
   pulled: boolean;
+  /** The last fetch that reached the remote, and the commit of the target branch there. */
+  lastPull?: { at: string; commit: string | null };
+  /** The last push (`github.pushed`), and the commit pushed. */
+  lastPush?: { at: string; commit: string };
 }
 
 /** The repos (by id) whose git remote a round reached, and those it failed to. */
@@ -327,7 +335,8 @@ interface RemoteRound {
  *   until they agree again, a human merging them (`github.diverged`, `repeated` for the same pair
  *   of commits seen again). A fetch or a push that fails is recorded (`github.error`, `repeated`
  *   from the second failure in a row of the repo) and tried again next round. The events carry
- *   `platform: 'git'` and the remote's name (`remoteName`).
+ *   `platform: 'git'` and the remote's name (`remoteName`). The dashboard shows the last pull and
+ *   push, a divergence and the latest failure (`status`, its `remoteSync`).
  * Polls on its own timer (`backlog.poll_minutes`), whether or not GitHub is configured. Accepting
  * without a human, starting the next steps of iterations and automatic scouts only happen while
  * the work switch is on; the pulling and pushing happen either way.
@@ -498,7 +507,7 @@ export class LocalBacklog {
       }
       // A failure in a row no more once a round reached the remote with no failure.
       for (const [id, state] of this.remotes) {
-        if (round.reached.has(id) && !round.failed.has(id)) state.failing = false;
+        if (round.reached.has(id) && !round.failed.has(id)) state.error = undefined;
       }
       this.forgetRemotes();
       // Repos taken out of backlog.repos.
@@ -536,6 +545,23 @@ export class LocalBacklog {
    * remote's or branch's.
    */
   private remoteState(repo: Repo, cfg: BacklogRepoConfig): RemoteState {
+    const current = this.keptRemote(repo, cfg);
+    if (current) return current;
+    const kept = this.remotes.get(repo.id);
+    if (kept) this.target.forget(kept.repo);
+    const state: RemoteState = { repo, remote: cfg.remote, pulled: false };
+    this.remotes.set(repo.id, state);
+    return state;
+  }
+
+  /**
+   * What is kept of the repo's git remote, as long as it is still that of the repo as it is and of
+   * the remote `remote` names (see `remoteState`); undefined otherwise.
+   */
+  private keptRemote(
+    repo: Pick<Repo, 'id' | 'path' | 'targetBranch'>,
+    cfg: BacklogRepoConfig,
+  ): RemoteState | undefined {
     const kept = this.remotes.get(repo.id);
     if (
       kept?.remote === cfg.remote &&
@@ -544,10 +570,7 @@ export class LocalBacklog {
     ) {
       return kept;
     }
-    if (kept) this.target.forget(kept.repo);
-    const state: RemoteState = { repo, remote: cfg.remote, failing: false, pulled: false };
-    this.remotes.set(repo.id, state);
-    return state;
+    return undefined;
   }
 
   /**
@@ -587,9 +610,10 @@ export class LocalBacklog {
       // Nothing was fetched: a Run of the repo merges.
       if (fetched === undefined) return 'skipped';
       round.reached.add(repo.id);
+      state.lastPull = { at: nowIso(), commit: fetched };
       return state.pulled ? 'pulled' : 'reached';
     } catch (err) {
-      this.remoteFailed(repo, state, round, err);
+      this.remoteFailed(repo, state, round, 'pull', err);
       return 'failed';
     }
   }
@@ -611,7 +635,7 @@ export class LocalBacklog {
       if (await this.target.push(repo, gitTransport(repo, cfg.remote))) round.reached.add(repo.id);
       return true;
     } catch (err) {
-      this.remoteFailed(repo, state, round, err);
+      this.remoteFailed(repo, state, round, 'push', err);
       return false;
     }
   }
@@ -619,11 +643,15 @@ export class LocalBacklog {
   /**
    * Record an event about the repo's git remote (`github.*`), with `platform: 'git'` and the
    * remote's name in its data, so that the dashboard and the notifications name the remote. A
-   * fast-forward (`github.pulled`) is kept for the round too (`RemoteState.pulled`).
+   * fast-forward (`github.pulled`) is kept for the round too (`RemoteState.pulled`), and a push
+   * (`github.pushed`) for the dashboard (`RemoteState.lastPush`).
    */
   private remoteEvent(repo: Repo, type: string, data: Record<string, unknown>): void {
     const state = this.remotes.get(repo.id);
     if (state && type === 'github.pulled') state.pulled = true;
+    if (state && type === 'github.pushed' && typeof data.head === 'string') {
+      state.lastPush = { at: nowIso(), commit: data.head };
+    }
     const remoteName = state?.remote ?? REPO_SOURCE_DEFAULTS.remote;
     this.deps.store.event(null, type, { ...data, platform: 'git', remoteName });
   }
@@ -639,7 +667,7 @@ export class LocalBacklog {
     if (!state) return;
     const seen = state.diverged;
     const repeated = seen?.local === local && seen.remote === remote;
-    state.diverged = { local, remote };
+    state.diverged = { local, remote, since: repeated ? seen.since : nowIso() };
     this.remoteEvent(repo, 'github.diverged', {
       repo: repo.name,
       branch: repo.targetBranch,
@@ -650,19 +678,26 @@ export class LocalBacklog {
   }
 
   /**
-   * Record that fetching from or pushing to the repo's git remote failed (`github.error`), and
-   * keep it as the latest error for the dashboard. `repeated` from the second failure in a row of
-   * the repo, which notifies no more; the streak ends with a round that reached the remote with
-   * no failure.
+   * Record that fetching from (`op: 'pull'`) or pushing to the repo's git remote failed
+   * (`github.error`), and keep it as the repo's error (`RemoteState.error`) and the latest error of
+   * the round for the dashboard. `repeated` from the second failure in a row of the repo, which
+   * notifies no more; the streak ends with a round that reached the remote with no failure.
    */
-  private remoteFailed(repo: Repo, state: RemoteState, round: RemoteRound, err: unknown): void {
+  private remoteFailed(
+    repo: Repo,
+    state: RemoteState,
+    round: RemoteRound,
+    op: 'pull' | 'push',
+    err: unknown,
+  ): void {
     round.failed.add(repo.id);
+    const message = errorMessage(err);
     this.remoteEvent(repo, 'github.error', {
       repo: repo.name,
-      message: errorMessage(err),
-      ...(state.failing ? { repeated: true } : {}),
+      message,
+      ...(state.error ? { repeated: true } : {}),
     });
-    state.failing = true;
+    state.error = { op, message, at: nowIso() };
     this.report(err);
   }
 
@@ -1830,6 +1865,9 @@ export class LocalBacklog {
               .filter((p) => p.iterationId === null).length +
             this.localIterations(repo, 'pending').length
           : 0,
+        push: cfg.push,
+        remote: cfg.remote,
+        remoteSync: cfg.push ? this.remoteSync(repo, cfg) : null,
       };
     });
     return {
@@ -1838,6 +1876,21 @@ export class LocalBacklog {
       lastPollAt: this.lastPollAt,
       lastError: this.lastError,
       repos,
+    };
+  }
+
+  /**
+   * What was seen of the git remote of a repo with push (`RemoteState`): nothing yet when the repo
+   * is not registered, no round reached the remote since the Master started, or what is kept is of
+   * another remote, path or target branch, which the next round starts over.
+   */
+  private remoteSync(repo: Repo | undefined, cfg: BacklogRepoConfig): BacklogRemoteSync {
+    const kept = repo ? this.keptRemote(repo, cfg) : undefined;
+    return {
+      lastPull: kept?.lastPull ?? null,
+      lastPush: kept?.lastPush ?? null,
+      diverged: kept?.diverged ?? null,
+      error: kept?.error ?? null,
     };
   }
 }

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import type { ConfigView, RepoSourceSettings } from '../../../src/api/types.js';
+import type { ConfigView, RepoGitRemote, RepoSourceSettings } from '../../../src/api/types.js';
 import { AgentSchema, TemplateSchema } from '../../../src/config/schema.js';
 import { setLang } from '../../../src/i18n.js';
 import { ApiError } from './api.js';
@@ -7,6 +7,7 @@ import {
   MAX_RISKS,
   maxRiskLabel,
   noScoutAgentNote,
+  remoteOptionLabel,
   SOURCE_PLATFORMS,
   type SourceForm,
   scoutAgentLabel,
@@ -15,6 +16,9 @@ import {
   sourceFormProblems,
   sourcePlatformHint,
   sourcePlatformLabel,
+  sourceRemote,
+  sourceRemoteProblem,
+  sourceRemotesNote,
   sourceRequest,
   sourceSaveFailure,
   sourceTemplateOptions,
@@ -455,6 +459,63 @@ describe('what the source form tells before sending', () => {
   });
 });
 
+describe("the clone's remotes in the source form", () => {
+  const agents = scoutAgentOptions(view());
+  const remotes = [
+    { name: 'origin', url: 'github.com:me/app.git' },
+    { name: 'mirror', url: '' },
+  ];
+
+  it('takes the default remote, or one named, the clone has', () => {
+    expect(sourceRemote(form({ remote: ' ' }))).toBe('origin');
+    expect(sourceRemote(form({ remote: ' mirror ' }))).toBe('mirror');
+    expect(sourceRemoteProblem(form({ push: true }), remotes)).toBeNull();
+    expect(sourceRemoteProblem(form({ push: true, remote: ' ' }), remotes)).toBeNull();
+    expect(sourceRemoteProblem(form({ push: true, remote: 'mirror ' }), remotes)).toBeNull();
+    expect(sourceFormProblems(form({ push: true, remote: 'mirror' }), agents, remotes)).toEqual([]);
+  });
+
+  it('tells a remote the clone lacks, and a clone without remotes', () => {
+    expect(sourceRemoteProblem(form({ push: true, remote: 'upstream' }), remotes)).toBe(
+      '本机仓库没有名为 upstream 的远端（现有的：origin、mirror）：从中选一个，或者用 git remote add upstream <地址> 加上它',
+    );
+    expect(sourceRemoteProblem(form({ push: true }), [])).toBe(
+      '本机仓库还没有 git 远端，推送不了：先用 git remote add origin <地址> 加上远端，再开启 push',
+    );
+    // Among the form's problems, so it cannot be saved.
+    expect(sourceFormProblems(form({ push: true, remote: 'upstream' }), agents, remotes)).toEqual([
+      expect.stringContaining('没有名为 upstream 的远端'),
+    ]);
+  });
+
+  it('checks nothing while the remotes are not known, without push, or elsewhere', () => {
+    expect(sourceRemoteProblem(form({ push: true, remote: 'upstream' }), undefined)).toBeNull();
+    expect(sourceFormProblems(form({ push: true, remote: 'upstream' }), agents)).toEqual([]);
+    expect(sourceRemoteProblem(form({ remote: 'upstream' }), remotes)).toBeNull();
+    expect(sourceRemoteProblem(form({ platform: 'github', push: true }), [])).toBeNull();
+    expect(sourceRemoteProblem(form({ platform: 'none', push: true }), [])).toBeNull();
+    // A name git would not take is told once, as such.
+    expect(sourceFormProblems(form({ push: true, remote: '-x' }), agents, remotes)).toEqual([
+      '远端名 "-x" 不合法：不能以 - 或 . 开头',
+    ]);
+  });
+
+  it('lists the remotes to choose from, or says they could not be read', () => {
+    expect(sourceRemotesNote(remotes, false)).toBe(
+      '本机仓库的远端：origin（github.com:me/app.git）、mirror（没有地址）',
+    );
+    expect(remoteOptionLabel(remotes[0] as RepoGitRemote)).toBe('github.com:me/app.git');
+    expect(remoteOptionLabel(remotes[1] as RepoGitRemote)).toBe('（没有地址）');
+    // The problem says it already.
+    expect(sourceRemotesNote([], false)).toBeNull();
+    // Loading.
+    expect(sourceRemotesNote(undefined, false)).toBeNull();
+    expect(sourceRemotesNote(undefined, true)).toBe(
+      '读不到本机仓库的 git 远端，保存时由 Master 检查这个远端在不在',
+    );
+  });
+});
+
 describe('a failed save', () => {
   it("lists the Master's problems one by one, or tells its message", () => {
     expect(sourceSaveFailure(new ApiError('x', 400, ['模板 nope 不存在或无效']))).toEqual({
@@ -496,8 +557,25 @@ describe('the source form in English', () => {
       ),
       ...sourceFormProblems(form({ platform: 'github', byRequest: true }), []),
       ...sourceFormProblems(form({ push: true, remote: '../x' }), []),
+      ...sourceFormProblems(form({ push: true, remote: 'up' }), [], [{ name: 'origin', url: '' }]),
+      sourceRemoteProblem(form({ push: true }), []) ?? '',
+      sourceRemotesNote(
+        [
+          { name: 'origin', url: 'https://example.com/a.git' },
+          { name: 'b', url: '' },
+        ],
+        false,
+      ) ?? '',
+      sourceRemotesNote(undefined, true) ?? '',
+      remoteOptionLabel({ name: 'b', url: '' }),
       sourceSaveFailure(new ApiError('x', 400, ['p'])).error,
     ];
+    expect(texts).toContain(
+      "The repo's local clone has no remote named up (it has origin): choose one of them, or add it with git remote add up <url>",
+    );
+    expect(texts).toContain(
+      'Remotes of the local clone: origin (https://example.com/a.git), b (no URL)',
+    );
     expect(texts).toContain(
       '"../x" is not a valid remote name: it may only contain letters, digits, ., _ and -',
     );

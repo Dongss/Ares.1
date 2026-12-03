@@ -671,13 +671,14 @@ API：
 | `auto_merge`、`max_run_attempts` | 同名 | |
 | `daily_budget_usd` | `daily_budget_usd` | 留空表示不限 |
 | `push` | `push` | GitHub、GitLab：合并后把目标分支推送到 GitHub、GitLab；本地提案池：合并后推送到 git 远端，每轮先从它拉取、快进 |
-| `remote` | `remote` | 只有本地提案池有，勾上 `push` 才显示：本机仓库的 git 远端名（`git remote` 列出的），留空就是 `origin` |
+| `remote` | `remote` | 只有本地提案池有，勾上 `push` 才显示：本机仓库的 git 远端名（`git remote` 列出的），留空就是 `origin`。输入框可以从本机仓库现有的远端里选，下面列出每个远端的名字和地址 |
 | `deliver` | `deliver` | 只有 GitHub、GitLab 有；在 GitHub 上是 `push` 或 `pr`，在 GitLab 上是 `push` 或 `mr` |
 
 - 只把和默认值不同的项写进文件（默认值：`auto_accept.max_risk: none`、`auto_accept.max_size: L`、`auto_merge: false`、`max_run_attempts: 3`、`scout.auto: true`、`scout.interval_minutes: 0`、`scout.max_proposals: 5`、`push: false`、`deliver: push`、`remote: origin`），留空的数字和留空的 `remote` 也不写，`config.yaml` 保持简洁；效果和写上默认值一样。
 - 换平台时表单里填过的其他项都留着，换回来还在；只是保存时只带选定平台有的字段。
 - 本地提案池取消勾选 `push` 时 `remote` 输入框隐藏，条目里原来的 `remote` 照样写回文件，再勾上时还在；这时填的不是合法远端名的不写。
-- 有些问题在发出去之前就能看出来，表单上用提醒色逐条列出，并且「保存」按钮不能点：选了 GitLab 却没填 `issues_repo`、`deliver` 选了 `pr` / `mr` 却没勾 `push`、本地提案池勾了 `push` 而 `remote` 不是合法的 git 远端名（只能有英文字母、数字和 `.` `_` `-`，不能以 `-` 或 `.` 开头等，和 `config.yaml` 的校验一样）、没有模板可选、已经设置的侦察 Agent 不能只读运行或已不存在。本机仓库有没有这个远端要 Master 查，保存时才知道。
+- 有些问题在发出去之前就能看出来，表单上用提醒色逐条列出，并且「保存」按钮不能点：选了 GitLab 却没填 `issues_repo`、`deliver` 选了 `pr` / `mr` 却没勾 `push`、本地提案池勾了 `push` 而 `remote` 不是合法的 git 远端名（只能有英文字母、数字和 `.` `_` `-`，不能以 `-` 或 `.` 开头等，和 `config.yaml` 的校验一样）或者本机仓库没有这个远端（列出现有的远端；一个远端都没有时提示先 `git remote add`）、没有模板可选、已经设置的侦察 Agent 不能只读运行或已不存在。
+- 本机仓库的远端是表单打开时读的（`GET /api/repos/:id/remotes`，见下面的「API」）。在终端里加了远端之后点远端列表后面的「重新读取远端」，不用关掉表单。读不出来时（目录没了、git 出错）表单写明读不到，不拦保存，由 Master 保存时检查。
 - 保存成功后表单收起，仓库列表和配置都重新读取，「需求来源」一行显示新的来源。
 - Master 拒绝时（400）表单不收起，`problems` 逐条列在表单上；配置当前就加载不了（409）时显示 Master 给的原因，先去「配置」页看是哪里出错、手动改好。
 
@@ -733,6 +734,8 @@ Master 这样改写 `config.yaml`：
 - 404：仓库没有登记。
 
 同一时刻只有一次在改写（整个过程是同步的），两次设置不会交错写坏文件。
+
+表单列出、预先检查的远端来自 `GET /api/repos/:id/remotes`（`:id` 是仓库的 id 或名字），什么都不改。按 `git remote` 的顺序返回本机仓库的每个 git 远端 `{ "name": "origin", "url": "github.com:me/app.git" }`：`url` 是拉取用的地址（`git remote -v` 里 `(fetch)` 那个），去掉了其中的用户名、密码和 token（`https://me:token@host/x` 写成 `https://host/x`，`git@host:x` 写成 `host:x`），本机路径原样；远端没有地址时是空字符串。仓库没有远端时返回 `[]`。远端读不出来（目录没了、git 出错）返回 409 和原因，没登记的仓库返回 404。
 
 ## 仓库自带的流程模板
 
@@ -1312,12 +1315,12 @@ backlog:
 
 - `push`：默认 `false`，Run 只合进本地目标分支，Master 不拉取也不推送。`true` 时按下面说的拉取和推送。
 - `remote`：本机仓库（看板「仓库」页登记的路径）的 git 远端名，就是 `git remote` 列出的名字，默认 `origin`。Master 只认名字，地址由本机仓库自己的 git 配置决定（`git remote get-url <远端名>` 看得到），要换地址用 `git remote set-url`。名字只能有英文字母、数字和 `.` `_` `-`，不能以 `-` 或 `.` 开头，不能有 `..`，不能以 `.lock` 结尾，最多 100 个字符；不合法时 `config.yaml` 校验不通过。`push: false` 时 `remote` 不起作用，但写了照样校验。
-- 也可以在看板「仓库」页设置：本地提案池的表单有 `push` 勾选框，勾上后填 `remote`（见「在看板上设置仓库的需求来源」）。
+- 也可以在看板「仓库」页或接入向导里设置：本地提案池的表单有 `push` 勾选框，勾上后从本机仓库现有的远端里选 `remote`，没有这个远端时保存按钮不能点（见「在看板上设置仓库的需求来源」）。
 - 改了保存后自动生效，不用重启。仓库去掉 `push`、换了 `remote`、从 `backlog.repos` 里删掉或者在看板上重新登记时，Master 忘掉之前记下的推送和受阻状态，再打开时从头开始（第一轮照样推送一次）。
 
 #### 远端不存在时
 
-`push: true` 而本机仓库没有 `remote` 这个远端时，只停用这个仓库（不侦察、不采纳、不建 Run，也不拉取、不推送），看板「配置」页在 `config.yaml#backlog.repos.<仓库名>` 下写明原因，列出本机仓库现有的远端；别的仓库照常工作。在看板上设置需求来源时保存就被拦下，返回 400，`config.yaml` 不变（见「在看板上设置仓库的需求来源」的「API」）。
+`push: true` 而本机仓库没有 `remote` 这个远端时，只停用这个仓库（不侦察、不采纳、不建 Run，也不拉取、不推送），看板「配置」页在 `config.yaml#backlog.repos.<仓库名>` 下写明原因，列出本机仓库现有的远端；别的仓库照常工作。在看板上设置需求来源时表单就提示、不能保存；绕过表单直接调用 API 的，保存被拦下，返回 400，`config.yaml` 不变（见「在看板上设置仓库的需求来源」的「API」）。
 
 用 `git remote add <远端名> <地址>` 加上这个远端（或者把 `remote` 改成已有的远端名）后，下一轮检查开始时就恢复：Master 在启动时、每轮检查（GitHub、GitLab 和本地提案池的都算）开始时、目标分支动了之后，以及在看板「仓库」页增加、修改或删除仓库之后，和重新读仓库自带的模板一起重新读各仓库的远端；`push: true` 的仓库的远端变了时配置重新加载，事件列表里记一条 `config.reloaded`。远端读不出来（目录没了、git 出错）的仓库这时不检查，由别的问题（比如目标分支读不出来）报出来。
 
@@ -1370,6 +1373,19 @@ Master 没人照看，不能停下来等人输密码，所以这些 git 命令�
 - 拉取或推送失败（连不上、要输入密码、没有权限、推送被拒绝、超时等）：每次都记一条 `github.error`，通知「远端仓库访问失败：<仓库名>」，正文是错误信息的第一行，点开是「需求」页。同一个仓库连续失败时，从第二次起记的带 `repeated: true`，不再通知；有一轮连上了远端（拉取或推送成功）、又没有失败之后重新开始，之后再失败会再通知。看板「需求」页本地提案池卡片上写着上一轮没做成的事，就是最近一次的错误信息，有一轮全部做成后消失。
 - 受阻和分叉：通知「没能拉取远端仓库上的新提交：<仓库名>」，次数见上面。
 - 推送成功、快进成功不通知。
+
+#### 在看板上看同步状态
+
+看板「需求」页本地提案池里每个仓库的卡片上有一行「远端仓库」：没开 `push` 时写「不推送」；开了时写推送到哪个远端，下面逐行列出 Master 启动以来看到的情况：
+
+- 上次拉取：时间，以及那时远端目标分支所在的提交（远端还没有这个分支时写明，推送时建上）。每轮拉取连上远端就更新，不管有没有新提交；有 Run 在合并、这一轮没拉取时不变。
+- 上次推送：时间和推送的提交（每次 `github.pushed`）。
+- 分叉时（提醒色）：从什么时候起、两边各是哪个提交，以及要你手动合并后推送。分叉消失后不再显示。
+- 最近一次拉取或推送失败时（错误色）：是拉取还是推送、时间和 git 的报错（地址里的用户名和密码已去掉），看了就知道是该补凭据还是处理分叉。有一轮连上了远端、又没有失败之后消失。
+
+这些只记在 Master 的内存里，重启后是空的（写「Master 启动以来还没有」），下一轮检查后补上。远端的事件（`platform: 'git'` 的 `github.*`）到来时卡片自动刷新；只拉取了、没有新提交的那几轮不记事件，要看最新的拉取时间就点「立即检查」。
+
+API 是 `GET /api/backlog` 里每个仓库的 `push`、`remote` 和 `remoteSync`，见「本地提案池的 API」。
 
 ### 侦察怎么调度
 
@@ -1545,7 +1561,7 @@ Master 没人照看，不能停下来等人输密码，所以这些 git 命令�
 
 ### 本地提案池的 API
 
-- `GET /api/backlog`：本地提案池的状态。`enabled` 表示 `config.yaml` 有 `backlog` 一节，`pollMinutes` 是 `backlog.poll_minutes`，`lastPollAt` 是上一轮检查的时间（还没检查过时为 `null`），`lastError` 是上一轮没做成的事（下一轮全部做成后清空）。`repos` 按 `backlog.repos` 的顺序列出每个仓库，字段和 `GET /api/github`、`GET /api/gitlab` 里每个仓库共有的部分相同：`name`、`template`、`problems`（Master 为什么不能处理这个仓库，比如配置有误、没在看板上登记）、`scout`（`agent`、`auto`、`intervalMinutes`、`maxProposals`、`running`、`lastAt`，`waiting`：上一轮检查时自动侦察为什么没开始，以及 `openIteration`：仓库进行中的迭代 `{ id, title }`，没有时为 `null`，有时手动侦察不能带方向，见「给侦察一句方向」；没配侦察时为 `null`）、`autoAccept`（`maxRisk`、`maxSize`、`maxPerDay`、当天已自动采纳的 `usedToday`）、`autoMerge`、`budget`（`dailyUsd`、`spentToday`、`reached`）、`maxRunAttempts`（`max_run_attempts`），另外 `pendingProposals` 是等人或等自动采纳的提案数：等采纳的迭代算一条，它的子项不算。`GET /api/github` 和 `GET /api/gitlab` 里每个仓库也有 `maxRunAttempts`。
+- `GET /api/backlog`：本地提案池的状态。`enabled` 表示 `config.yaml` 有 `backlog` 一节，`pollMinutes` 是 `backlog.poll_minutes`，`lastPollAt` 是上一轮检查的时间（还没检查过时为 `null`），`lastError` 是上一轮没做成的事（下一轮全部做成后清空）。`repos` 按 `backlog.repos` 的顺序列出每个仓库，字段和 `GET /api/github`、`GET /api/gitlab` 里每个仓库共有的部分相同：`name`、`template`、`problems`（Master 为什么不能处理这个仓库，比如配置有误、没在看板上登记）、`scout`（`agent`、`auto`、`intervalMinutes`、`maxProposals`、`running`、`lastAt`，`waiting`：上一轮检查时自动侦察为什么没开始，以及 `openIteration`：仓库进行中的迭代 `{ id, title }`，没有时为 `null`，有时手动侦察不能带方向，见「给侦察一句方向」；没配侦察时为 `null`）、`autoAccept`（`maxRisk`、`maxSize`、`maxPerDay`、当天已自动采纳的 `usedToday`）、`autoMerge`、`budget`（`dailyUsd`、`spentToday`、`reached`）、`maxRunAttempts`（`max_run_attempts`），另外 `pendingProposals` 是等人或等自动采纳的提案数：等采纳的迭代算一条，它的子项不算。`GET /api/github` 和 `GET /api/gitlab` 里每个仓库也有 `maxRunAttempts`。和 git 远端的同步（见「推送到 git 远端」一节的「在看板上看同步状态」）：`push`、`remote`（远端名，没开 `push` 时也有）和 `remoteSync`，没开 `push` 时为 `null`，开了时是 `{ lastPull, lastPush, diverged, error }`，各项没有时为 `null`：`lastPull` 是上次连上远端的拉取 `{ at, commit }`（`commit` 是那时远端目标分支所在的提交，远端还没有这个分支时为 `null`），`lastPush` 是上次推送 `{ at, commit }`，`diverged` 是分叉中的两个提交和最早看到它们的时间 `{ local, remote, since }`，`error` 是最近一次失败 `{ op, message, at }`（`op` 为 `pull` 或 `push`，`message` 用 Master 的语言，有一轮连上远端又没有失败后为 `null`）。这些只在 Master 的内存里，重启后各项为 `null`，下一轮检查后补上。
 - `POST /api/backlog/poll`：马上检查一轮（跟踪迭代、为依赖完成的子项建 Run，记下失败的 Run、重做到时间的提案，自动采纳范围内的待处理提案和迭代，能开始的自动侦察），不等下一轮；返回检查后的状态，格式同上。
 - `GET /api/proposals`：本地提案，新的在前。参数 `repo`（仓库名或 id）只列这个仓库的，`status`（`pending`、`accepted`、`rejected`、`failed`）只列这个状态的，`limit`（1–500 的整数）最多返回几条，不写时全部返回。每一项除了提案本身的字段（`id`、`repoId`、`scoutId`、`author`（`scout` 侦察提的，`human` 人写的）、`title`、`category`、`size`、`risk`、`why`、`evidence`、`what`、`acceptance`、`status`、`rejectReason`、`auto`、`runId`（最近一次建出的 Run）、`attempt`（`runId` 是第几次尝试，从 1 起）、`failures`（失败过的每次尝试，旧的在前：`runId`、`attempt`、`stage`、`error`）、`redo`（最近一次 Run 失败后怎么办：`pending` 等着重做，`exhausted` 次数用完了，其余时候为 `null`）、`iterationId`（所属的迭代，不属于迭代时为 `null`）、`dependsOn`（依赖的同一迭代里的提案 id）、`createdAt`、`decidedAt`、`editedAt`（人最近一次修改它的时间，没改过时为 `null`）），还有仓库名 `repo`、最近一次建出的 Run 的状态 `runStatus`（还没采纳时为 `null`）、预计什么时候重做 `redoAt`（ISO 时间，不在等重做时为 `null`）、一共能跑几次 `maxAttempts`（这个仓库的 `max_run_attempts`，已经跑过的次数 `attempt` 比它多时取 `attempt`；仓库已经不在 `backlog.repos` 里时为 `null`）和能不能重新开始 `restartable`（「已失败」、所属迭代还要它时为 `true`，见「重新开始」）。参数不合法时返回 400，仓库不存在时返回 404。
 - `POST /api/proposals`：人写一条需求进本地提案池，请求体见上面的「人写需求」。成功时返回 201 和 `{ proposal, run? }`：写进去的提案（格式同上，`author` 为 `human`），马上开工时还有建出的 Run（格式同 `GET /api/runs` 的各项），先存着时没有 `run`。请求体不合法（标题或要做什么为空、超长、枚举值不对、有不认识的字段）时返回 400；仓库三处都没有或没在看板上登记时返回 404；仓库的需求来自 GitHub 或 GitLab、配置有误时返回 409；要马上开工但建不了 Run 时也返回 409，提案留在「待处理」，错误里写明它的 id。

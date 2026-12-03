@@ -40,6 +40,7 @@ import type {
   RawLogMissing,
   RepoDetection,
   RepoEnvRejected,
+  RepoGitRemote,
   RepoSourceRejected,
   RepoTrial,
   RepoTrialService,
@@ -3532,6 +3533,9 @@ backlog:
           budget: { dailyUsd: 5, spentToday: 0, reached: false },
           maxRunAttempts: 3,
           pendingProposals: 1,
+          push: false,
+          remote: 'origin',
+          remoteSync: null,
         },
         {
           name: 'other',
@@ -3543,6 +3547,9 @@ backlog:
           budget: { dailyUsd: null, spentToday: 0, reached: false },
           maxRunAttempts: 3,
           pendingProposals: 0,
+          push: false,
+          remote: 'origin',
+          remoteSync: null,
         },
       ] satisfies BacklogRepoStatus[],
     });
@@ -3571,6 +3578,143 @@ backlog:
       repos: [],
     } satisfies BacklogStatus);
     expect((await call('GET', '/api/proposals')).json).toEqual([]);
+  });
+
+  it("gives what was seen of a repo's git remote: the last pull and push, a divergence, the latest failure", async () => {
+    const repoDir = initRepo();
+    const remote = tmpDir('ares1-remote-');
+    git(remote, 'init', '-q', '--bare', '-b', 'main');
+    git(repoDir, 'remote', 'add', 'origin', remote);
+    gh = new FakeGitHub();
+    const t = await harness({
+      agents: AGENTS,
+      config: 'backlog:\n  repos:\n    demo:\n      template: dev\n      push: true\n',
+      github: gh,
+      repoDir,
+    });
+    h = t;
+    const repoStatus = async () =>
+      ((await call('GET', '/api/backlog')).json as BacklogStatus).repos[0];
+    const sync = async () => (await repoStatus())?.remoteSync;
+    /** Commit `file` in the clone at `dir`; returns the commit. */
+    const commit = (dir: string, file: string) => {
+      writeFile(join(dir, file), `${file}\n`);
+      git(dir, 'add', '-A');
+      git(dir, 'commit', '-q', '-m', file);
+      return git(dir, 'rev-parse', 'HEAD');
+    };
+
+    // Nothing seen before the first round.
+    expect(await repoStatus()).toMatchObject({
+      push: true,
+      remote: 'origin',
+      remoteSync: { lastPull: null, lastPush: null, diverged: null, error: null },
+    });
+
+    // The remote had no main yet: the push created it.
+    const first = git(repoDir, 'rev-parse', 'main');
+    await t.master.backlog.poll();
+    const created = await sync();
+    expect(created).toEqual({
+      lastPull: { at: expect.any(String), commit: null },
+      lastPush: { at: expect.any(String), commit: first },
+      diverged: null,
+      error: null,
+    });
+
+    // Commits on both sides: diverged, and nothing pushed.
+    const other = tmpDir('ares1-other-');
+    git(other, 'clone', '-q', remote, '.');
+    git(other, 'config', 'user.email', 'other@example.com');
+    git(other, 'config', 'user.name', 'Other');
+    const theirs = commit(other, 'theirs.txt');
+    git(other, 'push', '-q', 'origin', 'main');
+    const ours = commit(repoDir, 'ours.txt');
+    await t.master.backlog.poll();
+    const diverged = await sync();
+    expect(diverged).toEqual({
+      lastPull: { at: expect.any(String), commit: theirs },
+      lastPush: created?.lastPush,
+      diverged: { local: ours, remote: theirs, since: expect.any(String) },
+      error: null,
+    });
+    // Seen again: still since it was first seen, the pull of this round.
+    await t.master.backlog.poll();
+    const again = await sync();
+    expect(again?.diverged).toEqual(diverged?.diverged);
+    expect(again?.lastPull).toEqual({ at: expect.any(String), commit: theirs });
+
+    // Out of reach: the latest failure, what was seen before kept.
+    git(repoDir, 'remote', 'set-url', 'origin', join(tmpDir('ares1-gone-'), 'nothing-here'));
+    await t.master.backlog.poll();
+    expect(await sync()).toEqual({
+      lastPull: again?.lastPull,
+      lastPush: created?.lastPush,
+      diverged: diverged?.diverged,
+      error: {
+        op: 'pull',
+        message: expect.stringMatching(/^从远端 origin 拉取 main 失败：/),
+        at: expect.any(String),
+      },
+    });
+
+    // Reached again, the two merged by a human: no divergence, no failure.
+    git(repoDir, 'remote', 'set-url', 'origin', remote);
+    git(repoDir, 'merge', '-q', '--no-edit', theirs);
+    const merged = git(repoDir, 'rev-parse', 'main');
+    await t.master.backlog.poll();
+    expect(await sync()).toEqual({
+      lastPull: { at: expect.any(String), commit: theirs },
+      lastPush: { at: expect.any(String), commit: merged },
+      diverged: null,
+      error: null,
+    });
+    expect(git(remote, 'rev-parse', 'refs/heads/main')).toBe(merged);
+
+    // The push refused while the fetch works.
+    git(repoDir, 'remote', 'set-url', '--push', 'origin', join(tmpDir('ares1-gone-'), 'nope'));
+    commit(repoDir, 'later.txt');
+    await t.master.backlog.poll();
+    expect(await sync()).toMatchObject({
+      lastPull: { commit: merged },
+      lastPush: { commit: merged },
+      diverged: null,
+      error: { op: 'push', message: expect.stringMatching(/^推送 main 到远端 origin 失败：/) },
+    });
+
+    // push: false: nothing of the remote, the name it has kept.
+    writeFile(
+      join(t.home, 'config.yaml'),
+      'backlog:\n  repos:\n    demo:\n      template: dev\n      remote: origin\n',
+    );
+    expect(t.master.configWatcher.reload()).toBe(true);
+    expect(await repoStatus()).toMatchObject({ push: false, remote: 'origin', remoteSync: null });
+  });
+
+  it("gives the remote's failure in English", async () => {
+    const repoDir = initRepo();
+    git(repoDir, 'remote', 'add', 'upstream', join(tmpDir('ares1-gone-'), 'nothing-here'));
+    gh = new FakeGitHub();
+    h = await harness({
+      agents: AGENTS,
+      config:
+        'language: en\nbacklog:\n  repos:\n    demo:\n      template: dev\n      push: true\n      remote: upstream\n',
+      github: gh,
+      repoDir,
+    });
+    setLang('en');
+    await h.master.backlog.poll();
+    const status = (await call('GET', '/api/backlog')).json as BacklogStatus;
+    expect(status.repos[0]).toMatchObject({ push: true, remote: 'upstream' });
+    const error = status.repos[0]?.remoteSync?.error;
+    // The fetch failed, then the push: the latest is the push's.
+    expect(error).toEqual({
+      op: 'push',
+      message: expect.stringMatching(/^Pushing main to the remote upstream failed: /),
+      at: expect.any(String),
+    });
+    // git's own output follows the colon, in whatever language git speaks here.
+    expect(error?.message.split(': ')[0]).not.toMatch(/[一-鿿]/);
   });
 
   it('lists proposals newest first, filtered by repo and status', async () => {
@@ -7158,6 +7302,54 @@ describe('trying a repo’s commands', () => {
   });
 });
 
+describe('GET /api/repos/:id/remotes', () => {
+  it("lists the remotes of the repo's clone, their URLs without user names or passwords", async () => {
+    const repoDir = initRepo();
+    git(repoDir, 'remote', 'add', 'mirror', '/srv/mirror.git');
+    git(repoDir, 'remote', 'add', 'origin', 'https://me:ghp_secret@example.com/me/demo.git');
+    git(repoDir, 'remote', 'add', 'upstream', 'alice@example.com:team/demo.git');
+    // Pushed elsewhere: the URL it fetches from is the one listed.
+    git(repoDir, 'remote', 'set-url', '--push', 'origin', 'https://me:pw@example.com/push.git');
+    h = await harness({ repoDir });
+
+    const res = await call('GET', `/api/repos/${h.repo.id}/remotes`);
+    expect(res.status).toBe(200);
+    expect(res.json).toEqual([
+      { name: 'mirror', url: '/srv/mirror.git' },
+      { name: 'origin', url: 'https://example.com/me/demo.git' },
+      { name: 'upstream', url: 'example.com:team/demo.git' },
+    ] satisfies RepoGitRemote[]);
+    expect(res.text).not.toMatch(/ghp_secret|alice|me:|push\.git/);
+    // By name as well.
+    expect((await call('GET', '/api/repos/demo/remotes')).json).toEqual(res.json);
+    // Saves nothing.
+    expect(git(repoDir, 'remote', 'get-url', 'origin')).toBe(
+      'https://me:ghp_secret@example.com/me/demo.git',
+    );
+
+    // A clone without remotes has none.
+    const empty = initRepo();
+    expect((await call('POST', '/api/repos', { name: 'empty', path: empty })).status).toBe(201);
+    expect(await call('GET', '/api/repos/empty/remotes')).toMatchObject({ status: 200, json: [] });
+  });
+
+  it("answers 404 for no such repo, 409 when its clone's remotes cannot be read", async () => {
+    h = await harness();
+    expect((await call('GET', '/api/repos/nowhere/remotes')).status).toBe(404);
+    const dir = initRepo();
+    expect((await call('POST', '/api/repos', { name: 'gone', path: dir })).status).toBe(201);
+    rmSync(dir, { recursive: true, force: true });
+    const res = await call('GET', '/api/repos/gone/remotes');
+    expect(res.status).toBe(409);
+    expect(res.json.error).toMatch(/^读不到仓库 gone 的 git 远端：/);
+    setLang('en');
+    const en = await call('GET', '/api/repos/gone/remotes');
+    expect(en.status).toBe(409);
+    // git's own output, if any, follows the colon, in whatever language git speaks here.
+    expect(en.json.error).toMatch(/^Could not read the git remotes of repo gone: /);
+  });
+});
+
 describe('PUT /api/repos/:id/source', () => {
   const AGENTS = `${TEST_AGENTS_YAML}
   scout:
@@ -7355,6 +7547,13 @@ describe('PUT /api/repos/:id/source', () => {
       max_run_attempts: 3,
       daily_budget_usd: null,
     };
+    // The config.yaml written on first start, with its comments.
+    const comments = () =>
+      configText()
+        .split('\n')
+        .filter((line) => line.trimStart().startsWith('#'));
+    const commented = comments();
+    expect(commented.length).toBeGreaterThan(10);
 
     const saved = await put({
       platform: 'backlog',
@@ -7373,6 +7572,7 @@ describe('PUT /api/repos/:id/source', () => {
       push: true,
       remote: 'upstream',
     });
+    expect(comments()).toEqual(commented);
     expect(t.master.config.master.backlog?.repos.demo).toMatchObject({
       push: true,
       remote: 'upstream',
@@ -7380,6 +7580,24 @@ describe('PUT /api/repos/:id/source', () => {
     expect(((await call('GET', '/api/config')).json as ConfigView).repoSources).toEqual(
       view.repoSources,
     );
+    // Put in use at once: the next round pushes the target branch to the remote named.
+    await t.master.backlog.poll();
+    const head = git(t.repoDir, 'rev-parse', 'main');
+    expect(git(bare, 'rev-parse', 'refs/heads/main')).toBe(head);
+    const status = (await call('GET', '/api/backlog')).json as BacklogStatus;
+    expect(status.repos).toEqual([
+      expect.objectContaining({
+        name: 'demo',
+        push: true,
+        remote: 'upstream',
+        remoteSync: {
+          lastPull: { at: expect.any(String), commit: null },
+          lastPush: { at: expect.any(String), commit: head },
+          diverged: null,
+          error: null,
+        },
+      }),
+    ]);
 
     // A remote the clone does not have, as config.yaml's loading tells it; a name git would not
     // take, as the body's. config.yaml stays as it was.

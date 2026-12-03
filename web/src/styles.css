@@ -1601,6 +1601,10 @@ textarea:focus {
   margin: 0 0 12px;
   min-height: 34px;
 }
+/* The remotes of a local backlog repo's clone, below the box naming the one it pushes to. */
+.source-remotes {
+  margin: -4px 0 12px;
+}
 /* The edit form's service: the start command, then its ready path and timeout side by side. */
 .serve-fields {
   margin: 0 0 14px;

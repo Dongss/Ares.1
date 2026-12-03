@@ -89,6 +89,7 @@ import {
   GitError,
   initEmptyRepo,
   isGitRepo,
+  listRemotes,
   validBranchName,
 } from '../workspace/git.js';
 import { acceptanceResults } from './acceptance.js';
@@ -124,6 +125,7 @@ import type {
   RepoEnvRejected,
   RepoEnvVarProblem,
   RepoFilesInput,
+  RepoGitRemote,
   RepoInputSource,
   RepoPatchInput,
   RepoServeInput,
@@ -983,6 +985,26 @@ export function createApi(deps: ApiDeps): Hono {
       ...detectProjectCommands(root),
       ...detectContainerImage(imageFiles),
     } satisfies RepoDetection);
+  });
+
+  // The git remotes of the repo's clone, in `git remote`'s order, each with the URL it fetches
+  // from without the user name, password or token in it: those a local backlog repo's `remote`
+  // may name, which the source form offers and checks against. 409 when git cannot read them
+  // (the directory gone, say). Saves nothing.
+  app.get('/api/repos/:id/remotes', async (c) => {
+    const repo = store.getRepo(c.req.param('id'));
+    let remotes: RepoGitRemote[];
+    try {
+      remotes = await listRemotes(repo.path);
+    } catch (err) {
+      throw new InvalidStateError(
+        t({
+          zh: `读不到仓库 ${repo.name} 的 git 远端：${errorMessage(err)}`,
+          en: `Could not read the git remotes of repo ${repo.name}: ${errorMessage(err)}`,
+        }),
+      );
+    }
+    return c.json(remotes satisfies RepoGitRemote[]);
   });
 
   // Runs the setup commands, then starts the service and stops it once it answers, then runs the

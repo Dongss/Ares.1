@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
+import type { BacklogRepoStatus } from '../../../src/api/types.js';
 import { type ProposalSize, type Risk, repoDeliversByPr } from '../../../src/config/flow.js';
 import { BacklogSchema, GitHubSchema, GitLabSchema } from '../../../src/config/schema.js';
 import { setLang } from '../../../src/i18n.js';
@@ -7,6 +8,7 @@ import {
   acceptRanges,
   autoAcceptText,
   backlogExample,
+  backlogPushText,
   budgetText,
   CATEGORY,
   deliveryText,
@@ -22,6 +24,7 @@ import {
   platformName,
   proposalKindsText,
   RISK,
+  remoteSyncLines,
   SCOUT_STATUS,
   scoutGoalBlocker,
   scoutGoalText,
@@ -423,6 +426,106 @@ describe('issues display in English', () => {
     expect(SCOUT_STATUS.unreachable).toMatchObject({ label: 'API unreachable', tone: 'attention' });
     expect(RISK.mid).toMatchObject({ label: 'Medium risk', tone: 'attention' });
     expect(CATEGORY.bug).toBe('Bug');
+  });
+});
+
+describe("a local backlog repo's git remote", () => {
+  afterEach(() => setLang('zh'));
+  const now = new Date(2026, 11, 3, 18, 0, 0);
+  const at = (hours: number, minutes: number) =>
+    new Date(2026, 11, 3, hours, minutes, 0).toISOString();
+  const seen = {
+    remote: 'origin',
+    remoteSync: {
+      lastPull: { at: at(17, 55), commit: 'cccc3333dddd4444' },
+      lastPush: { at: at(17, 50), commit: 'abcdef1234567890' },
+      diverged: { local: 'aaaa1111bbbb2222', remote: 'cccc3333dddd4444', since: at(17, 40) },
+      error: { op: 'push', message: 'Permission denied', at: at(17, 55) },
+    },
+  } satisfies Pick<BacklogRepoStatus, 'remote' | 'remoteSync'>;
+  const nothing = { lastPull: null, lastPush: null, diverged: null, error: null };
+
+  it('tells whether it pushes, and to which remote', () => {
+    expect(backlogPushText({ push: true, remote: 'upstream' })).toBe(
+      '推送到远端仓库 upstream：每轮检查先从它拉取并快进目标分支，最后把合并的提交推送上去',
+    );
+    expect(backlogPushText({ push: false, remote: 'origin' })).toBe(
+      '不推送：只合并到本地目标分支，由你推送',
+    );
+  });
+
+  it('tells the last pull and push, a divergence and the latest failure', () => {
+    expect(remoteSyncLines(seen, now)).toEqual([
+      { tone: 'muted', text: '上次拉取：17:55:00，origin 上的目标分支在 cccc3333' },
+      { tone: 'muted', text: '上次推送：17:50:00（abcdef12）' },
+      {
+        tone: 'attention',
+        text: '已分叉（17:40:00 起）：目标分支和远端仓库 origin 上的各有对方没有的提交（本地 aaaa1111，origin cccc3333），不会自动合并，要你手动合并后推送；在此之前不推送',
+      },
+      {
+        tone: 'danger',
+        text: '推送到远端仓库 origin 失败（17:55:00），下一轮检查重试：Permission denied',
+      },
+    ]);
+    const pullFailed = {
+      ...seen,
+      remoteSync: { ...seen.remoteSync, error: { ...seen.remoteSync.error, op: 'pull' as const } },
+    };
+    expect(remoteSyncLines(pullFailed, now).at(-1)?.text).toBe(
+      '从远端仓库 origin 拉取失败（17:55:00），下一轮检查重试：Permission denied',
+    );
+  });
+
+  it('tells a remote without the target branch, and nothing seen yet', () => {
+    const empty = {
+      remote: 'origin',
+      remoteSync: { ...nothing, lastPull: { at: at(17, 55), commit: null } },
+    };
+    expect(remoteSyncLines(empty, now)).toEqual([
+      { tone: 'muted', text: '上次拉取：17:55:00，origin 上还没有目标分支，推送时建上' },
+      { tone: 'muted', text: '上次推送：Master 启动以来还没有' },
+    ]);
+    expect(remoteSyncLines({ remote: 'origin', remoteSync: nothing }, now)).toEqual([
+      { tone: 'muted', text: '上次拉取：Master 启动以来还没有' },
+      { tone: 'muted', text: '上次推送：Master 启动以来还没有' },
+    ]);
+    // Without push, nothing.
+    expect(remoteSyncLines({ remote: 'origin', remoteSync: null }, now)).toEqual([]);
+  });
+
+  it('has no Chinese left in English', () => {
+    setLang('en');
+    const texts = [
+      backlogPushText({ push: true, remote: 'origin' }),
+      backlogPushText({ push: false, remote: 'origin' }),
+      ...remoteSyncLines(seen, now).map((l) => l.text),
+      ...remoteSyncLines(
+        {
+          remote: 'origin',
+          remoteSync: {
+            ...nothing,
+            lastPull: { at: at(17, 55), commit: null },
+            error: { op: 'pull', message: 'denied', at: at(17, 55) },
+          },
+        },
+        now,
+      ).map((l) => l.text),
+      ...remoteSyncLines({ remote: 'origin', remoteSync: nothing }, now).map((l) => l.text),
+    ];
+    expect(texts).toEqual([
+      'Pushed to the remote origin: each check first pulls from it and fast-forwards the target branch, and last pushes what was merged',
+      'Not pushed: merges stay in the local target branch, and you push',
+      'Last pull: 17:55:00, the target branch on origin at cccc3333',
+      'Last push: 17:50:00 (abcdef12)',
+      'Diverged since 17:40:00: the target branch and the one on the remote origin each have commits the other lacks (local aaaa1111, origin cccc3333), and they are not merged by themselves. Merge them by hand and push; until then nothing is pushed',
+      'Pushing to the remote origin failed (17:55:00); retrying at the next check: Permission denied',
+      'Last pull: 17:55:00; origin has no target branch yet, which the push creates',
+      'Last push: none since the Master started',
+      'Pulling from the remote origin failed (17:55:00); retrying at the next check: denied',
+      'Last pull: none since the Master started',
+      'Last push: none since the Master started',
+    ]);
+    expect(texts.join('\n')).not.toMatch(/[一-鿿]/);
   });
 });
 

@@ -127,6 +127,7 @@ import {
   type MaxRisk,
   maxRiskLabel,
   noScoutAgentNote,
+  remoteOptionLabel,
   SOURCE_PLATFORMS,
   type SourceForm,
   type SourceSaveFailure,
@@ -136,6 +137,7 @@ import {
   sourceFormProblems,
   sourcePlatformHint,
   sourcePlatformLabel,
+  sourceRemotesNote,
   sourceRequest,
   sourceSaveFailure,
   sourceTemplateOptions,
@@ -687,10 +689,11 @@ function TrialRowView({ row }: { row: TrialRow }) {
 
 /**
  * The form that sets where the repo's requirements come from: the Master rewrites the repo's
- * entry in config.yaml and reloads it. Each field is named after its key there. `onSaved` gets
- * the configuration the Master answers with, the repo's new source in it. `cancelLabel`: the
- * text of the button that leaves without saving; `heading`: whether the form says what it is
- * (false where the page around it says so already).
+ * entry in config.yaml and reloads it. Each field is named after its key there; a local backlog
+ * repo's `remote` is chosen among the remotes of its clone, which the form reads and checks the
+ * name against before saving. `onSaved` gets the configuration the Master answers with, the
+ * repo's new source in it. `cancelLabel`: the text of the button that leaves without saving;
+ * `heading`: whether the form says what it is (false where the page around it says so already).
  */
 export function SourceSettings(props: {
   repo: Repo;
@@ -706,14 +709,20 @@ export function SourceSettings(props: {
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<SourceSaveFailure>();
   const radios = useId();
+  const remoteList = useId();
   const set = <K extends keyof SourceForm>(key: K, value: SourceForm[K]) =>
     setForm((f) => ({ ...f, [key]: value }));
+  // The clone's remotes, which a local backlog repo's push may go to. Not read, nothing is
+  // checked against them: the Master checks the remote on saving.
+  const remotes = useResource(() => api.repoRemotes(repo.id), `remotes:${repo.id}`);
+  const knownRemotes = remotes.error ? undefined : remotes.data;
+  const remotesNote = sourceRemotesNote(knownRemotes, remotes.error !== undefined);
 
   // What is set now stays offered even when it is no longer valid, so the form shows it.
   const templates = sourceTemplateOptions(config, repo.name, initial.template);
   const scoutAgents = scoutAgentOptions(config, initial.scoutAgent || undefined);
   const noScoutAgent = noScoutAgentNote(config);
-  const problems = sourceFormProblems(form, scoutAgents);
+  const problems = sourceFormProblems(form, scoutAgents, knownRemotes);
   const host = form.platform === 'github' || form.platform === 'gitlab' ? form.platform : null;
   const terms = changeRequestTerms(host ?? undefined);
 
@@ -1040,7 +1049,13 @@ export function SourceSettings(props: {
                   value={form.remote}
                   onChange={(e) => set('remote', e.target.value)}
                   placeholder={REPO_SOURCE_DEFAULTS.remote}
+                  list={remoteList}
                 />
+                <datalist id={remoteList}>
+                  {(knownRemotes ?? []).map((r) => (
+                    <option key={r.name} value={r.name} label={remoteOptionLabel(r)} />
+                  ))}
+                </datalist>
               </label>
             )}
             {host && (
@@ -1068,6 +1083,21 @@ export function SourceSettings(props: {
               </label>
             )}
           </div>
+          {!host && form.push && (
+            <p className="hint source-remotes">
+              {remotesNote}{' '}
+              <button
+                type="button"
+                className="link"
+                onClick={remotes.reload}
+                disabled={remotes.loading}
+              >
+                {remotes.loading
+                  ? t({ zh: '读取中…', en: 'Reading…' })
+                  : t({ zh: '重新读取远端', en: 'Read the remotes again' })}
+              </button>
+            </p>
+          )}
         </fieldset>
       )}
 

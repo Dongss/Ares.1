@@ -19,6 +19,7 @@ import type {
   RepoEnvInput,
   RepoEnvVarProblem,
   RepoFilesInput,
+  RepoGitRemote,
   RepoInput,
   RepoPatchInput,
   RepoSourceInput,
@@ -173,6 +174,9 @@ export const api = {
     request<ConfigView>('PUT', `/api/repos/${id(repoId)}/source`, input),
   /** Setup and verify commands suggested by the files committed on the repo's target branch. */
   detectRepo: (repoId: string) => request<RepoDetection>('GET', `/api/repos/${id(repoId)}/detect`),
+  /** The git remotes of the repo's clone, their URLs without user names or passwords. */
+  repoRemotes: (repoId: string) =>
+    request<RepoGitRemote[]>('GET', `/api/repos/${id(repoId)}/remotes`),
   /**
    * Starts trying the repo's setup and verify commands: `commands` instead of the registered
    * ones, which stay as they are.

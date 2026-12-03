@@ -1,4 +1,9 @@
-import type { GitHubRepoStatus, GitHubStatus, UpgradeStatus } from '../../../src/api/types.js';
+import type {
+  BacklogRepoStatus,
+  GitHubRepoStatus,
+  GitHubStatus,
+  UpgradeStatus,
+} from '../../../src/api/types.js';
 import {
   type AutoAcceptRule,
   acceptSplit,
@@ -11,6 +16,7 @@ import {
   repoDeliversByPr,
 } from '../../../src/config/flow.js';
 import { join, t } from '../../../src/i18n.js';
+import { enRemote, zhRemote } from '../../../src/notify/notice.js';
 import type {
   HostPlatform,
   RunIssue,
@@ -18,7 +24,7 @@ import type {
   ScoutProposal,
   ScoutStatus,
 } from '../../../src/store/types.js';
-import { formatCost, formatMinutes, formatTime, type Tone } from './format.js';
+import { formatCost, formatMinutes, formatTime, shortSha, type Tone } from './format.js';
 
 // Display helpers for the issues of a code host (GitHub or GitLab) and AI scouts. Labels are
 // getters, so they are picked in the language in use when read, not when this module is imported.
@@ -284,6 +290,101 @@ export function deliveryText(repo: Pick<GitHubRepoStatus, 'deliver' | 'push'>): 
         zh: '推送：只合并到本地目标分支，由你推送',
         en: 'Push: merges stay in the local target branch, and you push',
       });
+}
+
+/**
+ * Whether a local backlog repo keeps its target branch in step with a git remote (`push` and
+ * `remote`): 「推送到远端仓库 origin：……」, or merges staying in the local target branch.
+ */
+export function backlogPushText(repo: Pick<BacklogRepoStatus, 'push' | 'remote'>): string {
+  return repo.push
+    ? t({
+        zh: `推送到${zhRemote(repo.remote)}：每轮检查先从它拉取并快进目标分支，最后把合并的提交推送上去`,
+        en: `Pushed to ${enRemote(repo.remote)}: each check first pulls from it and fast-forwards the target branch, and last pushes what was merged`,
+      })
+    : t({
+        zh: '不推送：只合并到本地目标分支，由你推送',
+        en: 'Not pushed: merges stay in the local target branch, and you push',
+      });
+}
+
+/** A line of what was seen of a local backlog repo's git remote, and its tone. */
+export interface RemoteSyncLine {
+  text: string;
+  tone: Extract<Tone, 'muted' | 'attention' | 'danger'>;
+}
+
+/**
+ * What was seen of a local backlog repo's git remote since the Master started (`remoteSync`), a
+ * line each: the last pull and the last push with their commits, then a divergence and the
+ * latest failure when there are. None when push is off.
+ */
+export function remoteSyncLines(
+  repo: Pick<BacklogRepoStatus, 'remote' | 'remoteSync'>,
+  now = new Date(),
+): RemoteSyncLine[] {
+  const sync = repo.remoteSync;
+  if (!sync) return [];
+  const remote = repo.remote;
+  const time = (iso: string) => formatTime(iso, now);
+  const lines: RemoteSyncLine[] = [];
+  const { lastPull, lastPush, diverged, error } = sync;
+  lines.push({
+    tone: 'muted',
+    text: !lastPull
+      ? t({
+          zh: '上次拉取：Master 启动以来还没有',
+          en: 'Last pull: none since the Master started',
+        })
+      : lastPull.commit
+        ? t({
+            zh: `上次拉取：${time(lastPull.at)}，${remote} 上的目标分支在 ${shortSha(lastPull.commit)}`,
+            en: `Last pull: ${time(lastPull.at)}, the target branch on ${remote} at ${shortSha(lastPull.commit)}`,
+          })
+        : t({
+            zh: `上次拉取：${time(lastPull.at)}，${remote} 上还没有目标分支，推送时建上`,
+            en: `Last pull: ${time(lastPull.at)}; ${remote} has no target branch yet, which the push creates`,
+          }),
+  });
+  lines.push({
+    tone: 'muted',
+    text: lastPush
+      ? t({
+          zh: `上次推送：${time(lastPush.at)}（${shortSha(lastPush.commit)}）`,
+          en: `Last push: ${time(lastPush.at)} (${shortSha(lastPush.commit)})`,
+        })
+      : t({
+          zh: '上次推送：Master 启动以来还没有',
+          en: 'Last push: none since the Master started',
+        }),
+  });
+  if (diverged) {
+    const local = shortSha(diverged.local);
+    const theirs = shortSha(diverged.remote);
+    lines.push({
+      tone: 'attention',
+      text: t({
+        zh: `已分叉（${time(diverged.since)} 起）：目标分支和${zhRemote(remote, '上的')}各有对方没有的提交（本地 ${local}，${remote} ${theirs}），不会自动合并，要你手动合并后推送；在此之前不推送`,
+        en: `Diverged since ${time(diverged.since)}: the target branch and the one on ${enRemote(remote)} each have commits the other lacks (local ${local}, ${remote} ${theirs}), and they are not merged by themselves. Merge them by hand and push; until then nothing is pushed`,
+      }),
+    });
+  }
+  if (error) {
+    lines.push({
+      tone: 'danger',
+      text:
+        error.op === 'pull'
+          ? t({
+              zh: `从${zhRemote(remote, '拉取失败')}（${time(error.at)}），下一轮检查重试：${error.message}`,
+              en: `Pulling from ${enRemote(remote)} failed (${time(error.at)}); retrying at the next check: ${error.message}`,
+            })
+          : t({
+              zh: `推送到${zhRemote(remote, '失败')}（${time(error.at)}），下一轮检查重试：${error.message}`,
+              en: `Pushing to ${enRemote(remote)} failed (${time(error.at)}); retrying at the next check: ${error.message}`,
+            }),
+    });
+  }
+  return lines;
 }
 
 function upgradeState(state: UpgradeStatus['state']): string {

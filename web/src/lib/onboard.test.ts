@@ -305,6 +305,8 @@ describe('the steps', () => {
     expect(onboardStepSummary('trial')).toContain('环境变量和私密文件');
     expect(onboardStepSummary('trial')).toContain('镜像');
     expect(onboardStepSummary('source')).toContain('ares1:ready');
+    // A local backlog repo pushes to a git remote of its clone too.
+    expect(onboardStepSummary('source')).toContain('本地提案池的仓库也能推送');
     expect(onboardEntryHint()).toContain('环境变量和私密文件');
   });
 

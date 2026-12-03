@@ -1058,6 +1058,50 @@ export interface BacklogRepoStatus extends ProposalSourceStatus {
    * as one, accepted or rejected as a whole, and its steps not at all.
    */
   pendingProposals: number;
+  /**
+   * The target branch is kept in step with the git remote `remote` of the repo's clone: pulled
+   * from at the start of each round, pushed to at its end.
+   */
+  push: boolean;
+  /** The name of that git remote (`remote`), whether push is on or not. */
+  remote: string;
+  /**
+   * What the Master saw of the remote since it started; null while push is off. Kept in memory
+   * only: empty after a restart until a round reaches the remote again.
+   */
+  remoteSync: BacklogRemoteSync | null;
+}
+
+/** What the Master saw of a local backlog repo's git remote (`BacklogRepoStatus.remoteSync`). */
+export interface BacklogRemoteSync {
+  /**
+   * The last fetch that reached the remote: when, and the commit the target branch was at there;
+   * commit null when the remote has no such branch (yet).
+   */
+  lastPull: { at: string; commit: string | null } | null;
+  /** The last push of the target branch: when, and the commit pushed. */
+  lastPush: { at: string; commit: string } | null;
+  /**
+   * The target branch (`local`) and the remote's (`remote`) have diverged, each with commits the
+   * other lacks: nothing is pushed until a human merges the two. `since`: when the Master first
+   * saw this pair.
+   */
+  diverged: { local: string; remote: string; since: string } | null;
+  /**
+   * The last fetch (`op: 'pull'`) or push that failed, git's message in the Master's language;
+   * null once a round reached the remote with no failure.
+   */
+  error: { op: 'pull' | 'push'; message: string; at: string } | null;
+}
+
+/**
+ * GET /api/repos/:id/remotes: a git remote of the repo's clone, with the URL it fetches from,
+ * without the user name, password or token in it.
+ */
+export interface RepoGitRemote {
+  name: string;
+  /** Empty when the remote has no URL. */
+  url: string;
 }
 
 /** GET /api/backlog: the local backlog of the repos without GitHub. */
