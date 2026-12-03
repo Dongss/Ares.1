@@ -256,7 +256,8 @@ export function runProcess(opts: ProcessOptions): RunningProcess {
   return { pid: child.pid, command, done, stop: () => stop('stopped') };
 }
 
-function shellQuote(arg: string): string {
+/** `arg` as one word for sh: as it is when nothing in it is special, else single-quoted. */
+export function shellQuote(arg: string): string {
   if (/^[\w@%+=:,./-]+$/.test(arg)) return arg;
   return `'${arg.replace(/'/g, `'\\''`)}'`;
 }

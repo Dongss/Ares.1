@@ -2,12 +2,20 @@
 // remote is: the project on GitHub or GitLab (through the code host's client) or a plain git
 // remote. The remote's commits are pulled by fast-forwarding, the target branch is pushed once
 // it moved, and what was pushed and why a fast-forward was refused are remembered here. How the
-// remote is reached is the caller's (`TargetTransport`), and so is what happens when the two
-// diverge (`TargetSyncHooks.diverged`).
+// remote is reached is the caller's (`TargetTransport`; a plain git remote's is `gitTransport`),
+// and so is what happens when the two diverge (`TargetSyncHooks.diverged`).
 
 import type { Store } from '../store/store.js';
 import type { Repo, Run } from '../store/types.js';
-import { fastForwardBranch, isAncestor, revParse } from './git.js';
+import {
+  fastForwardBranch,
+  fetchRemoteBranch,
+  isAncestor,
+  pushRemoteBranch,
+  type RemoteGitOptions,
+  revParse,
+  setRemoteTracking,
+} from './git.js';
 
 /** How the target branch reaches its remote, for one repo. */
 export interface TargetTransport {
@@ -24,6 +32,24 @@ export interface TargetTransport {
    * `head`, which the remote has, so that `git status` there stays honest.
    */
   track(head: string): Promise<void>;
+}
+
+/**
+ * The transport of a plain git remote of the repo's clone, by its name (`remote`): the Master's
+ * own git with this machine's credentials, never asking for a password (`fetchRemoteBranch`,
+ * `pushRemoteBranch`), and the clone's remote-tracking branch of the target branch on that remote
+ * kept in step (`setRemoteTracking`).
+ */
+export function gitTransport(
+  repo: Pick<Repo, 'path' | 'targetBranch'>,
+  remote: string,
+  opts: RemoteGitOptions = {},
+): TargetTransport {
+  return {
+    fetch: (path, branch) => fetchRemoteBranch(path, remote, branch, opts),
+    push: (path, branch) => pushRemoteBranch(path, remote, branch, opts),
+    track: (head) => setRemoteTracking(repo.path, remote, repo.targetBranch, head),
+  };
 }
 
 /** What the caller of a `TargetSync` decides and records. */

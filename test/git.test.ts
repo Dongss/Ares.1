@@ -27,6 +27,7 @@ import {
   conflictedFiles,
   currentBranch,
   fastForwardBranch,
+  fetchRemoteBranch,
   filesWithConflictMarkers,
   GitError,
   hasChanges,
@@ -35,10 +36,12 @@ import {
   isMerging,
   mergeOrAbort,
   pathDiffers,
+  pushRemoteBranch,
   removeUntrackedRepoFiles,
   removeWorktree,
   resetHard,
   revParse,
+  setRemoteTracking,
   startMerge,
   targetCheckoutDirty,
   unstageRepoFiles,
@@ -882,4 +885,259 @@ describe('repos the Master clones or makes', () => {
     expect(git(dir, 'log', '--format=%B', 'trunk')).toBe(INITIAL_COMMIT_MESSAGE);
     expect(git(dir, 'ls-tree', '-r', '--name-only', 'trunk')).toBe('');
   });
+});
+
+/** A clone (main checked out, one commit) with an empty bare repo as its remote `origin`. */
+function cloneWithRemote(): { clone: string; remote: string } {
+  const clone = initRepo();
+  const remote = tmpDir('ares1-remote-');
+  git(remote, 'init', '-q', '--bare', '-b', 'main');
+  git(clone, 'remote', 'add', 'origin', remote);
+  return { clone, remote };
+}
+
+/** A second clone of `remote` commits `file` on `branch` and pushes it; returns the commit. */
+function pushFromElsewhere(remote: string, file: string, branch = 'main'): string {
+  const other = tmpDir('ares1-other-');
+  git(other, 'init', '-q', '-b', branch);
+  git(other, 'config', 'user.email', 'other@example.com');
+  git(other, 'config', 'user.name', 'Other');
+  git(other, 'remote', 'add', 'origin', remote);
+  if (git(other, 'ls-remote', 'origin', `refs/heads/${branch}`) !== '') {
+    git(other, 'pull', '-q', 'origin', branch);
+  }
+  writeFile(join(other, file), `${file}\n`);
+  git(other, 'add', '-A');
+  git(other, 'commit', '-q', '-m', file);
+  git(other, 'push', '-q', 'origin', branch);
+  return git(other, 'rev-parse', 'HEAD');
+}
+
+/** Commit `file` on the clone's checked-out branch; returns the commit. */
+function commitFile(clone: string, file: string): string {
+  writeFile(join(clone, file), `${file}\n`);
+  git(clone, 'add', '-A');
+  git(clone, 'commit', '-q', '-m', file);
+  return git(clone, 'rev-parse', 'HEAD');
+}
+
+/**
+ * Makes git's ssh one that records its arguments and the variables that keep git from asking
+ * anything, then fails as ssh does when no key is accepted; `GIT_SSH_COMMAND` is set to it until
+ * `restore` unless `viaConfig` is a repo, whose core.sshCommand it becomes instead (with no
+ * GIT_SSH_COMMAND), with an option of its own.
+ */
+function recordingSsh(viaConfig?: string) {
+  const dir = tmpDir('ares1-ssh-');
+  const ssh = join(dir, 'ssh');
+  writeFile(
+    ssh,
+    [
+      '#!/bin/sh',
+      `printf '%s\\n' "$@" > "${dir}/args"`,
+      `echo "GIT_TERMINAL_PROMPT=$GIT_TERMINAL_PROMPT GCM_INTERACTIVE=$GCM_INTERACTIVE" > "${dir}/env"`,
+      "echo 'git@example.invalid: Permission denied (publickey).' >&2",
+      "echo 'see https://me:s3cret@example.invalid/help' >&2",
+      'exit 255',
+      '',
+    ].join('\n'),
+  );
+  chmodSync(ssh, 0o755);
+  const saved = process.env.GIT_SSH_COMMAND;
+  if (viaConfig) {
+    delete process.env.GIT_SSH_COMMAND;
+    git(viaConfig, 'config', 'core.sshCommand', `${ssh} -o Marker=yes`);
+  } else {
+    process.env.GIT_SSH_COMMAND = ssh;
+  }
+  return {
+    args: () => readFileSync(join(dir, 'args'), 'utf8').trimEnd().split('\n'),
+    env: () => readFileSync(join(dir, 'env'), 'utf8').trim(),
+    restore() {
+      if (saved === undefined) delete process.env.GIT_SSH_COMMAND;
+      else process.env.GIT_SSH_COMMAND = saved;
+    },
+  };
+}
+
+describe('fetching from and pushing to a git remote', () => {
+  it('fetches the branch into FETCH_HEAD only, and returns null when the remote has none', async () => {
+    const { clone, remote } = cloneWithRemote();
+    expect(await fetchRemoteBranch(clone, 'origin', 'main')).toBeNull();
+
+    git(clone, 'push', '-q', 'origin', 'main');
+    const local = git(clone, 'rev-parse', 'main');
+    const theirs = pushFromElsewhere(remote, 'b.txt');
+    expect(await fetchRemoteBranch(clone, 'origin', 'main')).toBe(theirs);
+    // The commit is there, and no ref moved: neither the branch nor its remote-tracking one.
+    expect(git(clone, 'cat-file', '-t', theirs)).toBe('commit');
+    expect(git(clone, 'rev-parse', 'main')).toBe(local);
+    expect(git(clone, 'rev-parse', 'refs/remotes/origin/main')).toBe(local);
+    expect(git(clone, 'tag')).toBe('');
+
+    // Only the branch itself counts, not one whose name merely ends the same.
+    pushFromElsewhere(remote, 'c.txt', 'x/refs/heads/trunk');
+    expect(await fetchRemoteBranch(clone, 'origin', 'trunk')).toBeNull();
+  });
+
+  it('pushes the branch, creating it on the remote and then fast-forwarding it, never forced', async () => {
+    const { clone, remote } = cloneWithRemote();
+    await pushRemoteBranch(clone, 'origin', 'main');
+    expect(git(remote, 'rev-parse', 'main')).toBe(git(clone, 'rev-parse', 'main'));
+    const next = commitFile(clone, 'b.txt');
+    await pushRemoteBranch(clone, 'origin', 'main');
+    expect(git(remote, 'rev-parse', 'main')).toBe(next);
+
+    // The remote moved on: refused, and the remote keeps its commit.
+    const theirs = pushFromElsewhere(remote, 'c.txt');
+    commitFile(clone, 'd.txt');
+    const err = await pushRemoteBranch(clone, 'origin', 'main').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(GitError);
+    expect((err as GitError).message).toMatch(/^推送 main 到远端 origin 失败：\S/);
+    expect((err as GitError).exitCode).not.toBeNull();
+    expect(git(remote, 'rev-parse', 'main')).toBe(theirs);
+  });
+
+  it('sets the remote-tracking branch', async () => {
+    const { clone } = cloneWithRemote();
+    const head = git(clone, 'rev-parse', 'main');
+    await setRemoteTracking(clone, 'origin', 'main', head);
+    expect(git(clone, 'rev-parse', 'refs/remotes/origin/main')).toBe(head);
+    await expect(setRemoteTracking(clone, '-x', 'main', head)).rejects.toThrow(GitError);
+  });
+
+  it('fails on a remote that is missing, no remote of the clone, or no valid name', async () => {
+    const { clone } = cloneWithRemote();
+    // A directory of the clone named like the remote is not taken for it.
+    const lookalike = join(clone, 'upstream');
+    git(clone, 'init', '-q', '--bare', '-b', 'main', lookalike);
+    git(clone, 'push', '-q', lookalike, 'main');
+    await expect(fetchRemoteBranch(clone, 'upstream', 'main')).rejects.toThrow(
+      '从远端 upstream 拉取 main 失败：仓库没有名为 upstream 的远端',
+    );
+    await expect(pushRemoteBranch(clone, 'upstream', 'main')).rejects.toThrow(
+      '推送 main 到远端 upstream 失败：仓库没有名为 upstream 的远端',
+    );
+    for (const name of ['-o', 'a/b', '']) {
+      await expect(fetchRemoteBranch(clone, name, 'main')).rejects.toThrow(
+        `从远端 ${name} 拉取 main 失败：远端名`,
+      );
+      await expect(pushRemoteBranch(clone, name, 'main')).rejects.toThrow(
+        `推送 main 到远端 ${name} 失败：远端名`,
+      );
+    }
+
+    // Its address leads nowhere: git's own words, in whatever language it speaks here.
+    const gone = join(tmpDir(), 'gone.git');
+    git(clone, 'remote', 'add', 'gone', gone);
+    const fetched = await fetchRemoteBranch(clone, 'gone', 'main').catch((e: unknown) => e);
+    expect(fetched).toBeInstanceOf(GitError);
+    expect((fetched as GitError).message).toMatch(/^从远端 gone 拉取 main 失败：\S/);
+    expect((fetched as GitError).message).toContain(gone);
+    expect((fetched as GitError).exitCode).not.toBeNull();
+    const pushed = await pushRemoteBranch(clone, 'gone', 'main').catch((e: unknown) => e);
+    expect(pushed).toBeInstanceOf(GitError);
+    expect((pushed as GitError).message).toMatch(/^推送 main 到远端 gone 失败：\S/);
+
+    setLang('en');
+    try {
+      await expect(fetchRemoteBranch(clone, 'upstream', 'main')).rejects.toThrow(
+        'Fetching main from the remote upstream failed: the repo has no remote named upstream',
+      );
+      const err = await pushRemoteBranch(clone, 'upstream', 'main').catch((e: unknown) => e);
+      expect((err as GitError).message).toBe(
+        'Pushing main to the remote upstream failed: the repo has no remote named upstream',
+      );
+    } finally {
+      setLang('zh');
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'never waits for a password: ssh in batch mode, no prompt on the terminal',
+    async () => {
+      const { clone } = cloneWithRemote();
+      git(clone, 'remote', 'set-url', 'origin', 'ssh://git@example.invalid/repo.git');
+      const ssh = recordingSsh();
+      try {
+        const started = Date.now();
+        const err = await fetchRemoteBranch(clone, 'origin', 'main').catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(GitError);
+        expect((err as GitError).message).toMatch(/^从远端 origin 拉取 main 失败：/);
+        expect((err as GitError).message).toContain('Permission denied');
+        // What git wrote is shown without the credentials of the addresses in it.
+        expect((err as GitError).message).toContain('see https://example.invalid/help');
+        expect((err as GitError).message).not.toContain('s3cret');
+        expect((err as GitError).stderr).not.toContain('s3cret');
+        expect(Date.now() - started).toBeLessThan(10_000);
+        const args = ssh.args();
+        expect(args[args.indexOf('BatchMode=yes') - 1]).toBe('-o');
+        expect(args).toContain('git@example.invalid');
+        expect(ssh.env()).toBe('GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never');
+
+        await expect(pushRemoteBranch(clone, 'origin', 'main')).rejects.toThrow(
+          /^推送 main 到远端 origin 失败：[\s\S]*Permission denied/,
+        );
+        expect(ssh.args()).toContain('BatchMode=yes');
+      } finally {
+        ssh.restore();
+      }
+
+      // The repo's own ssh command keeps its options, batch mode after them.
+      const configured = recordingSsh(clone);
+      try {
+        await expect(pushRemoteBranch(clone, 'origin', 'main')).rejects.toThrow(GitError);
+        const args = configured.args();
+        expect(args.indexOf('Marker=yes')).toBeGreaterThanOrEqual(0);
+        expect(args.indexOf('BatchMode=yes')).toBeGreaterThan(args.indexOf('Marker=yes'));
+        expect(configured.env()).toBe('GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never');
+      } finally {
+        configured.restore();
+      }
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'stops git with the programs it started when the remote does not answer in time',
+    async () => {
+      const { clone } = cloneWithRemote();
+      git(clone, 'remote', 'set-url', 'origin', 'ssh://example.invalid/repo.git');
+      const ssh = hangingSsh();
+      try {
+        const started = Date.now();
+        const fetching = fetchRemoteBranch(clone, 'origin', 'main', {
+          timeoutMs: 1000,
+          graceMs: 200,
+        }).catch((e: unknown) => e);
+        await ssh.started();
+        const err = await fetching;
+        expect(Date.now() - started).toBeGreaterThanOrEqual(950);
+        expect(err).toBeInstanceOf(GitError);
+        expect((err as GitError).message).toBe('从远端 origin 拉取 main 失败：超时（1 秒）');
+        expect((err as GitError).exitCode).toBeNull();
+        await ssh.expectGone();
+      } finally {
+        ssh.cleanup();
+      }
+
+      setLang('en');
+      const again = hangingSsh();
+      try {
+        const pushing = pushRemoteBranch(clone, 'origin', 'main', {
+          timeoutMs: 1500,
+          graceMs: 200,
+        }).catch((e: unknown) => e);
+        await again.started();
+        const err = await pushing;
+        expect((err as GitError).message).toBe(
+          'Pushing main to the remote origin failed: timed out after 1.5 seconds',
+        );
+        expect((err as GitError).message).not.toMatch(/[一-鿿]/);
+        await again.expectGone();
+      } finally {
+        again.cleanup();
+        setLang('zh');
+      }
+    },
+  );
 });

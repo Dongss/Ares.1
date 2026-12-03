@@ -14,8 +14,8 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
-import { killProcessGroup } from '../adapters/process.js';
-import { repoFilePathProblem } from '../config/flow.js';
+import { killProcessGroup, shellQuote } from '../adapters/process.js';
+import { gitRemoteNameProblem, repoFilePathProblem } from '../config/flow.js';
 import { t } from '../i18n.js';
 import { errorMessage } from '../util.js';
 
@@ -131,8 +131,95 @@ export function validBranchName(name: string): Promise<boolean> {
   return gitOk(tmpdir(), ['check-ref-format', `refs/heads/${name}`]);
 }
 
-/** How much of the end of git's output a failed clone keeps. */
-const CLONE_OUTPUT_KEEP = 64 * 1024;
+/** How much of the end of its stderr git run by `gitInGroup` keeps. */
+const GIT_OUTPUT_KEEP = 64 * 1024;
+
+/** How git run by `gitInGroup` ended, and what it wrote. */
+interface GroupedGit {
+  outcome: CloneOutcome;
+  /** Why it was stopped, whatever it did then; null when it ended by itself. */
+  stoppedBy: CloneStop | null;
+  stdout: string;
+  /** The end of its stderr (`GIT_OUTPUT_KEEP`). */
+  stderr: string;
+}
+
+/**
+ * Run git in a process group of its own, with the programs it starts (ssh, git-remote-https,
+ * the local upload-pack), apart from the Master's: a Master that ends without stopping it leaves
+ * it running to its end. After `timeoutMs`, or once `signal` aborts, the whole group is stopped,
+ * SIGTERM and then SIGKILL for what is left after `graceMs` (`killProcessGroup`), and the promise
+ * settles only once none of it is left. On Windows, which has no process groups, only git itself
+ * is stopped. Never rejects: how git ended is in what it resolves to. Its stdout is kept whole,
+ * for commands that write little there.
+ */
+function gitInGroup(
+  cwd: string,
+  args: string[],
+  opts: { env: NodeJS.ProcessEnv; timeoutMs: number; graceMs?: number; signal?: AbortSignal },
+): Promise<GroupedGit> {
+  const { signal } = opts;
+  const group = process.platform !== 'win32';
+  return new Promise((resolve) => {
+    const child = spawn('git', args, {
+      cwd,
+      env: opts.env,
+      detached: group,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      stdout += chunk;
+    });
+    // Only the end is shown, so the output is never too much to keep, however long it gets.
+    let stderr = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk: string) => {
+      stderr = (stderr + chunk).slice(-GIT_OUTPUT_KEEP);
+    });
+    let stoppedBy: CloneStop | null = null;
+    let stopped: Promise<void> = Promise.resolve();
+    const stop = (by: CloneStop) => {
+      if (stoppedBy !== null) return;
+      stoppedBy = by;
+      if (group && child.pid !== undefined) {
+        stopped = killProcessGroup(child.pid, opts.graceMs);
+      } else {
+        child.kill('SIGTERM');
+      }
+    };
+    const timer = setTimeout(() => stop('timeout'), opts.timeoutMs);
+    const onAbort = () => stop('abort');
+    signal?.addEventListener('abort', onAbort, { once: true });
+    let settled = false;
+    const settle = async (outcome: CloneOutcome) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      await stopped;
+      resolve({ outcome, stoppedBy, stdout, stderr });
+    };
+    child.on('error', (err) => void settle({ kind: 'error', message: err.message }));
+    // 'close', not 'exit': the programs git started keep its output open until they end.
+    child.on('close', (code, signal) => void settle({ kind: 'exited', code, signal }));
+  });
+}
+
+/** git run by `gitInGroup` ended by itself with exit code 0. */
+function groupedGitOk(run: GroupedGit): boolean {
+  return run.stoppedBy === null && run.outcome.kind === 'exited' && run.outcome.code === 0;
+}
+
+/** Why git ended the way it did, when its output does not say: its exit code or signal. */
+function outcomeReason(outcome: CloneOutcome): string {
+  if (outcome.kind === 'error') return outcome.message;
+  if (outcome.signal !== null) {
+    return t({ zh: `git 被信号 ${outcome.signal} 结束`, en: `git was ended by ${outcome.signal}` });
+  }
+  return t({ zh: `git 退出码 ${outcome.code}`, en: `git exit code ${outcome.code}` });
+}
 
 /**
  * Clone `url` (see `cloneUrlAllowed`) into `path`, missing or an empty directory, with `branch`
@@ -141,13 +228,10 @@ const CLONE_OUTPUT_KEEP = 64 * 1024;
  * if a URL got past the check (`protocol.ext.allow=never`), `--` keeps the URL from being read as
  * an option, and git never waits for a password at a prompt.
  *
- * git runs in a process group of its own, with the programs it starts (ssh, git-remote-https,
- * the local upload-pack), apart from the Master's: a Master that ends without stopping it leaves
- * it running to its end. After `timeoutMs`, or once `signal` aborts (the Master stopping), the
- * whole group is stopped, SIGTERM and then SIGKILL for what is left after `graceMs`
- * (`killProcessGroup`), and the promise settles only once none of it is left: nothing writes into
- * `path` any more when the caller removes it. On Windows, which has no process groups, only git
- * itself is stopped.
+ * git runs in a process group of its own (`gitInGroup`). After `timeoutMs`, or once `signal`
+ * aborts (the Master stopping), the whole group is stopped, SIGTERM and then SIGKILL for what is
+ * left after `graceMs`, and the promise settles only once none of it is left: nothing writes into
+ * `path` any more when the caller removes it.
  *
  * Throws GitError, whose message ends with the last lines of git's output with no credentials in
  * them and says whether the clone failed, ran out of time or was stopped; what was cloned so far
@@ -184,50 +268,15 @@ export function cloneRepo(
   const args = ['-c', 'protocol.ext.allow=never', 'clone', '-q'];
   if (opts.branch !== undefined) args.push('--branch', opts.branch);
   args.push('--', url, path);
-  const group = process.platform !== 'win32';
-  return new Promise((resolve, reject) => {
-    const child = spawn('git', args, {
-      cwd: tmpdir(),
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
-      detached: group,
-      stdio: ['ignore', 'ignore', 'pipe'],
-    });
-    // Only the end is shown, so the output is never too much to keep, however long it gets.
-    let stderr = '';
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (chunk: string) => {
-      stderr = (stderr + chunk).slice(-CLONE_OUTPUT_KEEP);
-    });
-    let stoppedBy: CloneStop | null = null;
-    let stopped: Promise<void> = Promise.resolve();
-    const stop = (by: CloneStop) => {
-      if (stoppedBy !== null) return;
-      stoppedBy = by;
-      if (group && child.pid !== undefined) {
-        stopped = killProcessGroup(child.pid, opts.graceMs);
-      } else {
-        child.kill('SIGTERM');
-      }
-    };
-    const timer = setTimeout(() => stop('timeout'), opts.timeoutMs);
-    const onAbort = () => stop('abort');
-    signal?.addEventListener('abort', onAbort, { once: true });
-    let settled = false;
-    const settle = async (outcome: CloneOutcome) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-      await stopped;
-      if (outcome.kind === 'exited' && outcome.code === 0 && stoppedBy === null) {
-        resolve();
-        return;
-      }
-      reject(cloneError(shown, withoutUrlCredentials(stderr), outcome, stoppedBy, opts.timeoutMs));
-    };
-    child.on('error', (err) => void settle({ kind: 'error', message: err.message }));
-    // 'close', not 'exit': the programs git started keep its stderr open until they end.
-    child.on('close', (code, signal) => void settle({ kind: 'exited', code, signal }));
+  return gitInGroup(tmpdir(), args, {
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    timeoutMs: opts.timeoutMs,
+    graceMs: opts.graceMs,
+    signal,
+  }).then((run) => {
+    if (groupedGitOk(run)) return;
+    const output = withoutUrlCredentials(run.stderr);
+    throw cloneError(shown, output, run.outcome, run.stoppedBy, opts.timeoutMs);
   });
 }
 
@@ -253,13 +302,7 @@ export function cloneError(
   stoppedBy: CloneStop | null,
   timeoutMs: number,
 ): GitError {
-  const reason =
-    outcome.kind === 'error'
-      ? outcome.message
-      : outcome.signal !== null
-        ? t({ zh: `git 被信号 ${outcome.signal} 结束`, en: `git was ended by ${outcome.signal}` })
-        : t({ zh: `git 退出码 ${outcome.code}`, en: `git exit code ${outcome.code}` });
-  const tail = outputTail(output || withoutUrlCredentials(reason));
+  const tail = outputTail(output || withoutUrlCredentials(outcomeReason(outcome)));
   const minutes = Math.round((timeoutMs / 60_000) * 10) / 10;
   const message =
     stoppedBy === 'timeout'
@@ -348,6 +391,179 @@ export async function listBranches(repo: string): Promise<Set<string>> {
 export async function remoteNames(repo: string): Promise<string[]> {
   const out = await git(repo, ['remote']);
   return out.split('\n').filter((name) => name !== '');
+}
+
+/** How long git may take to fetch from or push to a remote before it is stopped. */
+export const REMOTE_GIT_TIMEOUT_MS = 120_000;
+
+/**
+ * How long git talking to a remote may take (default `REMOTE_GIT_TIMEOUT_MS`), and how long what
+ * is left of it gets after SIGTERM before SIGKILL (`killProcessGroup`'s default).
+ */
+export interface RemoteGitOptions {
+  timeoutMs?: number;
+  graceMs?: number;
+}
+
+/**
+ * The environment of the Master's own git talking to a remote of the repo at `cwd`: this
+ * machine's, with its SSH keys and agent and git's credential helpers (never an agent's
+ * environment), and nothing that waits for a person: no prompt on the terminal for a user name
+ * or password (GIT_TERMINAL_PROMPT=0), none from Git Credential Manager (GCM_INTERACTIVE=never),
+ * and ssh in batch mode, which fails rather than asks for a password or a key's passphrase. The
+ * ssh command git would use anyway (GIT_SSH_COMMAND, else the repo's core.sshCommand, else
+ * GIT_SSH, else ssh) keeps its own options; batch mode comes after them.
+ */
+async function remoteGitEnv(cwd: string): Promise<NodeJS.ProcessEnv> {
+  const env = process.env;
+  const configured = (await gitOutput(cwd, ['config', '--get', 'core.sshCommand'])).trim();
+  const ssh =
+    env.GIT_SSH_COMMAND?.trim() || configured || (env.GIT_SSH ? shellQuote(env.GIT_SSH) : 'ssh');
+  return {
+    ...env,
+    GIT_TERMINAL_PROMPT: '0',
+    GCM_INTERACTIVE: 'never',
+    GIT_SSH_COMMAND: `${ssh} -o BatchMode=yes`,
+  };
+}
+
+/**
+ * Run git talking to a remote for the repo at `cwd` (`remoteGitEnv`) in a process group of its
+ * own, stopped with everything it started once it runs out of time (`gitInGroup`); returns its
+ * stdout, trimmed. Throws GitError with the message `failed` makes of why: what git wrote, with
+ * no credentials in it, else how it ended, or that it ran out of time. Its exit code is null
+ * when git did not exit by itself (it ran out of time, was ended by a signal or did not start).
+ */
+async function remoteGit(
+  cwd: string,
+  args: string[],
+  opts: RemoteGitOptions,
+  failed: (detail: string) => string,
+): Promise<string> {
+  const timeoutMs = opts.timeoutMs ?? REMOTE_GIT_TIMEOUT_MS;
+  const env = await remoteGitEnv(cwd);
+  const run = await gitInGroup(cwd, args, { env, timeoutMs, graceMs: opts.graceMs });
+  if (groupedGitOk(run)) return run.stdout.trim();
+  const output = withoutUrlCredentials(run.stderr);
+  const tail = outputTail(output, 20);
+  let detail = tail || withoutUrlCredentials(outcomeReason(run.outcome));
+  if (run.stoppedBy !== null) {
+    const seconds = Math.round(timeoutMs / 100) / 10;
+    const timedOut = t({
+      zh: `超时（${seconds} 秒）`,
+      en: `timed out after ${seconds} ${seconds === 1 ? 'second' : 'seconds'}`,
+    });
+    detail = tail ? `${timedOut}\n${tail}` : timedOut;
+  }
+  const code = run.stoppedBy === null && run.outcome.kind === 'exited' ? run.outcome.code : null;
+  throw new GitError(failed(detail), output, code);
+}
+
+/**
+ * Throws GitError with the message `failed` makes when `remote` is not a valid remote name
+ * (`gitRemoteNameProblem`) or names no remote of the repo at `path`: git would take such a name
+ * for a path or a URL.
+ */
+async function requireRemote(
+  path: string,
+  remote: string,
+  failed: (detail: string) => string,
+): Promise<void> {
+  const problem = gitRemoteNameProblem(remote);
+  if (problem !== null) throw new GitError(failed(problem), '', null);
+  let names: string[];
+  try {
+    names = await remoteNames(path);
+  } catch (err) {
+    throw new GitError(failed(errorMessage(err)), '', null);
+  }
+  if (!names.includes(remote)) {
+    throw new GitError(
+      failed(
+        t({ zh: `仓库没有名为 ${remote} 的远端`, en: `the repo has no remote named ${remote}` }),
+      ),
+      '',
+      null,
+    );
+  }
+}
+
+/**
+ * Fetch `branch` of the remote named `remote` into the clone at `path` and return the commit it
+ * points at; null when the remote has no such branch (yet). Into FETCH_HEAD only (`--refmap=`
+ * keeps git from moving the remote-tracking branch too): no ref of the clone moves, the commit's
+ * objects are in it. The Master's own git with this machine's credentials (`remoteGitEnv`),
+ * stopped after `opts.timeoutMs`. Throws GitError when the fetch fails.
+ */
+export async function fetchRemoteBranch(
+  path: string,
+  remote: string,
+  branch: string,
+  opts: RemoteGitOptions = {},
+): Promise<string | null> {
+  const failed = (detail: string) =>
+    t({
+      zh: `从远端 ${remote} 拉取 ${branch} 失败：${detail}`,
+      en: `Fetching ${branch} from the remote ${remote} failed: ${detail}`,
+    });
+  await requireRemote(path, remote, failed);
+  const ref = `refs/heads/${branch}`;
+  try {
+    await remoteGit(path, ['fetch', '-q', '--no-tags', '--refmap=', remote, ref], opts, failed);
+  } catch (err) {
+    // Whether the remote lacks the branch is asked of ls-remote rather than read from fetch's
+    // message, which git may write in the system's language; only after git said no, so a round
+    // still costs one request, and not after it ran out of time, which ls-remote would only do
+    // again.
+    if (!(err instanceof GitError) || err.exitCode === null) throw err;
+    let heads: string;
+    try {
+      heads = await remoteGit(path, ['ls-remote', '--heads', remote, ref], opts, failed);
+    } catch {
+      throw err;
+    }
+    // ls-remote matches the end of a ref's name: only the branch itself counts.
+    if (!heads.split('\n').some((line) => line.split('\t')[1] === ref)) return null;
+    throw err;
+  }
+  return git(path, ['rev-parse', '--verify', 'FETCH_HEAD^{commit}']);
+}
+
+/**
+ * Push `branch` of the clone at `path` to the same branch of the remote named `remote`, creating
+ * it there when it has none; never forced, so a remote that moved on refuses it. The Master's own
+ * git with this machine's credentials (`remoteGitEnv`), stopped after `opts.timeoutMs`. Throws
+ * GitError when the push fails.
+ */
+export async function pushRemoteBranch(
+  path: string,
+  remote: string,
+  branch: string,
+  opts: RemoteGitOptions = {},
+): Promise<void> {
+  const failed = (detail: string) =>
+    t({
+      zh: `推送 ${branch} 到远端 ${remote} 失败：${detail}`,
+      en: `Pushing ${branch} to the remote ${remote} failed: ${detail}`,
+    });
+  await requireRemote(path, remote, failed);
+  const ref = `refs/heads/${branch}`;
+  await remoteGit(path, ['push', '-q', remote, `${ref}:${ref}`], opts, failed);
+}
+
+/**
+ * Set the clone's remote-tracking branch of `branch` on `remote` to `head`, a commit the remote
+ * has, so that `git status` there stays honest. Throws GitError when git fails.
+ */
+export async function setRemoteTracking(
+  path: string,
+  remote: string,
+  branch: string,
+  head: string,
+): Promise<void> {
+  const problem = gitRemoteNameProblem(remote);
+  if (problem !== null) throw new GitError(problem, '', null);
+  await git(path, ['update-ref', `refs/remotes/${remote}/${branch}`, head]);
 }
 
 /** The branch currently checked out in the repo's main worktree. */

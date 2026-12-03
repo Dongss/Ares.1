@@ -5,6 +5,7 @@ import { TemplateSchema } from '../src/config/schema.js';
 import { Store } from '../src/store/store.js';
 import type { Repo } from '../src/store/types.js';
 import {
+  gitTransport,
   repoMerging,
   runMerging,
   TargetSync,
@@ -302,5 +303,32 @@ describe('TargetSync', () => {
     expect(repoMerging(s.store, s.repo)).toBe(false);
     s.store.updateStageRun(merge.id, { status: 'executing' });
     expect(repoMerging(s.store, s.repo)).toBe(true);
+  });
+});
+
+describe('gitTransport', () => {
+  it('pushes to, fetches from and tracks a plain git remote of the clone by its name', async () => {
+    git(s.clone, 'remote', 'add', 'upstream', s.remote);
+    const transport = gitTransport(s.repo, 'upstream');
+    const tracking = () => git(s.clone, 'rev-parse', 'refs/remotes/upstream/main');
+
+    // No branch on the remote yet: the push creates it, and the clone tracks it.
+    expect(await s.sync.sync(s.repo, transport)).toBeNull();
+    const head = git(s.clone, 'rev-parse', 'main');
+    expect(await s.sync.push(s.repo, transport)).toBe(true);
+    expect(git(s.remote, 'rev-parse', 'main')).toBe(head);
+    expect(tracking()).toBe(head);
+
+    // Pushed from elsewhere: fast-forwarded, tracked too.
+    const to = pushFromElsewhere(s.remote, 'theirs.txt');
+    expect(await s.sync.sync(s.repo, transport)).toBe(to);
+    expect(git(s.clone, 'rev-parse', 'main')).toBe(to);
+    expect(tracking()).toBe(to);
+    expect(types()).toEqual(['github.pushed', 'github.pulled']);
+
+    // A remote the clone does not have: thrown, for the caller to record.
+    await expect(s.sync.sync(s.repo, gitTransport(s.repo, 'nosuch'))).rejects.toThrow(
+      '从远端 nosuch 拉取 main 失败：仓库没有名为 nosuch 的远端',
+    );
   });
 });
