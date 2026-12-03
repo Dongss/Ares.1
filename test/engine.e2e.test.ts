@@ -4178,6 +4178,50 @@ describe("engine: commands in a container of the repo's image", () => {
       expect(serviceGone(service)).toBe(true);
     });
 
+    it("has the acceptance agent's ares1-run join the service container's network, to reach it at $ARES1_SERVICE_URL too", async () => {
+      const s = serviceScripts();
+      const docker = await inContainer({
+        agents: ACCEPT_AGENTS_YAML,
+        workflow: acceptWorkflow('    serve: true\n'),
+      });
+      let script = '';
+      let ran: { status: number | null; output: string } | null = null;
+      (h as Harness).scripts.acceptor = (ctx) => {
+        const env = ctx.input.env as NodeJS.ProcessEnv;
+        const first = (env.PATH ?? '').split(delimiter)[0] as string;
+        script = readFileSync(join(first, 'ares1-run'), 'utf8');
+        // An E2E test of the project's, through ares1-run, against the service.
+        const r = spawnSync('/bin/sh', ['-c', `ares1-run '${s.client()}'`], {
+          cwd: ctx.input.workdir,
+          env,
+          encoding: 'utf8',
+        });
+        ran = { status: r.status, output: `${r.stdout}${r.stderr}` };
+        return acceptance();
+      };
+      setServe(s.startCommand);
+      const run = (h as Harness).run();
+      await (h as Harness).waitStatus(run.id, 'completed');
+      const name = serviceContainerName(run.id, stageRun(run.id, 'accept').id);
+      expect(script).toContain(` --network container:${name} `);
+      expect(ran).toEqual({ status: 0, output: '' });
+      const [service] = s.services() as [ServiceSeen];
+      expect(s.answers()).toEqual([
+        { port: String(service.port), status: 200, body: `hello from ${service.port}/hello` },
+      ]);
+      const [agentRun] = docker.runs().filter((r) => r.name.startsWith(`ares1-${run.id}-`));
+      expect(agentRun?.network).toBe(`container:${name}`);
+      // Its own container publishes nothing: the service's port is published by the service's.
+      expect(agentRun?.publish).toBeNull();
+      // The prompt says the service is reached through ares1-run too.
+      const [attempt] = store()
+        .listRunAttempts(run.id)
+        .filter((a) => a.model === 'acceptor');
+      expect(attempt?.prompt).toContain(
+        '`ares1-run` 起的容器共用服务容器的网络，所以 `$ARES1_SERVICE_URL` 在本机和 `ares1-run` 里都能连上',
+      );
+    });
+
     it.each(['pause', 'cancel', 'stop'] as const)(
       "removes the service's container after a %s while its commands run",
       async (how) => {

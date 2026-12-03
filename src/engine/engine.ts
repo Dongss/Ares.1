@@ -529,6 +529,12 @@ interface ExecuteOptions {
    * the agents' own (`agentEnv`), which still carries no GitHub or GitLab credentials.
    */
   env?: ServiceEnv;
+  /**
+   * The name of the container an acceptance's service runs in, when it does: the containers the
+   * agent's `ares1-run` starts join its network (`RunScriptOptions.network`), so that
+   * `ARES1_SERVICE_URL` reaches the service from them too.
+   */
+  serviceContainer?: string;
   signal: AbortSignal;
 }
 
@@ -3482,6 +3488,10 @@ export class Engine {
           repoEnv: true,
           // Over the agents' own environment: the service's address, and still no credentials.
           ...(service ? { env: service.env } : {}),
+          // `ares1-run`'s containers on the network of the service's, to reach it at the same
+          // address. A service on this machine (the repo registered its image only after the
+          // service started) is reached from this machine alone, as the prompt says.
+          ...(service?.container ? { serviceContainer: service.container } : {}),
           signal,
         });
       });
@@ -3833,7 +3843,9 @@ export class Engine {
   ): Promise<{ attempt: Attempt; result: AgentResult }> {
     this.checkAbort(opts.signal);
     // Before the attempt is recorded, so that a failure here leaves no attempt running.
-    const script = opts.repoEnv ? this.writeAgentRunScript(run, opts.env !== undefined) : null;
+    const script = opts.repoEnv
+      ? this.writeAgentRunScript(run, opts.env !== undefined, opts.serviceContainer)
+      : null;
     try {
       return await this.runAgent(run, task, agent, adapter, opts, script?.binDir);
     } finally {
@@ -3845,10 +3857,15 @@ export class Engine {
    * `ares1-run` for an agent of the Run that works on its code or checks it, when its repo
    * registered an image (`writeRunScript`), in the Run's directory under the data directory, with
    * the image and the docker executable config.yaml names now, the names of the repo's variables
-   * and, with a service (`service`), its `PORT` and `ARES1_SERVICE_URL`. null for a repo without
-   * an image, whose agents get nothing of it.
+   * and, with a service (`service`), its `PORT` and `ARES1_SERVICE_URL`; with the service in a
+   * container (`serviceContainer`), on that container's network. null for a repo without an
+   * image, whose agents get nothing of it.
    */
-  private writeAgentRunScript(run: Run, service: boolean): RunScript | null {
+  private writeAgentRunScript(
+    run: Run,
+    service: boolean,
+    serviceContainer: string | undefined,
+  ): RunScript | null {
     const image = this.store.getRepo(run.repoId).container?.image;
     if (!image) return null;
     return writeRunScript({
@@ -3860,6 +3877,7 @@ export class Engine {
       // Silent: what is wrong with the file is warned about by `agentEnv` right after.
       names: Object.keys(readRepoEnv(this.deps.paths, run.repoId, () => {})),
       service,
+      ...(serviceContainer ? { network: serviceContainer } : {}),
       env: process.env,
     });
   }
@@ -4556,7 +4574,8 @@ export class Engine {
    * registered an image, it runs where the Run's commands do: in a container of it
    * (`serviceContainerName`, labelled as this Master's, `serviceContainerLabels`), its port
    * published on the same port of 127.0.0.1 here, so that `ARES1_SERVICE_URL` reaches it from an
-   * agent on this machine as from a command's container that joins its network; the container is
+   * agent on this machine as from a command's container, or an acceptance agent's `ares1-run`
+   * container, that joins its network; the container is
    * removed as the service stops. A service that ends by itself while `body` runs takes its
    * container with it (`--rm`): `body` asks it whether it did (`RunningService.exited`) before
    * returning, since once stopped it no longer tells (a command stage's `serviceExitedUnder`).

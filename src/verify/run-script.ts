@@ -38,6 +38,14 @@ export interface RunScriptOptions {
   names: readonly string[];
   /** Whether the agent has a service's `PORT` and `ARES1_SERVICE_URL`, which go in as well. */
   service: boolean;
+  /**
+   * The name of the container the stage's service runs in, when it does: the script's containers
+   * join its network (`--network container:<name>`), as a command stage's commands do, so that
+   * `ARES1_SERVICE_URL` (`http://127.0.0.1:<port>`) reaches the service from them as from this
+   * machine. Should the service end meanwhile, its container goes with it (`--rm`), and the
+   * script's `docker run` then exits 125, there being no network left to join.
+   */
+  network?: string;
   /** Where a docker executable given by name is looked up: the Master's environment. */
   env: NodeJS.ProcessEnv;
 }
@@ -117,8 +125,9 @@ const WORKDIR_ARG = '\0workdir';
  * arguments. The container is started as the Master's are (`dockerRunArgs`), the worktree
  * (`workdir`) mounted at its own path, in the directory the script is called from when that is in
  * the worktree (`realWorkdir` is its path with links resolved, which the shell's `pwd -P` gives),
- * else in the worktree's root, and named `prefix`, the script's pid and the time. docker runs as
- * `bin`, without the repo's variables `unset` (`isDockerCliVar`), and in its place (`exec`), so
+ * else in the worktree's root, and named `prefix`, the script's pid and the time, on the network
+ * of the service's container `network` when it is given (`RunScriptOptions.network`). docker runs
+ * as `bin`, without the repo's variables `unset` (`isDockerCliVar`), and in its place (`exec`), so
  * that a signal to the script reaches docker, which passes it on to the container.
  */
 export function runScriptText(opts: {
@@ -130,6 +139,7 @@ export function runScriptText(opts: {
   envFile: string;
   prefix: string;
   unset: readonly string[];
+  network?: string;
 }): string {
   const docker = dockerRunArgs({
     name: NAME_ARG,
@@ -137,6 +147,7 @@ export function runScriptText(opts: {
     workdir: WORKDIR_ARG,
     envArgs: ['--env-file', opts.envFile],
     image: opts.image,
+    network: opts.network,
   }).map((arg) =>
     arg === NAME_ARG ? '"$name"' : arg === WORKDIR_ARG ? '"$workdir"' : shellWord(arg),
   );
@@ -212,6 +223,7 @@ export function writeRunScript(opts: RunScriptOptions): RunScript {
     envFile,
     prefix,
     unset: [...new Set(opts.names)].filter(isDockerCliVar).sort(),
+    network: opts.network,
   });
   writeFileSync(path, text, { mode: 0o700 });
   return { dir, binDir, path, envFile, bin, prefix };

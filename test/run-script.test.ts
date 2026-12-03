@@ -28,6 +28,7 @@ const setup = (
   opts: {
     vars?: Record<string, string>;
     service?: boolean;
+    network?: string;
     worktreeName?: string;
     base?: NodeJS.ProcessEnv;
   } = {},
@@ -44,6 +45,7 @@ const setup = (
     bin: docker.bin,
     names: Object.keys(vars),
     service: opts.service ?? false,
+    ...(opts.network ? { network: opts.network } : {}),
     env: process.env,
   });
   const ghDir = join(tmpDir('ares1-gh-'), 'gh');
@@ -177,6 +179,32 @@ describe('ares1-run', () => {
       PORT: '5123',
       ARES1_SERVICE_URL: url,
     });
+  });
+
+  it("joins the network of the service's container when given one, publishing no port", () => {
+    const name = 'ares1-serve-run-1-sr-1';
+    const { docker, script, run } = setup({ service: true, network: name });
+    expect(readFileSync(script.path, 'utf8')).toContain(` --network container:${name} `);
+    // No such container (the service ended, taking its container with it): docker cannot join
+    // its network, and exits 125.
+    const gone = run('true');
+    expect(gone.status).toBe(125);
+    expect(gone.stderr).toContain(`No such container: ${name}.`);
+    docker.addContainer(name);
+    expect(run('true').status).toBe(0);
+    for (const call of docker.runs()) {
+      expect(call.network).toBe(`container:${name}`);
+      expect(call.publish).toBeNull();
+    }
+  });
+
+  it("runs on docker's own network without a service's container", () => {
+    for (const service of [false, true]) {
+      const { docker, script, run } = setup({ service });
+      expect(readFileSync(script.path, 'utf8')).not.toContain('--network');
+      expect(run('true').status).toBe(0);
+      expect(docker.runs()[0]?.network).toBeNull();
+    }
   });
 
   it('copes with a worktree path a shell would split, quote or expand', () => {

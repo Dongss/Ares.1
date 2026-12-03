@@ -265,13 +265,17 @@ function runCommandExample(command: string): string {
  * project's commands when its repo registered an image (`RepoEnvironment.image`): through
  * `ares1-run`, in a container of it as the Master runs its checks, which its environment has first
  * in PATH (`src/verify/run-script.ts`). `example`: one of the project's commands to show it with;
- * `service`: an acceptance's service, which runs in a container of its own (`startService`), out
- * of the reach of `ares1-run`'s, and is reached through the port published on this machine.
+ * `service`: where an acceptance's service runs. In a container of its own (`container`), as it
+ * does when the repo registered its image before the service started, its port is published on
+ * this machine and `ares1-run`'s containers join its network (`RunScriptOptions.network`), so its
+ * address reaches it from both. On this machine (`machine`: the image was registered only after
+ * the service started), `ares1-run`'s containers are on a network of their own, whose 127.0.0.1
+ * is not this machine's: the service is reached from this machine alone.
  * '' without an image, so the prompt stays as it was.
  */
 function runEnvironmentSection(
   env: RepoEnvironment | undefined,
-  opts: { example?: string; service?: boolean } = {},
+  opts: { example?: string; service?: 'container' | 'machine' } = {},
 ): string {
   const image = env?.image;
   if (!image) return '';
@@ -281,12 +285,18 @@ function runEnvironmentSection(
         en: `, e.g. \`${runCommandExample(opts.example)}\``,
       })
     : '';
-  const service = opts.service
-    ? t({
-        zh: '- 服务在它自己的容器里运行，端口映射到了本机的 127.0.0.1；`ares1-run` 起的是另一个容器，那里的 127.0.0.1 是容器自己：访问服务（比如 `curl "$ARES1_SERVICE_URL"`）直接在本机进行，不要经过 `ares1-run`。\n',
-        en: '- The service runs in a container of its own, its port published on this machine\'s 127.0.0.1; `ares1-run` starts another container, where 127.0.0.1 is that container itself: reach the service (with `curl "$ARES1_SERVICE_URL"`, say) directly on this machine, not through `ares1-run`.\n',
-      })
-    : '';
+  const service =
+    opts.service === 'container'
+      ? t({
+          zh: '- 服务在它自己的容器里运行，端口映射到了本机的 127.0.0.1；`ares1-run` 起的容器共用服务容器的网络，所以 `$ARES1_SERVICE_URL` 在本机和 `ares1-run` 里都能连上，比如 E2E 测试可以直接用 `ares1-run` 跑。服务中途退出的话，`ares1-run` 会因为加入不了它的网络而失败（docker 以 125 退出）。\n',
+          en: "- The service runs in a container of its own, its port published on this machine's 127.0.0.1; the containers `ares1-run` starts share the service container's network, so `$ARES1_SERVICE_URL` reaches the service both on this machine and through `ares1-run`: you can run end-to-end tests with `ares1-run`, for instance. Should the service stop meanwhile, `ares1-run` fails, unable to join its network (docker exits with 125).\n",
+        })
+      : opts.service === 'machine'
+        ? t({
+            zh: '- 服务直接在本机运行，地址是本机的 127.0.0.1；`ares1-run` 起的是另一个容器，那里的 127.0.0.1 是容器自己：访问服务（比如 `curl "$ARES1_SERVICE_URL"`）直接在本机进行，不要经过 `ares1-run`。\n',
+            en: '- The service runs directly on this machine, at its 127.0.0.1; `ares1-run` starts a container, where 127.0.0.1 is that container itself: reach the service (with `curl "$ARES1_SERVICE_URL"`, say) directly on this machine, not through `ares1-run`.\n',
+          })
+        : '';
   return t({
     zh: `## 仓库的运行环境
 
@@ -924,6 +934,11 @@ export interface AcceptanceService {
   url: string;
   /** The port it listens on, which the agent's environment has in `PORT`. */
   port: number;
+  /**
+   * The name of the container it runs in, whose network the containers of the agent's `ares1-run`
+   * join; null when it runs on this machine.
+   */
+  container: string | null;
 }
 
 function previousAcceptanceSection(previous: PreviousAcceptance | undefined): string {
@@ -1021,7 +1036,8 @@ export function acceptancePrompt(
       })
     : '';
   const serviceSection = acceptanceServiceSection(service, ctx.stage.serve === true);
-  const rest = `${previousAcceptanceSection(previous)}${inputsSection(ctx.inputs)}${notes}${repoEnvironmentSection(ctx.repoEnvironment, 'acceptance')}${runEnvironmentSection(ctx.repoEnvironment, { service: service !== null })}`;
+  const serviceWhere = service ? (service.container ? 'container' : 'machine') : undefined;
+  const rest = `${previousAcceptanceSection(previous)}${inputsSection(ctx.inputs)}${notes}${repoEnvironmentSection(ctx.repoEnvironment, 'acceptance')}${runEnvironmentSection(ctx.repoEnvironment, { service: serviceWhere })}`;
   return t({
     zh: `你是${brandName()}调度的验收 Agent。当前分支相对基线 commit ${baseCommit} 做了改动（可以运行 \`git diff ${baseCommit}...HEAD\` 查看）。请像使用者一样实际操作这些改动做出来的产品，逐条核对目标里的验收标准是否达成，每条都给出证据。
 

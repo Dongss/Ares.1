@@ -391,6 +391,7 @@ describe('acceptance prompts', () => {
     const prompt = acceptancePrompt(acceptanceCtx(), 'abc123', stat, {
       url: 'http://127.0.0.1:41234',
       port: 41234,
+      container: null,
     });
     expect(prompt.startsWith('你是战神一号调度的验收 Agent。')).toBe(true);
     expect(prompt).not.toContain('ares1');
@@ -473,6 +474,7 @@ describe('acceptance prompts', () => {
       service: acceptancePrompt(enCtx, 'abc123', stat, {
         url: 'http://127.0.0.1:41234',
         port: 41234,
+        container: null,
       }),
       none: acceptancePrompt(enCtx, 'abc123', '', null, { round: 2, text: 'Acceptance: failed' }),
       unregistered: acceptancePrompt(
@@ -533,6 +535,7 @@ describe("the repo's environment in prompts", () => {
       acceptance: acceptancePrompt(c({ id: 'accept', serve: true }), 'abc123', '', {
         url: 'http://127.0.0.1:5000',
         port: 5000,
+        container: null,
       }),
       noService: acceptancePrompt(c({ id: 'accept' }), 'abc123', '', null),
     };
@@ -642,7 +645,7 @@ describe("the repo's runtime environment (image) in prompts", () => {
     ...ctx(stage),
     ...(image === undefined ? {} : { repoEnvironment: { names: [], files: [], image } }),
   });
-  const service = { url: 'http://127.0.0.1:5000', port: 5000 };
+  const service = { url: 'http://127.0.0.1:5000', port: 5000, container: 'ares1-serve-r-s' };
   const prompts = (image?: string) => ({
     task: taskPrompt(withImage({}, image), 'tests failed', 'full'),
     review: reviewPrompt(withImage({ id: 'review', kind: 'review' }, image), 'abc123', '', ['t']),
@@ -687,12 +690,54 @@ describe("the repo's runtime environment (image) in prompts", () => {
     expect(p.review).toContain('在仓库的运行环境里执行；不要直接在本机运行');
   });
 
-  it('tells the acceptance with a service to reach it on this machine', () => {
+  it('tells the acceptance with a service in a container that ares1-run shares its network', () => {
     const p = prompts(IMAGE);
     const line =
-      '- 服务在它自己的容器里运行，端口映射到了本机的 127.0.0.1；`ares1-run` 起的是另一个容器，那里的 127.0.0.1 是容器自己';
+      '- 服务在它自己的容器里运行，端口映射到了本机的 127.0.0.1；`ares1-run` 起的容器共用服务容器的网络，所以 `$ARES1_SERVICE_URL` 在本机和 `ares1-run` 里都能连上，比如 E2E 测试可以直接用 `ares1-run` 跑。';
     expect(p.acceptance).toContain(line);
-    for (const prompt of [p.task, p.review, p.noService]) expect(prompt).not.toContain(line);
+    expect(p.acceptance).toContain(
+      '`ares1-run` 会因为加入不了它的网络而失败（docker 以 125 退出）',
+    );
+    expect(p.acceptance).not.toContain(
+      '访问服务（比如 `curl "$ARES1_SERVICE_URL"`）直接在本机进行',
+    );
+    for (const prompt of [p.task, p.review, p.noService]) {
+      expect(prompt).not.toContain(line);
+      expect(prompt).not.toContain('ARES1_SERVICE_URL');
+    }
+  });
+
+  it('tells the acceptance with a service on this machine to reach it there, not through ares1-run', () => {
+    const prompt = acceptancePrompt(withImage({ id: 'accept', serve: true }, IMAGE), 'abc', '', {
+      ...service,
+      container: null,
+    });
+    expect(prompt).toContain(
+      '- 服务直接在本机运行，地址是本机的 127.0.0.1；`ares1-run` 起的是另一个容器，那里的 127.0.0.1 是容器自己：访问服务（比如 `curl "$ARES1_SERVICE_URL"`）直接在本机进行，不要经过 `ares1-run`。',
+    );
+    expect(prompt).not.toContain('共用服务容器的网络');
+  });
+
+  it('tells either case in English, with no Chinese left', () => {
+    setLang('en');
+    const c = withImage({ id: 'accept', serve: true }, IMAGE);
+    // The section alone: the test context's goal is in Chinese.
+    const section = (prompt: string) =>
+      prompt.slice(prompt.indexOf("## The repository's runtime environment"));
+    const inContainer = section(acceptancePrompt(c, 'abc', '', service));
+    const onMachine = section(acceptancePrompt(c, 'abc', '', { ...service, container: null }));
+    for (const prompt of [inContainer, onMachine]) {
+      expect(prompt.startsWith("## The repository's runtime environment")).toBe(true);
+      expect(prompt).not.toMatch(CJK);
+    }
+    expect(inContainer).toContain(
+      "- The service runs in a container of its own, its port published on this machine's 127.0.0.1; the containers `ares1-run` starts share the service container's network, so `$ARES1_SERVICE_URL` reaches the service both on this machine and through `ares1-run`: you can run end-to-end tests with `ares1-run`, for instance. Should the service stop meanwhile, `ares1-run` fails, unable to join its network (docker exits with 125).",
+    );
+    expect(inContainer).not.toContain('reach the service (with `curl "$ARES1_SERVICE_URL"`, say)');
+    expect(onMachine).toContain(
+      '- The service runs directly on this machine, at its 127.0.0.1; `ares1-run` starts a container, where 127.0.0.1 is that container itself: reach the service (with `curl "$ARES1_SERVICE_URL"`, say) directly on this machine, not through `ares1-run`.',
+    );
+    expect(onMachine).not.toContain("share the service container's network");
   });
 
   it('leaves it out for a coder that may not run commands, and of the other agents', () => {
