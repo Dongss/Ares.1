@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { DEFAULT_LANG, LANGUAGES, t } from '../i18n.js';
 import { isEffortArg } from './effort.js';
-import { PROPOSAL_SIZES, REPO_SOURCE_DEFAULTS, RISKS } from './flow.js';
+import { gitRemoteNameProblem, PROPOSAL_SIZES, REPO_SOURCE_DEFAULTS, RISKS } from './flow.js';
 
 export { agentEffort } from './effort.js';
 
@@ -173,9 +173,29 @@ export type GitLabConfig = z.infer<typeof GitLabSchema>;
 /**
  * The local backlog as the source of one registered repo's requirements: the scout's proposals
  * are kept by the Master, and accepted ones (on the dashboard, or by `auto_accept`) become Runs.
- * For repos on neither GitHub nor GitLab; nothing here calls either.
+ * For repos on neither GitHub nor GitLab; nothing here calls either. With `push`, the target
+ * branch is kept in step with a plain git remote instead, through this machine's git and its
+ * credentials.
  */
-export const BacklogRepoSchema = z.strictObject({ ...ProposalSourceSchema.shape });
+export const BacklogRepoSchema = z.strictObject({
+  ...ProposalSourceSchema.shape,
+  /**
+   * Push the target branch to the git remote `remote` after each merge, and pull it from there
+   * at the start of each round, fast-forwarding the local target branch.
+   */
+  push: z.boolean().default(REPO_SOURCE_DEFAULTS.push),
+  /**
+   * The git remote of the repo's local clone `push` pushes to and pulls from, by name (as `git
+   * remote` lists it). A repo with push: true whose clone has no such remote is disabled.
+   */
+  remote: z
+    .string()
+    .superRefine((name, ctx) => {
+      const problem = gitRemoteNameProblem(name);
+      if (problem !== null) ctx.addIssue({ code: 'custom', message: problem });
+    })
+    .default(REPO_SOURCE_DEFAULTS.remote),
+});
 export type BacklogRepoConfig = z.infer<typeof BacklogRepoSchema>;
 
 export const BacklogSchema = z.strictObject({

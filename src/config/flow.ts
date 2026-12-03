@@ -68,7 +68,9 @@ export type ProposalSize = RequirementSize;
 /**
  * What a repo's entry under `github.repos`, `gitlab.repos` or `backlog.repos` takes for a field
  * it leaves out: the schema fills these in, and the dashboard's form starts from them and leaves
- * out of its request the fields that equal them. `push` and `deliver` are the code hosts' only.
+ * out of its request the fields that equal them. `push` is in all three sources; `deliver` is the
+ * code hosts' only, and `remote` (the git remote a local backlog repo pushes to and pulls from)
+ * the local backlog's only.
  */
 export const REPO_SOURCE_DEFAULTS = {
   auto_accept: { max_risk: 'none', max_size: 'L' },
@@ -77,6 +79,7 @@ export const REPO_SOURCE_DEFAULTS = {
   scout: { auto: true, interval_minutes: 0, max_proposals: 5 },
   push: false,
   deliver: 'push',
+  remote: 'origin',
 } as const satisfies {
   auto_accept: { max_risk: 'none' | Risk; max_size: ProposalSize };
   auto_merge: boolean;
@@ -84,7 +87,57 @@ export const REPO_SOURCE_DEFAULTS = {
   scout: { auto: boolean; interval_minutes: number; max_proposals: number };
   push: boolean;
   deliver: 'push';
+  remote: string;
 };
+
+/** The longest git remote name a local backlog repo may give as its `remote`, in characters. */
+export const MAX_GIT_REMOTE_NAME_LENGTH = 100;
+
+/**
+ * Why `name` cannot be the git remote a local backlog repo pushes to and pulls from (`remote`
+ * under `backlog.repos`), or null when it can: the schema's check, and the dashboard's form's.
+ * Stricter than git: only ASCII letters, digits, `.`, `_` and `-` (so no `/` anywhere), so the
+ * name is one that every git takes as a remote and reaches git's command line as nothing else
+ * (not an option, not a path, not a refspec); not starting with `-` or `.`, no `..`, not ending
+ * in `.lock`.
+ */
+export function gitRemoteNameProblem(name: string): string | null {
+  if (name === '') {
+    return t({ zh: '远端名不能为空', en: 'The remote name is empty' });
+  }
+  if (name.length > MAX_GIT_REMOTE_NAME_LENGTH) {
+    return t({
+      zh: `远端名太长：最多 ${MAX_GIT_REMOTE_NAME_LENGTH} 个字符`,
+      en: `The remote name is too long: at most ${MAX_GIT_REMOTE_NAME_LENGTH} characters`,
+    });
+  }
+  const shown = JSON.stringify(name);
+  if (!/^[A-Za-z0-9._-]+$/.test(name)) {
+    return t({
+      zh: `远端名 ${shown} 不合法：只能包含英文字母、数字和 . _ -`,
+      en: `${shown} is not a valid remote name: it may only contain letters, digits, ., _ and -`,
+    });
+  }
+  if (name.startsWith('-') || name.startsWith('.')) {
+    return t({
+      zh: `远端名 ${shown} 不合法：不能以 - 或 . 开头`,
+      en: `${shown} is not a valid remote name: it may not start with - or .`,
+    });
+  }
+  if (name.includes('..')) {
+    return t({
+      zh: `远端名 ${shown} 不合法：不能包含 ..`,
+      en: `${shown} is not a valid remote name: it may not contain ..`,
+    });
+  }
+  if (name.endsWith('.lock')) {
+    return t({
+      zh: `远端名 ${shown} 不合法：不能以 .lock 结尾`,
+      en: `${shown} is not a valid remote name: it may not end in .lock`,
+    });
+  }
+  return null;
+}
 
 /**
  * What a repo's service settings (`Repo.serve`) take for a field the API is given without, the

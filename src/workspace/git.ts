@@ -344,6 +344,12 @@ export async function listBranches(repo: string): Promise<Set<string>> {
   return new Set(names);
 }
 
+/** Names of the repo's git remotes, as `git remote` lists them; throws GitError when git fails. */
+export async function remoteNames(repo: string): Promise<string[]> {
+  const out = await git(repo, ['remote']);
+  return out.split('\n').filter((name) => name !== '');
+}
+
 /** The branch currently checked out in the repo's main worktree. */
 export function currentBranch(repo: string): Promise<string> {
   return git(repo, ['symbolic-ref', '--short', 'HEAD']);

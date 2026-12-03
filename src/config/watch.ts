@@ -1,7 +1,13 @@
 import { type FSWatcher, watch } from 'node:fs';
 import { t } from '../i18n.js';
 import { errorMessage, nowIso } from '../util.js';
-import { type HomePaths, type LoadedConfig, loadConfig, type RepoTemplateSource } from './load.js';
+import {
+  type HomePaths,
+  type LoadedConfig,
+  loadConfig,
+  type RepoRemotes,
+  type RepoTemplateSource,
+} from './load.js';
 
 export interface ConfigStatus {
   /** When the configuration in use was loaded. */
@@ -44,9 +50,20 @@ function sameCommits(
   return a.size === b.size;
 }
 
+/** Whether a repo's remotes, as read twice, are the same: both unknown, or alike. */
+function sameRemotes(a: RepoRemotes | undefined, b: RepoRemotes | undefined): boolean {
+  if (!a || !b) return a === b;
+  return (
+    a.path === b.path &&
+    a.names.length === b.names.length &&
+    a.names.every((name, i) => name === b.names[i])
+  );
+}
+
 /**
  * Holds the configuration in use and reloads it when config.yaml, agents.yaml or workflows/
- * change, or the templates the repos keep in .ares1/workflows/ (`setRepoSources`). A reload that
+ * change, the templates the repos keep in .ares1/workflows/ (`setRepoSources`), or the repos'
+ * git remotes, which a local backlog repo with push needs (`setRepoRemotes`). A reload that
  * throws keeps the previous configuration; invalid agents or templates are disabled as at
  * startup, except that a repo's template file that fails keeps its version that last loaded.
  * Runs keep the template snapshot they were created with; agent settings apply from the next
@@ -61,6 +78,8 @@ export class ConfigWatcher {
   private timer: ReturnType<typeof setTimeout> | undefined;
   /** The template files of every registered repo, by repo name, as last read. */
   private repoSources: ReadonlyMap<string, RepoTemplateSource> = new Map();
+  /** The git remotes of every registered repo whose remotes could be read, as last read. */
+  private repoRemotes: ReadonlyMap<string, RepoRemotes> = new Map();
 
   constructor(
     private readonly paths: HomePaths,
@@ -105,8 +124,28 @@ export class ConfigWatcher {
   loadCandidate(configFile: string): LoadedConfig {
     return loadConfig({ ...this.paths, configFile }, this.knownClis, this.readOnlyClis, {
       repoSources: this.repoSources,
+      repoRemotes: this.repoRemotes,
       previous: this.config,
     });
+  }
+
+  /**
+   * Take the git remotes of the repos (`RepoWorkflows`): every registered repo's whose remotes
+   * could be read, by name; those left out are not checked. When those of a local backlog repo
+   * with push differ from the remotes in use, the configuration is loaded again (`reload`; told
+   * unless `notify` is false, as before the Master has started), so that the repo is disabled or
+   * enabled again as its remote goes or comes. Other repos' remotes are kept for the loads to
+   * come (a config.yaml that turns push on), but cause none.
+   */
+  setRepoRemotes(remotes: ReadonlyMap<string, RepoRemotes>, opts: { notify?: boolean } = {}): void {
+    const before = this.repoRemotes;
+    this.repoRemotes = new Map(remotes);
+    const pushing = Object.entries(this.config.master.backlog?.repos ?? {})
+      .filter(([, repo]) => repo.push)
+      .map(([name]) => name);
+    if (pushing.some((name) => !sameRemotes(before.get(name), this.repoRemotes.get(name)))) {
+      this.load(opts.notify ?? true);
+    }
   }
 
   /**

@@ -198,7 +198,9 @@ test/
     requirements come from, GitHub, GitLab or the local backlog (`requirementSource`: a name in
     more than one of `github.repos`, `gitlab.repos`, `backlog.repos` is the first's), and how
     often that source is polled (`sourcePollMinutes`), the defaults of a repo's entry there, which
-    the schema fills in and the dashboard's form starts from (`REPO_SOURCE_DEFAULTS`), the
+    the schema fills in and the dashboard's form starts from (`REPO_SOURCE_DEFAULTS`), which git
+    remote names a local backlog repo's `remote` may have, which the schema and the dashboard's
+    form both go by (`gitRemoteNameProblem` / `MAX_GIT_REMOTE_NAME_LENGTH`), the
     defaults and limits of a repo's service settings, which the API and the dashboard's form both
     go by (`REPO_SERVE_DEFAULTS` / `serveReadyPathValid` / `serveReadyTimeoutValid`), which
     container image names a repo may register (`containerImageProblem` /

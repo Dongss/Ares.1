@@ -2,10 +2,12 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ConfigView } from '../src/api/types.js';
 import {
+  backlogConfigKey,
   findTemplate,
   homePaths,
   initHome,
   loadConfig,
+  type RepoRemotes,
   type RepoTemplateSource,
 } from '../src/config/load.js';
 import { RepoWorkflows } from '../src/config/repo-workflows.js';
@@ -271,6 +273,45 @@ describe('RepoWorkflows', () => {
     expect(warnings).toHaveLength(3);
   });
 
+  it("reads each repo's git remotes on every refresh, leaving out those it cannot read", async () => {
+    const dir = initRepo();
+    git(dir, 'remote', 'add', 'origin', tmpDir('ares1-remote-'));
+    git(dir, 'remote', 'add', 'backup', tmpDir('ares1-remote-'));
+    const plain = initRepo();
+    const repos = [
+      { name: 'a', path: dir, targetBranch: 'main' },
+      { name: 'plain', path: plain, targetBranch: 'main' },
+      { name: 'gone', path: join(tmpDir('ares1-gone-'), 'nope'), targetBranch: 'main' },
+    ];
+    const order: string[] = [];
+    const remotes: Map<string, RepoRemotes>[] = [];
+    const rw = new RepoWorkflows({
+      repos: () => repos,
+      apply: () => order.push('files'),
+      applyRemotes: (r) => {
+        order.push('remotes');
+        remotes.push(new Map(r));
+      },
+    });
+
+    await rw.refresh();
+    expect(remotes[0]).toEqual(
+      new Map([
+        ['a', { path: dir, names: ['backup', 'origin'] }],
+        ['plain', { path: plain, names: [] }],
+      ]),
+    );
+    // Before the files: a reload they cause already has the remotes.
+    expect(order).toEqual(['remotes', 'files']);
+
+    // Read again each time: a remote added or removed by hand is seen.
+    git(dir, 'remote', 'remove', 'backup');
+    git(plain, 'remote', 'add', 'origin', tmpDir('ares1-remote-'));
+    await rw.refresh();
+    expect(remotes[1]?.get('a')?.names).toEqual(['origin']);
+    expect(remotes[1]?.get('plain')?.names).toEqual(['origin']);
+  });
+
   it('tells in English when the Master speaks English', async () => {
     setLang('en');
     try {
@@ -366,6 +407,65 @@ describe('ConfigWatcher: templates the repos keep', () => {
     watcher.setRepoSources(new Map(), { notify: false });
     expect(name()).toBeUndefined();
     expect(changes).toEqual(['reloaded', 'reloaded', 'reloaded', 'reloaded']);
+  });
+});
+
+describe('ConfigWatcher: the repos’ git remotes', () => {
+  it('loads again when they change, disabling a local backlog repo with push while it lacks its remote', () => {
+    const paths = homePaths(tmpDir('ares1-watch-'));
+    initHome(paths);
+    writeFile(
+      paths.configFile,
+      'backlog:\n  repos:\n    a: { template: self-dev, push: true }\n    b: { template: self-dev }\n',
+    );
+    const changes: ConfigChange['type'][] = [];
+    const clis = ['claude-code'];
+    const watcher = new ConfigWatcher(
+      paths,
+      clis,
+      loadConfig(paths, clis, clis),
+      (c) => changes.push(c.type),
+      clis,
+    );
+    const key = backlogConfigKey('a');
+    expect(watcher.current.errors).toEqual({});
+
+    // a's clone has no origin: a is disabled, b is not.
+    const without = new Map([
+      ['a', { path: '/repos/a', names: ['upstream'] }],
+      ['b', { path: '/repos/b', names: [] }],
+    ]);
+    watcher.setRepoRemotes(without);
+    expect(changes).toEqual(['reloaded']);
+    expect(Object.keys(watcher.current.errors)).toEqual([key]);
+    expect(watcher.current.errors[key]?.[0]).toContain('/repos/a 的 git 仓库没有这个远端');
+    // A config.yaml checked before it is written is checked against the same remotes.
+    expect(Object.keys(watcher.loadCandidate(paths.configFile).errors)).toEqual([key]);
+
+    // The same remotes again, or another of a repo without push: nothing to load.
+    const unchanged = watcher.current;
+    watcher.setRepoRemotes(new Map(without));
+    watcher.setRepoRemotes(new Map([...without, ['b', { path: '/repos/b', names: ['origin'] }]]));
+    watcher.setRepoRemotes(new Map([...without, ['c', { path: '/repos/c', names: [] }]]));
+    expect(watcher.current).toBe(unchanged);
+    expect(changes).toEqual(['reloaded']);
+
+    // origin added by hand: a works again.
+    watcher.setRepoRemotes(
+      new Map([
+        ['a', { path: '/repos/a', names: ['origin', 'upstream'] }],
+        ['b', { path: '/repos/b', names: [] }],
+      ]),
+    );
+    expect(watcher.current.errors).toEqual({});
+    expect(changes).toEqual(['reloaded', 'reloaded']);
+
+    // Gone again, told only when asked to; a repo whose remotes are not known is not checked.
+    watcher.setRepoRemotes(without, { notify: false });
+    expect(Object.keys(watcher.current.errors)).toEqual([key]);
+    watcher.setRepoRemotes(new Map(), { notify: false });
+    expect(watcher.current.errors).toEqual({});
+    expect(changes).toEqual(['reloaded', 'reloaded']);
   });
 });
 
