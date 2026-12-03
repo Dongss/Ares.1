@@ -27,6 +27,7 @@ const SAMPLES: [string, Record<string, unknown>][] = [
     { platform: 'darwin', reason: 'program_missing', program: 'caffeinate' },
   ],
   ['master.keep_awake_unavailable', { platform: 'win32', reason: 'unsupported_platform' }],
+  ['master.slept', { from: '2026-11-22T18:50:00Z', to: '2026-11-23T08:45:00Z' }],
   ['master.working', { on: true }],
   ['master.working', { on: false }],
   ['logs.pruned', { runs: 3, scouts: 2, files: 12, bytes: 5 * 1024 * 1024 }],
@@ -326,6 +327,26 @@ describe('globalEventText', () => {
     );
     expect(text('master.keep_awake_unavailable', unsupported)).toMatch(
       /^Cannot keep this machine from sleeping \(only macOS and Linux are supported, and this machine runs win32\): /,
+    );
+  });
+
+  it('says from when to when the machine slept, and for how long', () => {
+    const night = { from: '2026-11-22T18:50:00Z', to: '2026-11-23T08:45:00Z' };
+    const from = formatTime(night.from, NOW);
+    const to = formatTime(night.to, NOW);
+    expect(text('master.slept', night)).toBe(
+      `机器从 ${from} 到 ${to} 睡眠了 13 小时 55 分，这段时间 Master 什么也做不了`,
+    );
+    for (const data of [{}, { from: night.from }, { from: 'never', to: night.to }]) {
+      expect(text('master.slept', data)).toBe('机器睡眠了一段时间，这段时间 Master 什么也做不了');
+    }
+    expect(globalEventTone(ev('master.slept', night))).toBe('neutral');
+    setLang('en');
+    expect(text('master.slept', night)).toBe(
+      `The machine slept from ${from} to ${to}, for 13h 55m; the Master could do nothing meanwhile`,
+    );
+    expect(text('master.slept', {})).toBe(
+      'The machine slept for a while; the Master could do nothing meanwhile',
     );
   });
 

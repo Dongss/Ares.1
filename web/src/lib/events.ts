@@ -157,6 +157,20 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
         en: `Cannot keep this machine from sleeping${why ? ` (${why})` : ''}: it sleeps by the system's settings even with work switched on, and the Master does nothing while it sleeps`,
       });
     }
+    case 'master.slept': {
+      // Recorded once the machine is awake again, the short wakes of the night joined in.
+      const from = str(d.from);
+      const to = str(d.to);
+      return from && to && Number.isFinite(Date.parse(from)) && Number.isFinite(Date.parse(to))
+        ? t({
+            zh: `机器从 ${formatTime(from, now)} 到 ${formatTime(to, now)} 睡眠了 ${formatSpan(from, to)}，这段时间 Master 什么也做不了`,
+            en: `The machine slept from ${formatTime(from, now)} to ${formatTime(to, now)}, for ${formatSpan(from, to)}; the Master could do nothing meanwhile`,
+          })
+        : t({
+            zh: '机器睡眠了一段时间，这段时间 Master 什么也做不了',
+            en: 'The machine slept for a while; the Master could do nothing meanwhile',
+          });
+    }
     case 'master.working':
       if (d.on === true) {
         return t({
@@ -981,6 +995,10 @@ export function globalEventTone(event: GlobalEvent): Tone {
       return (num(event.data.errors) ?? 0) > 0 ? 'attention' : 'neutral';
     case 'github.diverged_run':
       // A Run took the merge over; the github.diverged recorded with it is the one to look at.
+      return 'neutral';
+    case 'master.slept':
+      // A machine put to sleep each night sleeps each night; how much of the time it slept is
+      // what to look at, not each sleep.
       return 'neutral';
     default:
       return 'neutral';

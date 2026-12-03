@@ -81,6 +81,8 @@ src/
                       for GitLab
     keep-awake.ts     the lock against the machine sleeping while work is switched on (keep_awake):
                       caffeinate on macOS, systemd-inhibit on Linux
+    sleep-watch.ts    tells when the machine slept from gaps between looks at the clock, and
+                      records each sleep (master.slept)
   github/
     client.ts         GitHub through the gh CLI, implementing CodeHost: GitHub's fields turned into
                       the neutral ones (trust, review verdict, failed checks) (FakeGitHub in tests)
@@ -189,6 +191,8 @@ test/
     its Runs and scouts, when it begins and ends (`agentOutage`, by what an attempt or a scout says
     of the API: `attemptApiContact` / `scoutApiContact`), and which of its events is due
     (`outageEventDue` after `AGENT_UNREACHABLE_NOTIFY_AFTER_MS`, `outageTold`),
+    how often the Master looks at the clock, which gap between two looks is a sleep of the
+    machine and which sleeps are one (`SLEEP_CHECK_MS` / `SLEEP_GAP_MS` / `SLEEP_MERGE_MS`),
     the redo wait of issues and local proposals (`redoDelayMs` / `redoDueAfter` / `redoDueAt` /
     `proposalRedoDueAt`), how many Runs a requirement gets (`attemptsAllowed`), which local
     proposals a human may start over (`proposalRestartable`) or edit (`proposalEditable`), which local proposals are a

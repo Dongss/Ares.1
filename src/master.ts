@@ -30,6 +30,7 @@ import { Engine } from './engine/engine.js';
 import { IssueBridge } from './github/bridge.js';
 import type { CodeHost } from './host/code-host.js';
 import { KeepAwake, type KeepAwakeSystem } from './host/keep-awake.js';
+import { SleepWatch, type SleepWatchTimer } from './host/sleep-watch.js';
 import { type Lang, lang, setLang, t } from './i18n.js';
 import { RawLogPruner } from './logs/prune.js';
 import { type ExecFile, type SendNotice, SystemNotifier } from './notify/system.js';
@@ -112,8 +113,8 @@ export interface MasterOptions {
    */
   platform?: NodeJS.Platform;
   /**
-   * The clock for reply timeouts and for the retention of raw agent logs, in epoch milliseconds
-   * (tests move it on).
+   * The clock for reply timeouts, for the retention of raw agent logs and for telling that the
+   * machine slept, in epoch milliseconds (tests move it on).
    */
   now?: () => number;
   /**
@@ -149,6 +150,11 @@ export interface MasterOptions {
    * systemd-inhibit). Omitted parts are the real ones.
    */
   keepAwake?: Partial<KeepAwakeSystem>;
+  /**
+   * The timer that looks at the clock to tell that the machine slept (tests fire it themselves);
+   * default a real one, every SLEEP_CHECK_MS.
+   */
+  sleepTimer?: SleepWatchTimer;
 }
 
 /**
@@ -290,6 +296,8 @@ export class Master {
     readonly newRepos: StoppableWork,
     /** The lock against the machine sleeping while work is switched on (keep_awake). */
     readonly keepAwake: KeepAwake,
+    /** Tells when the machine slept, and records it (`master.slept`). */
+    readonly sleepWatch: SleepWatch,
     readonly app: Hono,
   ) {}
 
@@ -458,6 +466,7 @@ export class Master {
       },
       system: opts.keepAwake,
     });
+    const sleepWatch = new SleepWatch({ store, now: opts.now, timer: opts.sleepTimer });
     const app = createApi({
       store,
       engine,
@@ -541,6 +550,7 @@ export class Master {
       trials,
       newRepos,
       keepAwake,
+      sleepWatch,
       app,
     );
     // Before the engine recovers the Runs the last Master left, so that the event comes first.
@@ -553,6 +563,8 @@ export class Master {
     store.bus.on('event', master.onEvent);
     // As the work switch and keep_awake are; after an upgrade or a restart, the new Master's.
     keepAwake.refresh();
+    // From now on: the time before this Master started, it cannot tell whether the machine slept.
+    sleepWatch.start();
     await engine.start();
     // Before the polls, which may start scouts: the scouts the last Master left are put to rest.
     await scouting.start();
@@ -581,9 +593,9 @@ export class Master {
   }
 
   /**
-   * Graceful shutdown: let the lock against sleep go, stop the active agents (their Runs are
-   * requeued), let the webhook notifications already sent finish (at most the webhook's timeout),
-   * close server and database.
+   * Graceful shutdown: let the lock against sleep go, record the sleep of the machine not recorded
+   * yet, stop the active agents (their Runs are requeued), let the webhook notifications already
+   * sent finish (at most the webhook's timeout), close server and database.
    */
   async close(): Promise<void> {
     if (this.closing) return this.closing;
@@ -596,6 +608,8 @@ export class Master {
   private async doClose(): Promise<void> {
     this.store.bus.off('event', this.onEvent);
     this.keepAwake.stop();
+    // While the store is open: a sleep it saw and had not recorded yet is recorded now.
+    this.sleepWatch.stop();
     this.configWatcher.stop();
     this.upgrader.stop();
     this.logPruner.stop();

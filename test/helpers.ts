@@ -28,6 +28,7 @@ import {
   type ReviewVerdict,
 } from '../src/host/code-host.js';
 import type { KeepAwakeSystem } from '../src/host/keep-awake.js';
+import type { SleepWatchTimer } from '../src/host/sleep-watch.js';
 import { Master, type MasterOptions } from '../src/master.js';
 import type { Repo, Run, RunStatus } from '../src/store/types.js';
 
@@ -107,6 +108,34 @@ export function fakeKeepAwake(over: Partial<KeepAwakeSystem> = {}) {
         timer.cleared = true;
         timer.fn();
       }
+    },
+  };
+}
+
+/**
+ * A stand-in for the timer that looks at the clock to tell that the machine slept
+ * (MasterOptions.sleepTimer, SleepWatch's `timer`): it never fires by itself; `tick` fires it.
+ */
+export function fakeSleepTimer() {
+  const timers: { fn: () => void; ms: number; cleared: boolean }[] = [];
+  const timer: SleepWatchTimer = {
+    set: (fn, ms) => {
+      const entry = { fn, ms, cleared: false };
+      timers.push(entry);
+      return entry;
+    },
+    clear: (entry) => {
+      if (entry) (entry as { cleared: boolean }).cleared = true;
+    },
+  };
+  return {
+    timer,
+    timers,
+    /** Whether a timer is set and not cleared. */
+    active: () => timers.some((t) => !t.cleared),
+    /** Fires the timers not cleared, as their interval would. */
+    tick: () => {
+      for (const entry of timers.filter((t) => !t.cleared)) entry.fn();
     },
   };
 }
@@ -788,6 +817,8 @@ export async function harness(opts: HarnessOptions = {}): Promise<Harness> {
     envFileRoot: home,
     // Never caffeinate or systemd-inhibit for real.
     keepAwake: fakeKeepAwake().system,
+    // Never looks at the clock by itself: tests move theirs on by hours, which is no sleep.
+    sleepTimer: fakeSleepTimer().timer,
     ...opts.master,
   });
   const repoDir = opts.repoDir ?? initRepo();

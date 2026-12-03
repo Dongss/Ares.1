@@ -8,7 +8,8 @@
 // proposal waits before it is redone (and whether a step of an iteration still is), how long a
 // Run or a scout waits for an agent that is out of quota or rate-limited, and how long a Run
 // waits for an agent that could not reach its API, when a human is told of an agent's outage (it
-// could not reach its API) and of its end, how long the raw output of agents is kept, which
+// could not reach its API) and of its end, how often the Master looks at the clock to tell that
+// the machine slept and which gaps are one sleep, how long the raw output of agents is kept, which
 // worktrees of failed or cancelled Runs of issues are left over for the Master to remove, where a
 // repo's requirements come from (GitHub, GitLab or the local backlog) and how often that source is
 // polled, whether a repo delivers
@@ -1812,6 +1813,28 @@ export function outageTold(events: readonly Pick<EventRow, 'type'>[]): boolean {
   );
   return latest?.type === 'agent.unreachable';
 }
+
+/**
+ * How often the Master looks at the clock to tell whether the machine slept. Its timers run on a
+ * clock that stops while the machine sleeps, so a look due during a sleep comes only once the
+ * machine is awake again, the wall clock having moved on by the whole sleep.
+ */
+export const SLEEP_CHECK_MS = 30_000;
+
+/**
+ * Two looks at the clock more than this far apart: the machine slept in between. Several times
+ * SLEEP_CHECK_MS, so that a look a busy Master makes a little late is not taken for a sleep.
+ */
+export const SLEEP_GAP_MS = 2 * 60_000;
+
+/**
+ * A sleep that begins at most this long after the last one ended, the machine awake in between, is
+ * the same sleep. A sleeping Mac wakes for a few seconds to a minute or two every quarter of an
+ * hour (DarkWake), which would cut a night into dozens of sleeps; a human using the machine keeps
+ * it awake longer. It is also how long the machine stays awake before a sleep is recorded
+ * (`master.slept`): until then the next could still be part of it.
+ */
+export const SLEEP_MERGE_MS = 5 * 60_000;
 
 /**
  * Days the raw output of agents (the CLI's stream: `<attempt>.jsonl` and its `.stderr` for a
