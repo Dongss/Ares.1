@@ -850,6 +850,97 @@ export interface AgentSummary {
   scouts: Omit<AgentScoutTotals, 'agentId'>;
 }
 
+/**
+ * Body of PUT /api/agents/:id: the whole entry of agents.yaml, field names as there
+ * (`AgentSchema`). Only the fields given are written, so those left out take the schema's
+ * defaults, and a field the entry had that the body leaves out is removed.
+ */
+export interface AgentInput {
+  /** One of the CLIs the Master has an adapter for (`CliInfo.cli`). */
+  cli: string;
+  model: string;
+  /** Not for cursor-agent, whose effort is part of the model name. */
+  effort?: NonNullable<AgentConfig['effort']>;
+  tier?: AgentConfig['tier'];
+  cost?: AgentConfig['cost'];
+  tags?: string[];
+  /** false: kept in agents.yaml but not used. */
+  enabled?: boolean;
+  permission?: AgentConfig['permission'];
+  args?: string[];
+  price?: { input: number; output: number };
+  timeout_minutes?: number;
+}
+
+/** Body of POST /api/agents: a new entry of agents.yaml, with its id. */
+export interface NewAgentInput extends AgentInput {
+  /** Starts with a lowercase letter; lowercase letters, digits, - and _ only. */
+  id: string;
+}
+
+/** A template whose stages use an agent, by `agent` or `agent_candidates`. */
+export interface AgentTemplateUse {
+  /** null: in the home directory's workflows/; else the repo that keeps it in .ares1/workflows/. */
+  repo: string | null;
+  /** The file's name, e.g. "self-dev.yaml". */
+  file: string;
+  /** The template's id, as the file has it; null when it has none. */
+  template: string | null;
+  /** The stages that use the agent, by id, in the template's order. */
+  stages: string[];
+}
+
+/** A repo whose AI scout is an agent: `scout.agent` of its requirements source in config.yaml. */
+export interface AgentScoutUse {
+  repo: string;
+  source: 'github' | 'gitlab' | 'backlog';
+}
+
+/**
+ * Where the configuration uses an agent: the template files, valid or not (a template that uses a
+ * disabled agent is disabled itself until the agent is enabled again), and the scouts.
+ */
+export interface AgentUses {
+  templates: AgentTemplateUse[];
+  scouts: AgentScoutUse[];
+}
+
+/** What POST /api/agents (201), PUT and DELETE /api/agents/:id answer once agents.yaml is saved. */
+export interface AgentSaved {
+  /** GET /api/agents as it is now, the change in use. */
+  agents: AgentSummary[];
+  /** Where the agent is used now; empty after DELETE, which is refused while it is used. */
+  uses: AgentUses;
+  /**
+   * The agent is disabled while `uses` has something: the templates and requirements sources
+   * that are disabled with it until it is enabled again, in a sentence in the Master's language.
+   */
+  notice: string | null;
+  /**
+   * What to know, in the Master's language, saving all the same: a setting its CLI cannot honor
+   * exactly, and problems the change brought to templates or requirements sources.
+   */
+  warnings: string[];
+}
+
+/**
+ * The 400 of POST /api/agents and PUT /api/agents/:id: the body or the entry it asks for has
+ * problems, and agents.yaml was left as it was.
+ */
+export interface AgentRejected {
+  /** The problems in one sentence, for a client that shows only it. */
+  error: string;
+  /** The problems one by one, in the Master's language. */
+  problems: string[];
+}
+
+/** The 409 of DELETE /api/agents/:id while templates or scouts use the agent. */
+export interface AgentInUse {
+  /** In the Master's language, listing the templates and their stages, and the scouts. */
+  error: string;
+  uses: AgentUses;
+}
+
 /** GET /api/health */
 export interface HealthView {
   ok: boolean;

@@ -47,6 +47,9 @@ const SAMPLES: [string, Record<string, unknown>][] = [
   ['config.reloaded', { errors: 0 }],
   ['config.reloaded', { errors: 2 }],
   ['config.reload_failed', { message: 'agents.yaml: bad indent' }],
+  ['agents.changed', { agent: 'codex', action: 'created' }],
+  ['agents.changed', { agent: 'codex', action: 'updated' }],
+  ['agents.changed', { agent: 'codex', action: 'deleted' }],
   ['github.error', { message: 'HTTP 502' }],
   ['notify.webhook_failed', { reason: 'HTTP 500 Internal Server Error', status: 500 }],
   ['notify.webhook_failed', { reason: 'fetch failed (connect ECONNREFUSED ***)', status: null }],
@@ -870,6 +873,26 @@ describe('globalEventText', () => {
     expect(text('scout.unreachable', { repo: 'demo' })).toBe(
       'The agent scouting demo could not reach its API; not a failure and no back-off, scouting again once it is back',
     );
+  });
+
+  it('says which agent the API added to, changed in or deleted from agents.yaml', () => {
+    const changed = (action: string) => text('agents.changed', { agent: 'codex', action });
+    expect(changed('created')).toBe('在 agents.yaml 里新增了 Agent codex');
+    expect(changed('updated')).toBe('修改了 agents.yaml 里的 Agent codex');
+    expect(changed('deleted')).toBe('从 agents.yaml 里删除了 Agent codex');
+    expect(text('agents.changed', {})).toBe('通过 API 改动了 agents.yaml 里的 Agent');
+    expect(globalEventTone(ev('agents.changed', { agent: 'codex', action: 'deleted' }))).toBe(
+      'neutral',
+    );
+    expect(globalEventLink(ev('agents.changed', { agent: 'codex', action: 'created' }))).toEqual({
+      href: '#/agents',
+      label: '查看 Agent',
+    });
+    setLang('en');
+    expect(changed('created')).toBe('Added agent codex to agents.yaml');
+    expect(changed('updated')).toBe('Changed agent codex in agents.yaml');
+    expect(changed('deleted')).toBe('Deleted agent codex from agents.yaml');
+    expect(text('agents.changed', {})).toBe('Changed an agent in agents.yaml through the API');
   });
 
   it("says an agent's outage was told, since when and the CLI's error, and that it is over", () => {

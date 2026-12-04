@@ -117,15 +117,21 @@ export class ConfigWatcher {
   }
 
   /**
-   * The configuration as a reload would load it now with `configFile` read as config.yaml: for
-   * checking a config.yaml before it is written. Neither put in use nor told; throws as
-   * `loadConfig` does. Like `loadConfig`, it applies the file's `language` (`setLang`) to the
-   * whole Master at once: a candidate that changes the language switches it before the file is
-   * written or kept, and a candidate that is then thrown away does not switch it back. Callers
-   * that check such a candidate have to restore the language themselves.
+   * The configuration as a reload would load it now with `files.configFile` read as config.yaml
+   * and `files.agentsFile` as agents.yaml, the home's own where left out: for checking a file
+   * before it is written. Neither put in use nor told; throws as `loadConfig` does. Like
+   * `loadConfig`, it applies config.yaml's `language` (`setLang`) to the whole Master at once: a
+   * candidate that changes the language switches it before the file is written or kept, and a
+   * candidate that is then thrown away does not switch it back. Callers that check such a
+   * candidate have to restore the language themselves.
    */
-  loadCandidate(configFile: string): LoadedConfig {
-    return loadConfig({ ...this.paths, configFile }, this.knownClis, this.readOnlyClis, {
+  loadCandidate(files: Partial<Pick<HomePaths, 'configFile' | 'agentsFile'>> = {}): LoadedConfig {
+    const paths = {
+      ...this.paths,
+      configFile: files.configFile ?? this.paths.configFile,
+      agentsFile: files.agentsFile ?? this.paths.agentsFile,
+    };
+    return loadConfig(paths, this.knownClis, this.readOnlyClis, {
       repoSources: this.repoSources,
       repoRemotes: this.repoRemotes,
       previous: this.config,
@@ -177,7 +183,7 @@ export class ConfigWatcher {
   private load(notify: boolean): boolean {
     let next: LoadedConfig;
     try {
-      next = this.loadCandidate(this.paths.configFile);
+      next = this.loadCandidate();
     } catch (err) {
       this.reloadError = { message: errorMessage(err), at: nowIso() };
       if (notify) this.onChange({ type: 'reload_failed', message: this.reloadError.message });

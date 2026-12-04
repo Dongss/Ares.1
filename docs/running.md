@@ -58,13 +58,13 @@ Agent CLI 的原始输出（stream-json）带着工具调用的完整结果：�
 
 ### 全局事件
 
-Master 把不属于任何 Run 的事记成全局事件（事件的 Run 为空）：上一个 Master 异常退出（`master.restarted`）、清理原始日志（`logs.pruned`）、结束上一个 Master 留下的服务进程组而它的 Run 已经不在（`service.leftover_killed`，Run 还在时记在 Run 上，见「起服务再跑命令（`serve: true`）」）、恢复数据库备份（`store.backup_restored`）、node 不见了（`master.node_missing`）、这台机器上没法阻止睡眠（`master.keep_awake_unavailable`，见「防止机器睡眠」）、机器睡眠了一段时间（`master.slept`，见「记录机器睡眠」）、打开或关闭工作开关（`master.working`）、配置重新加载（`config.reloaded`、`config.reload_failed`）、访问 GitHub 出错（`github.error`，同一串连续失败里同一个错误只记一次，见「通知」）、webhook 通知发送失败（`notify.webhook_failed`）、系统通知发送失败（`notify.system_failed`）、推送目标分支（`github.pushed`）、从 GitHub 拉取目标分支（`github.pulled`、`github.merged_remote`、`github.diverged`、`github.diverged_run`、`github.pull_blocked`，见「拉取 GitHub 上的新提交」；GitLab 的和本地提案池仓库的 git 远端的也记这些类型，数据里分别带 `platform: 'gitlab'` 和 `platform: 'git'`，见「推送到 git 远端」）、自动采纳提案（`issue.auto_accepted`）、人写需求、人修改本地提案、本地提案的采纳、拒绝、失败后的重做和重新开始（`proposal.created`、`proposal.edited`、`proposal.auto_accepted`、`proposal.accepted`、`proposal.rejected`、`proposal.redo_scheduled`、`proposal.redone`、`proposal.failed`、`proposal.restarted`，见「不用 GitHub 时」）、迭代（`iteration.auto_accepted`、`iteration.accepted`、`iteration.child_status`、`iteration.blocked`、`iteration.unblocked`、`iteration.adjusted`、`iteration.completed`、`iteration.cancelled`，见「迭代」）、侦察（`scout.started`、`scout.completed`、`scout.failed`、`scout.rate_limited`、`scout.unreachable`、`scout.update_dropped`）、Agent 连不上 API 超过 30 分钟和恢复（`agent.unreachable`、`agent.reachable`，见「Agent 出错时」）、本机以外的登录或 Bearer 令牌输错了访问令牌（`api.login_failed`，数据是 `{ address, failures }`：来源地址和它连续第几次输错，不带输入的令牌；每串连续输错只记第 1 次和第 5 次，见「人不在机器前：远程打开看板」）和升级（`upgrade.started`、`upgrade.done`、`upgrade.failed`）。这篇文档里说「事件列表里记一条」这些事件的地方，都指这里。
+Master 把不属于任何 Run 的事记成全局事件（事件的 Run 为空）：上一个 Master 异常退出（`master.restarted`）、清理原始日志（`logs.pruned`）、结束上一个 Master 留下的服务进程组而它的 Run 已经不在（`service.leftover_killed`，Run 还在时记在 Run 上，见「起服务再跑命令（`serve: true`）」）、恢复数据库备份（`store.backup_restored`）、node 不见了（`master.node_missing`）、这台机器上没法阻止睡眠（`master.keep_awake_unavailable`，见「防止机器睡眠」）、机器睡眠了一段时间（`master.slept`，见「记录机器睡眠」）、打开或关闭工作开关（`master.working`）、配置重新加载（`config.reloaded`、`config.reload_failed`）、通过 API 新增、修改、删除 Agent（`agents.changed`，数据是 `{ agent, action }`，见「用 API 新增、修改、停用、删除 Agent」）、访问 GitHub 出错（`github.error`，同一串连续失败里同一个错误只记一次，见「通知」）、webhook 通知发送失败（`notify.webhook_failed`）、系统通知发送失败（`notify.system_failed`）、推送目标分支（`github.pushed`）、从 GitHub 拉取目标分支（`github.pulled`、`github.merged_remote`、`github.diverged`、`github.diverged_run`、`github.pull_blocked`，见「拉取 GitHub 上的新提交」；GitLab 的和本地提案池仓库的 git 远端的也记这些类型，数据里分别带 `platform: 'gitlab'` 和 `platform: 'git'`，见「推送到 git 远端」）、自动采纳提案（`issue.auto_accepted`）、人写需求、人修改本地提案、本地提案的采纳、拒绝、失败后的重做和重新开始（`proposal.created`、`proposal.edited`、`proposal.auto_accepted`、`proposal.accepted`、`proposal.rejected`、`proposal.redo_scheduled`、`proposal.redone`、`proposal.failed`、`proposal.restarted`，见「不用 GitHub 时」）、迭代（`iteration.auto_accepted`、`iteration.accepted`、`iteration.child_status`、`iteration.blocked`、`iteration.unblocked`、`iteration.adjusted`、`iteration.completed`、`iteration.cancelled`，见「迭代」）、侦察（`scout.started`、`scout.completed`、`scout.failed`、`scout.rate_limited`、`scout.unreachable`、`scout.update_dropped`）、Agent 连不上 API 超过 30 分钟和恢复（`agent.unreachable`、`agent.reachable`，见「Agent 出错时」）、本机以外的登录或 Bearer 令牌输错了访问令牌（`api.login_failed`，数据是 `{ address, failures }`：来源地址和它连续第几次输错，不带输入的令牌；每串连续输错只记第 1 次和第 5 次，见「人不在机器前：远程打开看板」）和升级（`upgrade.started`、`upgrade.done`、`upgrade.failed`）。这篇文档里说「事件列表里记一条」这些事件的地方，都指这里。
 
 Master 大部分时间没人看着，人回来时在看板的「事件」页查这段时间发生过什么：
 
 - 最新的在前，每页 200 条，底部「加载更早的」往前翻；有新的全局事件时自动刷新。
 - 每条有时间、类型和一句说明：比如删了几个原始日志、多大，上一个 Master 的 pid 和启动时间，恢复了哪个备份、较新的库移到了哪里，机器从几点睡到几点。出错的（`github.error`、`notify.webhook_failed`、`notify.system_failed`、`config.reload_failed`、`upgrade.failed`、`scout.failed`，以及多次失败后放弃的本地提案 `proposal.failed`）标成红色，值得留意的（`master.restarted`、`master.node_missing`、`master.keep_awake_unavailable`、`store.backup_restored`、`github.diverged`、`github.pull_blocked`、`iteration.blocked`、`scout.update_dropped`、`agent.unreachable`，有无效配置项的 `config.reloaded`）标成橙色；`api.login_failed` 连续第 1 次的标成橙色，第 5 次的标成红色（和发通知的次数一样）；其余的（包括建了合并 Run 的 `github.diverged_run`：要留意的分叉由同时记的 `github.diverged` 标出）不标颜色。分叉交给 Run 处理时，`github.diverged` 的说明写「已交给 Run <id> 处理」，不再要你手动合并。升级失败带着脚本输出末尾时可以展开看。鼠标悬停在说明上能看到原始数据。
-- 迭代的事件带着去这个迭代的页面（`#/iterations/<id>`）的链接；侦察、自动采纳和拒绝本地提案的事件带着去「需求」页的链接；交给 Run 的 `github.diverged` 和 `github.diverged_run`，以及采纳本地提案建出了 Run 的 `proposal.accepted`、`proposal.auto_accepted`，重做本地提案建出了新 Run 的 `proposal.redone` 和重新开始本地提案建出了新 Run 的 `proposal.restarted` 带着去这个 Run 的链接；`agent.unreachable`、`agent.reachable` 带着去「Agent」页的链接。
+- 迭代的事件带着去这个迭代的页面（`#/iterations/<id>`）的链接；侦察、自动采纳和拒绝本地提案的事件带着去「需求」页的链接；交给 Run 的 `github.diverged` 和 `github.diverged_run`，以及采纳本地提案建出了 Run 的 `proposal.accepted`、`proposal.auto_accepted`，重做本地提案建出了新 Run 的 `proposal.redone` 和重新开始本地提案建出了新 Run 的 `proposal.restarted` 带着去这个 Run 的链接；`agent.unreachable`、`agent.reachable`、`agents.changed` 带着去「Agent」页的链接。
 - 看板还不认识的事件类型（以后新加的）照样列出，显示类型名和原始数据。
 - 每个 Run 自己的事件不在这里，在 Run 详情页。
 
@@ -1627,6 +1627,64 @@ codex exec --json --skip-git-repo-check --ignore-user-config --ignore-rules --mo
 - 不读 `~/.codex/config.toml` 和执行规则（`--ignore-user-config`、`--ignore-rules`），就像 Claude Code 不读用户级设置一样：个人配的 MCP 服务器、hooks、交互时批准过的命令不会带进 Agent 的执行，它们可能带着 GitHub 凭据，或者能在沙箱外执行命令。登录信息照常从 `~/.codex`（`CODEX_HOME`）读。需要改 Codex 的设置时写在 Agent 的 `args` 里，比如 `args: ["-c", "model_verbosity=low"]`；`args` 加在 `resume` 之前，`--add-dir` 这类 `codex exec` 自己的选项也能用。`--sandbox` 由上面的规则决定，不要写在 `args` 里。
 - Master 解析它的 JSONL 输出：`thread.started` 里的 `thread_id` 是会话 id；`item.completed` 里的 `agent_message` 是回复，`command_execution`、`file_change`、`mcp_tool_call`、`web_search` 显示成工具调用；`turn.completed` 的 `usage` 是 token 用量（`cached_input_tokens` 单独记为缓存，不算进输入）。Codex 的 JSONL 不报实际用的模型，看板上显示配置的模型。
 - 环境变量和别的 Agent 一样去掉了 GitHub 和 GitLab 凭据（见「Agent 拿不到 GitHub 和 GitLab 凭据」），Master 不另外给它任何凭据。
+
+### 用 API 新增、修改、停用、删除 Agent
+
+想加一个 Agent，或者把编码换成 Codex，不用去数据目录手改 `agents.yaml`：Master 替你改写 `agents.yaml` 里这个 Agent 的条目，校验通过才保存，马上重新加载。它改的就是 `agents.yaml`，没有另存一份：手改和用 API 改效果完全相同，之后也可以接着手改。看板上还没有增删改的表单，先用 API。
+
+- `POST /api/agents`：新增。请求体是 Agent 的 id 加上它的设置，id 要以小写字母开头，只能有小写字母、数字、`-` 和 `_`，不能和 `agents.yaml` 里已有的重名（停用的、无效的也算）。成功返回 201。
+- `PUT /api/agents/:id`：整项改写 `agents.yaml` 里已有的这个 Agent（停用的、无效的也行），请求体是它的设置，不带 id。停用就是带上 `"enabled": false`，重新启用就是去掉它或写 `true`。成功返回 200。
+- `DELETE /api/agents/:id`：删除，不带请求体。成功返回 200。
+
+设置的字段名和 `agents.yaml` 里的一样：
+
+```json
+{
+  "id": "codex-coder",
+  "cli": "codex",
+  "model": "gpt-5.5",
+  "effort": "high",
+  "tier": "high",
+  "cost": "mid",
+  "tags": ["coding"],
+  "enabled": true,
+  "permission": "full",
+  "args": ["-c", "model_verbosity=low"],
+  "price": { "input": 1.25, "output": 10 },
+  "timeout_minutes": 60
+}
+```
+
+- `cli`、`model` 必填，其余可选；每个字段的校验（取值范围、格式）和 `agents.yaml` 里的一样，报错文字也一样。多带了别的字段（包括拼错的）返回 400。
+- 请求体是这个 Agent 的全部设置：只写带了的字段，没带的不写进文件，由 schema 补默认值（`tier: mid`、`cost: mid`、`enabled: true`、`permission: full`，`effort` 不写就用 CLI 自己的默认值），和手改时不写一样；条目里原来有、这次没带的字段删掉。字段按上面的顺序写。
+
+Master 这样改写 `agents.yaml`：
+
+- 只动这个 Agent 的那几行：别的 Agent、它们之间的注释和文件里其余的内容一个字节都不变。新增的加在最后一个 Agent 后面，最后一个 Agent 和它前面的之间空了一行时也空一行；`agents` 不存在时在文件末尾新建。
+- 改写已有的 Agent 时，只有变了的字段那一行变：值就地替换，行尾的注释尽量留在原来那一列（新值太长时和值之间留一个空格）；没变的字段连同注释一字不动；去掉的字段连同它上面紧挨着的注释行删掉；新加的字段写在请求体里排在它前面的那个已有字段后面。`price` 这样分行写的映射也一样按字段改。
+- 删除时连同它上面紧挨着的注释行（和它的键同一列的）一起删掉，前后都有空行时只留一个。删掉最后一个 Agent 时写成 `agents: {}`。
+- 字段做不到就地改时（新值要写成好几行、原来的值是 `- a` 这样分行写的列表、这个 Agent 写成了一行等），把这个 Agent 的条目整个按 YAML 重新输出：别的 Agent 照样一字不动，这个 Agent 的注释都在，但行尾注释的对齐可能被改。一行写完的 Agent（`coder: { cli: fake, model: coder }`）改写后还是一行。
+- 连只动这个 Agent 也做不到时（`agents` 写成了 `{ ... }` 或是空的、各个 Agent 的键不在同一列、删掉的是最后一个 Agent 等），把整个 `agents` 一节按 YAML 重新输出。这时内容和注释都还在，但行尾注释的对齐、注释的缩进可能被改。接口返回不区分这几种情况，在意格式的话保存后看一眼 `agents.yaml`。
+- `agents.yaml` 是符号链接时写到它指向的文件；还没有 `agents.yaml` 时按空文件处理。先写到同一目录的临时文件（`.agents.yaml.<随机串>.tmp`，保留原文件的权限），校验通过后用 rename 一次换上去；没通过就删掉临时文件。
+
+换上去之前，Master 把改好的文件按加载规则完整加载一遍（用现在的 `config.yaml`、数据目录的 `workflows/` 和各仓库自带的模板），这个 Agent 自己的条目有问题时返回 400，`agents.yaml` 不变：`cli` 不是 Master 支持的（见上面的表，「配置」页也列着）、cursor-agent 配了 `effort`、`effort` 和 `args` 里的 `--effort` 同时写了等。只看这个 Agent 自己的条目：
+
+- 停用一个模板或侦察正在用的 Agent 照样保存：停用就是这个意思。用到它的模板（数据目录的和仓库自带的，看每个阶段的 `agent` 和 `agent_candidates`）在重新启用它之前会停用，侦察用它的仓库的需求来源也会停用；返回里的 `notice` 写明是哪些模板的哪些阶段、哪些仓库的侦察。
+- 改了设置让用到它的地方出了新问题（比如把需求评估阶段的 Agent 换成不能只读运行的 cursor-agent）也照样保存，`warnings` 里逐条写明，每条前面是出问题的地方（`workflows/dev.yaml: …`、`config.yaml#backlog.repos.demo: …`）。
+- 删除不一样：只要有模板的阶段或仓库的侦察用到它（模板无效也算，比如正因为它停用了而无效），就返回 409 并列出这些模板和阶段、仓库，`agents.yaml` 不变。先让这些地方换用别的 Agent，或者只停用它。
+
+返回：
+
+- 成功（201 / 200）：Master 马上重新加载配置（和改了文件一样，事件列表里记一条 `config.reloaded`），新建的 Run 和下一次执行就用上新设置，不用重启；正在执行的 Run 下一次执行 Agent 时才用上，用到被删的 Agent 的按 Agent 出错处理。另外记一条全局事件 `agents.changed`，数据是 `{ agent, action }`，`action` 是 `created`、`updated` 或 `deleted`（停用、启用也是 `updated`）。返回体是 `{ agents, uses, notice, warnings }`：
+  - `agents`：新的 `GET /api/agents`。
+  - `uses`：现在哪里用到这个 Agent，`{ templates: [{ repo, file, template, stages }], scouts: [{ repo, source }] }`；`repo` 为 `null` 的是数据目录的模板，否则是自带这个模板的仓库；`source` 是 `github`、`gitlab` 或 `backlog`。删除后是空的。
+  - `notice`：这个 Agent 停用了而 `uses` 不空时，用 Master 的语言写明哪些模板和需求来源跟着停用；否则是 `null`。
+  - `warnings`：用 Master 的语言写的、不拦保存的问题：这个 Agent 的设置它的 CLI 做不到（比如 Codex 配 `permission: safe`），以及这次改动给模板、需求来源带来的新问题。
+- 400：`{ "error": "设置有问题，agents.yaml 没有改动：<各条问题用「；」连起来>", "problems": ["<一条问题>", …] }`，用 Master 的语言。请求体不对的写成「字段: 原因」，多带了字段时字段写 `(body)`；重名的写明已经存在。
+- 404：`PUT`、`DELETE` 的 Agent 不在 `agents.yaml` 里。
+- 409：删除的 Agent 还在用，`{ "error": "<用 Master 的语言列出模板和阶段、仓库的侦察>", "uses": { … } }`，`uses` 的格式同上；或者配置现在就加载不了（上一次重新加载失败了，或者 `agents.yaml` 现在读不了、`agents` 不是映射），`{ "error": "配置现在加载不了，改好之后才能通过 API 修改 Agent：<原因>" }`，文件一个字节都不动。
+
+这几个接口和别的写操作一样，要过 Origin、Host 的检查，本机以外的请求要登录（见「HTTP API 挡住网页发来的请求」「人不在机器前：远程打开看板」）。同一时刻只有一次在改写（整个过程是同步的），两次请求不会交错写坏文件。
 
 ## 按难度选 Agent
 

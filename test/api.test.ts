@@ -13,7 +13,7 @@ import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parse as parseYaml } from 'yaml';
-import type { FakeContext } from '../src/adapters/fake.js';
+import { FakeAdapter, type FakeContext } from '../src/adapters/fake.js';
 import { AGENT_GH_TOKEN, AGENT_GITLAB_TOKEN } from '../src/adapters/process.js';
 import { apiTokenFile, ensureApiToken, readApiToken } from '../src/api/auth.js';
 import { isLoopbackHostHeader, isLoopbackOrigin, isSameOrigin } from '../src/api/server.js';
@@ -23,7 +23,10 @@ import type {
   AcceptanceResultView,
   AccessView,
   AgentEventRecord,
+  AgentInUse,
   AgentOutageView,
+  AgentRejected,
+  AgentSaved,
   AgentSummary,
   AvailabilityView,
   BacklogRepoStatus,
@@ -7391,6 +7394,203 @@ describe('GET /api/repos/:id/remotes', () => {
     expect(en.status).toBe(409);
     // git's own output, if any, follows the colon, in whatever language git speaks here.
     expect(en.json.error).toMatch(/^Could not read the git remotes of repo gone: /);
+  });
+});
+
+describe('POST /api/agents, PUT and DELETE /api/agents/:id', () => {
+  const AGENTS = `# the agents of the tests
+agents:
+  # writes the code
+  coder:
+    cli: fake
+    model: coder        # the first coder
+
+  coder2:
+    cli: fake
+    model: coder2
+
+  # reviews it
+  reviewer:
+    cli: fake
+    model: reviewer
+`;
+  const agentsText = () => readFileSync(join((h as Harness).home, 'agents.yaml'), 'utf8');
+  const leftovers = () => readdirSync((h as Harness).home).filter((f) => f.endsWith('.tmp'));
+  const changes = () =>
+    (h as Harness).master.store.listGlobalEventsOfType('agents.changed').map((e) => e.data);
+  const listed = async () =>
+    ((await call('GET', '/api/agents')).json as AgentSummary[]).map((a) => [a.id, a.state]);
+
+  it('adds, changes, disables and deletes agents, keeping the rest of agents.yaml, in use at once', async () => {
+    const t = await harness({ agents: AGENTS });
+    h = t;
+
+    const created = await call('POST', '/api/agents', {
+      id: 'coder3',
+      cli: 'fake',
+      model: 'coder2',
+      tags: ['coding'],
+    });
+    expect(created.status).toBe(201);
+    const saved = created.json as AgentSaved;
+    expect(saved.agents.find((a) => a.id === 'coder3')?.entry?.config).toMatchObject({
+      cli: 'fake',
+      model: 'coder2',
+      tags: ['coding'],
+      tier: 'mid',
+    });
+    expect(saved).toMatchObject({
+      uses: { templates: [], scouts: [] },
+      notice: null,
+      warnings: [],
+    });
+    expect(agentsText()).toBe(
+      `${AGENTS}\n  coder3:\n    cli: fake\n    model: coder2\n    tags: [coding]\n`,
+    );
+    expect(await listed()).toEqual([
+      ['coder', 'enabled'],
+      ['coder2', 'enabled'],
+      ['reviewer', 'enabled'],
+      ['coder3', 'enabled'],
+    ]);
+
+    // The coding stage's agent changed: the next Run's coder runs with the new model at once.
+    const changed = await call('PUT', '/api/agents/coder', { cli: 'fake', model: 'coder2' });
+    expect(changed.status).toBe(200);
+    expect((changed.json as AgentSaved).uses).toEqual({
+      templates: [{ repo: null, file: 'dev.yaml', template: 'dev', stages: ['implement'] }],
+      scouts: [],
+    });
+    expect(agentsText()).toContain(
+      '  coder:\n    cli: fake\n    model: coder2       # the first coder\n',
+    );
+    const run = t.run();
+    await t.waitStatus(run.id, 'waiting_approval');
+    expect(t.fake.calls[0]).toMatchObject({ model: 'coder2' });
+
+    // Disabling one a template uses is saved, telling what stops with it.
+    const disabled = await call('PUT', '/api/agents/reviewer', {
+      cli: 'fake',
+      model: 'reviewer',
+      enabled: false,
+    });
+    expect(disabled.status).toBe(200);
+    expect((disabled.json as AgentSaved).notice).toBe(
+      'Agent reviewer 已停用；重新启用它之前，用到它的模板和需求来源都会停用：模板 dev（workflows/dev.yaml）的阶段 review',
+    );
+    expect(await listed()).toContainEqual(['reviewer', 'disabled']);
+    expect(agentsText()).toContain(
+      '  # reviews it\n  reviewer:\n    cli: fake\n    model: reviewer\n    enabled: false\n',
+    );
+
+    // Deleting one a template uses is refused with the templates and stages.
+    const refused = await call('DELETE', '/api/agents/coder');
+    expect(refused.status).toBe(409);
+    expect(refused.json as AgentInUse).toEqual({
+      error:
+        'Agent coder 还在用，不能删除：模板 dev（workflows/dev.yaml）的阶段 implement。先让这些地方换用别的 Agent，或者只停用它（enabled: false）',
+      uses: {
+        templates: [{ repo: null, file: 'dev.yaml', template: 'dev', stages: ['implement'] }],
+        scouts: [],
+      },
+    });
+    expect((await call('DELETE', '/api/agents/reviewer')).status).toBe(409);
+
+    const before = agentsText();
+    const deleted = await call('DELETE', '/api/agents/coder3');
+    expect(deleted.status).toBe(200);
+    expect((deleted.json as AgentSaved).agents.map((a) => a.id)).toEqual([
+      'coder',
+      'coder2',
+      'reviewer',
+    ]);
+    expect(agentsText()).toBe(
+      before.replace('\n  coder3:\n    cli: fake\n    model: coder2\n    tags: [coding]\n', ''),
+    );
+    expect(await listed()).toEqual([
+      ['coder', 'enabled'],
+      ['coder2', 'enabled'],
+      ['reviewer', 'disabled'],
+    ]);
+    expect(leftovers()).toEqual([]);
+    expect(changes()).toEqual([
+      { agent: 'coder3', action: 'created' },
+      { agent: 'coder', action: 'updated' },
+      { agent: 'reviewer', action: 'updated' },
+      { agent: 'coder3', action: 'deleted' },
+    ]);
+  });
+
+  it("refuses wrong bodies and entries in the Master's language, leaving agents.yaml as it was", async () => {
+    const script = () => done('');
+    h = await harness({
+      agents: AGENTS,
+      master: { adapters: [new FakeAdapter(script), new FakeAdapter(script, 'cursor-agent')] },
+    });
+    const rejected = async (method: string, path: string, body: unknown) => {
+      const res = await call(method, path, body);
+      expect(res.status).toBe(400);
+      const json = res.json as AgentRejected;
+      expect(json.error).toMatch(/^设置有问题，agents\.yaml 没有改动：/);
+      for (const problem of json.problems) expect(json.error).toContain(problem);
+      return json.problems;
+    };
+
+    // What the body may not be.
+    expect(
+      await rejected('POST', '/api/agents', { id: 'Big Coder', cli: 'fake', model: 'x' }),
+    ).toEqual(['id: Agent 的 id 要以小写字母开头，只能包含小写字母、数字、- 和 _']);
+    expect(await rejected('POST', '/api/agents', { id: 'new', cli: 'fake' })).toEqual([
+      expect.stringMatching(/^model: /),
+    ]);
+    expect(
+      await rejected('PUT', '/api/agents/coder', { cli: 'fake', model: 'x', color: 'red' }),
+    ).toEqual([expect.stringMatching(/^\(body\): .*color/)]);
+    expect(
+      await rejected('PUT', '/api/agents/coder', { cli: 'fake', model: 'x', effort: 'huge' }),
+    ).toEqual([expect.stringMatching(/^effort: /)]);
+    // What the loading rules find in the entry.
+    expect(
+      await rejected('POST', '/api/agents', {
+        id: 'grok',
+        cli: 'cursor-agent',
+        model: 'grok',
+        effort: 'high',
+      }),
+    ).toEqual([
+      'cursor-agent 的 effort 包含在模型名里（如 grok-4.7-high），请写进 model，不要配置 effort 字段',
+    ]);
+    expect(await rejected('POST', '/api/agents', { id: 'new', cli: 'codex', model: 'x' })).toEqual([
+      '不支持的 cli：codex（可用：fake、cursor-agent）',
+    ]);
+    expect(await rejected('POST', '/api/agents', { id: 'coder', cli: 'fake', model: 'x' })).toEqual(
+      ['Agent coder 已经存在：换一个 id，或者用 PUT /api/agents/coder 修改它'],
+    );
+    const missing = await call('PUT', '/api/agents/ghost', { cli: 'fake', model: 'x' });
+    expect(missing.status).toBe(404);
+    expect(missing.json).toEqual({ error: 'agents.yaml 里没有 Agent ghost' });
+    expect((await call('DELETE', '/api/agents/ghost')).status).toBe(404);
+
+    expect(agentsText()).toBe(AGENTS);
+    expect(leftovers()).toEqual([]);
+    expect(changes()).toEqual([]);
+  });
+
+  it('tells in English when the Master is in English', async () => {
+    h = await harness({ agents: AGENTS, config: 'language: en\n' });
+    const res = await call('POST', '/api/agents', { id: 'new', cli: 'claude-code', model: 'x' });
+    expect(res.status).toBe(400);
+    expect(res.json as AgentRejected).toEqual({
+      error:
+        'The settings have problems; agents.yaml was left as it was: Unsupported cli: claude-code (available: fake)',
+      problems: ['Unsupported cli: claude-code (available: fake)'],
+    });
+    const refused = await call('DELETE', '/api/agents/coder');
+    expect(refused.status).toBe(409);
+    expect((refused.json as AgentInUse).error).toBe(
+      'Agent coder is in use and cannot be deleted: stage implement of template dev (workflows/dev.yaml). Have these use another agent first, or only disable it (enabled: false)',
+    );
+    expect((refused.json as AgentInUse).error).not.toMatch(/[一-鿿]/);
   });
 });
 

@@ -306,6 +306,34 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
         zh: `配置文件有错误，重新加载失败，仍在用上一份有效配置${withMessage(d.message)}`,
         en: `The configuration files have errors and could not be reloaded; the last valid configuration stays in use${withMessage(d.message)}`,
       });
+    case 'agents.changed': {
+      // Written to agents.yaml through the API (POST, PUT or DELETE /api/agents).
+      const agent = str(d.agent);
+      const zhAgent = agent ? `Agent ${agent}` : 'Agent';
+      const enAgent = agent ? `agent ${agent}` : 'an agent';
+      switch (d.action) {
+        case 'created':
+          return t({
+            zh: `在 agents.yaml 里新增了 ${zhAgent}`,
+            en: `Added ${enAgent} to agents.yaml`,
+          });
+        case 'updated':
+          return t({
+            zh: `修改了 agents.yaml 里的 ${zhAgent}`,
+            en: `Changed ${enAgent} in agents.yaml`,
+          });
+        case 'deleted':
+          return t({
+            zh: `从 agents.yaml 里删除了 ${zhAgent}`,
+            en: `Deleted ${enAgent} from agents.yaml`,
+          });
+        default:
+          return t({
+            zh: `通过 API 改动了 agents.yaml 里的 ${zhAgent}`,
+            en: `Changed ${enAgent} in agents.yaml through the API`,
+          });
+      }
+    }
     case 'github.error': {
       const git = gitRemoteOf(event);
       if (git) {
@@ -1133,7 +1161,11 @@ export function globalEventLink(event: GlobalEvent): EventLink | null {
   if (toRun && runId) {
     return { href: href.run(runId), label: t({ zh: '查看 Run', en: 'See the Run' }) };
   }
-  if (event.type === 'agent.unreachable' || event.type === 'agent.reachable') {
+  if (
+    event.type === 'agent.unreachable' ||
+    event.type === 'agent.reachable' ||
+    event.type === 'agents.changed'
+  ) {
     return { href: href.agents, label: t({ zh: '查看 Agent', en: 'See the agents' }) };
   }
   if (

@@ -23,6 +23,7 @@ import { LocalBacklog } from './backlog/local.js';
 import { Scouting } from './backlog/scouting.js';
 import { brandName } from './brand.js';
 import { saveRepoSource, watcherDeps } from './config/edit.js';
+import { agentEditDeps, saveAgent } from './config/edit-agents.js';
 import { type Backoff, type RateLimitWait, targetBranchMovedBy } from './config/flow.js';
 import {
   type HomePaths,
@@ -522,6 +523,7 @@ export class Master {
       saveRepoSource: (repo, input) => {
         saveRepoSource(watcherDeps(watcher, paths.configFile), repo, input);
       },
+      saveAgent: (change) => saveAgent(agentEditDeps(watcher, paths.agentsFile), change),
       clis: [...adapters.values()].map((a) => ({
         cli: a.cli,
         readOnly: a.supportsReadOnly === true,

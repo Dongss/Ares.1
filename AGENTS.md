@@ -46,6 +46,10 @@ src/
     load.ts           load and validate config (invalid agents and templates are only disabled)
     edit.ts           rewrite one repo's requirements source entry in config.yaml, keeping comments,
                       and save it once the result loads
+    edit-agents.ts    add, rewrite or delete one agent in agents.yaml, keeping comments, save it once
+                      the result loads, and where templates and scouts use an agent
+    yaml-edit.ts      what both edits share: editing a YAML text with the lines left alone kept as
+                      written, and replacing a file once its new text loads
     watch.ts          reload config when its files or the repos' own templates change
     repo-workflows.ts read each repo's .ares1/workflows/ as committed on its target branch, again
                       when the branch moves
