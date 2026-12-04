@@ -5,6 +5,7 @@ import {
   eventHost,
   hostName,
   hostShort,
+  LOGIN_FAILURE_NOTIFY_AFTER,
   zhRemote,
 } from '../../../src/notify/notice.js';
 import type { EventRow } from '../../../src/store/types.js';
@@ -13,7 +14,7 @@ import { href } from './router.js';
 
 // The Events page: events the Master records outside any Run (restarts, pruned logs, a restored
 // database, upgrades, configuration reloads, errors of GitHub, GitLab and the local backlog's git
-// remotes, failed notifications, scouts...).
+// remotes, failed notifications, scouts, wrong access tokens...).
 
 type GlobalEvent = Pick<EventRow, 'type' | 'data'>;
 
@@ -1023,9 +1024,35 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
           : t({ zh: `${what}失败`, en: `${what} failed` });
       return `${failed}${withMessage(d.message)}`;
     }
+    case 'api.login_failed': {
+      // A login or a script's bearer token; the event never carries the token given.
+      const address = str(d.address);
+      const failures = loginFailures(event);
+      const what = address
+        ? t({
+            zh: `来自 ${address} 的登录输错了访问令牌`,
+            en: `A login from ${address} gave a wrong access token`,
+          })
+        : t({ zh: '有登录输错了访问令牌', en: 'A login gave a wrong access token' });
+      const streak =
+        failures === null
+          ? ''
+          : t({ zh: `，连续第 ${failures} 次`, en: ` (${failures} in a row)` });
+      const told =
+        failures === LOGIN_FAILURE_NOTIFY_AFTER
+          ? t({ zh: '，已通知你', en: ', and you were told' })
+          : '';
+      return `${what}${streak}${told}`;
+    }
     default:
       return null;
   }
+}
+
+/** How many wrong access tokens in a row an `api.login_failed` says its address gave; else null. */
+function loginFailures(event: GlobalEvent): number | null {
+  const n = num(event.data.failures);
+  return n !== null && Number.isInteger(n) && n > 0 ? n : null;
 }
 
 /** Errors in red; things worth a look (a crash, a restored database, a lost node) in orange. */
@@ -1055,6 +1082,10 @@ export function globalEventTone(event: GlobalEvent): Tone {
       return 'attention';
     case 'config.reloaded':
       return (num(event.data.errors) ?? 0) > 0 ? 'attention' : 'neutral';
+    case 'api.login_failed':
+      // Somebody else may be trying tokens: worth a look from the first, red from as many in a
+      // row as are notified.
+      return (loginFailures(event) ?? 0) >= LOGIN_FAILURE_NOTIFY_AFTER ? 'danger' : 'attention';
     case 'github.diverged_run':
       // A Run took the merge over; the github.diverged recorded with it is the one to look at.
       return 'neutral';

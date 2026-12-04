@@ -15,6 +15,14 @@ function outageMinutes(): number {
 }
 
 /**
+ * After how many wrong access tokens in a row from one source address (a login, or a script's
+ * bearer token) a human is told. Once per streak: the count (the `failures` of `api.login_failed`)
+ * goes on past it, and starts over once a login of that address succeeds or its failures are
+ * forgotten (`LoginLimiter` in src/api/auth.ts).
+ */
+export const LOGIN_FAILURE_NOTIFY_AFTER = 5;
+
+/**
  * A record whose values are picked in the language in use each time they are read, so that a
  * shared constant (read as `X[key]`, `Object.values(X)`) follows a language switch.
  */
@@ -113,7 +121,8 @@ export type NoticeKind =
   | 'unreachable'
   | 'github'
   | 'pull'
-  | 'upgrade';
+  | 'upgrade'
+  | 'login';
 
 /**
  * Every kind of notification, in the order the dashboard's guide lists them:
@@ -233,6 +242,16 @@ export const NOTICE_KINDS: Record<NoticeKind, { label: string; when: string }> =
     en: {
       label: 'Master auto-upgrade failed',
       when: 'An upgrade failed and was rolled back, or the install directory has uncommitted changes or diverged from origin, and needs you; when no node or npm was found, only the first of repeated failures of a commit is notified',
+    },
+  },
+  login: {
+    zh: {
+      label: '看板登录连续输错',
+      when: `从本机以外的地方登录看板，或者脚本带着 Bearer 令牌调用 API，同一个来源地址连续 ${LOGIN_FAILURE_NOTIFY_AFTER} 次输错访问令牌，标题后面写着来源地址（经过反向代理时是代理转发来的地址）。每一串连续输错只通知一次，之后再输错也不再通知；这个地址登录成功后重新计数`,
+    },
+    en: {
+      label: 'Dashboard logins keep failing',
+      when: `A source address gave a wrong access token ${LOGIN_FAILURE_NOTIFY_AFTER} times in a row, logging in to the dashboard from elsewhere than this machine or calling the API with a bearer token from a script, with the address after the title (behind a reverse proxy, the one the proxy forwards for). Each streak is notified once, however many wrong tokens follow; a login of that address that succeeds starts the count over`,
     },
   },
 });
@@ -615,6 +634,28 @@ function agentReachableNotice(event: EventRow): Notice {
   };
 }
 
+/**
+ * A source address gave its `LOGIN_FAILURE_NOTIFY_AFTER`-th wrong access token in a row
+ * (`api.login_failed`): titled with the address, and what to do if it was not the human. Never
+ * the token given, which the event does not carry either.
+ */
+function loginFailedNotice(event: EventRow): Notice {
+  const address = text(event.data.address);
+  const who = address
+    ? t({ zh: `来源地址 ${address} `, en: `The source address ${address}` })
+    : t({ zh: '同一个来源地址', en: 'A source address' });
+  return {
+    kind: 'login',
+    title: titleOf('login', address ?? undefined),
+    body: t({
+      zh: `${who}连续 ${LOGIN_FAILURE_NOTIFY_AFTER} 次输错访问令牌，之后每输错一次，要等的时间都会翻倍。如果不是你自己，在 Master 所在的机器上调用 POST /api/session/rotate 换一个令牌，旧令牌和所有登录随之失效`,
+      en: `${who} gave a wrong access token ${LOGIN_FAILURE_NOTIFY_AFTER} times in a row; each further wrong one doubles its wait before it may try again. If it was not you, get a new token with POST /api/session/rotate on the Master's machine: the old token and every login end with it`,
+    }),
+    runId: null,
+    about: 'master',
+  };
+}
+
 /** Where to decide the proposals a scout left for a human, on the code host its issues are on. */
 function proposalsOnHostText(host: string): string {
   return t({
@@ -629,7 +670,8 @@ function proposalsOnHostText(host: string): string {
  * iteration blocked by a step that failed or was dropped, failures of the Master's own
  * automation (GitHub or GitLab, a git remote of the local backlog, upgrades, a scout that keeps
  * failing), an agent that has not reached its API for long (and once more when it does again),
- * and a target branch that cannot take the new commits on its code host or git remote by itself.
+ * a target branch that cannot take the new commits on its code host or git remote by itself, and
+ * a source address that keeps giving wrong access tokens.
  * Finished Runs are not announced.
  */
 export function noticeFor(event: EventRow, goal: string | undefined): Notice | null {
@@ -852,6 +894,11 @@ export function noticeFor(event: EventRow, goal: string | undefined): Notice | n
         runId: null,
         about: 'master',
       };
+    case 'api.login_failed':
+      // A single wrong token is a typo as often as not; told once per streak, when the wrong
+      // tokens in a row from one address reach the threshold.
+      if (event.data.failures !== LOGIN_FAILURE_NOTIFY_AFTER) return null;
+      return loginFailedNotice(event);
     default:
       // notify.webhook_failed and notify.system_failed among them: notifying of a failed
       // channel would send through the failing channel again, and fail again.

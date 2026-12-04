@@ -1104,6 +1104,11 @@ function noticeHandling(kind: NoticeKind): string {
         zh: '看「需求」页的升级状态和 upgrade.log；安装目录有改动或分叉时手动整理好稳定副本，有新提交时会再试',
         en: 'See the upgrade status on the Issues page and upgrade.log; if the install directory has changes or has diverged, tidy up the stable copy by hand. It tries again when there are new commits',
       });
+    case 'login':
+      return t({
+        zh: '先确认是不是你自己或你的脚本输错了：看标题后面的来源地址是不是你的设备（经过反向代理时是代理转发来的地址），「事件」页记着每一次输错。不是你的话，在 Master 所在的机器上调用 POST /api/session/rotate（比如 curl -X POST http://127.0.0.1:<端口>/api/session/rotate）换一个令牌，旧令牌和所有登录随之失效，返回里写着新令牌文件的位置；再检查 config.yaml 的 master.listen 和反向代理有没有把 Master 暴露到公网，最好只经 Tailscale、SSH 隧道或带 TLS 的反向代理访问。同一个地址每输错一次，要等的时间都会翻倍',
+        en: "First check whether it was you or a script of yours: is the source address after the title one of your devices (behind a reverse proxy, the one the proxy forwards for)? The Events page lists every wrong token. If it was not you, get a new token with POST /api/session/rotate on the Master's machine (e.g. curl -X POST http://127.0.0.1:<port>/api/session/rotate): the old token and every login end with it, and the answer says where the new token file is. Then check that master.listen in config.yaml and any reverse proxy do not expose the Master to the internet; reach it only through Tailscale, an SSH tunnel or a reverse proxy with TLS if you can. Each wrong token from an address doubles its wait before it may try again",
+      });
   }
 }
 

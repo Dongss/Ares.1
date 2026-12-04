@@ -925,6 +925,7 @@ describe('notifications', () => {
       ['github', ev('github.error', { message: 'x' }, null)],
       ['pull', ev('github.diverged', { repo: 'demo', local: 'a', remote: 'b' }, null)],
       ['upgrade', ev('upgrade.failed', { message: 'x' }, null)],
+      ['login', ev('api.login_failed', { address: '203.0.113.7', failures: 5 }, null)],
     ];
     expect(samples.map(([kind]) => kind).sort()).toEqual(Object.keys(NOTICE_KINDS).sort());
     for (const [kind, event] of samples) {

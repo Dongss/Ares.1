@@ -11,7 +11,13 @@ import { writeRepoEnv } from '../src/config/repo-env.js';
 import { WebhookSchema } from '../src/config/schema.js';
 import { MIN_SECRET_LENGTH } from '../src/github/redact.js';
 import { setLang } from '../src/i18n.js';
-import { BLOCK_KIND, blockKindText, NOTICE_KINDS, noticeFor } from '../src/notify/notice.js';
+import {
+  BLOCK_KIND,
+  blockKindText,
+  LOGIN_FAILURE_NOTIFY_AFTER,
+  NOTICE_KINDS,
+  noticeFor,
+} from '../src/notify/notice.js';
 import {
   type ExecFile,
   makeSystemNotice,
@@ -572,6 +578,82 @@ describe('a scout that keeps failing', () => {
     });
     const text = `${notice?.title}\n${notice?.body}\n${NOTICE_KINDS.scout.when}`;
     expect(text).not.toMatch(/[一-鿿]/);
+  });
+});
+
+describe('wrong access tokens in a row', () => {
+  afterEach(() => setLang('zh'));
+  const failed = (data: Record<string, unknown>) => ({
+    id: 8,
+    runId: null,
+    ts: '2026-12-04T00:00:00.000Z',
+    type: 'api.login_failed',
+    data: { address: '203.0.113.7', ...data },
+  });
+
+  it('is notified once, when the wrong tokens from one address reach the threshold', () => {
+    expect(LOGIN_FAILURE_NOTIFY_AFTER).toBe(5);
+    expect(noticeFor(failed({ failures: 5 }), undefined)).toEqual({
+      kind: 'login',
+      title: '看板登录连续输错：203.0.113.7',
+      body: '来源地址 203.0.113.7 连续 5 次输错访问令牌，之后每输错一次，要等的时间都会翻倍。如果不是你自己，在 Master 所在的机器上调用 POST /api/session/rotate 换一个令牌，旧令牌和所有登录随之失效',
+      runId: null,
+      about: 'master',
+    });
+    for (const failures of [1, 4, 6, 10]) {
+      expect(noticeFor(failed({ failures }), undefined)).toBeNull();
+    }
+    expect(noticeFor(failed({}), undefined)).toBeNull();
+    expect(noticeFor(failed({ failures: '5' }), undefined)).toBeNull();
+  });
+
+  it('still reads without the address', () => {
+    expect(noticeFor(failed({ failures: 5, address: 42 }), undefined)).toMatchObject({
+      kind: 'login',
+      title: '看板登录连续输错',
+      body: expect.stringMatching(/^同一个来源地址连续 5 次输错访问令牌/),
+    });
+  });
+
+  it('is told in English without Chinese', () => {
+    setLang('en');
+    const notice = noticeFor(failed({ failures: 5 }), undefined);
+    expect(notice).toMatchObject({
+      kind: 'login',
+      title: 'Dashboard logins keep failing: 203.0.113.7',
+      body: expect.stringMatching(
+        /^The source address 203\.0\.113\.7 gave a wrong access token 5 times in a row;/,
+      ),
+    });
+    const anonymous = noticeFor(failed({ failures: 5, address: '' }), undefined);
+    expect(anonymous?.title).toBe('Dashboard logins keep failing');
+    const texts = [
+      notice?.title,
+      notice?.body,
+      anonymous?.body,
+      NOTICE_KINDS.login.label,
+      NOTICE_KINDS.login.when,
+    ];
+    for (const text of texts) expect(text).not.toMatch(/[一-鿿]/);
+  });
+
+  it('goes to the webhook once per streak', async () => {
+    const hook = await startHook();
+    h = await harness({ config: webhookYaml(hook.url) });
+    const { store, webhook } = h.master;
+    for (let failures = 1; failures <= 7; failures++) {
+      store.event(null, 'api.login_failed', failed({ failures }).data);
+    }
+    await webhook.idle();
+    expect(hook.received.map((r) => JSON.parse(r.body))).toEqual([
+      expect.objectContaining({
+        kind: 'login',
+        title: '看板登录连续输错：203.0.113.7',
+        runId: null,
+        about: 'master',
+        eventType: 'api.login_failed',
+      }),
+    ]);
   });
 });
 
