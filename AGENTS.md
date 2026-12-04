@@ -131,6 +131,8 @@ src/
                       its env-file of names, in the Run's directory under the data directory
   api/
     server.ts         HTTP API (Hono) and SSE
+    auth.ts           who may use the API from elsewhere than this machine: the access token file,
+                      sessions, the login rate limit, which requests come from this machine
     types.ts          API data types, shared by Master and dashboard
     agents.ts, stats.ts, workspaces.ts, iterations.ts, proposals.ts, diff.ts   Agents, Stats,
                       Workspaces, Iterations and local proposals data, diffs
