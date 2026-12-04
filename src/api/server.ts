@@ -4,8 +4,19 @@ import { type Context, Hono, type MiddlewareHandler } from 'hono';
 import { getCookie, setCookie } from 'hono/cookie';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
+import type { CliChecks } from '../adapters/detect.js';
 import type { LocalBacklog } from '../backlog/local.js';
 import { RepoSourceInputSchema, SourceEditConflict, SourceEditInvalid } from '../config/edit.js';
+import {
+  type AgentChange,
+  AgentEditConflict,
+  AgentEditInvalid,
+  AgentInputSchema,
+  AgentInUseError,
+  AgentNotFound,
+  type AgentSaveResult,
+  NewAgentInputSchema,
+} from '../config/edit-agents.js';
 import {
   containerImageProblem,
   PROPOSAL_SIZES,
@@ -120,7 +131,10 @@ import { mountDashboard } from './static.js';
 import { collectStats, STATS_RANGES } from './stats.js';
 import type {
   AccessView,
+  AgentInUse,
   AgentOutageView,
+  AgentRejected,
+  AgentSaved,
   AgentSummary,
   AvailabilityView,
   BacklogStatus,
@@ -202,8 +216,11 @@ export interface ApiDeps {
    * repos keep again (`RepoWorkflows.refresh`; never rejects). Answered once it is done.
    */
   reposChanged?: () => Promise<void>;
-  /** The CLIs the Master has an adapter for; omitted = none told. */
-  clis?: readonly CliInfo[];
+  /**
+   * The CLIs the Master has an adapter for, with what the checks on this machine found of them
+   * (`CliChecks`): `list` them, `refresh` to check again; omitted = none told.
+   */
+  clis?: Pick<CliChecks, 'list' | 'refresh'>;
   /** Whether the Master keeps the machine from sleeping now, and why not (`KeepAwake.state`). */
   keepAwake: () => KeepAwakeView;
   /**
@@ -212,6 +229,12 @@ export interface ApiDeps {
    * SourceEditConflict with the file left as it was.
    */
   saveRepoSource: (repo: string, input: RepoSourceInput) => void;
+  /**
+   * Makes the change to agents.yaml and loads the configuration again (`saveAgent`): throws an
+   * AgentEditInvalid, AgentNotFound, AgentInUseError or AgentEditConflict with the file left as
+   * it was.
+   */
+  saveAgent: (change: AgentChange) => AgentSaveResult;
   /**
    * The registrations cloning or making their repo (POST /api/repos with a source): stopping it
    * stops their clones and waits until what they made is removed. Omitted = never stopped.
@@ -796,6 +819,17 @@ function query<T>(c: { req: { query: () => Record<string, string> } }, schema: z
   return parsed.data;
 }
 
+/** The 400 of POST /api/agents and PUT /api/agents/:id, with its problems one by one. */
+function agentRejected(problems: readonly string[]): AgentRejected {
+  return {
+    error: t({
+      zh: `设置有问题，agents.yaml 没有改动：${joinProblems(problems)}`,
+      en: `The settings have problems; agents.yaml was left as it was: ${joinProblems(problems)}`,
+    }),
+    problems: [...problems],
+  };
+}
+
 /** The 400 of PUT /api/repos/:id/source, with its problems one by one. */
 function sourceRejected(problems: readonly string[]): RepoSourceRejected {
   return {
@@ -1086,7 +1120,7 @@ export function createApi(deps: ApiDeps): Hono {
       configFile: cfg.configFile,
       agentsFile: cfg.agentsFile,
       agentEntries: cfg.agentEntries,
-      clis: [...(deps.clis ?? [])],
+      clis: deps.clis?.list() ?? [],
       templateFiles: cfg.templateFiles,
       repoTemplates: [...cfg.repoTemplates.values()]
         .sort((a, b) => (a.repo < b.repo ? -1 : a.repo > b.repo ? 1 : 0))
@@ -1104,8 +1138,60 @@ export function createApi(deps: ApiDeps): Hono {
 
   app.get('/api/config', (c) => c.json(configView()));
 
+  // Looks again whether each CLI is on this machine (after installing one, say), joining the check
+  // going on; answers once it has ended. Never calls an agent's API.
+  app.post('/api/clis/refresh', async (c) => {
+    await deps.clis?.refresh();
+    return c.json((deps.clis?.list() ?? []) satisfies CliInfo[]);
+  });
+
   // Agents with what they did: executions, outcomes, cost, latest error.
   app.get('/api/agents', (c) => c.json(agentSummaries(store, config()) satisfies AgentSummary[]));
+
+  /**
+   * Makes a change to agents.yaml (`saveAgent`), the other agents and the comments left as they
+   * are, puts it in use at once and records `agents.changed`. Answers `status` with GET
+   * /api/agents as it is then and what to know; 400 with the problems one by one, 404 for an
+   * agent not in agents.yaml, 409 when templates or scouts use an agent to delete (listing them)
+   * or the configuration does not load as it is; agents.yaml unchanged in all of them.
+   */
+  const changeAgent = (c: Context, change: AgentChange, status: 200 | 201) => {
+    let result: AgentSaveResult;
+    try {
+      result = deps.saveAgent(change);
+    } catch (err) {
+      if (err instanceof AgentEditInvalid) return c.json(agentRejected(err.problems), 400);
+      if (err instanceof AgentNotFound) return c.json({ error: err.message }, 404);
+      if (err instanceof AgentInUseError) {
+        return c.json({ error: err.message, uses: err.uses } satisfies AgentInUse, 409);
+      }
+      if (err instanceof AgentEditConflict) return c.json({ error: err.message }, 409);
+      throw err;
+    }
+    store.event(null, 'agents.changed', { agent: change.id, action: change.action });
+    const { reloaded: _reloaded, ...told } = result;
+    return c.json(
+      { agents: agentSummaries(store, config()), ...told } satisfies AgentSaved,
+      status,
+    );
+  };
+
+  app.post('/api/agents', async (c) => {
+    const parsed = NewAgentInputSchema.safeParse(await rawBody(c));
+    if (!parsed.success) return c.json(agentRejected(issueLines(parsed.error, '(body)')), 400);
+    const { id, ...input } = parsed.data;
+    return changeAgent(c, { action: 'created', id, input }, 201);
+  });
+
+  app.put('/api/agents/:id', async (c) => {
+    const parsed = AgentInputSchema.safeParse(await rawBody(c));
+    if (!parsed.success) return c.json(agentRejected(issueLines(parsed.error, '(body)')), 400);
+    return changeAgent(c, { action: 'updated', id: c.req.param('id'), input: parsed.data }, 200);
+  });
+
+  app.delete('/api/agents/:id', (c) =>
+    changeAgent(c, { action: 'deleted', id: c.req.param('id') }, 200),
+  );
 
   // The outages going on of the agents in agents.yaml (they could not reach their API), the
   // oldest first; an agent no longer there runs nothing that could end one.

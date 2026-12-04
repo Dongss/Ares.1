@@ -458,7 +458,9 @@ describe('ConfigWatcher: the repos’ git remotes', () => {
     expect(Object.keys(watcher.current.errors)).toEqual([key]);
     expect(watcher.current.errors[key]?.[0]).toContain('/repos/a 的 git 仓库没有这个远端');
     // A config.yaml checked before it is written is checked against the same remotes.
-    expect(Object.keys(watcher.loadCandidate(paths.configFile).errors)).toEqual([key]);
+    expect(Object.keys(watcher.loadCandidate({ configFile: paths.configFile }).errors)).toEqual([
+      key,
+    ]);
 
     // The same remotes again, or another of a repo without push: nothing to load.
     const unchanged = watcher.current;

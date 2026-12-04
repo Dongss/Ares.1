@@ -41,7 +41,7 @@ export class CodexAdapter implements AgentAdapter {
   readonly cli = 'codex';
   readonly supportsReadOnly = true;
 
-  constructor(private readonly bin = 'codex') {}
+  constructor(readonly bin = 'codex') {}
 
   buildArgs(input: StartInput, schemaFile?: string): string[] {
     const readOnly = input.readOnly === true;

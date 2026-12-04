@@ -1,7 +1,21 @@
-import { readdirSync, readFileSync, rmSync } from 'node:fs';
+import { cpSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { parse as parseYaml } from 'yaml';
+import type { AgentInput } from '../src/api/types.js';
 import { defaultConfigYaml } from '../src/config/defaults.js';
+import {
+  type AgentChange,
+  AgentEditConflict,
+  AgentEditInvalid,
+  AgentInUseError,
+  AgentNotFound,
+  agentEditDeps,
+  agentUses,
+  editAgent,
+  saveAgent,
+} from '../src/config/edit-agents.js';
 import {
   AGENT_UNREACHABLE_NOTIFY_AFTER_MS,
   agentOutage,
@@ -108,6 +122,7 @@ import {
   TemplateSchema,
   type WorkflowTemplate,
 } from '../src/config/schema.js';
+import { ConfigWatcher } from '../src/config/watch.js';
 import { setLang } from '../src/i18n.js';
 import { BUILTIN_CLIS, BUILTIN_READ_ONLY_CLIS } from '../src/master.js';
 import {
@@ -127,7 +142,7 @@ import {
   type Scout,
   type ScoutProposal,
 } from '../src/store/types.js';
-import { tmpDir, writeFile } from './helpers.js';
+import { ASSESS_WORKFLOW_YAML, TEST_WORKFLOW_YAML, tmpDir, writeFile } from './helpers.js';
 
 afterEach(() => setLang('zh'));
 
@@ -5384,5 +5399,517 @@ describe('splitUnfinishedRuns', () => {
     expect(discussionReplyWait(run('e', 'blocked', 'error'), stageIdOf)).toBeNull();
     const notBlocked = { ...run('d', 'blocked', 'discussion'), status: 'running' as const };
     expect(discussionReplyWait(notBlocked, stageIdOf)).toBeNull();
+  });
+});
+
+/** docs/examples, laid out like a Master home, with an agents.yaml full of comments. */
+const EXAMPLES_DIR = fileURLToPath(new URL('../docs/examples/', import.meta.url));
+const EXAMPLE_AGENTS = readFileSync(join(EXAMPLES_DIR, 'agents.yaml'), 'utf8');
+
+/** The examples' agents.yaml with `from` replaced by `to`, once: checked to be there. */
+function exampleWith(from: string, to: string): string {
+  expect(EXAMPLE_AGENTS.split(from)).toHaveLength(2);
+  return EXAMPLE_AGENTS.replace(from, to);
+}
+
+/** The examples' agents.yaml from the line starting with `first` to before the one with `next`. */
+function exampleWithout(first: string, next: string | null): string {
+  const from = EXAMPLE_AGENTS.indexOf(first);
+  const to = next === null ? EXAMPLE_AGENTS.length : EXAMPLE_AGENTS.indexOf(next);
+  expect(from).toBeGreaterThan(0);
+  expect(to).toBeGreaterThan(from);
+  return EXAMPLE_AGENTS.slice(0, from) + EXAMPLE_AGENTS.slice(to);
+}
+
+/** The examples' claude-coder as an API body, with `changes`. */
+function claudeCoder(changes: Partial<AgentInput> = {}): AgentInput {
+  return {
+    cli: 'claude-code',
+    model: 'opus',
+    effort: 'xhigh',
+    tier: 'high',
+    cost: 'high',
+    tags: ['coding'],
+    timeout_minutes: 90,
+    args: ['--fallback-model', 'sonnet'],
+    ...changes,
+  };
+}
+
+describe('editAgent', () => {
+  it('adds an agent after the others, set off as they are, leaving the file before it as written', () => {
+    const out = editAgent(EXAMPLE_AGENTS, 'codex-coder', {
+      cli: 'codex',
+      model: 'gpt-5.5',
+      effort: 'high',
+      tags: ['coding'],
+      price: { input: 1.25, output: 10 },
+    });
+    expect(out).toBe(
+      `${EXAMPLE_AGENTS}\n  codex-coder:\n    cli: codex\n    model: gpt-5.5\n    effort: high\n    tags: [coding]\n    price:\n      input: 1.25\n      output: 10\n`,
+    );
+    // Without blank lines between the agents, none before the new one either.
+    const tight = 'agents:\n  a:\n    cli: fake\n    model: a\n  b:\n    cli: fake\n    model: b\n';
+    expect(editAgent(tight, 'c', { cli: 'fake', model: 'c' })).toBe(
+      `${tight}  c:\n    cli: fake\n    model: c\n`,
+    );
+  });
+
+  it('changes only the lines of the fields that change, the comments after them in their column', () => {
+    expect(editAgent(EXAMPLE_AGENTS, 'claude-coder', claudeCoder({ effort: 'max' }))).toBe(
+      exampleWith(
+        '    effort: xhigh             # 推理强度',
+        '    effort: max               # 推理强度',
+      ),
+    );
+    // A list keeps its line and comment too; a value too long for the room leaves one space.
+    expect(
+      editAgent(EXAMPLE_AGENTS, 'claude-coder', claudeCoder({ tags: ['coding', 'docs'] })),
+    ).toBe(
+      exampleWith('    tags: [coding]            # 标签', '    tags: [coding, docs]      # 标签'),
+    );
+    expect(
+      editAgent(EXAMPLE_AGENTS, 'claude-coder', claudeCoder({ model: 'claude-opus-5-5-latest' })),
+    ).toBe(
+      exampleWith(
+        '    model: opus               # 传给 claude --model',
+        '    model: claude-opus-5-5-latest # 传给 claude --model',
+      ),
+    );
+    // A mapping written in block style is gone through field by field.
+    const grok: AgentInput = {
+      cli: 'cursor-agent',
+      model: 'grok-4.7-high',
+      tier: 'high',
+      cost: 'mid',
+      tags: ['coding', 'review'],
+      price: { input: 3, output: 20 },
+      timeout_minutes: 60,
+    };
+    expect(editAgent(EXAMPLE_AGENTS, 'cursor-grok', grok)).toBe(
+      exampleWith('      output: 15              # 这里', '      output: 20              # 这里'),
+    );
+    // Nothing changes: nothing moves.
+    expect(editAgent(EXAMPLE_AGENTS, 'claude-coder', claudeCoder())).toBe(EXAMPLE_AGENTS);
+  });
+
+  it('removes the fields the body leaves out and adds new ones after the fields before them', () => {
+    const docs: AgentInput = {
+      cli: 'claude-code',
+      model: 'haiku',
+      tier: 'low',
+      cost: 'low',
+      tags: ['docs'],
+      enabled: false,
+      permission: 'safe',
+    };
+    expect(editAgent(EXAMPLE_AGENTS, 'claude-docs', docs)).toBe(
+      exampleWith('    tags: [docs]\n', '    tags: [docs]\n    enabled: false\n'),
+    );
+    // effort left out: the line goes, and the schema's default (the CLI's own) applies.
+    const reviewer: AgentInput = {
+      cli: 'claude-code',
+      model: 'sonnet',
+      tier: 'mid',
+      cost: 'mid',
+      tags: ['review', 'assess', 'scout'],
+    };
+    expect(editAgent(EXAMPLE_AGENTS, 'claude-reviewer', reviewer)).toBe(
+      exampleWith('    model: sonnet\n    effort: high\n', '    model: sonnet\n'),
+    );
+    // A field before every other.
+    const flat = 'agents:\n  a:\n    model: a   # mine\n';
+    expect(editAgent(flat, 'a', { cli: 'fake', model: 'a', enabled: false })).toBe(
+      'agents:\n  a:\n    cli: fake\n    model: a   # mine\n    enabled: false\n',
+    );
+  });
+
+  it('removes an agent with the comment lines above it, leaving one blank line between the others', () => {
+    // In the middle, at the start and at the end of the file.
+    expect(editAgent(EXAMPLE_AGENTS, 'cursor-grok', null)).toBe(
+      exampleWithout(
+        '  # 另一家的模型（通过 cursor-agent 运行）',
+        '  # 另一家能以只读方式运行的 CLI',
+      ),
+    );
+    expect(editAgent(EXAMPLE_AGENTS, 'claude-coder', null)).toBe(
+      exampleWithout('  # 主力编码', '  # 评审、需求评估、侦察'),
+    );
+    expect(editAgent(EXAMPLE_AGENTS, 'claude-max', null)).toBe(
+      exampleWithout('\n  # 停用的 Agent', null),
+    );
+    // An agent it does not have: nothing to do.
+    expect(editAgent(EXAMPLE_AGENTS, 'ghost', null)).toBe(EXAMPLE_AGENTS);
+  });
+
+  it('keeps the other agents byte for byte, the comments between them included', () => {
+    const out = editAgent(EXAMPLE_AGENTS, 'claude-reviewer', {
+      cli: 'codex',
+      model: 'gpt-5.5',
+      effort: 'medium',
+    });
+    const start = out.indexOf('  claude-reviewer:');
+    const end = out.indexOf('  # 只改文件、不执行命令的 Agent');
+    expect(out.slice(0, start)).toBe(EXAMPLE_AGENTS.slice(0, start));
+    expect(out.slice(end)).toBe(EXAMPLE_AGENTS.slice(EXAMPLE_AGENTS.indexOf(out.slice(end))));
+    expect(parseYaml(out).agents['claude-reviewer']).toEqual({
+      cli: 'codex',
+      model: 'gpt-5.5',
+      effort: 'medium',
+    });
+    const others = (text: string) => {
+      const { 'claude-reviewer': _, ...rest } = parseYaml(text).agents;
+      return rest;
+    };
+    expect(others(out)).toEqual(others(EXAMPLE_AGENTS));
+    // Every comment line of the file is still there.
+    for (const line of EXAMPLE_AGENTS.split('\n').filter((l) => l.trimStart().startsWith('#'))) {
+      expect(out).toContain(line.trim());
+    }
+  });
+
+  it('writes only the fields given, in a fixed order, with the agents section made when missing', () => {
+    const body: AgentInput = {
+      timeout_minutes: 30,
+      price: { output: 2, input: 1 },
+      args: ['-c', 'model_verbosity=low'],
+      permission: 'safe',
+      enabled: true,
+      tags: [],
+      cost: 'low',
+      tier: 'low',
+      effort: 'low',
+      model: 'gpt-5.5',
+      cli: 'codex',
+    };
+    expect(editAgent('', 'codex', body)).toBe(
+      'agents:\n  codex:\n    cli: codex\n    model: gpt-5.5\n    effort: low\n    tier: low\n    cost: low\n    tags: []\n    enabled: true\n    permission: safe\n    args: [-c, model_verbosity=low]\n    price:\n      input: 1\n      output: 2\n    timeout_minutes: 30\n',
+    );
+    expect(editAgent('# none yet\n', 'a', { cli: 'fake', model: 'a' })).toBe(
+      '# none yet\n\nagents:\n  a:\n    cli: fake\n    model: a\n',
+    );
+    expect(editAgent('agents: {}   # none yet\n', 'a', { cli: 'fake', model: 'a' })).toBe(
+      'agents:\n  a:\n    cli: fake\n    model: a\n  # none yet\n',
+    );
+    // The last agent removed leaves an empty mapping, which loads.
+    expect(editAgent('agents:\n  a: { cli: fake, model: a }\n', 'a', null)).toBe('agents: {}\n');
+    // An agent written on one line stays on one line.
+    expect(
+      editAgent('agents:\n  a: { cli: fake, model: a }   # mine\n', 'a', {
+        cli: 'fake',
+        model: 'b',
+      }),
+    ).toBe('agents:\n  a: { cli: fake, model: b } # mine\n');
+  });
+
+  it('refuses a file that is not valid YAML, or agents that is not a mapping', () => {
+    const body = { cli: 'fake', model: 'a' };
+    expect(() => editAgent('agents: [\n', 'a', body)).toThrow(/^agents\.yaml 不是合法的 YAML/);
+    expect(() => editAgent('agents: [a]\n', 'a', body)).toThrow(
+      new ConfigError('agents.yaml 的 agents 应为映射'),
+    );
+    expect(() => editAgent('- a\n', 'a', body)).toThrow(
+      new ConfigError('agents.yaml 的顶层应为映射'),
+    );
+  });
+
+  it('leaves the examples loading without any error or warning', () => {
+    const edits: [string, AgentInput | null][] = [
+      ['codex-coder', { cli: 'codex', model: 'gpt-5.5', effort: 'high', tags: ['coding'] }],
+      ['claude-coder', claudeCoder({ effort: 'max', tags: ['coding', 'main'] })],
+      ['claude-max', null],
+      ['cursor-grok', { cli: 'cursor-agent', model: 'grok-4.7-low', tier: 'mid', cost: 'low' }],
+    ];
+    let text = EXAMPLE_AGENTS;
+    for (const [id, input] of edits) {
+      text = editAgent(text, id, input);
+      const dir = tmpDir('ares1-examples-');
+      cpSync(EXAMPLES_DIR, dir, { recursive: true });
+      writeFile(join(dir, 'agents.yaml'), text);
+      const cfg = loadConfig(homePaths(dir), BUILTIN_CLIS, BUILTIN_READ_ONLY_CLIS);
+      expect(cfg.errors, id).toEqual({});
+      expect(cfg.warnings, id).toEqual({});
+      expect(cfg.agentEntries.find((e) => e.id === id)?.config ?? null, id).toEqual(
+        input && expect.objectContaining({ id, ...input }),
+      );
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('agentUses', () => {
+  it('lists the template stages and the scouts that use an agent', () => {
+    const cfg = loadConfig(homePaths(EXAMPLES_DIR), BUILTIN_CLIS, BUILTIN_READ_ONLY_CLIS);
+    expect(agentUses(cfg, 'claude-docs')).toEqual({
+      templates: [
+        { repo: null, file: 'cross-review.yaml', template: 'cross-review', stages: ['implement'] },
+        { repo: null, file: 'light.yaml', template: 'light', stages: ['implement'] },
+      ],
+      scouts: [],
+    });
+    expect(agentUses(cfg, 'codex-reviewer').scouts).toEqual([{ repo: 'my-api', source: 'github' }]);
+    expect(agentUses(cfg, 'claude-max')).toEqual({ templates: [], scouts: [] });
+  });
+});
+
+describe('saveAgent', () => {
+  const KNOWN = ['fake', 'claude-code', 'cursor-agent', 'codex'];
+  const READ_ONLY = ['fake', 'claude-code', 'codex'];
+  const AGENTS = `# my agents
+agents:
+  # writes the code
+  coder:
+    cli: fake
+    model: coder      # the coding model
+
+  reviewer:
+    cli: fake
+    model: reviewer
+  scout: { cli: fake, model: scout }   # read-only
+  spare:
+    cli: fake
+    model: spare
+`;
+  const CONFIG =
+    'backlog:\n  repos:\n    demo:\n      template: dev\n      scout:\n        agent: scout\n';
+  /** A template a repo keeps in its own .ares1/workflows/, with a stage of agent candidates. */
+  const OWN = TEST_WORKFLOW_YAML.replace('id: dev', 'id: own').replace(
+    '    agent: coder\n',
+    '    agent_candidates: [spare, coder]\n',
+  );
+
+  function home() {
+    const paths = homePaths(tmpDir('ares1-agents-'));
+    writeFile(paths.agentsFile, AGENTS);
+    writeFile(paths.configFile, CONFIG);
+    writeFile(join(paths.workflowsDir, 'dev.yaml'), TEST_WORKFLOW_YAML);
+    const initial = loadConfig(paths, KNOWN, READ_ONLY);
+    expect(initial.errors).toEqual({});
+    const watcher = new ConfigWatcher(paths, KNOWN, initial, undefined, READ_ONLY);
+    const save = (change: AgentChange) =>
+      saveAgent(agentEditDeps(watcher, paths.agentsFile), change);
+    const text = () => readFileSync(paths.agentsFile, 'utf8');
+    const leftovers = () => readdirSync(paths.home).filter((f) => f.endsWith('.tmp'));
+    return { paths, watcher, save, text, leftovers };
+  }
+
+  /** The problems a save refuses with; fails when it does not refuse. */
+  function refusal(save: () => unknown): readonly string[] {
+    try {
+      save();
+    } catch (err) {
+      expect(err).toBeInstanceOf(AgentEditInvalid);
+      return (err as AgentEditInvalid).problems;
+    }
+    throw new Error('saved');
+  }
+
+  it('adds, changes and deletes agents, putting each change in use at once', () => {
+    const { watcher, save, text, leftovers } = home();
+    const created = save({
+      action: 'created',
+      id: 'codex',
+      input: { cli: 'codex', model: 'gpt-5.5', permission: 'safe' },
+    });
+    expect(created.reloaded).toBe(true);
+    expect(watcher.current.agents.get('codex')).toMatchObject({ cli: 'codex', model: 'gpt-5.5' });
+    expect(text()).toBe(
+      `${AGENTS}  codex:\n    cli: codex\n    model: gpt-5.5\n    permission: safe\n`,
+    );
+    // A setting its CLI cannot honor exactly is told, not refused.
+    expect(created.warnings).toEqual([
+      expect.stringMatching(/^Codex 没有「只改文件、不执行命令」的模式/),
+    ]);
+    expect(created.notice).toBeNull();
+    expect(leftovers()).toEqual([]);
+
+    const updated = save({
+      action: 'updated',
+      id: 'coder',
+      input: { cli: 'fake', model: 'coder2', effort: 'high' },
+    });
+    expect(updated.uses.templates).toEqual([
+      { repo: null, file: 'dev.yaml', template: 'dev', stages: ['implement'] },
+    ]);
+    expect(updated.warnings).toEqual([]);
+    expect(watcher.current.agents.get('coder')).toMatchObject({ model: 'coder2', effort: 'high' });
+    const edited = AGENTS.replace(
+      '    model: coder      # the coding model\n',
+      '    model: coder2     # the coding model\n    effort: high\n',
+    );
+    expect(text()).toBe(
+      `${edited}  codex:\n    cli: codex\n    model: gpt-5.5\n    permission: safe\n`,
+    );
+
+    save({ action: 'deleted', id: 'codex' });
+    expect(watcher.current.agents.has('codex')).toBe(false);
+    expect(text()).toBe(edited);
+    expect(leftovers()).toEqual([]);
+  });
+
+  it("refuses what the loading rules find in the agent's own entry, leaving agents.yaml as it was", () => {
+    const { watcher, save, text, leftovers } = home();
+    const create = (input: AgentInput) => () => save({ action: 'created', id: 'new', input });
+    expect(refusal(create({ cli: 'cursor-agent', model: 'auto', effort: 'high' }))).toEqual([
+      'cursor-agent 的 effort 包含在模型名里（如 grok-4.7-high），请写进 model，不要配置 effort 字段',
+    ]);
+    expect(refusal(create({ cli: 'nope', model: 'x' }))).toEqual([
+      '不支持的 cli：nope（可用：fake、claude-code、cursor-agent、codex）',
+    ]);
+    expect(
+      refusal(
+        create({ cli: 'claude-code', model: 'opus', effort: 'high', args: ['--effort', 'max'] }),
+      ),
+    ).toEqual(['effort: effort 与 args 里的 --effort 不能同时配置，请只保留 effort']);
+    expect(
+      refusal(() => save({ action: 'updated', id: 'coder', input: { cli: 'nope', model: 'x' } })),
+    ).toEqual(['不支持的 cli：nope（可用：fake、claude-code、cursor-agent、codex）']);
+    expect(
+      refusal(() => save({ action: 'created', id: 'coder', input: { cli: 'fake', model: 'x' } })),
+    ).toEqual(['Agent coder 已经存在：换一个 id，或者用 PUT /api/agents/coder 修改它']);
+    expect(() =>
+      save({ action: 'updated', id: 'ghost', input: { cli: 'fake', model: 'x' } }),
+    ).toThrow(new AgentNotFound('agents.yaml 里没有 Agent ghost'));
+    expect(() => save({ action: 'deleted', id: 'ghost' })).toThrow(AgentNotFound);
+    expect(text()).toBe(AGENTS);
+    expect(leftovers()).toEqual([]);
+    expect(watcher.current.agents.has('new')).toBe(false);
+    expect(watcher.current.agents.get('coder')?.cli).toBe('fake');
+  });
+
+  it('refuses to delete an agent templates or scouts use, and tells what disabling one stops', () => {
+    const { watcher, save, text } = home();
+    const files = [{ file: 'own.yaml', source: OWN }];
+    watcher.setRepoSources(new Map([['demo', { branch: 'main', sha: 'abc', files }]]), {
+      notify: false,
+    });
+    let refused: unknown;
+    try {
+      save({ action: 'deleted', id: 'coder' });
+    } catch (err) {
+      refused = err;
+    }
+    expect(refused).toBeInstanceOf(AgentInUseError);
+    expect((refused as AgentInUseError).uses).toEqual({
+      templates: [
+        { repo: null, file: 'dev.yaml', template: 'dev', stages: ['implement'] },
+        { repo: 'demo', file: 'own.yaml', template: 'own', stages: ['implement'] },
+      ],
+      scouts: [],
+    });
+    expect((refused as AgentInUseError).message).toBe(
+      'Agent coder 还在用，不能删除：模板 dev（workflows/dev.yaml）的阶段 implement；模板 own（demo:.ares1/workflows/own.yaml）的阶段 implement。先让这些地方换用别的 Agent，或者只停用它（enabled: false）',
+    );
+    expect(() => save({ action: 'deleted', id: 'scout' })).toThrow(
+      /^Agent scout 还在用，不能删除：仓库 demo 的侦察（config\.yaml 的 backlog\.repos\.demo\.scout\.agent）/,
+    );
+    expect(text()).toBe(AGENTS);
+
+    // Disabling is saved, and says what stops with it until it is enabled again.
+    const disabled = save({
+      action: 'updated',
+      id: 'coder',
+      input: { cli: 'fake', model: 'coder', enabled: false },
+    });
+    expect(disabled.notice).toBe(
+      'Agent coder 已停用；重新启用它之前，用到它的模板和需求来源都会停用：模板 dev（workflows/dev.yaml）的阶段 implement；模板 own（demo:.ares1/workflows/own.yaml）的阶段 implement',
+    );
+    expect(disabled.uses.templates).toHaveLength(2);
+    expect(watcher.current.agents.has('coder')).toBe(false);
+    expect(watcher.current.templates.has('dev')).toBe(false);
+    expect(watcher.current.errors['workflows/dev.yaml']).toBeDefined();
+    // Still in agents.yaml, so still not to be deleted.
+    expect(() => save({ action: 'deleted', id: 'coder' })).toThrow(AgentInUseError);
+
+    const enabled = save({
+      action: 'updated',
+      id: 'coder',
+      input: { cli: 'fake', model: 'coder' },
+    });
+    expect(enabled.notice).toBeNull();
+    expect(watcher.current.templates.has('dev')).toBe(true);
+    // A candidate of a repo's own template is a use too; once the repo has it no more, it goes.
+    expect(() => save({ action: 'deleted', id: 'spare' })).toThrow(
+      'Agent spare 还在用，不能删除：模板 own（demo:.ares1/workflows/own.yaml）的阶段 implement。',
+    );
+    watcher.setRepoSources(new Map(), { notify: false });
+    save({ action: 'deleted', id: 'spare' });
+    expect(text()).toBe(AGENTS.replace('  spare:\n    cli: fake\n    model: spare\n', ''));
+  });
+
+  it('warns of problems a change brings to what uses the agent, saving all the same', () => {
+    const { paths, watcher, save } = home();
+    // A review stage runs any CLI: nothing to tell.
+    const review = save({
+      action: 'updated',
+      id: 'reviewer',
+      input: { cli: 'cursor-agent', model: 'auto' },
+    });
+    expect(review.warnings).toEqual([]);
+    // An assess stage runs read-only, which cursor-agent cannot.
+    writeFile(
+      join(paths.workflowsDir, 'dev.yaml'),
+      ASSESS_WORKFLOW_YAML.replace('agent: assessor', 'agent: spare'),
+    );
+    save({ action: 'updated', id: 'reviewer', input: { cli: 'fake', model: 'reviewer' } });
+    expect(watcher.current.templates.has('dev')).toBe(true);
+    const broken = save({
+      action: 'updated',
+      id: 'spare',
+      input: { cli: 'cursor-agent', model: 'auto' },
+    });
+    // The template, and the repo whose Runs use it, with where each problem is.
+    expect(broken.warnings).toEqual([
+      expect.stringMatching(/^workflows\/dev\.yaml: .*Agent spare 的 CLI cursor-agent 不支持/),
+      'config.yaml#backlog.repos.demo: 模板 dev 不存在或无效',
+    ]);
+    expect(watcher.current.templates.has('dev')).toBe(false);
+  });
+
+  it('refuses to touch agents.yaml while the configuration does not load', () => {
+    const { paths, watcher, save, text } = home();
+    writeFile(paths.agentsFile, 'agents: [\n');
+    expect(watcher.reload()).toBe(false);
+    writeFile(paths.agentsFile, AGENTS);
+    expect(() => save({ action: 'deleted', id: 'spare' })).toThrow(AgentEditConflict);
+    expect(() => save({ action: 'deleted', id: 'spare' })).toThrow(/^配置现在加载不了/);
+    expect(text()).toBe(AGENTS);
+    // agents that is not a mapping loads, the agents all invalid; nothing to edit either.
+    const { paths: other, save: saveOther } = home();
+    writeFile(other.agentsFile, 'agents: [a]\n');
+    expect(() =>
+      saveOther({ action: 'created', id: 'a', input: { cli: 'fake', model: 'a' } }),
+    ).toThrow(AgentEditConflict);
+    expect(readFileSync(other.agentsFile, 'utf8')).toBe('agents: [a]\n');
+  });
+
+  it('tells the problems and the uses in English', () => {
+    // The Master's language is config.yaml's, set again by every load.
+    const { paths, watcher, save } = home();
+    writeFile(paths.configFile, `language: en\n${CONFIG}`);
+    expect(watcher.reload()).toBe(true);
+    expect(
+      refusal(() =>
+        save({
+          action: 'created',
+          id: 'new',
+          input: { cli: 'cursor-agent', model: 'a', effort: 'low' },
+        }),
+      ),
+    ).toEqual([
+      "cursor-agent's effort is part of the model name (e.g. grok-4.7-high): put it in model and do not set the effort field",
+    ]);
+    expect(() => save({ action: 'deleted', id: 'coder' })).toThrow(
+      'Agent coder is in use and cannot be deleted: stage implement of template dev (workflows/dev.yaml). Have these use another agent first, or only disable it (enabled: false)',
+    );
+    const disabled = save({
+      action: 'updated',
+      id: 'scout',
+      input: { cli: 'fake', model: 'scout', enabled: false },
+    });
+    expect(disabled.notice).toBe(
+      'Agent scout is disabled; until it is enabled again, the templates and requirements sources that use it are disabled too: the scout of repo demo (backlog.repos.demo.scout.agent in config.yaml)',
+    );
+    expect(disabled.notice).not.toMatch(/[一-鿿]/);
   });
 });

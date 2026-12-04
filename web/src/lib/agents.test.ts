@@ -1,11 +1,15 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import type { AgentSummary } from '../../../src/api/types.js';
+import type { AgentSummary, CliInfo } from '../../../src/api/types.js';
 import { AgentSchema } from '../../../src/config/schema.js';
 import { setLang } from '../../../src/i18n.js';
 import {
+  agentCliMissing,
   agentPageRow,
   agentStatus,
   agentTotals,
+  cliCheckRow,
+  clisCheckedAt,
+  clisChecking,
   errorText,
   isAgentPageEvent,
   outcomeRates,
@@ -275,5 +279,145 @@ describe('in English', () => {
     const two = agentPageRow(summary('old', null, { attempts: 2, stopped: 2 }));
     expect(two.stopped).toBe('2 more were stopped or interrupted');
     expect(agentStatus('removed')).toEqual({ label: 'No longer configured', tone: 'muted' });
+  });
+});
+
+/** A CLI as GET /api/config tells it once checked: found, unless `extra` says otherwise. */
+const cli = (name: string, extra: Partial<CliInfo> = {}): CliInfo => ({
+  cli: name,
+  readOnly: true,
+  bin: name === 'claude-code' ? 'claude' : name,
+  found: true,
+  path: `~/.local/bin/${name}`,
+  version: '1.0.0',
+  problem: null,
+  checkedAt: '2026-12-04T08:00:00.000Z',
+  checking: false,
+  ...extra,
+});
+
+const missing = cli('claude-code', {
+  found: false,
+  path: null,
+  version: null,
+  problem: 'not_found',
+});
+const unusable = cli('codex', {
+  found: false,
+  path: '~/bin/codex',
+  version: null,
+  problem: 'not_executable',
+});
+const noVersion = cli('codex', { version: null, problem: 'version_failed' });
+const unchecked = cli('cursor-agent', {
+  readOnly: false,
+  found: null,
+  path: null,
+  version: null,
+  checkedAt: null,
+  checking: true,
+});
+const fake = cli('fake', { bin: null, found: null, path: null, version: null, checkedAt: null });
+
+describe('cliCheckRow', () => {
+  afterEach(() => setLang('zh'));
+
+  it('shows a CLI found with where it is and its version', () => {
+    expect(cliCheckRow(cli('codex'))).toEqual({
+      cli: 'codex',
+      status: { label: '找到了', tone: 'success' },
+      where: '~/.local/bin/codex',
+      version: '1.0.0',
+      readOnly: '能',
+      note: null,
+    });
+  });
+
+  it('says what to do about a CLI that is not there, or cannot be executed', () => {
+    expect(cliCheckRow(missing)).toEqual({
+      cli: 'claude-code',
+      status: { label: '没找到', tone: 'danger' },
+      where: 'claude',
+      version: null,
+      readOnly: '能',
+      note: '没找到 claude：安装它，或在 config.yaml 的 bins 里写路径（键是 claude-code），改了 bins 要重启 Master。',
+    });
+    expect(cliCheckRow(unusable)).toMatchObject({
+      status: { label: '不能执行', tone: 'danger' },
+      where: '~/bin/codex',
+      note: '~/bin/codex 不能执行：给它加上执行权限，或在 config.yaml 的 bins 里写别的路径（键是 codex），改了 bins 要重启 Master。',
+    });
+  });
+
+  it('warns of a CLI whose --version failed, and waits for one being checked', () => {
+    expect(cliCheckRow(noVersion)).toMatchObject({
+      status: { label: '找到了，读不到版本', tone: 'attention' },
+      version: null,
+      note: 'codex --version 出错或超过 10 秒没有结束，这个 CLI 可能没装好，Agent 用它时也可能出错。',
+    });
+    expect(cliCheckRow(unchecked)).toEqual({
+      cli: 'cursor-agent',
+      status: { label: '检查中…', tone: 'active' },
+      where: 'cursor-agent',
+      version: null,
+      readOnly: '不能',
+      note: null,
+    });
+    expect(cliCheckRow(fake)).toMatchObject({
+      status: { label: '不检查', tone: 'muted' },
+      where: null,
+    });
+  });
+
+  it('says it all in English without Chinese', () => {
+    setLang('en');
+    const rows = [cli('codex'), missing, unusable, noVersion, unchecked, fake].map(cliCheckRow);
+    expect(rows.map((r) => r.status.label)).toEqual([
+      'Found',
+      'Not found',
+      'Not executable',
+      'Found, no version',
+      'Checking…',
+      'Not checked',
+    ]);
+    expect(rows[1]?.note).toBe(
+      "claude was not found: install it, or write its path in config.yaml's bins (under claude-code); a change of bins needs a Master restart.",
+    );
+    for (const row of rows) expect(JSON.stringify(row)).not.toMatch(/[一-鿿]/);
+  });
+});
+
+describe('the CLIs together', () => {
+  it('tell whether a check goes on, and when the last one ended', () => {
+    expect(clisChecking([cli('codex'), unchecked])).toBe(true);
+    expect(clisChecking([cli('codex'), fake])).toBe(false);
+    expect(clisCheckedAt([])).toBeNull();
+    expect(clisCheckedAt([unchecked, fake])).toBeNull();
+    expect(
+      clisCheckedAt([
+        cli('codex', { checkedAt: '2026-12-04T08:00:01.000Z' }),
+        unchecked,
+        cli('claude-code', { checkedAt: '2026-12-04T08:00:03.000Z' }),
+      ]),
+    ).toBe('2026-12-04T08:00:03.000Z');
+  });
+});
+
+describe('agentCliMissing', () => {
+  afterEach(() => setLang('zh'));
+
+  it('marks an agent whose CLI is not there or cannot be executed, and no other', () => {
+    expect(agentCliMissing('claude-code', [missing, cli('codex')])).toBe('CLI 没装');
+    expect(agentCliMissing('codex', [missing, unusable])).toBe('CLI 不能执行');
+    // Found (its version unknown or not), being checked, never checked, unknown, or no CLI.
+    expect(agentCliMissing('codex', [missing, cli('codex')])).toBeNull();
+    expect(agentCliMissing('codex', [noVersion])).toBeNull();
+    expect(agentCliMissing('cursor-agent', [unchecked])).toBeNull();
+    expect(agentCliMissing('fake', [fake])).toBeNull();
+    expect(agentCliMissing('nope', [missing])).toBeNull();
+    expect(agentCliMissing(null, [missing])).toBeNull();
+    setLang('en');
+    expect(agentCliMissing('claude-code', [missing])).toBe('CLI not installed');
+    expect(agentCliMissing('codex', [unusable])).toBe('CLI not executable');
   });
 });

@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import type { ConfigView, RepoGitRemote, RepoSourceSettings } from '../../../src/api/types.js';
+import type {
+  CliInfo,
+  ConfigView,
+  RepoGitRemote,
+  RepoSourceSettings,
+} from '../../../src/api/types.js';
 import { AgentSchema, TemplateSchema } from '../../../src/config/schema.js';
 import { setLang } from '../../../src/i18n.js';
 import { ApiError } from './api.js';
@@ -32,6 +37,19 @@ const template = (id: string, name?: string) =>
   TemplateSchema.parse({ id, ...(name ? { name } : {}), stages: [{ id: 'a', agent: 'coder' }] });
 const agent = (id: string, cli: string) => ({ ...AgentSchema.parse({ cli, model: 'm' }), id });
 
+/** A CLI as GET /api/config tells it, not checked on this machine. */
+const cliInfo = (cli: string, readOnly: boolean): CliInfo => ({
+  cli,
+  readOnly,
+  bin: null,
+  found: null,
+  path: null,
+  version: null,
+  problem: null,
+  checkedAt: null,
+  checking: false,
+});
+
 type View = Pick<ConfigView, 'templates' | 'repoTemplates' | 'agents' | 'clis' | 'repoSources'>;
 
 function view(extra: Partial<View> = {}): View {
@@ -53,11 +71,7 @@ function view(extra: Partial<View> = {}): View {
       agent('cursor', 'cursor-agent'),
       agent('codexer', 'codex'),
     ],
-    clis: [
-      { cli: 'claude-code', readOnly: true },
-      { cli: 'cursor-agent', readOnly: false },
-      { cli: 'codex', readOnly: true },
-    ],
+    clis: [cliInfo('claude-code', true), cliInfo('cursor-agent', false), cliInfo('codex', true)],
     repoSources: {},
     ...extra,
   };
@@ -130,7 +144,7 @@ describe('what the source form offers', () => {
     expect(noScoutAgentNote(noAgent)).toBe(
       '侦察要以只读方式运行，只能用 claude-code、codex 的 Agent，agents.yaml 里还没有启用的。加一个之后就能在这里选。',
     );
-    const noCli = view({ clis: [{ cli: 'cursor-agent', readOnly: false }] });
+    const noCli = view({ clis: [cliInfo('cursor-agent', false)] });
     expect(noScoutAgentNote(noCli)).toBe(
       '没有能以只读方式运行的 CLI，侦察没法运行，所以不能设置侦察。',
     );

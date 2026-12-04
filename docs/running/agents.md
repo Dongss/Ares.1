@@ -4,7 +4,7 @@
 
 ## Agent 用的 CLI
 
-`agents.yaml` 里每个 Agent 的 `cli` 决定用哪个 CLI 运行它。可执行文件默认从 PATH 里找，不在 PATH 上时在 `config.yaml` 的 `bins` 里写路径（键就是 `cli` 的值，改了要重启 Master）。看板「配置」页的 Agent 一节列出了 Master 支持的 CLI 和其中能以只读方式运行的（API `GET /api/config` 的 `clis`：每项是 `{ cli, readOnly }`）；某个 Agent 的设置它的 CLI 做不到时（比如下面 Codex 的 `permission: safe`），「配置」页和「Agent」页在这个 Agent 的状态下面写明，API 里是 `agentEntries` 各项的 `warnings`，键为 `agents.yaml#<id>` 的 `warnings` 里也有一份。
+`agents.yaml` 里每个 Agent 的 `cli` 决定用哪个 CLI 运行它。可执行文件默认从 PATH 里找，不在 PATH 上时在 `config.yaml` 的 `bins` 里写路径（键就是 `cli` 的值，改了要重启 Master）。看板「配置」页的 Agent 一节列出了 Master 支持的 CLI 和其中能以只读方式运行的；某个 Agent 的设置它的 CLI 做不到时（比如下面 Codex 的 `permission: safe`），「配置」页和「Agent」页在这个 Agent 的状态下面写明，API 里是 `agentEntries` 各项的 `warnings`，键为 `agents.yaml#<id>` 的 `warnings` 里也有一份。
 
 | `cli` | 默认的可执行文件 | 能以只读方式运行 | `effort` | 花费 |
 |---|---|---|---|---|
@@ -13,6 +13,23 @@
 | `codex` | `codex` | 能 | 传给 `-c model_reasoning_effort=…` | 不报，配了 `price` 由 Master 估算 |
 
 需求评估、拆分任务（`planning: auto` / `llm`）和侦察都以只读方式运行，只能用能以只读方式运行的 CLI 的 Agent，否则加载模板时报错、侦察不启动；出错换 Agent 时，这几步也只换到这些 CLI 的 Agent。同时配上 claude-code 和 codex 的 Agent，一家的额度用完时，这几步还能换另一家接着做。
+
+### 本机装没装这些 CLI
+
+Master 自己检查本机有没有每个 CLI，不用等第一个 Run 出错才知道：
+
+- **什么时候查**：启动时、配置重新加载时各查一次，都在后台进行，不耽误启动和监听；看板「Agent」页顶部「本机的 CLI」一节的「重新检查」按钮（API `POST /api/clis/refresh`）也会再查一次，装好 CLI 之后点它就行。同一时间只查一次，正在查的时候再要求查，就等这一次查完。结果只放在内存里，不写数据库，也不记事件。
+- **找哪个文件**：适配器实际启动的那个，也就是 Master 启动时 `bins` 里写的（没写就用上表的默认名字）。改了 `bins` 要重启 Master 才换文件，所以配置重新加载时只重新看「在不在」，不换路径。`bins` 写的是绝对路径，就看这个文件在不在、能不能执行；不是绝对路径，就按 Master 进程的 PATH 逐个目录找，第一个能执行的就是要用的（同名的目录、PATH 里的空项都跳过）。Master 自己找，不调用 `which`，也不经过 shell。
+- **版本**：找到后不经过 shell 运行 `<可执行文件> --version`（标准输入为空，环境和 Agent 一样去掉了 GitHub 和 GitLab 凭据），取标准输出第一个非空行，标准输出是空的就取标准错误的；去掉颜色等控制字符，超过 120 个字截断，用户目录换成 `~`。它在自己的进程组里运行，10 秒还没结束就连同它启动的进程一起结束，算作读不到版本。除此以外什么都不运行，不调用任何 Agent 的 API，也不花钱。
+- **结果**：`GET /api/config` 的 `clis` 每项是 `{ cli, readOnly, bin, found, path, version, problem, checkedAt, checking }`：
+  - `bin`：要找的可执行文件，就是 `bins` 里写的或默认名字；`null` 表示这个适配器不启动可执行文件（测试用的假适配器），不检查。
+  - `found`：在不在、能不能执行（`--version` 失败也算在）；第一次检查完成前是 `null`。
+  - `path`：找到的文件，用户目录写成 `~`；`not_executable` 时是那个不能执行的文件；没有就是 `null`。
+  - `version`：`--version` 输出的第一行，读不到就是 `null`。
+  - `problem`：`not_found`（没找到）、`not_executable`（文件在，但不能执行）、`version_failed`（找到了，但 `--version` 出错或超时）三者之一，没问题是 `null`。看板按自己的语言显示对应的说明。
+  - `checkedAt`：这一项上次检查完的时间；`checking`：现在正在检查，这时其余字段还是上一次的结果。
+  - `POST /api/clis/refresh` 等这次检查做完，返回同样格式的 `clis` 列表。它是写请求，和别的写请求一样要通过 Origin 检查，本机以外的请求要先登录（见「HTTP API 挡住网页发来的请求」和「人不在机器前：远程打开看板」）。
+- **看板**：「Agent」页顶部「本机的 CLI」一节列出每个 CLI 找没找到、路径（`~` 形式）、版本、能不能以只读方式运行；没找到时写明「安装它，或在 config.yaml 的 bins 里写路径，改了 bins 要重启 Master」，不能执行时提示加上执行权限。正在检查时页面每秒刷新一次，直到查完。下面的 Agent 列表里，CLI 没找到的 Agent 在状态下面标「CLI 没装」（文件在但不能执行的标「CLI 不能执行」），这样的 Agent 一运行就会出错。
 
 ### Codex CLI
 
@@ -35,6 +52,64 @@ codex exec --json --skip-git-repo-check --ignore-user-config --ignore-rules --mo
 - 不读 `~/.codex/config.toml` 和执行规则（`--ignore-user-config`、`--ignore-rules`），就像 Claude Code 不读用户级设置一样：个人配的 MCP 服务器、hooks、交互时批准过的命令不会带进 Agent 的执行，它们可能带着 GitHub 凭据，或者能在沙箱外执行命令。登录信息照常从 `~/.codex`（`CODEX_HOME`）读。需要改 Codex 的设置时写在 Agent 的 `args` 里，比如 `args: ["-c", "model_verbosity=low"]`；`args` 加在 `resume` 之前，`--add-dir` 这类 `codex exec` 自己的选项也能用。`--sandbox` 由上面的规则决定，不要写在 `args` 里。
 - Master 解析它的 JSONL 输出：`thread.started` 里的 `thread_id` 是会话 id；`item.completed` 里的 `agent_message` 是回复，`command_execution`、`file_change`、`mcp_tool_call`、`web_search` 显示成工具调用；`turn.completed` 的 `usage` 是 token 用量（`cached_input_tokens` 单独记为缓存，不算进输入）。Codex 的 JSONL 不报实际用的模型，看板上显示配置的模型。
 - 环境变量和别的 Agent 一样去掉了 GitHub 和 GitLab 凭据（见「Agent 拿不到 GitHub 和 GitLab 凭据」），Master 不另外给它任何凭据。
+
+### 用 API 新增、修改、停用、删除 Agent
+
+想加一个 Agent，或者把编码换成 Codex，不用去数据目录手改 `agents.yaml`：Master 替你改写 `agents.yaml` 里这个 Agent 的条目，校验通过才保存，马上重新加载。它改的就是 `agents.yaml`，没有另存一份：手改和用 API 改效果完全相同，之后也可以接着手改。看板上还没有增删改的表单，先用 API。
+
+- `POST /api/agents`：新增。请求体是 Agent 的 id 加上它的设置，id 要以小写字母开头，只能有小写字母、数字、`-` 和 `_`，不能和 `agents.yaml` 里已有的重名（停用的、无效的也算）。成功返回 201。
+- `PUT /api/agents/:id`：整项改写 `agents.yaml` 里已有的这个 Agent（停用的、无效的也行），请求体是它的设置，不带 id。停用就是带上 `"enabled": false`，重新启用就是去掉它或写 `true`。成功返回 200。
+- `DELETE /api/agents/:id`：删除，不带请求体。成功返回 200。
+
+设置的字段名和 `agents.yaml` 里的一样：
+
+```json
+{
+  "id": "codex-coder",
+  "cli": "codex",
+  "model": "gpt-5.5",
+  "effort": "high",
+  "tier": "high",
+  "cost": "mid",
+  "tags": ["coding"],
+  "enabled": true,
+  "permission": "full",
+  "args": ["-c", "model_verbosity=low"],
+  "price": { "input": 1.25, "output": 10 },
+  "timeout_minutes": 60
+}
+```
+
+- `cli`、`model` 必填，其余可选；每个字段的校验（取值范围、格式）和 `agents.yaml` 里的一样，报错文字也一样。多带了别的字段（包括拼错的）返回 400。
+- 请求体是这个 Agent 的全部设置：只写带了的字段，没带的不写进文件，由 schema 补默认值（`tier: mid`、`cost: mid`、`enabled: true`、`permission: full`，`effort` 不写就用 CLI 自己的默认值），和手改时不写一样；条目里原来有、这次没带的字段删掉。字段按上面的顺序写。
+
+Master 这样改写 `agents.yaml`：
+
+- 只动这个 Agent 的那几行：别的 Agent、它们之间的注释和文件里其余的内容一个字节都不变。新增的加在最后一个 Agent 后面，最后一个 Agent 和它前面的之间空了一行时也空一行；`agents` 不存在时在文件末尾新建。
+- 改写已有的 Agent 时，只有变了的字段那一行变：值就地替换，行尾的注释尽量留在原来那一列（新值太长时和值之间留一个空格）；没变的字段连同注释一字不动；去掉的字段连同它上面紧挨着的注释行删掉；新加的字段写在请求体里排在它前面的那个已有字段后面。`price` 这样分行写的映射也一样按字段改。
+- 删除时连同它上面紧挨着的注释行（和它的键同一列的）一起删掉，前后都有空行时只留一个。删掉最后一个 Agent 时写成 `agents: {}`。
+- 字段做不到就地改时（新值要写成好几行、原来的值是 `- a` 这样分行写的列表、这个 Agent 写成了一行等），把这个 Agent 的条目整个按 YAML 重新输出：别的 Agent 照样一字不动，这个 Agent 的注释都在，但行尾注释的对齐可能被改。一行写完的 Agent（`coder: { cli: fake, model: coder }`）改写后还是一行。
+- 连只动这个 Agent 也做不到时（`agents` 写成了 `{ ... }` 或是空的、各个 Agent 的键不在同一列、删掉的是最后一个 Agent 等），把整个 `agents` 一节按 YAML 重新输出。这时内容和注释都还在，但行尾注释的对齐、注释的缩进可能被改。接口返回不区分这几种情况，在意格式的话保存后看一眼 `agents.yaml`。
+- `agents.yaml` 是符号链接时写到它指向的文件；还没有 `agents.yaml` 时按空文件处理。先写到同一目录的临时文件（`.agents.yaml.<随机串>.tmp`，保留原文件的权限），校验通过后用 rename 一次换上去；没通过就删掉临时文件。
+
+换上去之前，Master 把改好的文件按加载规则完整加载一遍（用现在的 `config.yaml`、数据目录的 `workflows/` 和各仓库自带的模板），这个 Agent 自己的条目有问题时返回 400，`agents.yaml` 不变：`cli` 不是 Master 支持的（见上面的表，「配置」页也列着）、cursor-agent 配了 `effort`、`effort` 和 `args` 里的 `--effort` 同时写了等。只看这个 Agent 自己的条目：
+
+- 停用一个模板或侦察正在用的 Agent 照样保存：停用就是这个意思。用到它的模板（数据目录的和仓库自带的，看每个阶段的 `agent` 和 `agent_candidates`）在重新启用它之前会停用，侦察用它的仓库的需求来源也会停用；返回里的 `notice` 写明是哪些模板的哪些阶段、哪些仓库的侦察。
+- 改了设置让用到它的地方出了新问题（比如把需求评估阶段的 Agent 换成不能只读运行的 cursor-agent）也照样保存，`warnings` 里逐条写明，每条前面是出问题的地方（`workflows/dev.yaml: …`、`config.yaml#backlog.repos.demo: …`）。
+- 删除不一样：只要有模板的阶段或仓库的侦察用到它（模板无效也算，比如正因为它停用了而无效），就返回 409 并列出这些模板和阶段、仓库，`agents.yaml` 不变。先让这些地方换用别的 Agent，或者只停用它。
+
+返回：
+
+- 成功（201 / 200）：Master 马上重新加载配置（和改了文件一样，事件列表里记一条 `config.reloaded`），新建的 Run 和下一次执行就用上新设置，不用重启；正在执行的 Run 下一次执行 Agent 时才用上，用到被删的 Agent 的按 Agent 出错处理。另外记一条全局事件 `agents.changed`，数据是 `{ agent, action }`，`action` 是 `created`、`updated` 或 `deleted`（停用、启用也是 `updated`）。返回体是 `{ agents, uses, notice, warnings }`：
+  - `agents`：新的 `GET /api/agents`。
+  - `uses`：现在哪里用到这个 Agent，`{ templates: [{ repo, file, template, stages }], scouts: [{ repo, source }] }`；`repo` 为 `null` 的是数据目录的模板，否则是自带这个模板的仓库；`source` 是 `github`、`gitlab` 或 `backlog`。删除后是空的。
+  - `notice`：这个 Agent 停用了而 `uses` 不空时，用 Master 的语言写明哪些模板和需求来源跟着停用；否则是 `null`。
+  - `warnings`：用 Master 的语言写的、不拦保存的问题：这个 Agent 的设置它的 CLI 做不到（比如 Codex 配 `permission: safe`），以及这次改动给模板、需求来源带来的新问题。
+- 400：`{ "error": "设置有问题，agents.yaml 没有改动：<各条问题用「；」连起来>", "problems": ["<一条问题>", …] }`，用 Master 的语言。请求体不对的写成「字段: 原因」，多带了字段时字段写 `(body)`；重名的写明已经存在。
+- 404：`PUT`、`DELETE` 的 Agent 不在 `agents.yaml` 里。
+- 409：删除的 Agent 还在用，`{ "error": "<用 Master 的语言列出模板和阶段、仓库的侦察>", "uses": { … } }`，`uses` 的格式同上；或者配置现在就加载不了（上一次重新加载失败了，或者 `agents.yaml` 现在读不了、`agents` 不是映射），`{ "error": "配置现在加载不了，改好之后才能通过 API 修改 Agent：<原因>" }`，文件一个字节都不动。
+
+这几个接口和别的写操作一样，要过 Origin、Host 的检查，本机以外的请求要登录（见「HTTP API 挡住网页发来的请求」「人不在机器前：远程打开看板」）。同一时刻只有一次在改写（整个过程是同步的），两次请求不会交错写坏文件。
 
 ## 按难度选 Agent
 

@@ -1,4 +1,5 @@
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -13,7 +14,9 @@ import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parse as parseYaml } from 'yaml';
-import type { FakeContext } from '../src/adapters/fake.js';
+import { ClaudeCodeAdapter } from '../src/adapters/claude-code.js';
+import { CodexAdapter } from '../src/adapters/codex.js';
+import { FakeAdapter, type FakeContext } from '../src/adapters/fake.js';
 import { AGENT_GH_TOKEN, AGENT_GITLAB_TOKEN } from '../src/adapters/process.js';
 import { apiTokenFile, ensureApiToken, readApiToken } from '../src/api/auth.js';
 import { isLoopbackHostHeader, isLoopbackOrigin, isSameOrigin } from '../src/api/server.js';
@@ -23,11 +26,15 @@ import type {
   AcceptanceResultView,
   AccessView,
   AgentEventRecord,
+  AgentInUse,
   AgentOutageView,
+  AgentRejected,
+  AgentSaved,
   AgentSummary,
   AvailabilityView,
   BacklogRepoStatus,
   BacklogStatus,
+  CliInfo,
   ConfigView,
   ConflictWait,
   GitHubStatus,
@@ -81,6 +88,7 @@ import {
 import { TemplateSchema } from '../src/config/schema.js';
 import { InvalidInputError, InvalidStateError } from '../src/engine/engine.js';
 import { storedRunTimes } from '../src/engine/times.js';
+import { redactForGitHub } from '../src/github/redact.js';
 import { setLang } from '../src/i18n.js';
 import { type ExecFile, noticeScript } from '../src/notify/system.js';
 import { testNoticeText } from '../src/notify/test-notice.js';
@@ -2801,8 +2809,21 @@ agents:
     expect(json.warnings['config.yaml']).toEqual([
       expect.stringMatching(/^未知的配置项 upgarde，已忽略/),
     ]);
-    // The CLIs it has adapters for, and whether they run read-only.
-    expect(json.clis).toEqual([{ cli: 'fake', readOnly: true }]);
+    // The CLIs it has adapters for, and whether they run read-only; the fake one starts no
+    // executable, so nothing of it is checked.
+    expect(json.clis).toEqual([
+      {
+        cli: 'fake',
+        readOnly: true,
+        bin: null,
+        found: null,
+        path: null,
+        version: null,
+        problem: null,
+        checkedAt: null,
+        checking: false,
+      },
+    ] satisfies CliInfo[]);
   });
 
   it('exposes config sources, disabled agents and invalid template files', async () => {
@@ -5970,6 +5991,111 @@ github:
   });
 });
 
+describe('the CLIs on this machine (GET /api/config, POST /api/clis/refresh)', () => {
+  /** An executable sh script at `path`. */
+  function sh(path: string, body: string): string {
+    writeFile(path, `#!/bin/sh\n${body}\n`);
+    chmodSync(path, 0o755);
+    return path;
+  }
+
+  /** A Master whose claude-code and codex start the executables given, beside the fake agents. */
+  const withBins = (claude: string, codex: string) =>
+    harness({
+      master: {
+        adapters: [
+          new ClaudeCodeAdapter(claude),
+          new CodexAdapter(codex),
+          new FakeAdapter(() => done()),
+        ],
+      },
+    });
+
+  const clis = async () => ((await call('GET', '/api/config')).json as ConfigView).clis;
+
+  it('tells whether each CLI is there, where, which version, and checks again when asked', async () => {
+    const bins = tmpDir('ares1-bins-');
+    // Its version names a path under the home directory, which shows as ~.
+    const claude = sh(join(bins, 'claude'), 'echo "2.1.0 (Claude Code) $HOME/.claude"');
+    const codex = join(bins, 'codex');
+    h = await withBins(claude, codex);
+    await waitFor(() => !(h as Harness).master.cliChecks.checking, 'the first check');
+
+    const unchecked = {
+      bin: null,
+      found: null,
+      path: null,
+      version: null,
+      problem: null,
+      checkedAt: null,
+      checking: false,
+    };
+    expect(await clis()).toEqual([
+      {
+        cli: 'claude-code',
+        readOnly: true,
+        bin: claude,
+        found: true,
+        path: redactForGitHub(claude),
+        version: '2.1.0 (Claude Code) ~/.claude',
+        problem: null,
+        checkedAt: expect.any(String),
+        checking: false,
+      },
+      {
+        cli: 'codex',
+        readOnly: true,
+        bin: codex,
+        found: false,
+        path: null,
+        version: null,
+        problem: 'not_found',
+        checkedAt: expect.any(String),
+        checking: false,
+      },
+      // The fake adapter starts no executable: nothing to check.
+      { cli: 'fake', readOnly: true, ...unchecked },
+    ] satisfies CliInfo[]);
+
+    // Installed since, and the other one broken: a refresh answers once it has looked again.
+    sh(codex, 'echo codex-cli 0.172.0');
+    sh(claude, 'exit 1');
+    const refreshed = await call('POST', '/api/clis/refresh');
+    expect(refreshed.status).toBe(200);
+    expect(refreshed.json).toEqual(await clis());
+    expect(refreshed.json).toMatchObject([
+      { cli: 'claude-code', found: true, version: null, problem: 'version_failed' },
+      { cli: 'codex', found: true, version: 'codex-cli 0.172.0', problem: null },
+      { cli: 'fake', found: null },
+    ]);
+  });
+
+  it('opens without waiting for the check, which closing stops', async () => {
+    const bins = tmpDir('ares1-bins-');
+    const claude = sh(join(bins, 'claude'), 'exec sleep 30');
+    h = await withBins(claude, sh(join(bins, 'codex'), 'echo codex-cli 0.172.0'));
+    // Opened while --version still runs (it would take 10 seconds to be given up).
+    expect((await clis())[0]).toMatchObject({ cli: 'claude-code', found: null, checking: true });
+    const started = Date.now();
+    await h.close();
+    h = undefined;
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  it('refuses a refresh from another site, or from elsewhere without a login', async () => {
+    h = await withBins(join(tmpDir('ares1-bins-'), 'claude'), join(tmpDir('ares1-bins-'), 'codex'));
+    const refresh = (headers: Record<string, string>, from = '127.0.0.1') =>
+      (h as Harness).master.app.request(
+        '/api/clis/refresh',
+        { method: 'POST', headers },
+        { incoming: { socket: { remoteAddress: from } } },
+      );
+    expect((await refresh({ origin: 'https://evil.example' })).status).toBe(403);
+    expect((await refresh({}, '203.0.113.5')).status).toBe(401);
+    expect((await refresh({})).status).toBe(200);
+  });
+});
+
 describe('trying a repo’s commands', () => {
   afterEach(() => vi.unstubAllEnvs());
 
@@ -7391,6 +7517,203 @@ describe('GET /api/repos/:id/remotes', () => {
     expect(en.status).toBe(409);
     // git's own output, if any, follows the colon, in whatever language git speaks here.
     expect(en.json.error).toMatch(/^Could not read the git remotes of repo gone: /);
+  });
+});
+
+describe('POST /api/agents, PUT and DELETE /api/agents/:id', () => {
+  const AGENTS = `# the agents of the tests
+agents:
+  # writes the code
+  coder:
+    cli: fake
+    model: coder        # the first coder
+
+  coder2:
+    cli: fake
+    model: coder2
+
+  # reviews it
+  reviewer:
+    cli: fake
+    model: reviewer
+`;
+  const agentsText = () => readFileSync(join((h as Harness).home, 'agents.yaml'), 'utf8');
+  const leftovers = () => readdirSync((h as Harness).home).filter((f) => f.endsWith('.tmp'));
+  const changes = () =>
+    (h as Harness).master.store.listGlobalEventsOfType('agents.changed').map((e) => e.data);
+  const listed = async () =>
+    ((await call('GET', '/api/agents')).json as AgentSummary[]).map((a) => [a.id, a.state]);
+
+  it('adds, changes, disables and deletes agents, keeping the rest of agents.yaml, in use at once', async () => {
+    const t = await harness({ agents: AGENTS });
+    h = t;
+
+    const created = await call('POST', '/api/agents', {
+      id: 'coder3',
+      cli: 'fake',
+      model: 'coder2',
+      tags: ['coding'],
+    });
+    expect(created.status).toBe(201);
+    const saved = created.json as AgentSaved;
+    expect(saved.agents.find((a) => a.id === 'coder3')?.entry?.config).toMatchObject({
+      cli: 'fake',
+      model: 'coder2',
+      tags: ['coding'],
+      tier: 'mid',
+    });
+    expect(saved).toMatchObject({
+      uses: { templates: [], scouts: [] },
+      notice: null,
+      warnings: [],
+    });
+    expect(agentsText()).toBe(
+      `${AGENTS}\n  coder3:\n    cli: fake\n    model: coder2\n    tags: [coding]\n`,
+    );
+    expect(await listed()).toEqual([
+      ['coder', 'enabled'],
+      ['coder2', 'enabled'],
+      ['reviewer', 'enabled'],
+      ['coder3', 'enabled'],
+    ]);
+
+    // The coding stage's agent changed: the next Run's coder runs with the new model at once.
+    const changed = await call('PUT', '/api/agents/coder', { cli: 'fake', model: 'coder2' });
+    expect(changed.status).toBe(200);
+    expect((changed.json as AgentSaved).uses).toEqual({
+      templates: [{ repo: null, file: 'dev.yaml', template: 'dev', stages: ['implement'] }],
+      scouts: [],
+    });
+    expect(agentsText()).toContain(
+      '  coder:\n    cli: fake\n    model: coder2       # the first coder\n',
+    );
+    const run = t.run();
+    await t.waitStatus(run.id, 'waiting_approval');
+    expect(t.fake.calls[0]).toMatchObject({ model: 'coder2' });
+
+    // Disabling one a template uses is saved, telling what stops with it.
+    const disabled = await call('PUT', '/api/agents/reviewer', {
+      cli: 'fake',
+      model: 'reviewer',
+      enabled: false,
+    });
+    expect(disabled.status).toBe(200);
+    expect((disabled.json as AgentSaved).notice).toBe(
+      'Agent reviewer 已停用；重新启用它之前，用到它的模板和需求来源都会停用：模板 dev（workflows/dev.yaml）的阶段 review',
+    );
+    expect(await listed()).toContainEqual(['reviewer', 'disabled']);
+    expect(agentsText()).toContain(
+      '  # reviews it\n  reviewer:\n    cli: fake\n    model: reviewer\n    enabled: false\n',
+    );
+
+    // Deleting one a template uses is refused with the templates and stages.
+    const refused = await call('DELETE', '/api/agents/coder');
+    expect(refused.status).toBe(409);
+    expect(refused.json as AgentInUse).toEqual({
+      error:
+        'Agent coder 还在用，不能删除：模板 dev（workflows/dev.yaml）的阶段 implement。先让这些地方换用别的 Agent，或者只停用它（enabled: false）',
+      uses: {
+        templates: [{ repo: null, file: 'dev.yaml', template: 'dev', stages: ['implement'] }],
+        scouts: [],
+      },
+    });
+    expect((await call('DELETE', '/api/agents/reviewer')).status).toBe(409);
+
+    const before = agentsText();
+    const deleted = await call('DELETE', '/api/agents/coder3');
+    expect(deleted.status).toBe(200);
+    expect((deleted.json as AgentSaved).agents.map((a) => a.id)).toEqual([
+      'coder',
+      'coder2',
+      'reviewer',
+    ]);
+    expect(agentsText()).toBe(
+      before.replace('\n  coder3:\n    cli: fake\n    model: coder2\n    tags: [coding]\n', ''),
+    );
+    expect(await listed()).toEqual([
+      ['coder', 'enabled'],
+      ['coder2', 'enabled'],
+      ['reviewer', 'disabled'],
+    ]);
+    expect(leftovers()).toEqual([]);
+    expect(changes()).toEqual([
+      { agent: 'coder3', action: 'created' },
+      { agent: 'coder', action: 'updated' },
+      { agent: 'reviewer', action: 'updated' },
+      { agent: 'coder3', action: 'deleted' },
+    ]);
+  });
+
+  it("refuses wrong bodies and entries in the Master's language, leaving agents.yaml as it was", async () => {
+    const script = () => done('');
+    h = await harness({
+      agents: AGENTS,
+      master: { adapters: [new FakeAdapter(script), new FakeAdapter(script, 'cursor-agent')] },
+    });
+    const rejected = async (method: string, path: string, body: unknown) => {
+      const res = await call(method, path, body);
+      expect(res.status).toBe(400);
+      const json = res.json as AgentRejected;
+      expect(json.error).toMatch(/^设置有问题，agents\.yaml 没有改动：/);
+      for (const problem of json.problems) expect(json.error).toContain(problem);
+      return json.problems;
+    };
+
+    // What the body may not be.
+    expect(
+      await rejected('POST', '/api/agents', { id: 'Big Coder', cli: 'fake', model: 'x' }),
+    ).toEqual(['id: Agent 的 id 要以小写字母开头，只能包含小写字母、数字、- 和 _']);
+    expect(await rejected('POST', '/api/agents', { id: 'new', cli: 'fake' })).toEqual([
+      expect.stringMatching(/^model: /),
+    ]);
+    expect(
+      await rejected('PUT', '/api/agents/coder', { cli: 'fake', model: 'x', color: 'red' }),
+    ).toEqual([expect.stringMatching(/^\(body\): .*color/)]);
+    expect(
+      await rejected('PUT', '/api/agents/coder', { cli: 'fake', model: 'x', effort: 'huge' }),
+    ).toEqual([expect.stringMatching(/^effort: /)]);
+    // What the loading rules find in the entry.
+    expect(
+      await rejected('POST', '/api/agents', {
+        id: 'grok',
+        cli: 'cursor-agent',
+        model: 'grok',
+        effort: 'high',
+      }),
+    ).toEqual([
+      'cursor-agent 的 effort 包含在模型名里（如 grok-4.7-high），请写进 model，不要配置 effort 字段',
+    ]);
+    expect(await rejected('POST', '/api/agents', { id: 'new', cli: 'codex', model: 'x' })).toEqual([
+      '不支持的 cli：codex（可用：fake、cursor-agent）',
+    ]);
+    expect(await rejected('POST', '/api/agents', { id: 'coder', cli: 'fake', model: 'x' })).toEqual(
+      ['Agent coder 已经存在：换一个 id，或者用 PUT /api/agents/coder 修改它'],
+    );
+    const missing = await call('PUT', '/api/agents/ghost', { cli: 'fake', model: 'x' });
+    expect(missing.status).toBe(404);
+    expect(missing.json).toEqual({ error: 'agents.yaml 里没有 Agent ghost' });
+    expect((await call('DELETE', '/api/agents/ghost')).status).toBe(404);
+
+    expect(agentsText()).toBe(AGENTS);
+    expect(leftovers()).toEqual([]);
+    expect(changes()).toEqual([]);
+  });
+
+  it('tells in English when the Master is in English', async () => {
+    h = await harness({ agents: AGENTS, config: 'language: en\n' });
+    const res = await call('POST', '/api/agents', { id: 'new', cli: 'claude-code', model: 'x' });
+    expect(res.status).toBe(400);
+    expect(res.json as AgentRejected).toEqual({
+      error:
+        'The settings have problems; agents.yaml was left as it was: Unsupported cli: claude-code (available: fake)',
+      problems: ['Unsupported cli: claude-code (available: fake)'],
+    });
+    const refused = await call('DELETE', '/api/agents/coder');
+    expect(refused.status).toBe(409);
+    expect((refused.json as AgentInUse).error).toBe(
+      'Agent coder is in use and cannot be deleted: stage implement of template dev (workflows/dev.yaml). Have these use another agent first, or only disable it (enabled: false)',
+    );
+    expect((refused.json as AgentInUse).error).not.toMatch(/[一-鿿]/);
   });
 });
 

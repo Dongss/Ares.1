@@ -8,6 +8,7 @@ import type { Context, Hono } from 'hono';
 import { ClaudeCodeAdapter } from './adapters/claude-code.js';
 import { CodexAdapter } from './adapters/codex.js';
 import { CursorAgentAdapter } from './adapters/cursor-agent.js';
+import { CliChecks } from './adapters/detect.js';
 import { agentEnv } from './adapters/process.js';
 import { type AgentAdapter, readOnlyClis as readOnlyClisOf } from './adapters/types.js';
 import {
@@ -23,6 +24,7 @@ import { LocalBacklog } from './backlog/local.js';
 import { Scouting } from './backlog/scouting.js';
 import { brandName } from './brand.js';
 import { saveRepoSource, watcherDeps } from './config/edit.js';
+import { agentEditDeps, saveAgent } from './config/edit-agents.js';
 import { type Backoff, type RateLimitWait, targetBranchMovedBy } from './config/flow.js';
 import {
   type HomePaths,
@@ -322,6 +324,8 @@ export class Master {
     readonly keepAwake: KeepAwake,
     /** Tells when the machine slept, and records it (`master.slept`). */
     readonly sleepWatch: SleepWatch,
+    /** Whether the adapters' CLIs are on this machine, checked in the background. */
+    readonly cliChecks: CliChecks,
     readonly app: Hono,
   ) {}
 
@@ -387,6 +391,12 @@ export class Master {
     const adapters = new Map(
       (opts.adapters ?? builtinAdapters(initial.master.bins)).map((a) => [a.cli, a]),
     );
+    // The executables the adapters were made with: a change of `bins` needs a restart, so a reload
+    // only looks again whether they are there. `--version` gets the agents' environment.
+    const cliChecks = new CliChecks([...adapters.values()], {
+      env: agentEnv(process.env, paths.agentGhConfigDir),
+      now: opts.now,
+    });
     const store = new Store(paths.dbFile);
     if (store.restoredBackup) console.warn(backupRestoredNotice(store.restoredBackup));
     const watcher = new ConfigWatcher(
@@ -403,6 +413,8 @@ export class Master {
           // A higher concurrency.per_repo or concurrency.max_runs starts queued Runs at once; a
           // lower one stops no executing Run, only starts none until fewer execute.
           engine.kick();
+          // In the background: a CLI may have been installed since, to go with the new agents.
+          void cliChecks.refresh();
         } else {
           store.event(null, 'config.reload_failed', { message: change.message });
         }
@@ -522,10 +534,8 @@ export class Master {
       saveRepoSource: (repo, input) => {
         saveRepoSource(watcherDeps(watcher, paths.configFile), repo, input);
       },
-      clis: [...adapters.values()].map((a) => ({
-        cli: a.cli,
-        readOnly: a.supportsReadOnly === true,
-      })),
+      saveAgent: (change) => saveAgent(agentEditDeps(watcher, paths.agentsFile), change),
+      clis: cliChecks,
       keepAwake: () => keepAwake.state(),
       sessions: new Sessions(opts.now),
       loginLimiter: new LoginLimiter(opts.now),
@@ -591,8 +601,12 @@ export class Master {
       newRepos,
       keepAwake,
       sleepWatch,
+      cliChecks,
       app,
     );
+    // In the background, neither opening nor listening waits for it: GET /api/config tells the
+    // CLIs as checking meanwhile.
+    void cliChecks.refresh();
     // Before the engine recovers the Runs the last Master left, so that the event comes first.
     master.runningToken = markRunning(paths, store);
     notifier.start();
@@ -721,6 +735,7 @@ export class Master {
       this.trials.stop(),
       this.newRepos.stop(),
       this.containerSweeps.stop(),
+      this.cliChecks.stop(),
     ]);
     await this.engine.stop();
     await this.repoWorkflows.stop();

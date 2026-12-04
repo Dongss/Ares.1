@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import type { ConfigView } from '../../../src/api/types.js';
+import type { CliInfo, ConfigView } from '../../../src/api/types.js';
 import { AgentSchema, TemplateSchema } from '../../../src/config/schema.js';
 import { setLang } from '../../../src/i18n.js';
 import {
@@ -28,6 +28,19 @@ const dev = TemplateSchema.parse({
   stages: [{ id: 'a', agent: 'coder' }],
 });
 const agent = (id: string, raw: unknown) => ({ ...AgentSchema.parse(raw), id });
+
+/** A CLI as GET /api/config tells it, not checked on this machine. */
+const cliInfo = (cli: string, readOnly: boolean): CliInfo => ({
+  cli,
+  readOnly,
+  bin: null,
+  found: null,
+  path: null,
+  version: null,
+  problem: null,
+  checkedAt: null,
+  checking: false,
+});
 
 const view: ConfigView = {
   language: 'zh',
@@ -96,11 +109,7 @@ const view: ConfigView = {
       warnings: ['Codex 没有「只改文件、不执行命令」的模式'],
     },
   ],
-  clis: [
-    { cli: 'claude-code', readOnly: true },
-    { cli: 'cursor-agent', readOnly: false },
-    { cli: 'codex', readOnly: true },
-  ],
+  clis: [cliInfo('claude-code', true), cliInfo('cursor-agent', false), cliInfo('codex', true)],
   templateFiles: [
     {
       key: 'workflows/bad.yaml',
@@ -575,7 +584,7 @@ describe('cliNote', () => {
   });
 
   it('says when no CLI runs read-only, and says nothing without CLIs', () => {
-    const clis = [{ cli: 'cursor-agent', readOnly: false }];
+    const clis = [cliInfo('cursor-agent', false)];
     expect(cliNote(clis)).toBe(
       'cli 可以写 cursor-agent。其中没有能以只读方式运行的，所以需求评估、拆分任务和侦察都没法做。',
     );

@@ -21,7 +21,7 @@ import {
 export class CursorAgentAdapter implements AgentAdapter {
   readonly cli = 'cursor-agent';
 
-  constructor(private readonly bin = 'cursor-agent') {}
+  constructor(readonly bin = 'cursor-agent') {}
 
   buildArgs(input: StartInput): string[] {
     const args = ['-p', '--output-format', 'stream-json', '--trust', '--model', input.model];
