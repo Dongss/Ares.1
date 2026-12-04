@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import {
   API_TOKEN_FILE,
+  answersAtLocalhost,
   apiTokenFile,
   clientAddress,
   ensureApiToken,
@@ -11,6 +12,8 @@ import {
   isLocalRequest,
   isLoopbackAddress,
   isLoopbackHost,
+  isLoopbackListen,
+  isWildcardListen,
   LOGIN_BACKOFF_MAX_MS,
   LOGIN_FAILURES_FORGET_MS,
   LoginLimiter,
@@ -384,6 +387,49 @@ describe('local requests', () => {
     // As the API passes them: the hostname of the request's URL.
     for (const url of ['http://127.0.0.1:4870/api', 'http://localhost/', 'http://[::1]:9/x']) {
       expect(isLoopbackHost(new URL(url).hostname), url).toBe(true);
+    }
+  });
+
+  it('tells listen addresses that keep the Master to this machine, and those that mean every address', () => {
+    for (const host of [
+      '127.0.0.1',
+      '127.0.0.2',
+      '::1',
+      '::ffff:127.0.0.1',
+      'localhost',
+      'LocalHost',
+    ]) {
+      expect(isLoopbackListen(host), host).toBe(true);
+    }
+    for (const host of [
+      '0.0.0.0',
+      '::',
+      '100.64.0.1',
+      '192.168.1.20',
+      'fd7a:115c:a1e0::1',
+      'my-mac',
+    ]) {
+      expect(isLoopbackListen(host), host).toBe(false);
+    }
+    for (const host of ['0.0.0.0', '::', '0:0:0:0:0:0:0:0', '::0']) {
+      expect(isWildcardListen(host), host).toBe(true);
+    }
+    for (const host of [
+      '127.0.0.1',
+      '::1',
+      '100.64.0.1',
+      '0.0.0.1',
+      'localhost',
+      '::ffff:0.0.0.0',
+    ]) {
+      expect(isWildcardListen(host), host).toBe(false);
+    }
+    // Where the scripts look for the Master: bound there or everywhere, nothing more needed.
+    for (const address of ['127.0.0.1', '::ffff:127.0.0.1', '0.0.0.0', '::']) {
+      expect(answersAtLocalhost(address), address).toBe(true);
+    }
+    for (const address of ['::1', '127.0.0.2', '100.64.0.1', 'fd7a:115c:a1e0::1']) {
+      expect(answersAtLocalhost(address), address).toBe(false);
     }
   });
 

@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type { Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { serve } from '@hono/node-server';
 import type { Context, Hono } from 'hono';
@@ -9,7 +10,13 @@ import { CodexAdapter } from './adapters/codex.js';
 import { CursorAgentAdapter } from './adapters/cursor-agent.js';
 import { agentEnv } from './adapters/process.js';
 import { type AgentAdapter, readOnlyClis as readOnlyClisOf } from './adapters/types.js';
-import { LoginLimiter, Sessions } from './api/auth.js';
+import {
+  answersAtLocalhost,
+  ensureApiToken,
+  isLoopbackListen,
+  LoginLimiter,
+  Sessions,
+} from './api/auth.js';
 import { createApi } from './api/server.js';
 import { defaultWebDir } from './api/static.js';
 import { LocalBacklog } from './backlog/local.js';
@@ -261,9 +268,20 @@ function unmarkRunning(paths: HomePaths, token: string): void {
   } catch {}
 }
 
+/** Where the Master listens beyond this machine (`Master.remoteListen`). */
+export interface RemoteListen {
+  /** The address it listens on: config.yaml's `listen` or the CLI's `--listen`. */
+  host: string;
+  /** The file of the access token, which requests from elsewhere than this machine need. */
+  tokenFile: string;
+  /** The token was made on this start: there was none before. */
+  tokenCreated: boolean;
+}
+
 /** Wires config, store, engine and API together. */
 export class Master {
-  private server: Server | undefined;
+  /** The HTTP servers `listen` started: on its address, and on 127.0.0.1 when that is apart. */
+  private servers: Server[] = [];
   /** Token of the mark this Master left in the data directory (`runningFile`). */
   private runningToken: string | undefined;
   private readonly onEvent = (e: EventRow) => {
@@ -598,16 +616,56 @@ export class Master {
   /** The port the HTTP server listens on; 0 before `listen`. */
   port = 0;
 
-  /** Start the HTTP server on 127.0.0.1. Resolves with the URL. */
-  listen(port = this.config.master.port): Promise<string> {
+  /**
+   * Where `listen` listens beyond this machine, and the file of the access token requests from
+   * elsewhere need; null before `listen`, or when it listens on a loopback address only. Never
+   * the token itself.
+   */
+  remoteListen: RemoteListen | null = null;
+
+  /**
+   * Start the HTTP server on `host` (default config.yaml's `listen`). Other than a loopback
+   * address, the access token is made first when there is none, so that it exists before any
+   * request from elsewhere comes. Unless the server answers at 127.0.0.1 already (bound to it or
+   * to every address), the same port is listened on there too, where the scripts look for the
+   * Master. Resolves with the dashboard's URL on 127.0.0.1; rejects, listening nowhere, when
+   * either address cannot be listened on.
+   */
+  async listen(port = this.config.master.port, host = this.config.master.listen): Promise<string> {
+    const token = isLoopbackListen(host) ? null : ensureApiToken(this.paths);
+    try {
+      const bound = await this.serveOn(host, port);
+      if (!answersAtLocalhost(bound.address)) await this.serveOn('127.0.0.1', bound.port);
+      this.port = bound.port;
+    } catch (err) {
+      await this.closeServers();
+      throw err;
+    }
+    this.remoteListen = token ? { host, tokenFile: token.file, tokenCreated: token.created } : null;
+    return `http://127.0.0.1:${this.port}`;
+  }
+
+  /** Starts a server of the API on `hostname`:`port`; resolves with where it is bound. */
+  private serveOn(hostname: string, port: number): Promise<AddressInfo> {
     return new Promise((resolve, reject) => {
-      const server = serve({ fetch: this.app.fetch, hostname: '127.0.0.1', port }, (info) => {
-        this.port = info.port;
-        resolve(`http://127.0.0.1:${info.port}`);
-      }) as Server;
+      const server = serve({ fetch: this.app.fetch, hostname, port }, resolve) as Server;
       server.once('error', reject);
-      this.server = server;
+      this.servers.push(server);
     });
+  }
+
+  /** Closes every server `listen` started, cutting the connections still open. */
+  private async closeServers(): Promise<void> {
+    const servers = this.servers.splice(0);
+    await Promise.all(
+      servers.map(
+        (server) =>
+          new Promise<void>((resolve) => {
+            server.close(() => resolve());
+            server.closeAllConnections?.();
+          }),
+      ),
+    );
   }
 
   /**
@@ -652,13 +710,7 @@ export class Master {
     ]);
     await this.engine.stop();
     await this.repoWorkflows.stop();
-    const server = this.server;
-    if (server) {
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve());
-        server.closeAllConnections?.();
-      });
-    }
+    await this.closeServers();
     await drained;
     this.store.close();
     if (this.runningToken) unmarkRunning(this.paths, this.runningToken);

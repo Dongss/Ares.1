@@ -35,7 +35,7 @@ npm run test:real    # tests that call the real Claude Code and cursor-agent: co
                       developing it; self-dev.yaml is defaultSelfDevYaml() in Chinese, word for
                       word (a test keeps them the same: change both together)
 src/
-  cli.ts              start command: parses --home / --port and starts the Master
+  cli.ts              start command: parses --home / --port / --listen and starts the Master
   master.ts           wires config, store, engine, GitHub bridge, notifications, upgrade and API
   i18n.ts             language in use and t({ zh, en }) (shared with the dashboard)
   brand.ts            display name and slogan in each language (shared with the dashboard)

@@ -253,6 +253,43 @@ export const WebhookSchema = z.strictObject({
 });
 export type WebhookConfig = z.infer<typeof WebhookSchema>;
 
+/** The address the Master listens on by default: this machine's loopback only. */
+export const DEFAULT_LISTEN = '127.0.0.1';
+
+const IPV4 = z.ipv4();
+const IPV6 = z.ipv6();
+
+/** The longest hostname: 253 characters (RFC 1123). */
+const MAX_HOSTNAME_LENGTH = 253;
+
+/** A label of a hostname (RFC 1123): letters, digits and `-`, not at either end, 63 at most. */
+const HOSTNAME_LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+
+/**
+ * Whether `value` is a hostname (RFC 1123): dot-separated labels, 253 characters in all at most.
+ * The last label is never only digits, so that a mistyped IPv4 address (1.2.3.256) is no name.
+ */
+function isHostname(value: string): boolean {
+  if (value.length > MAX_HOSTNAME_LENGTH) return false;
+  const labels = value.split('.');
+  return labels.every((label) => HOSTNAME_LABEL.test(label)) && !/^\d+$/.test(labels.at(-1) ?? '');
+}
+
+/**
+ * Why `value` cannot be the address the Master listens on (config.yaml's `listen`, the CLI's
+ * `--listen`), or null when it can: an IP address (0.0.0.0 and :: included) or a hostname, bare.
+ * A port, a scheme, a path or brackets around an IPv6 address make it neither. The checks are
+ * zod's and pure, since the dashboard imports this module.
+ */
+export function listenAddressProblem(value: string): string | null {
+  if (IPV4.safeParse(value).success || IPV6.safeParse(value).success) return null;
+  if (isHostname(value)) return null;
+  return t({
+    zh: `${JSON.stringify(value)} 不是有效的监听地址：要填 IP 地址（比如 0.0.0.0、::、100.64.0.1）或主机名，不带端口、协议和路径（端口另外设，IPv6 地址不加方括号）`,
+    en: `${JSON.stringify(value)} is not a valid listen address: give an IP address (such as 0.0.0.0, :: or 100.64.0.1) or a hostname, without a port, scheme or path (the port is set apart; no brackets around an IPv6 address)`,
+  });
+}
+
 export const MasterConfigSchema = z.object({
   /**
    * Language of what the Master writes (issue comments, notifications, prompts to agents and
@@ -260,6 +297,18 @@ export const MasterConfigSchema = z.object({
    */
   language: z.enum(LANGUAGES).default(DEFAULT_LANG),
   port: z.number().int().min(1).max(65535).default(4870),
+  /**
+   * The address the HTTP server listens on (`listenAddressProblem`); a change needs a restart.
+   * Other than a loopback address, requests from elsewhere than this machine need the access
+   * token (src/api/auth.ts), made on start when there is none.
+   */
+  listen: z
+    .string()
+    .superRefine((value, ctx) => {
+      const problem = listenAddressProblem(value);
+      if (problem !== null) ctx.addIssue({ code: 'custom', message: problem });
+    })
+    .default(DEFAULT_LISTEN),
   /** Override the executable used for a CLI, e.g. { "claude-code": "/opt/bin/claude" }. */
   bins: z.record(z.string(), z.string()).default({}),
   defaults: z

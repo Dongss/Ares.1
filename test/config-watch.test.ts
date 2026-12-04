@@ -81,11 +81,29 @@ describe('ConfigWatcher', () => {
     expect(watcher.reload()).toBe(false);
     expect(changes).toEqual(['reloaded', 'reload_failed', 'reload_failed']);
 
-    // Port and CLI paths only apply after a restart.
+    // Port, listen address and CLI paths only apply after a restart.
     writeFile(paths.configFile, 'port: 5000\nbins:\n  claude-code: /opt/claude\n');
     writeFile(paths.agentsFile, 'agents:\n  solo: { cli: claude-code, model: haiku }\n');
     expect(watcher.reload()).toBe(true);
     expect(watcher.status().restartNeeded).toEqual(['端口（port）', 'CLI 路径（bins）']);
+    writeFile(paths.configFile, 'port: 5000\nlisten: 0.0.0.0\nbins:\n  claude-code: /opt/claude\n');
+    expect(watcher.reload()).toBe(true);
+    expect(watcher.status().restartNeeded).toEqual([
+      '端口（port）',
+      '监听地址（listen）',
+      'CLI 路径（bins）',
+    ]);
+    // Written out as the default, it is the same address as at startup.
+    writeFile(paths.configFile, 'listen: 127.0.0.1\n');
+    expect(watcher.reload()).toBe(true);
+    expect(watcher.status().restartNeeded).toEqual([]);
+    writeFile(paths.configFile, 'language: en\nlisten: "::"\n');
+    try {
+      expect(watcher.reload()).toBe(true);
+      expect(watcher.status().restartNeeded).toEqual(['the listen address (listen)']);
+    } finally {
+      setLang('zh');
+    }
 
     // A typo in config.yaml is reported on reload as at startup, and fixing it clears it.
     writeFile(paths.configFile, 'upgarde:\n  auto: true\n');

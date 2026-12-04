@@ -310,6 +310,29 @@ export function isLoopbackAddress(address: string | null | undefined): boolean {
   return mapped !== null && Number.parseInt(mapped[1] ?? '', 16) >> 8 === 0x7f;
 }
 
+/**
+ * Whether listening on `host` (config.yaml's `listen`) keeps the Master to this machine: a
+ * loopback address or `localhost`. Any other needs the access token.
+ */
+export function isLoopbackListen(host: string): boolean {
+  return isLoopbackAddress(host) || host.toLowerCase() === 'localhost';
+}
+
+/** Whether listening on `host` means on every address of the machine: 0.0.0.0 or ::. */
+export function isWildcardListen(host: string): boolean {
+  if (isIPv4(host)) return host === '0.0.0.0';
+  return isIPv6(host) && canonicalIPv6(host) === '::';
+}
+
+/**
+ * Whether a server bound to `address` answers at 127.0.0.1, where the scripts look for the Master
+ * (keepalive.sh, self-upgrade.sh): bound to 127.0.0.1 itself (IPv4-mapped too) or to every
+ * address. Otherwise the Master listens on 127.0.0.1 besides.
+ */
+export function answersAtLocalhost(address: string): boolean {
+  return isWildcardListen(address) || normalizeAddress(address) === '127.0.0.1';
+}
+
 /** `address` written the one way the URL standard writes it; null when it cannot be. */
 function canonicalIPv6(address: string): string | null {
   try {

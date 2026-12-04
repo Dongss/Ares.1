@@ -100,6 +100,7 @@ import {
   failTarget,
   GitHubRepoSchema,
   GitLabRepoSchema,
+  listenAddressProblem,
   ProposalSourceSchema,
   replyTimeoutHours,
   rollbackTarget,
@@ -253,8 +254,8 @@ defaults:
     expect(cfg.master.notify.system).toBe(false);
     expect(cfg.master.defaults).toEqual({ timeout_minutes: 60, command_timeout_minutes: 10 });
     expect(cfg.warnings['config.yaml']).toEqual([
-      '未知的配置项 upgarde，已忽略（是不是写错了？可用：language、port、bins、defaults、concurrency、github、gitlab、backlog、notify、upgrade、keep_awake）',
-      '未知的配置项 notfy，已忽略（是不是写错了？可用：language、port、bins、defaults、concurrency、github、gitlab、backlog、notify、upgrade、keep_awake）',
+      '未知的配置项 upgarde，已忽略（是不是写错了？可用：language、port、listen、bins、defaults、concurrency、github、gitlab、backlog、notify、upgrade、keep_awake）',
+      '未知的配置项 notfy，已忽略（是不是写错了？可用：language、port、listen、bins、defaults、concurrency、github、gitlab、backlog、notify、upgrade、keep_awake）',
       '未知的配置项 defaults.timeout_minute，已忽略（是不是写错了？可用：timeout_minutes、command_timeout_minutes）',
     ]);
     expect(cfg.errors).toEqual({});
@@ -357,6 +358,96 @@ upgrade: { auto: true }
     setLang('zh');
     writeFile(paths.configFile, 'keep_awake: "no"\n');
     expect(() => loadConfig(paths, ['claude-code'])).toThrow(/keep_awake/);
+  });
+
+  it('listens on 127.0.0.1 unless listen says otherwise, as the default config.yaml shows', () => {
+    const paths = home();
+    expect(loadConfig(paths, ['claude-code']).master.listen).toBe('127.0.0.1');
+    for (const language of ['zh', 'en'] as const) {
+      setLang(language);
+      const text = defaultConfigYaml();
+      // Shown commented out.
+      expect(text.split('\n')).toContain('# listen: 0.0.0.0');
+      writeFile(paths.configFile, text.replace('# listen: 0.0.0.0', 'listen: 0.0.0.0'));
+      const cfg = loadConfig(paths, ['claude-code'], ['claude-code']);
+      expect(cfg.master.listen).toBe('0.0.0.0');
+      expect(cfg.warnings).toEqual({});
+    }
+    setLang('zh');
+  });
+
+  it('takes an IP address or a hostname as listen, and nothing with a port, scheme or path', () => {
+    const paths = home();
+    const longest = `${'a.'.repeat(126)}a`;
+    expect(longest).toHaveLength(253);
+    const valid = [
+      '0.0.0.0',
+      '::',
+      '::1',
+      '127.0.0.1',
+      '192.168.1.20',
+      '100.64.0.1',
+      'fd7a:115c:a1e0::1',
+      '::ffff:192.168.1.20',
+      'localhost',
+      'my-mac',
+      'my-mac.tail1234.ts.net',
+      '1password.example',
+      'a'.repeat(63),
+      longest,
+    ];
+    for (const value of valid) {
+      expect(listenAddressProblem(value), value).toBeNull();
+      writeFile(paths.configFile, `listen: ${JSON.stringify(value)}\n`);
+      expect(loadConfig(paths, ['claude-code']).master.listen, value).toBe(value);
+    }
+    const invalid = [
+      '',
+      ' 0.0.0.0',
+      '0.0.0.0:4870',
+      'localhost:4870',
+      '[::1]',
+      '[::]:4870',
+      'http://0.0.0.0',
+      'https://my-mac.ts.net',
+      'my-mac/dashboard',
+      '256.1.1.1',
+      '01.2.3.4',
+      '1.2.3',
+      '1::2::3',
+      '-host',
+      'host-',
+      'a..b',
+      'host.',
+      'under_score',
+      'a'.repeat(64),
+      `${longest}b`,
+    ];
+    for (const value of invalid) {
+      const problem = listenAddressProblem(value);
+      expect(problem, value).toBe(
+        `${JSON.stringify(value)} 不是有效的监听地址：要填 IP 地址（比如 0.0.0.0、::、100.64.0.1）或主机名，不带端口、协议和路径（端口另外设，IPv6 地址不加方括号）`,
+      );
+      writeFile(paths.configFile, `listen: ${JSON.stringify(value)}\n`);
+      expect(() => loadConfig(paths, ['claude-code']), value).toThrow(ConfigError);
+    }
+    writeFile(paths.configFile, 'listen: 0.0.0.0:4870\n');
+    expect(() => loadConfig(paths, ['claude-code'])).toThrow(
+      /listen: "0\.0\.0\.0:4870" 不是有效的监听地址/,
+    );
+    writeFile(paths.configFile, 'listen: 4870\n');
+    expect(() => loadConfig(paths, ['claude-code'])).toThrow(/listen/);
+
+    setLang('en');
+    try {
+      const problem = listenAddressProblem('0.0.0.0:4870') ?? '';
+      expect(problem).toBe(
+        '"0.0.0.0:4870" is not a valid listen address: give an IP address (such as 0.0.0.0, :: or 100.64.0.1) or a hostname, without a port, scheme or path (the port is set apart; no brackets around an IPv6 address)',
+      );
+      expect(problem).not.toMatch(/[一-鿿]/);
+    } finally {
+      setLang('zh');
+    }
   });
 
   it('limits Runs across repos only with concurrency.max_runs', () => {

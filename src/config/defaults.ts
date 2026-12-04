@@ -7,13 +7,17 @@ import { lang, t } from '../i18n.js';
 /** config.yaml written on first start. */
 export function defaultConfigYaml(): string {
   return t({
-    zh: `# ${brandName()}全局配置。修改后自动生效；端口和 CLI 路径（bins）需要重启 Master。
+    zh: `# ${brandName()}全局配置。修改后自动生效；端口、监听地址（listen）和 CLI 路径（bins）需要重启 Master。
 
 # 语言：zh（中文）/ en（English）。Master 写的 issue 评论、通知、给 Agent 的提示词（Agent 也会用它回答）
 # 都用这个语言，也是看板的默认语言
 language: ${lang()}
 
 port: 4870
+
+# 监听地址，默认 127.0.0.1，只有本机能访问。要从别的机器打开看板，填 0.0.0.0、某个网卡或 Tailscale 的 IP（改了要重启 Master）。
+# 不是回环地址时，本机以外的请求要用访问令牌登录，没有令牌时启动会生成一个，见 docs/running.md
+# listen: 0.0.0.0
 
 # 某个 CLI 不在 PATH 上时，在这里指定可执行文件路径（Master 自己用的 gh、glab 也一样）
 # bins:
@@ -102,13 +106,18 @@ defaults:
 # 合盖或用电池时 macOS 照样睡眠，要让 Master 晚上和周末也干活，就插上电、不合盖放着，或者跑在一台常开的机器上
 # keep_awake: false
 `,
-    en: `# ${brandName()} global configuration. Changes apply on their own; the port and CLI paths (bins) need a Master restart.
+    en: `# ${brandName()} global configuration. Changes apply on their own; the port, the listen address (listen) and CLI paths (bins) need a Master restart.
 
 # Language: zh (Chinese) / en (English). Issue comments, notifications and prompts to agents (agents answer in it
 # too) are written in it; it is also the dashboard's default language
 language: ${lang()}
 
 port: 4870
+
+# The address to listen on, default 127.0.0.1: this machine only. To open the dashboard from other machines, give 0.0.0.0,
+# a network interface's or a Tailscale IP (needs a Master restart). Other than a loopback address, requests from elsewhere
+# than this machine need the access token to log in, made on start when there is none (see docs/running.md)
+# listen: 0.0.0.0
 
 # The executable of a CLI that is not on PATH (also of gh and glab, which the Master uses itself)
 # bins:
