@@ -285,8 +285,8 @@ const loginBodyInvalid = () =>
 /** What the 401s say when the data directory holds no token yet: how to make one. */
 const noTokenYet = () =>
   t({
-    zh: '还没有访问令牌：请配置 master.listen，或在本机调用 POST /api/session/rotate 生成令牌',
-    en: 'There is no access token yet: set master.listen, or call POST /api/session/rotate on this machine to make one',
+    zh: '还没有访问令牌：请配置 config.yaml 的 listen，或在本机调用 POST /api/session/rotate 生成令牌',
+    en: 'There is no access token yet: set listen in config.yaml, or call POST /api/session/rotate on this machine to make one',
   });
 
 const loginNeeded = () =>

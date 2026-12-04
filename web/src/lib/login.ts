@@ -78,8 +78,8 @@ export function loginFailureText(failure: LoginFailure, now: number): string {
       });
     case 'no_token':
       return t({
-        zh: 'Master 还没有访问令牌：在 config.yaml 里设置 master.listen 后重启 Master，或在 Master 所在的机器上调用 POST /api/session/rotate 生成一个。',
-        en: "The Master has no access token yet: set master.listen in config.yaml and restart the Master, or call POST /api/session/rotate on the Master's machine to make one.",
+        zh: 'Master 还没有访问令牌：在 config.yaml 里设置 listen 后重启 Master，或在 Master 所在的机器上调用 POST /api/session/rotate 生成一个。',
+        en: "The Master has no access token yet: set listen in config.yaml and restart the Master, or call POST /api/session/rotate on the Master's machine to make one.",
       });
     case 'locked':
       return failure.until > now

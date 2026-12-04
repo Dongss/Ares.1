@@ -10,7 +10,7 @@ npm run build
 node dist/cli.js      # 数据目录 ~/.ares1（或 $ARES1_HOME），端口 4870
 ```
 
-启动后打开 <http://127.0.0.1:4870> 进入看板。`--home <目录>` 可以换数据目录，`--port <端口>` 可以换端口。Master 只监听 127.0.0.1。
+启动后打开 <http://127.0.0.1:4870> 进入看板。`--home <目录>` 可以换数据目录，`--port <端口>` 可以换端口，`--listen <地址>` 可以换监听地址。Master 默认只监听 127.0.0.1，只有本机能访问；要从手机或别的电脑打开看板，见「人不在机器前：远程打开看板」：`config.yaml` 的 `listen` 填别的地址后，本机以外的请求要用访问令牌登录。
 
 第一次启动时，Master 会在数据目录写入默认配置：`config.yaml`、`agents.yaml` 和 `workflows/self-dev.yaml`。`config.yaml` 的 `language` 会按系统语言写成 `zh` 或 `en`，它决定 issue 评论、通知和给 Agent 的提示词用哪种语言，也是看板的默认语言。看板顶栏可以单独切换语言，选择保存在浏览器里。
 
@@ -18,7 +18,7 @@ node dist/cli.js      # 数据目录 ~/.ares1（或 $ARES1_HOME），端口 4870
 
 | 路径 | 内容 |
 |---|---|
-| `config.yaml` | 全局配置：语言、端口、同时执行几个 Run、GitHub、GitLab、本地提案池、通知、自动升级、防止机器睡眠（`keep_awake`） |
+| `config.yaml` | 全局配置：语言、端口、监听地址（`listen`）、同时执行几个 Run、GitHub、GitLab、本地提案池、通知、自动升级、防止机器睡眠（`keep_awake`） |
 | `agents.yaml` | Agent 定义（CLI + 模型 + 运行参数） |
 | `workflows/` | 流程模板（仓库也可以自带，见「仓库自带的流程模板」） |
 | `data/ares1.db` | 运行状态（SQLite），升级迁移前自动备份成 `ares1.db.bak-v<版本>-<时间>`，只保留最近 5 份，更早的在迁移成功后自动删掉；旧版本遇到比自己新的库时恢复备份，较新的库改名成 `ares1.db.newer-v<版本>-<时间>` 留着（见「稳定副本和自动升级」） |
@@ -31,9 +31,9 @@ node dist/cli.js      # 数据目录 ~/.ares1（或 $ARES1_HOME），端口 4870
 | `data/self-upgrade.sh`、`data/find-node.sh`、`data/webhook.sh` | 自动升级时从安装目录复制过来的升级脚本、找 node 的脚本和发 webhook 通知的脚本（见「稳定副本和自动升级」） |
 | `master.out`、`upgrade.log`、`keepalive.log` | 后台运行时的输出、自动升级的日志、保活脚本的日志 |
 | `webhook.curl` | 配置了 `notify.webhook` 时，Master 留给保活脚本和升级脚本的 webhook 设置，权限 0600（见「通知」的「webhook」） |
-| `secrets/` | 各仓库登记的环境变量和私密文件，每个仓库一个 `<仓库 id>.json`（变量）和一个 `<仓库 id>.files.json`（私密文件），目录权限 0700、文件权限 0600（见「登记仓库」的「仓库的环境变量」和「仓库的私密文件」） |
+| `secrets/` | 各仓库登记的环境变量和私密文件，每个仓库一个 `<仓库 id>.json`（变量）和一个 `<仓库 id>.files.json`（私密文件）（见「登记仓库」的「仓库的环境变量」和「仓库的私密文件」）；还有访问令牌 `api-token`，本机以外的请求用它登录看板和 API，`listen` 不是回环地址时启动生成，或者本机调用换令牌时生成（见「人不在机器前：远程打开看板」）。目录权限 0700、文件权限 0600 |
 
-配置文件改动后会自动重新加载，仓库自带的模板跟着目标分支重新加载。改端口或 CLI 路径（`bins`）需要重启 Master。
+配置文件改动后会自动重新加载，仓库自带的模板跟着目标分支重新加载。改端口、监听地址（`listen`）或 CLI 路径（`bins`）需要重启 Master。
 
 ### 原始日志的保留期
 
@@ -48,12 +48,12 @@ Agent CLI 的原始输出（stream-json）带着工具调用的完整结果：�
 
 ### 全局事件
 
-Master 把不属于任何 Run 的事记成全局事件（事件的 Run 为空）：上一个 Master 异常退出（`master.restarted`）、清理原始日志（`logs.pruned`）、恢复数据库备份（`store.backup_restored`）、node 不见了（`master.node_missing`）、这台机器上没法阻止睡眠（`master.keep_awake_unavailable`，见「防止机器睡眠」）、机器睡眠了一段时间（`master.slept`，见「记录机器睡眠」）、打开或关闭工作开关（`master.working`）、配置重新加载（`config.reloaded`、`config.reload_failed`）、访问 GitHub 出错（`github.error`，同一串连续失败里同一个错误只记一次，见「通知」）、webhook 通知发送失败（`notify.webhook_failed`）、系统通知发送失败（`notify.system_failed`）、推送目标分支（`github.pushed`）、从 GitHub 拉取目标分支（`github.pulled`、`github.merged_remote`、`github.diverged`、`github.diverged_run`、`github.pull_blocked`，见「拉取 GitHub 上的新提交」；GitLab 的和本地提案池仓库的 git 远端的也记这些类型，数据里分别带 `platform: 'gitlab'` 和 `platform: 'git'`，见「推送到 git 远端」）、自动采纳提案（`issue.auto_accepted`）、人写需求、人修改本地提案、本地提案的采纳、拒绝、失败后的重做和重新开始（`proposal.created`、`proposal.edited`、`proposal.auto_accepted`、`proposal.accepted`、`proposal.rejected`、`proposal.redo_scheduled`、`proposal.redone`、`proposal.failed`、`proposal.restarted`，见「不用 GitHub 时」）、迭代（`iteration.auto_accepted`、`iteration.accepted`、`iteration.child_status`、`iteration.blocked`、`iteration.unblocked`、`iteration.adjusted`、`iteration.completed`、`iteration.cancelled`，见「迭代」）、侦察（`scout.started`、`scout.completed`、`scout.failed`、`scout.rate_limited`、`scout.unreachable`、`scout.update_dropped`）、Agent 连不上 API 超过 30 分钟和恢复（`agent.unreachable`、`agent.reachable`，见「Agent 出错时」）和升级（`upgrade.started`、`upgrade.done`、`upgrade.failed`）。这篇文档里说「事件列表里记一条」这些事件的地方，都指这里。
+Master 把不属于任何 Run 的事记成全局事件（事件的 Run 为空）：上一个 Master 异常退出（`master.restarted`）、清理原始日志（`logs.pruned`）、恢复数据库备份（`store.backup_restored`）、node 不见了（`master.node_missing`）、这台机器上没法阻止睡眠（`master.keep_awake_unavailable`，见「防止机器睡眠」）、机器睡眠了一段时间（`master.slept`，见「记录机器睡眠」）、打开或关闭工作开关（`master.working`）、配置重新加载（`config.reloaded`、`config.reload_failed`）、访问 GitHub 出错（`github.error`，同一串连续失败里同一个错误只记一次，见「通知」）、webhook 通知发送失败（`notify.webhook_failed`）、系统通知发送失败（`notify.system_failed`）、推送目标分支（`github.pushed`）、从 GitHub 拉取目标分支（`github.pulled`、`github.merged_remote`、`github.diverged`、`github.diverged_run`、`github.pull_blocked`，见「拉取 GitHub 上的新提交」；GitLab 的和本地提案池仓库的 git 远端的也记这些类型，数据里分别带 `platform: 'gitlab'` 和 `platform: 'git'`，见「推送到 git 远端」）、自动采纳提案（`issue.auto_accepted`）、人写需求、人修改本地提案、本地提案的采纳、拒绝、失败后的重做和重新开始（`proposal.created`、`proposal.edited`、`proposal.auto_accepted`、`proposal.accepted`、`proposal.rejected`、`proposal.redo_scheduled`、`proposal.redone`、`proposal.failed`、`proposal.restarted`，见「不用 GitHub 时」）、迭代（`iteration.auto_accepted`、`iteration.accepted`、`iteration.child_status`、`iteration.blocked`、`iteration.unblocked`、`iteration.adjusted`、`iteration.completed`、`iteration.cancelled`，见「迭代」）、侦察（`scout.started`、`scout.completed`、`scout.failed`、`scout.rate_limited`、`scout.unreachable`、`scout.update_dropped`）、Agent 连不上 API 超过 30 分钟和恢复（`agent.unreachable`、`agent.reachable`，见「Agent 出错时」）、本机以外的登录或 Bearer 令牌输错了访问令牌（`api.login_failed`，数据是 `{ address, failures }`：来源地址和它连续第几次输错，不带输入的令牌；见「人不在机器前：远程打开看板」）和升级（`upgrade.started`、`upgrade.done`、`upgrade.failed`）。这篇文档里说「事件列表里记一条」这些事件的地方，都指这里。
 
 Master 大部分时间没人看着，人回来时在看板的「事件」页查这段时间发生过什么：
 
 - 最新的在前，每页 200 条，底部「加载更早的」往前翻；有新的全局事件时自动刷新。
-- 每条有时间、类型和一句说明：比如删了几个原始日志、多大，上一个 Master 的 pid 和启动时间，恢复了哪个备份、较新的库移到了哪里，机器从几点睡到几点。出错的（`github.error`、`notify.webhook_failed`、`notify.system_failed`、`config.reload_failed`、`upgrade.failed`、`scout.failed`，以及多次失败后放弃的本地提案 `proposal.failed`）标成红色，值得留意的（`master.restarted`、`master.node_missing`、`master.keep_awake_unavailable`、`store.backup_restored`、`github.diverged`、`github.pull_blocked`、`iteration.blocked`、`scout.update_dropped`、`agent.unreachable`，有无效配置项的 `config.reloaded`）标成橙色，其余的（包括建了合并 Run 的 `github.diverged_run`：要留意的分叉由同时记的 `github.diverged` 标出）不标颜色。分叉交给 Run 处理时，`github.diverged` 的说明写「已交给 Run <id> 处理」，不再要你手动合并。升级失败带着脚本输出末尾时可以展开看。鼠标悬停在说明上能看到原始数据。
+- 每条有时间、类型和一句说明：比如删了几个原始日志、多大，上一个 Master 的 pid 和启动时间，恢复了哪个备份、较新的库移到了哪里，机器从几点睡到几点。出错的（`github.error`、`notify.webhook_failed`、`notify.system_failed`、`config.reload_failed`、`upgrade.failed`、`scout.failed`，以及多次失败后放弃的本地提案 `proposal.failed`）标成红色，值得留意的（`master.restarted`、`master.node_missing`、`master.keep_awake_unavailable`、`store.backup_restored`、`github.diverged`、`github.pull_blocked`、`iteration.blocked`、`scout.update_dropped`、`agent.unreachable`，有无效配置项的 `config.reloaded`）标成橙色；`api.login_failed` 前 4 次标成橙色，同一个地址连续第 5 次起标成红色（和发通知的次数一样）；其余的（包括建了合并 Run 的 `github.diverged_run`：要留意的分叉由同时记的 `github.diverged` 标出）不标颜色。分叉交给 Run 处理时，`github.diverged` 的说明写「已交给 Run <id> 处理」，不再要你手动合并。升级失败带着脚本输出末尾时可以展开看。鼠标悬停在说明上能看到原始数据。
 - 迭代的事件带着去这个迭代的页面（`#/iterations/<id>`）的链接；侦察、自动采纳和拒绝本地提案的事件带着去「需求」页的链接；交给 Run 的 `github.diverged` 和 `github.diverged_run`，以及采纳本地提案建出了 Run 的 `proposal.accepted`、`proposal.auto_accepted`，重做本地提案建出了新 Run 的 `proposal.redone` 和重新开始本地提案建出了新 Run 的 `proposal.restarted` 带着去这个 Run 的链接；`agent.unreachable`、`agent.reachable` 带着去「Agent」页的链接。
 - 看板还不认识的事件类型（以后新加的）照样列出，显示类型名和原始数据。
 - 每个 Run 自己的事件不在这里，在 Run 详情页。
@@ -1044,7 +1044,7 @@ Master 自己合并有冲突或者合并后检查没通过时，建一个 Run，
 
 ### 在 issue 上处理 Run
 
-从 issue 来的 Run 等人的时候（等审批、卡住、等你确认非仓库成员写的需求、暂停），不用打开看板，直接在 issue 下回复命令就能处理，收到通知后在手机上也能让它接着走，人不在机器前系统也不会停下来。GitHub 和 GitLab 的仓库都一样。命令写在评论的第一行（评论去掉首尾空白后，以 `/ares1` 开头）：
+从 issue 来的 Run 等人的时候（等审批、卡住、等你确认非仓库成员写的需求、暂停），不用打开看板，直接在 issue 下回复命令就能处理，收到通知后在手机上也能让它接着走，人不在机器前系统也不会停下来。GitHub 和 GitLab 的仓库都一样。没有 issue 的 Run（本地提案池的提案建出的、分叉时建的合并 Run）和等人决定的本地提案没法这样处理，人不在机器前时从手机或别的电脑打开看板处理，见「人不在机器前：远程打开看板」。命令写在评论的第一行（评论去掉首尾空白后，以 `/ares1` 开头）：
 
 | 命令 | Run 在什么状态时执行 | 做什么 |
 |---|---|---|
@@ -1522,7 +1522,7 @@ API 是 `GET /api/backlog` 里每个仓库的 `push`、`remote` 和 `remoteSync`
 
 ### 在看板上采纳或拒绝
 
-看板「需求」页的「本地提案」一节：
+本地提案没有 issue，只能在看板上决定；人不在机器前时，从手机或别的电脑打开看板（见「人不在机器前：远程打开看板」）。看板「需求」页的「本地提案」一节：
 
 - 最上面一张卡片说明本地提案池怎么转，写着多久检查一次、上次检查的时间，有「立即检查」按钮（不等下一轮，马上拉取和推送 `push: true` 的仓库的 git 远端、自动采纳、该侦察时侦察），上一轮检查有没做成的事（比如访问 git 远端失败）时写明原因。
 - 每个仓库一张卡片：用的模板和它来自数据目录还是仓库、侦察的 Agent 和调度方式（以及现在为什么没有自动侦察）、自动采纳的范围和今天已经自动采纳了几条、合并前要不要审批、今天的自动花费和预算，以及「让 AI 找活」和「写需求」按钮（见上面的「在看板上写需求」）。只配了 `backlog`、没配 `github` 的仓库也能在这里手动侦察。
@@ -2057,7 +2057,7 @@ Run 等审批或卡住等人时不算在正在执行的 Run 里，同一仓库�
 
 ## Run 什么时候停下来等人
 
-Run 卡住（`blocked`）、已暂停或等审批时不算在正在执行的 Run 里（见「同时执行几个 Run」），排队的 Run 照常执行。这些只等人的 Run 也不会让仓库停止自动侦察：它们和等你处理的提案一起计入 `scout.max_proposals`，合计没到上限时照常侦察，到了上限才等你处理（见上面的「接入 GitHub」）。只有排队、执行中的 Run，等评估回复且设了超时的 Run，以及等目标分支上的改动清掉的 Run（见下面），会让侦察等它们做完。从 issue 来的 Run 停下来等人时，也可以不开看板，直接在 issue 下回复命令处理（见「在 issue 上处理 Run」）。默认配置下，只有这些情况会停下来等人：
+Run 卡住（`blocked`）、已暂停或等审批时不算在正在执行的 Run 里（见「同时执行几个 Run」），排队的 Run 照常执行。这些只等人的 Run 也不会让仓库停止自动侦察：它们和等你处理的提案一起计入 `scout.max_proposals`，合计没到上限时照常侦察，到了上限才等你处理（见上面的「接入 GitHub」）。只有排队、执行中的 Run，等评估回复且设了超时的 Run，以及等目标分支上的改动清掉的 Run（见下面），会让侦察等它们做完。从 issue 来的 Run 停下来等人时，也可以不开看板，直接在 issue 下回复命令处理（见「在 issue 上处理 Run」）；别的 Run 人不在机器前时，可以从手机或别的电脑打开看板处理（见「人不在机器前：远程打开看板」）。默认配置下，只有这些情况会停下来等人：
 
 - 审批：模板里设了 `gate` 的阶段（从 issue 来的 Run 和分叉时交给 Run 合并的 Run，在仓库打开 `auto_merge` 时，合并不等审批）。
 - 需求评估有疑问，等你回复，最多等 `reply_timeout_hours`（到时间评估自己决定，所以这种 Run 算作会自己往下走；设为 `null` 时一直等，算作只等人）；issue 作者不是仓库成员，等你确认需求。
@@ -2089,7 +2089,7 @@ Agent 出错且重试、换 Agent 都用完，Agent 不可用且没有可换的 
 
 ## 通知
 
-只在需要你做点什么时通知：Run 卡住或失败、等审批、提案等人决定、迭代受阻、侦察连续失败、Agent 连不上 API 超过 30 分钟（以及它恢复时）、推送或升级失败、目标分支没能拉取 GitHub、GitLab 或 git 远端上的新提交；Run 完成、侦察完成、迭代完成、拉取成功都不通知。通过 PR 交付（GitHub 的 `deliver: pr`）或 MR 交付（GitLab 的 `deliver: mr`）时，等 PR 或 MR 合并不通知（GitHub、GitLab 会通知评审者），PR 或 MR 上要求修改、CI 或流水线没过、冲突时 Run 回去返工也不通知（issue 上有评论），返工用完 `max_loops` 后按 `on_exhausted` 停下来或失败时照常通知，PR 或 MR 没合并就被关掉按「Run 失败了」通知；Run 没做完就结束后 Master 关掉还开着的 PR 或 MR 也不另发通知。
+只在需要你做点什么时通知：Run 卡住或失败、等审批、提案等人决定、迭代受阻、侦察连续失败、Agent 连不上 API 超过 30 分钟（以及它恢复时）、推送或升级失败、目标分支没能拉取 GitHub、GitLab 或 git 远端上的新提交、同一个来源地址连续 5 次输错看板的访问令牌；Run 完成、侦察完成、迭代完成、拉取成功都不通知。通过 PR 交付（GitHub 的 `deliver: pr`）或 MR 交付（GitLab 的 `deliver: mr`）时，等 PR 或 MR 合并不通知（GitHub、GitLab 会通知评审者），PR 或 MR 上要求修改、CI 或流水线没过、冲突时 Run 回去返工也不通知（issue 上有评论），返工用完 `max_loops` 后按 `on_exhausted` 停下来或失败时照常通知，PR 或 MR 没合并就被关掉按「Run 失败了」通知；Run 没做完就结束后 Master 关掉还开着的 PR 或 MR 也不另发通知。
 
 侦察失败（Agent 出错或超时、输出不符合约定、建临时工作目录失败等）时，事件列表里记一条 `scout.failed`（看板「事件」页能看到，标成红色），数据里有 `scoutId`、`repo`、`message`（错误信息）和 `streak`：这个仓库从最近一次侦察往回数连续失败的次数（包括这一次；自动和手动触发的都算）。额度用尽或被限流的、连不上 API 的（它们记的是 `scout.rate_limited`、`scout.unreachable`，不记 `scout.failed`）、被 Master 停止打断的、还在进行的侦察既不计数，也不打断计数，所以几个小时的网络故障不会让侦察报「连续失败」；正常结束的侦察（哪怕没找到需求）让计数从头开始。`streak` 正好到 3 时通知一次「侦察连续失败：<仓库名>」，正文是错误信息的第一行，点开是「需求」页；之后接着失败不再通知，直到有侦察正常结束、又连续失败 3 次。被 Master 停止打断的侦察也记 `scout.failed`，但不带 `streak`，不通知。
 
@@ -2104,6 +2104,8 @@ GitLab 仓库也一样：访问 GitLab 失败记的也是 `github.error`，数�
 本地提案池里 `push: true` 的仓库（见「不用 GitHub 时」的「推送到 git 远端」）拉取或推送它的 git 远端失败时，记的也是 `github.error`，数据里多 `platform: 'git'`、远端名 `remoteName` 和仓库名 `repo`，通知的标题写「远端仓库访问失败：<仓库名>」，正文是错误信息的第一行。它不按上面的「一串连续失败」和错误信息去重，而是按仓库算：每次失败都记，同一个仓库连续失败时从第二次起带 `repeated: true`，不通知；有一轮连上了远端、又没有失败之后重新开始。目标分支因为检出的工作目录有未提交的改动没能快进（`github.pull_blocked`），或者和远端分叉了、Master 自己合并不了（`github.diverged`：交给合并 Run 时说已交给哪个 Run，没有 Run 时要你手动合并后推送，见「推送到 git 远端」的「分叉」）时，通知「没能拉取远端仓库上的新提交：<仓库名>」，同一种原因只通知一次，分叉的通知次数和 GitHub 仓库的一样（见「分叉时自动合并」）。
 
 目标分支和 GitHub 上的分叉了、Master 没能自动合并（`github.diverged`），或者因为检出的工作目录有未提交的改动没能快进（`github.pull_blocked`）时，通知「没能拉取 GitHub 上的新提交：<仓库名>」，正文说明原因和要你做什么：自动合并有冲突（列出冲突的文件）或者合并后哪条命令没通过，已交给 Run <id> 处理（编码 Agent 合并两边，评审并合并后自动推送），点开是这个 Run；建不了 Run，或者这个 Run 被终止、失败了，要你手动合并；检查要用的程序找不到，装好后会自动再合并；或者要处理那些改动。除了交给 Run 的，点开都是「需求」页。同一次分叉里，交给同一个 Run、要你手动合并、同一种原因都只通知一次，细节见「拉取 GitHub 上的新提交」和「交给 Run 合并」。快进成功（`github.pulled`）、分叉后自动合并成功（`github.merged_remote`）、建了合并 Run（`github.diverged_run`，由同时记的 `github.diverged` 通知）和合并 Run 因为目标分支已经有那个提交而直接完成（`run.merge_remote_obsolete`）不通知。
+
+`listen` 不是回环地址、或者经过反向代理从别的机器访问看板时（见「人不在机器前：远程打开看板」），本机以外的登录和带 Bearer 令牌的请求每输错一次访问令牌，事件列表里记一条 `api.login_failed`，数据是 `{ address, failures }`：来源地址（经过本机的反向代理时是代理转发来的客户端地址）和它连续第几次输错，不带输入的令牌。单独一次输错多半是手误，不通知；同一个地址连续第 5 次输错时通知一次「看板登录连续输错：<地址>」，正文说之后每输错一次要等的时间翻倍，不是你自己的话在 Master 所在的机器上调用 `POST /api/session/rotate` 换令牌，旧令牌和所有登录随之失效。同一串连续输错只通知这一次，之后再输错不再通知；这个地址登录成功后（或者最后一次输错 24 小时后、Master 重启后）重新计数，再连续输错 5 次会再通知。
 
 通知有三条通道，用同一套规则（`src/notify/notice.ts`）：
 
@@ -2157,7 +2159,7 @@ notify:
   }
   ```
 
-  `kind` 是通知的种类（`approval`、`discussion`、`blocked`、`failed`、`proposals`、`iteration`、`scout`、`unreachable`、`github`、`pull`、`upgrade`；只由脚本在 Master 停了、起不来时发的 `master_down`，见下面；以及人在看板上点「发一条测试通知」时发的 `test`，见下面的「测试通知」），`title`、`body` 是通知的标题和正文（按 `language` 的语言），`text` 是「标题\n正文」，`runId` 是相关的 Run（没有时为 `null`），`about` 说明点开该去哪里（`run` 是 Run 详情页，`issues` 是「需求」页，`master` 没有特定页面），`eventType` 是引起通知的事件类型，`at` 是事件发生的时间。Slack 的入站 webhook 会显示 `text`、忽略其他字段，可以直接接。
+  `kind` 是通知的种类（`approval`、`discussion`、`blocked`、`failed`、`proposals`、`iteration`、`scout`、`unreachable`、`github`、`pull`、`upgrade`、`login`；只由脚本在 Master 停了、起不来时发的 `master_down`，见下面；以及人在看板上点「发一条测试通知」时发的 `test`，见下面的「测试通知」），`title`、`body` 是通知的标题和正文（按 `language` 的语言），`text` 是「标题\n正文」，`runId` 是相关的 Run（没有时为 `null`），`about` 说明点开该去哪里（`run` 是 Run 详情页，`issues` 是「需求」页，`master` 没有特定页面），`eventType` 是引起通知的事件类型，`at` 是事件发生的时间。Slack 的入站 webhook 会显示 `text`、忽略其他字段，可以直接接。
 - `format: text`：`Content-Type: text/plain; charset=utf-8`，正文就是「标题\n正文」，适合 ntfy 这类直接显示正文的服务。
 - 飞书、钉钉的机器人 webhook 要求固定的消息格式，不能直接接：要经过一层转发（自己的小服务把正文改成它们要的格式），或者先发到 ntfy 这类服务。
 - 发出去的标题、正文和 `text` 都先把用户目录下的路径换成 `~`（和发到 GitHub 的文字一样，见「发到 GitHub 的文字不带用户目录」），不把系统用户名发给外部服务；仓库登记的环境变量的值和私密文件的内容换成 `***`：关于某个 Run 的通知按它所在仓库的，其他的按所有已登记仓库的（见「仓库的环境变量」和「仓库的私密文件」的「打码」）。
@@ -2192,6 +2194,141 @@ notify:
 ```
 
 `enabled` 说明这条通道这次有没有发（`system` 要打开了 `notify.system` 且平台支持，`webhook` 要配了 `notify.webhook`），`ok` 说明发成功了没有，`reason` 是失败的原因（按 Master 的 `language`，不含 webhook 的地址和请求头；成功或没发时为 `null`）；`system.supported` 说明 Master 所在的平台支不支持系统通知，`webhook.status` 是 webhook 返回的 HTTP 状态码（没有响应或没发时为 `null`）。
+
+## 人不在机器前：远程打开看板
+
+Master 默认只监听 127.0.0.1，看板只能在它所在的机器上打开。从 issue 来的 Run 可以在 issue 下回复命令处理（见「在 issue 上处理 Run」），可本地提案池的提案和 Run 没有 issue，等人决定、等审批、卡住时只能在看板上处理，人一离开这台机器，这些仓库就停下了。要在手机或别的电脑上处理它们，就从别的机器打开看板：让 Master 也监听别的地址，或者经过 SSH 隧道、反向代理连过来。本机以外的请求要用访问令牌登录，免得同一个网络里的人都能让 Agent 在这台机器上做事。
+
+### 选一种连法
+
+| 连法 | `listen` 填什么 | 要不要登录 | 线路上加密吗 |
+|---|---|---|---|
+| Tailscale（推荐） | 这台机器的 Tailscale IP | 要 | 加密（WireGuard） |
+| SSH 隧道 | 不用改 | 不用 | 加密（SSH） |
+| 带 TLS 的反向代理（nginx、Caddy、`tailscale serve` 等） | 不用改（代理和 Master 在同一台机器上时） | 要 | 加密（https） |
+| 直接监听局域网地址或 `0.0.0.0` | 网卡的 IP 或 `0.0.0.0` | 要 | 不加密，见下面的「明文 HTTP 的风险」 |
+
+- **Tailscale**：两台设备都装好 Tailscale、登进同一个 tailnet，`listen` 填这台机器的 Tailscale IP（`tailscale ip -4` 查到的 `100.x.y.z`），重启 Master，在手机或别的电脑上打开 `http://100.x.y.z:4870`，输入访问令牌登录。只有 tailnet 里的设备连得上，流量由 WireGuard 加密，用 http 也不会在路上被人看到。
+- **SSH 隧道**：不用改 `listen`，也不用令牌。在你自己的电脑上运行
+
+  ```bash
+  ssh -N -L 4870:127.0.0.1:4870 <用户>@<Master 所在的机器>
+  ```
+
+  然后打开 <http://127.0.0.1:4870>。请求在 Master 那边是 sshd 从回环地址连过来的，浏览器里打开的又是 `127.0.0.1`，算本机请求（见下面的「什么算本机请求」），不用登录：能用 SSH 登录这台机器的人本来就能做任何事。本地端口换成别的（比如 `-L 8080:127.0.0.1:4870`，打开 `http://127.0.0.1:8080`）也一样。
+- **带 TLS 的反向代理**：代理对外提供 https，转发到 `http://127.0.0.1:4870`，`listen` 保持默认。这时启动不会生成令牌，先在本机调用一次 `curl -X POST http://127.0.0.1:4870/api/session/rotate` 生成（见下面的「换令牌」；还没有令牌时看板的登录页也会这样提示）。代理要做到三件事：
+  - **加转发头**（至少追加 `X-Forwarded-For`），或者把对外的 `Host` 原样传过来。两样都不做的话，代理从回环地址、用 `Host: 127.0.0.1` 转发的请求和本机请求分不出来，谁都不用登录。限速也靠 `X-Forwarded-For` 分出各个客户端。
+  - **加 `X-Forwarded-Proto: https`**，会话 cookie 才带 `Secure`，浏览器不会把它发到 http 上。
+  - **不缓冲实时推送**：`/api/stream` 是 Server-Sent Events，每 15 秒发一次心跳，代理不能攒着不发，读超时也要比 15 秒长。
+
+  nginx 的例子：
+
+  ```nginx
+  location / {
+    proxy_pass http://127.0.0.1:4870;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;
+    proxy_read_timeout 1h;
+  }
+  ```
+
+  Caddy 的 `reverse_proxy 127.0.0.1:4870` 默认就传原来的 `Host`、加 `X-Forwarded-For` 和 `X-Forwarded-Proto`，也不缓冲 Server-Sent Events。不管用哪种代理，配好后从别的机器请求一次 `curl https://<代理的地址>/api/session`，应该返回 `{"local":false,"loggedIn":false}`；返回 `"local":true` 说明代理把请求转发得和本机请求一模一样，任何人都不用登录，要先改代理的配置再用。
+- **直接监听局域网地址或 `0.0.0.0`**：最简单，但看板和 API 走明文 HTTP，只适合信得过的网络，见下面的「明文 HTTP 的风险」。
+
+### 配置监听地址
+
+在 `config.yaml` 顶层写 `listen`，和 `port` 并列：
+
+```yaml
+port: 4870
+listen: 100.64.0.1     # 这台机器的 Tailscale IP；也可以是某个网卡的 IP、0.0.0.0、:: 或主机名
+```
+
+- 不写时是 `127.0.0.1`，只有本机能访问，和以前一样。填 `127.0.0.1`、别的回环地址或 `localhost` 也一样，启动时不生成令牌。
+- 填 IP 地址（IPv4 或 IPv6；`0.0.0.0`、`::` 是这台机器的所有地址）或主机名，不带端口、协议和路径，IPv6 地址不加方括号。格式不对时 `config.yaml` 校验不通过，和其他配置错误一样处理，错误信息写明要怎么填。
+- 启动时的 `--listen <地址>` 优先于 `config.yaml` 的 `listen`，规则相同，不合法时 Master 报错退出、不启动。保活脚本和自动升级脚本重启 Master 时只带 `--home`，不带 `--listen`，所以长期要用的地址写在 `config.yaml` 里，`--listen` 只适合手动启动一次。
+- 改了 `listen` 要重启 Master 才生效：配置照常自动重新加载，监听的地址却不变，看板顶部提示「监听地址（listen）的修改要重启 Master 才生效」（`GET /api/config` 的 `restartNeeded`），直到重启。
+- 填的是具体地址（不是 `0.0.0.0` 或 `::`，比如 Tailscale 的 IP）时，Master 在 `127.0.0.1` 上也监听同一个端口：保活脚本和自动升级脚本都固定连 `http://127.0.0.1:<端口>/api/health`，本机的浏览器和脚本也照旧用这个地址。填 `0.0.0.0` 或 `::` 时本来就包括 `127.0.0.1`。两个地址有一个监听不了（端口被占用、这个地址不是本机的等），Master 两个都不监听，启动失败。
+- 启动后，Master 的输出（后台运行时在数据目录的 `master.out` 里）在看板地址那一行后面再写一行：「Master 也在 `<地址>:<端口>` 上监听，本机以外的访问要用访问令牌登录；令牌刚生成（或沿用已有的），在 `<令牌文件>`」。只写文件在哪里，不写令牌。
+
+### 访问令牌
+
+- 存在数据目录的 `secrets/api-token`（默认是 `~/.ares1/secrets/api-token`），一行，是 32 个随机字节的 base64url（43 个字符）。文件权限 0600，`secrets/` 目录 0700，只有运行 Master 的用户能读。它不在 `config.yaml` 里，也不在数据库里，看板「配置」页显示不到它。
+- 什么时候生成：`listen` 不是回环地址时，Master 开始监听之前看这个文件，没有、读不了或者里面不像令牌（不是至少 43 个字符的 base64url）时生成一个新的；已经有的照旧用，权限比 0600 宽时（比如手写的文件）改回 0600。`listen` 是回环地址时启动不生成，要的话在本机「换令牌」一次（见下面）。
+- 怎么拿到：在 Master 所在的机器上 `cat ~/.ares1/secrets/api-token`，复制到要登录的设备上（比如存进密码管理器）。令牌不会出现在 Master 的输出、日志、事件、通知和 API 的返回里，看板上也看不到。
+- Master 每次验证都读这个文件，所以手动换掉它（写一个自己生成的、至少 43 个字符的 base64url）马上生效，但已经登录的会话不会因此结束；要让它们都结束，用下面的「换令牌」。
+
+### 登录和登出
+
+- 看板的页面文件（HTML、JS、CSS）谁都能打开，数据都要经过 `/api/`。从本机以外打开看板时，它先问 `GET /api/session`，没登录就显示登录页：输入访问令牌，点「登录」。登录页写着令牌在哪个文件；令牌不对、Master 还没有令牌、输错太多次要等（带倒计时）、连不上 Master 时，各有一句提示。
+- 登录成功后 Master 设一个会话 cookie `ares1_session`（`HttpOnly`、`SameSite=Strict`、`Path=/`；请求是 https，或者反向代理带着 `X-Forwarded-Proto: https` 时另加 `Secure`），看板重新加载数据，重新连上实时推送。
+- 会话从登录起 30 天有效，用着也不会延长，到期后要重新登录。会话只存在 Master 的内存里：Master 重启后（包括自动升级、保活脚本把它拉起来）所有会话都没了，要重新登录，令牌不变。同一个浏览器再登录一次时，它原来的会话结束。
+- 看板用着用着收到要求登录的 401（会话到期、Master 重启过、在别处登出、换了令牌），或者实时推送被拒时，回到登录页，登录后接着用。
+- 从本机以外登录的看板，顶栏有「登出」，点了要再确认一次：结束这个会话，删掉 cookie，用它打开的实时推送马上断开，回到登录页。在本机打开的看板不用登录，也就没有「登出」。
+- 脚本（curl 之类）不用登录，每个请求带上 `Authorization: Bearer <令牌>`：
+
+  ```bash
+  TOKEN='<从 secrets/api-token 复制来的令牌>'
+  curl -H "Authorization: Bearer $TOKEN" http://100.64.0.1:4870/api/runs
+  ```
+
+  请求带着有效的会话 cookie 时按 cookie 算，不再看 `Authorization`。Bearer 令牌不对和登录时输错一样计入限速、记事件（见下面）。
+
+### 什么算本机请求
+
+同时满足下面三条的请求算从本机来，和以前一样不用登录：
+
+1. 连接的对方地址是回环地址：`127.0.0.0/8`、`::1`，或者 `::ffff:127.x.x.x`。
+2. `Host` 是 `127.0.0.1`、`localhost` 或 `[::1]`，端口不限。
+3. 不带代理加的转发头：`Forwarded`、`X-Forwarded-For`、`X-Forwarded-Host`、`X-Forwarded-Proto`、`X-Real-IP`。
+
+其余的都算远程，要登录：
+
+- 经过反向代理或 `tailscale serve` 来的请求，虽然代理是从回环地址连 Master 的，但它们带着转发头，或者 `Host` 是对外的名字，按远程处理，不会因为过了一层本机的代理就不用登录。代理既不加转发头、又把 `Host` 改成 `127.0.0.1` 时就分不出来了，所以上面「带 TLS 的反向代理」要求代理加转发头。
+- 检查 `Host` 能挡住 DNS 重绑定：恶意网页把自己的域名解析到 127.0.0.1，你本机浏览器里的这个网页就能连上 Master，但它的请求 `Host` 是它自己的域名，不是回环的名字，所以要登录，而它拿不到令牌。同样，在本机用别的名字（比如在 `/etc/hosts` 里给 127.0.0.1 起的名字）打开看板也要登录，用 `127.0.0.1` 或 `localhost` 打开就不用。
+- 前面说的 SSH 隧道满足这三条，所以不用登录。
+
+### 输错令牌：限速、事件和通知
+
+- 按来源地址算连续输错，登录和 Bearer 令牌都算。第 1 次输错后，这个地址 1 秒内不能再试，之后每输错一次等的时间翻倍（2 秒、4 秒、8 秒……），最多 15 分钟。等的时候它的登录和带 Bearer 令牌的请求都直接返回 429（带 `Retry-After` 头，返回体里的 `retryAfterMs` 是还要等多少毫秒），不看令牌，也不计数：令牌对了也要等到时间。看板的登录页显示倒计时，到时间才能再点「登录」。
+- 这个地址登录成功（或者带对了 Bearer 令牌）后从头计数；最后一次输错 24 小时后也忘掉。计数只存在内存里，Master 重启后清零。
+- 来源地址：直接连过来的，是连接的对方地址。经过本机的反向代理（对方是回环地址，又带着转发头）时，是代理转发来的客户端地址：取 `X-Forwarded-For` 的最后一个，那是代理自己加上的，前面的可能是客户端随便写的；没有时依次看 `Forwarded` 的 `for=` 和 `X-Real-IP`。直接连过来的请求自己写转发头，换不了来源地址。代理在别的机器上时，Master 只看得到代理的地址，经过它的人共用一个计数。
+- 每次输错都在事件列表里记一条全局事件 `api.login_failed`，数据是 `{ address, failures }`：来源地址，和这是它连续第几次输错；不带输入的令牌。看板「事件」页写成「来自 <地址> 的登录输错了访问令牌」并写明连续第几次，前 4 次标成橙色，第 5 次起标成红色。
+- 同一个地址连续第 5 次输错时通知一次「看板登录连续输错：<地址>」（通知的种类是 `login`），正文提醒：不是你自己的话就换令牌。同一串连续输错只通知这一次，后面再输错不再通知；这个地址登录成功后重新计数。
+
+### 换令牌
+
+怀疑令牌泄露了（比如收到「看板登录连续输错」的通知，又不是你自己），或者想让所有登录都失效时，在 Master 所在的机器上运行：
+
+```bash
+curl -X POST http://127.0.0.1:4870/api/session/rotate
+```
+
+- Master 生成一个新令牌，写进 `secrets/api-token`（先写临时文件再改名，权限 0600），返回 `{ "ok": true, "file": "<令牌文件>" }`，不返回令牌本身，新令牌去这个文件里读。
+- 旧令牌马上失效，所有会话都结束，用它们打开的实时推送马上断开：各处的看板要用新令牌重新登录，脚本要换新的 Bearer 令牌。
+- 只接受本机请求（规则见上面），从别的机器来的、经过反向代理来的都返回 403，登录了也一样：拿到令牌的人不能用它换一个令牌，把你锁在外面。
+- 还没有令牌时（`listen` 是回环地址，从反向代理访问），调用一次就生成一个。
+
+### 明文 HTTP 的风险
+
+- `listen` 填局域网地址或 `0.0.0.0`、又不经过 TLS 时，看板和 API 走明文 HTTP：登录时发出的令牌、脚本每次带的 Bearer 令牌和会话 cookie，在网络上都是明文。同一个局域网里的人（公共 Wi-Fi、咖啡馆、公司网络，或者网络上任何一个经过的设备）截获以后，就能像你一样用看板：批准合并、写需求让 Agent 在这台机器上执行。所以只在信得过的网络上这样用，能用 Tailscale、SSH 隧道或带 TLS 的反向代理就用它们（https 下 cookie 还会带上 `Secure`）。
+- 不要把 `listen: 0.0.0.0` 直接暴露到公网，比如云服务器的安全组放开了这个端口，或者路由器把它映射了出去。令牌是 32 字节的随机数，输错还有限速，猜是猜不中的，但明文的令牌和 cookie 在公网上经过的地方更多，被截获了就一点用都没有。要从公网访问，用带 TLS 的反向代理或者 Tailscale。用 `0.0.0.0` 前也看一下这台机器有没有公网地址、防火墙放没放开这个端口。
+- 怀疑令牌泄露时马上换令牌（见上面）。
+
+### `/api/health` 和 API
+
+`/api/health` 不用登录，好让保活脚本、自动升级脚本和外面的监控看 Master 还在不在：本机请求和登录了的请求照旧拿到完整内容（版本、正在执行的 Run 等）；没登录的远程请求只拿到 `{ "ok": true }`，不带版本等信息。
+
+登录相关的 API，它们本身都不用登录：
+
+- `GET /api/session`：返回 `{ "local": <bool>, "loggedIn": <bool> }`。`local` 说明这个请求算不算本机请求，`loggedIn` 说明它带没带有效的会话 cookie 或 Bearer 令牌。看板据此决定显示登录页还是「登出」。
+- `POST /api/session`：登录。请求体是 `{ "token": "<令牌>" }`（只能有这一个字段，令牌最长 1024 个字符），令牌用常量时间比较（两边先各算 sha256，再比较这两个摘要）。对了返回 `{ "ok": true }` 并设会话 cookie；不对返回 401，计入限速、记 `api.login_failed`；被限速时返回 429；请求体不对返回 400，错误信息里不带发来的内容。
+- `DELETE /api/session`：登出。结束请求带着的会话，让浏览器删掉 cookie，返回 `{ "ok": true }`；没有会话时也一样返回。
+- `POST /api/session/rotate`：换令牌，见上面的「换令牌」。不是本机请求时返回 403。
+
+其余的 `/api/*`，包括实时推送 `/api/stream`，远程请求不登录时返回 401，返回体是 `{ "error": "…", "login": true, "reason": "…" }`。`reason` 说明为什么：`login` 是没带会话 cookie，也没带 Bearer 令牌；`wrong_token` 是令牌不对；`no_token` 是数据目录里还没有令牌，怎么登录都不会成功，要先生成一个（`error` 里写明配置 `listen`，或在本机调用 rotate）。`error` 按 Master 的 `language`；看板认的是 `login` 和 `reason`，不看文字。被限速时返回 429，返回体是 `{ "error": "…", "retryAfterMs": <毫秒> }`。已经打开的实时推送，在它用的会话登出、到期或者换了令牌后断开：登出和换令牌马上断开，会话到期最多一分钟内断开。
 
 ## 稳定副本和自动升级
 
@@ -2293,7 +2430,7 @@ scripts/keepalive.sh <安装目录> <数据目录> [<端口>] [<node 路径>] [<
 
 每次调用按顺序判断：
 
-1. `http://127.0.0.1:<端口>/api/health` 有响应：什么也不做，退出 0，也不写日志，免得每分钟一行把日志撑大。
+1. `http://127.0.0.1:<端口>/api/health` 有响应：什么也不做，退出 0，也不写日志，免得每分钟一行把日志撑大。`config.yaml` 的 `listen` 填了别的地址时，Master 也照常在 127.0.0.1 上应答，这个请求算本机请求，不用令牌（见「人不在机器前：远程打开看板」）。
 2. 有正在进行的自动升级（有命令行里同时带 `self-upgrade.sh` 和这个数据目录的进程）：不插手，退出 0。升级脚本自己会停掉、启动或回退 Master，观察期也归它管，保活脚本这时再启动一个，就会有两个 Master 用同一个数据目录。升级脚本退出（观察期满，或者回退完）以后，保活脚本才接着看管。
 3. 另一次调用正在进行（数据目录里有 `keepalive.lock` 目录）：退出 0。所以连续或同时调用两次只会启动一个 Master。锁目录超过 5 分钟还在，说明是被强行结束的调用留下的，会被清掉。
 4. 有命令行带 `dist/cli.js --home <数据目录>` 的进程，但 health 没有响应（卡住了，或者还在启动）：不强行结束它，只在日志里记一笔，退出 0。真卡死了要你看 `master.out` 自己处理。

@@ -7848,7 +7848,7 @@ describe('logging in to the API from elsewhere than this machine', () => {
     const paths = homePaths(h.home);
     expect(readApiToken(paths)).toBeNull();
     const noToken =
-      '还没有访问令牌：请配置 master.listen，或在本机调用 POST /api/session/rotate 生成令牌';
+      '还没有访问令牌：请配置 config.yaml 的 listen，或在本机调用 POST /api/session/rotate 生成令牌';
     expect((await send('/api/runs')).json).toEqual({
       error: noToken,
       login: true,
@@ -7859,7 +7859,7 @@ describe('logging in to the API from elsewhere than this machine', () => {
     expect(wrong.json).toEqual({ error: noToken, login: true, reason: 'no_token' });
     expect(wrong.cookie).toBeNull();
     expect((await send('/api/runs', { headers: bearer('x'.repeat(43)) })).status).toBe(429);
-    // Still none: nothing but rotate makes one before master.listen does.
+    // Still none: nothing but rotate makes one before config.yaml's listen does.
     expect(readApiToken(paths)).toBeNull();
   });
 
@@ -8167,7 +8167,7 @@ describe('logging in to the API from elsewhere than this machine', () => {
     const noToken = await send('/api/runs');
     expect(noToken.json).toEqual({
       error:
-        'There is no access token yet: set master.listen, or call POST /api/session/rotate on this machine to make one',
+        'There is no access token yet: set listen in config.yaml, or call POST /api/session/rotate on this machine to make one',
       login: true,
       reason: 'no_token',
     });

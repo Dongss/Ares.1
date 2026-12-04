@@ -100,7 +100,7 @@ describe('what the login page says', () => {
     expect(loginFailureText(locked, NOW + 11_500)).toBe('访问令牌输错太多次，请 1 秒后再试。');
     expect(loginFailureText(locked, NOW + 12_000)).toBe('现在可以再试了。');
     expect(loginFailureText({ kind: 'wrong_token' }, NOW)).toMatch(/^访问令牌不对。/);
-    expect(loginFailureText({ kind: 'no_token' }, NOW)).toContain('master.listen');
+    expect(loginFailureText({ kind: 'no_token' }, NOW)).toContain('config.yaml 里设置 listen');
     expect(loginFailureText({ kind: 'no_token' }, NOW)).toContain('POST /api/session/rotate');
     expect(loginFailureText({ kind: 'unreachable' }, NOW)).toMatch(/^连不上 Master/);
     expect(loginFailureText({ kind: 'other', message: '出错了' }, NOW)).toBe('出错了');
@@ -123,7 +123,7 @@ describe('what the login page says', () => {
       loginFailureText({ kind }, NOW),
     );
     expect(texts[0]).toMatch(/^The access token is wrong\./);
-    expect(texts[1]).toContain('master.listen');
+    expect(texts[1]).toContain('set listen in config.yaml');
     expect(texts[2]).toMatch(/^Cannot reach the Master/);
     for (const text of [...texts, loginFailureText(locked, NOW)]) expect(text).not.toMatch(CJK);
   });
