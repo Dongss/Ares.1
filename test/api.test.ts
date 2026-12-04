@@ -14,6 +14,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parse as parseYaml } from 'yaml';
 import type { FakeContext } from '../src/adapters/fake.js';
 import { AGENT_GH_TOKEN, AGENT_GITLAB_TOKEN } from '../src/adapters/process.js';
+import { apiTokenFile, ensureApiToken, readApiToken } from '../src/api/auth.js';
 import { stageServices } from '../src/api/services.js';
 import { statsSince } from '../src/api/stats.js';
 import type {
@@ -46,8 +47,10 @@ import type {
   RepoTrialService,
   RepoView,
   RunSummary,
+  SessionView,
   StageServiceView,
   StatsView,
+  TokenRotated,
 } from '../src/api/types.js';
 import {
   MAX_CONTAINER_IMAGE_LENGTH,
@@ -7719,5 +7722,418 @@ describe('PUT /api/repos/:id/source', () => {
     expect(JSON.stringify([missing.json, invalid.json, pushed.json, conflict.json])).not.toMatch(
       /[一-鿿]/,
     );
+  });
+});
+
+describe('logging in to the API from elsewhere than this machine', () => {
+  /** An address of the documentation range: a remote client. */
+  const REMOTE = '203.0.113.5';
+  const CJK = /[　-〿一-鿿＀-￯]/;
+
+  /** Every response body and Set-Cookie header the tests got, to look for the token in. */
+  const seen: string[] = [];
+  afterEach(() => {
+    seen.length = 0;
+  });
+
+  interface Sent {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: unknown;
+    /** The peer address of the connection; default a remote one. */
+    from?: string;
+  }
+
+  /**
+   * A request of the API as though over a connection from `sent.from`. `target` is a path, or a
+   * whole URL for another Host or scheme.
+   */
+  async function send(target: string, sent: Sent = {}) {
+    const headers: Record<string, string> = { ...sent.headers };
+    if (sent.body !== undefined) headers['content-type'] = 'application/json';
+    const res = await (h as Harness).master.app.request(
+      target,
+      {
+        method: sent.method ?? 'GET',
+        headers,
+        body: sent.body === undefined ? undefined : JSON.stringify(sent.body),
+      },
+      { incoming: { socket: { remoteAddress: sent.from ?? REMOTE } } },
+    );
+    const text = await res.text();
+    const cookie = res.headers.get('set-cookie');
+    seen.push(text, cookie ?? '');
+    const isJson = res.headers.get('content-type')?.includes('application/json');
+    return {
+      status: res.status,
+      headers: res.headers,
+      cookie,
+      json: isJson && text ? JSON.parse(text) : null,
+      text,
+    };
+  }
+
+  /** The `name=value` of a Set-Cookie header, to send back as a Cookie header. */
+  const cookieOf = (setCookie: string | null) => ({
+    cookie: (setCookie ?? '').split(';')[0] ?? '',
+  });
+  const bearer = (token: string) => ({ authorization: `Bearer ${token}` });
+
+  const token = () => ensureApiToken(homePaths((h as Harness).home)).token;
+  const loginEvents = () => (h as Harness).master.store.listGlobalEventsOfType('api.login_failed');
+
+  async function login(value: string, sent: Sent = {}) {
+    return send('/api/session', { method: 'POST', body: { token: value }, ...sent });
+  }
+
+  it('asks a remote request of the API for a login, and serves the dashboard to it', async () => {
+    const web = tmpDir('ares1-web-');
+    writeFile(join(web, 'index.html'), '<div id="root"></div>');
+    h = await harness({ webDir: web });
+    token();
+
+    for (const path of ['/api/runs', '/api/stream', '/api/config', '/api/nope', '/api']) {
+      const res = await send(path);
+      expect(res.status, path).toBe(401);
+      expect(res.json, path).toEqual({
+        error: '需要登录：在看板输入访问令牌，或在请求里带上 Authorization: Bearer <令牌>',
+        login: true,
+      });
+    }
+    expect(
+      (await send('/api/repos', { method: 'POST', body: { name: 'x', path: '/x' } })).status,
+    ).toBe(401);
+    // The dashboard's files need no login: it shows its login page itself.
+    for (const path of ['/', '/runs/abc']) {
+      const page = await send(path);
+      expect(page.status, path).toBe(200);
+      expect(page.text, path).toContain('root');
+    }
+    expect(await send('/api/session')).toMatchObject({
+      status: 200,
+      json: { local: false, loggedIn: false } satisfies SessionView,
+    });
+
+    // From this machine, as ever.
+    const runs = await send('/api/runs', { from: '127.0.0.1' });
+    expect(runs.status).toBe(200);
+    expect(runs.json).toEqual([]);
+    expect((await send('/api/runs', { from: '::1' })).status).toBe(200);
+    expect((await send('/api/runs', { from: '::ffff:127.0.0.1' })).status).toBe(200);
+    expect((await send('http://127.0.0.1:4870/api/runs', { from: '127.0.0.1' })).status).toBe(200);
+    expect(await send('/api/session', { from: '127.0.0.1' })).toMatchObject({
+      status: 200,
+      json: { local: true, loggedIn: false } satisfies SessionView,
+    });
+    // A proxy on this machine forwards for others; a name other than the loopback's is no page of
+    // this machine (DNS rebinding).
+    for (const headers of [
+      { 'x-forwarded-for': '198.51.100.7' },
+      { forwarded: 'for=198.51.100.7' },
+      { 'x-real-ip': '198.51.100.7' },
+    ] as Record<string, string>[]) {
+      expect((await send('/api/runs', { from: '127.0.0.1', headers })).status).toBe(401);
+    }
+    expect((await send('http://evil.example/api/runs', { from: '127.0.0.1' })).status).toBe(401);
+    expect((await send('http://evil.example:4870/api/stream', { from: '127.0.0.1' })).status).toBe(
+      401,
+    );
+    // Nothing counted against anybody: no token was given.
+    expect(loginEvents()).toEqual([]);
+  });
+
+  it('tells how to make a token while there is none', async () => {
+    h = await harness();
+    const paths = homePaths(h.home);
+    expect(readApiToken(paths)).toBeNull();
+    const noToken =
+      '还没有访问令牌：请配置 master.listen，或在本机调用 POST /api/session/rotate 生成令牌';
+    expect((await send('/api/runs')).json).toEqual({ error: noToken, login: true });
+    const wrong = await login('x'.repeat(43));
+    expect(wrong.status).toBe(401);
+    expect(wrong.json).toEqual({ error: noToken, login: true });
+    expect(wrong.cookie).toBeNull();
+    expect((await send('/api/runs', { headers: bearer('x'.repeat(43)) })).status).toBe(429);
+    // Still none: nothing but rotate makes one before master.listen does.
+    expect(readApiToken(paths)).toBeNull();
+  });
+
+  it('logs in with the token for a session cookie, and out again', async () => {
+    h = await harness();
+    const value = token();
+
+    const res = await login(value);
+    expect(res.status).toBe(200);
+    expect(res.json).toEqual({ ok: true });
+    const setCookie = res.cookie ?? '';
+    expect(setCookie).toMatch(/^ares1_session=[A-Za-z0-9_-]{43}; /);
+    const attributes = setCookie.split('; ').slice(1);
+    expect(attributes).toEqual(
+      expect.arrayContaining(['HttpOnly', 'SameSite=Strict', 'Path=/', 'Max-Age=2592000']),
+    );
+    expect(attributes).not.toContain('Secure');
+
+    const headers = cookieOf(setCookie);
+    const runs = await send('/api/runs', { headers });
+    expect(runs.status).toBe(200);
+    expect(runs.json).toEqual([]);
+    const stream = await (h as Harness).master.app.request(
+      '/api/stream',
+      { headers },
+      { incoming: { socket: { remoteAddress: REMOTE } } },
+    );
+    expect(stream.status).toBe(200);
+    expect(stream.headers.get('content-type')).toContain('text/event-stream');
+    await stream.body?.cancel();
+    expect((await send('/api/session', { headers })).json).toEqual({
+      local: false,
+      loggedIn: true,
+    } satisfies SessionView);
+    // Another source address with the same cookie: the cookie is the login.
+    expect((await send('/api/runs', { headers, from: '198.51.100.9' })).status).toBe(200);
+    // A made-up session id is no login.
+    expect(
+      (await send('/api/runs', { headers: { cookie: `ares1_session=${'a'.repeat(43)}` } })).status,
+    ).toBe(401);
+
+    const out = await send('/api/session', { method: 'DELETE', headers });
+    expect(out.status).toBe(200);
+    expect(out.json).toEqual({ ok: true });
+    expect(out.cookie).toMatch(/^ares1_session=; /);
+    expect(out.cookie).toContain('Max-Age=0');
+    expect((await send('/api/runs', { headers })).status).toBe(401);
+    expect((await send('/api/session', { headers })).json).toEqual({
+      local: false,
+      loggedIn: false,
+    });
+
+    expect(seen.join('\n')).not.toContain(value);
+    expect(JSON.stringify(h.master.store.listGlobalEvents())).not.toContain(value);
+  });
+
+  it('marks the cookie Secure when the browser came over https', async () => {
+    h = await harness();
+    const value = token();
+    const proxied = await login(value, {
+      from: '127.0.0.1',
+      headers: { 'x-forwarded-proto': 'https', 'x-forwarded-for': REMOTE },
+    });
+    expect(proxied.status).toBe(200);
+    expect(proxied.cookie?.split('; ')).toContain('Secure');
+    const direct = await send('https://ares1.example/api/session', {
+      method: 'POST',
+      body: { token: value },
+    });
+    expect(direct.status).toBe(200);
+    expect(direct.cookie?.split('; ')).toContain('Secure');
+    expect((await login(value, { headers: { 'x-forwarded-proto': 'http' } })).cookie).not.toContain(
+      'Secure',
+    );
+  });
+
+  it('takes the token as a bearer token, and counts a wrong one', async () => {
+    // A clock that stands still: the lockout's wait comes out whole.
+    const clock = Date.parse('2026-12-01T00:00:00Z');
+    h = await harness({ master: { now: () => clock } });
+    const value = token();
+    const ok = await send('/api/runs', { headers: bearer(value) });
+    expect(ok.status).toBe(200);
+    expect(ok.json).toEqual([]);
+    expect((await send('/api/session', { headers: bearer(value) })).json).toEqual({
+      local: false,
+      loggedIn: true,
+    });
+
+    const wrong = await send('/api/runs', { headers: bearer(`${value}x`) });
+    expect(wrong.status).toBe(401);
+    expect(wrong.json).toEqual({ error: '访问令牌不对', login: true });
+    expect(loginEvents().map((e) => e.data)).toEqual([{ address: REMOTE, failures: 1 }]);
+    // Locked out for a while, even with the right token now.
+    const locked = await send('/api/runs', { headers: bearer(value) });
+    expect(locked.status).toBe(429);
+    expect(locked.json).toEqual({ error: '访问令牌输错太多次，请 1 秒后再试', retryAfterMs: 1000 });
+    expect(locked.headers.get('retry-after')).toBe('1');
+    // Another scheme is no token: no login, nothing counted.
+    expect(
+      (await send('/api/runs', { headers: { authorization: 'Basic eDp5' }, from: '198.51.100.9' }))
+        .status,
+    ).toBe(401);
+    expect(loginEvents()).toHaveLength(1);
+
+    expect(seen.join('\n')).not.toContain(value);
+    expect(JSON.stringify(h.master.store.listGlobalEvents())).not.toContain(value);
+  });
+
+  it('locks a source address out for longer after each wrong token', async () => {
+    let clock = Date.parse('2026-12-01T00:00:00Z');
+    h = await harness({ master: { now: () => clock } });
+    const value = token();
+
+    expect((await login('wrong')).status).toBe(401);
+    expect(loginEvents().map((e) => e.data)).toEqual([{ address: REMOTE, failures: 1 }]);
+    const locked = await login(value);
+    expect(locked.status).toBe(429);
+    expect(locked.json).toEqual({ error: '访问令牌输错太多次，请 1 秒后再试', retryAfterMs: 1000 });
+    expect(locked.headers.get('retry-after')).toBe('1');
+    expect(locked.cookie).toBeNull();
+    // A lockout is no failure of its own.
+    expect(loginEvents()).toHaveLength(1);
+    // Another address is not locked out.
+    expect((await login(value, { from: '198.51.100.9' })).status).toBe(200);
+
+    clock += 1000;
+    expect((await login('wrong')).status).toBe(401);
+    expect((await login(value)).json).toMatchObject({ retryAfterMs: 2000 });
+    clock += 2000;
+    // A wrong bearer token counts as a wrong login.
+    expect((await send('/api/runs', { headers: bearer('wrong') })).status).toBe(401);
+    const longer = await send('/api/runs', { headers: bearer(value) });
+    expect(longer.status).toBe(429);
+    expect(longer.json).toMatchObject({ retryAfterMs: 4000 });
+    expect(longer.headers.get('retry-after')).toBe('4');
+    expect(loginEvents().map((e) => e.data)).toEqual([
+      { address: REMOTE, failures: 1 },
+      { address: REMOTE, failures: 2 },
+      { address: REMOTE, failures: 3 },
+    ]);
+    expect(loginEvents().every((e) => e.runId === null)).toBe(true);
+
+    // Through a proxy on this machine, by the address it forwards for.
+    const proxied = { from: '127.0.0.1', headers: { 'x-forwarded-for': REMOTE } };
+    expect((await login(value, proxied)).status).toBe(429);
+
+    clock += 4000;
+    expect((await login(value)).status).toBe(200);
+    // The right token forgives the failures: the next wrong one is the first again.
+    expect((await login('wrong')).status).toBe(401);
+    expect(loginEvents().at(-1)?.data).toEqual({ address: REMOTE, failures: 1 });
+    expect(seen.join('\n')).not.toContain(value);
+    expect(JSON.stringify(h.master.store.listGlobalEvents())).not.toContain(value);
+  });
+
+  it('checks the login body without sending what it holds back', async () => {
+    h = await harness();
+    token();
+    const secret = 'hunter2-not-a-token';
+    for (const body of [
+      {},
+      { token: 42 },
+      { token: 'x'.repeat(1025) },
+      { token: 'x', [secret]: secret },
+      [secret],
+    ]) {
+      const res = await send('/api/session', { method: 'POST', body });
+      expect(res.status, JSON.stringify(body).slice(0, 40)).toBe(400);
+      expect(res.json).toEqual({
+        error: '请求体应为 {"token": "访问令牌"}，令牌是不超过 1024 个字符的字符串',
+      });
+    }
+    expect(seen.join('\n')).not.toContain(secret);
+    expect(loginEvents()).toEqual([]);
+  });
+
+  it('answers whether the Master runs to all, and what it runs to this machine and logins', async () => {
+    h = await harness();
+    const value = token();
+    expect(await send('/api/health')).toMatchObject({ status: 200, json: { ok: true } });
+    expect((await send('/api/health')).json).toEqual({ ok: true });
+    const local = (await send('/api/health', { from: '127.0.0.1' })).json as HealthView;
+    expect(local).toMatchObject({ ok: true, working: true, activeRuns: [] });
+    expect(local).toHaveProperty('version');
+
+    const { cookie } = await login(value);
+    expect((await send('/api/health', { headers: cookieOf(cookie) })).json).toEqual(local);
+    expect((await send('/api/health', { headers: bearer(value) })).json).toEqual(local);
+    // A wrong bearer token gets no answer of whether the Master runs: it is a guess.
+    expect((await send('/api/health', { headers: bearer('wrong') })).status).toBe(401);
+  });
+
+  it('replaces the token from this machine only, ending every login', async () => {
+    h = await harness();
+    const paths = homePaths(h.home);
+    const old = token();
+    const { cookie } = await login(old);
+    const headers = cookieOf(cookie);
+
+    for (const sent of [
+      {},
+      { headers },
+      { headers: bearer(old) },
+      { from: '127.0.0.1', headers: { 'x-forwarded-for': REMOTE } },
+      { from: '127.0.0.1', headers: { ...headers, 'x-forwarded-for': REMOTE } },
+    ] satisfies Sent[]) {
+      const res = await send('http://localhost/api/session/rotate', { method: 'POST', ...sent });
+      expect(res.status).toBe(403);
+      expect(res.json).toEqual({
+        error: '只能在 Master 所在的机器上换访问令牌：从回环地址直接访问，不经过代理',
+      });
+    }
+    expect(
+      (await send('http://evil.example/api/session/rotate', { method: 'POST', from: '127.0.0.1' }))
+        .status,
+    ).toBe(403);
+    expect(readApiToken(paths)).toBe(old);
+    expect((await send('/api/runs', { headers })).status).toBe(200);
+
+    const rotated = await send('/api/session/rotate', { method: 'POST', from: '127.0.0.1' });
+    expect(rotated.status).toBe(200);
+    expect(rotated.json).toEqual({ ok: true, file: apiTokenFile(paths) } satisfies TokenRotated);
+    const fresh = readApiToken(paths) ?? '';
+    expect(fresh).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(fresh).not.toBe(old);
+    expect(statSync(apiTokenFile(paths)).mode & 0o777).toBe(0o600);
+
+    expect((await send('/api/runs', { headers })).status).toBe(401);
+    expect((await send('/api/runs', { headers: bearer(old), from: '198.51.100.9' })).status).toBe(
+      401,
+    );
+    expect((await login(old, { from: '198.51.100.10' })).status).toBe(401);
+    expect((await send('/api/runs', { headers: bearer(fresh) })).status).toBe(200);
+    const again = await login(fresh);
+    expect(again.status).toBe(200);
+    expect((await send('/api/runs', { headers: cookieOf(again.cookie) })).status).toBe(200);
+
+    // It makes the first token too.
+    rmSync(apiTokenFile(paths));
+    expect((await send('/api/session/rotate', { method: 'POST', from: '127.0.0.1' })).status).toBe(
+      200,
+    );
+    const made = readApiToken(paths) ?? '';
+    expect(made).toMatch(/^[A-Za-z0-9_-]{43}$/);
+
+    const all = seen.join('\n');
+    for (const value of [old, fresh, made]) {
+      expect(all).not.toContain(value);
+      expect(JSON.stringify(h.master.store.listGlobalEvents())).not.toContain(value);
+    }
+  });
+
+  it('tells about logins in English', async () => {
+    h = await harness({ config: 'language: en\n' });
+    // After the Master took config.yaml's language.
+    setLang('en');
+    const noToken = await send('/api/runs');
+    expect(noToken.json).toEqual({
+      error:
+        'There is no access token yet: set master.listen, or call POST /api/session/rotate on this machine to make one',
+      login: true,
+    });
+    token();
+    const needed = await send('/api/runs');
+    const wrong = await login('wrong');
+    const locked = await login('wrong');
+    const forbidden = await send('/api/session/rotate', { method: 'POST' });
+    const invalid = await send('/api/session', {
+      method: 'POST',
+      body: { token: 1 },
+      from: '198.51.100.9',
+    });
+    expect([needed.status, wrong.status, locked.status, forbidden.status, invalid.status]).toEqual([
+      401, 401, 429, 403, 400,
+    ]);
+    expect(locked.json.error).toBe('Too many wrong access tokens; try again in 1 second');
+    for (const res of [noToken, needed, wrong, locked, forbidden, invalid]) {
+      expect(res.json.error).not.toMatch(CJK);
+    }
   });
 });

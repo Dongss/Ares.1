@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
-import { Hono } from 'hono';
+import { type Context, Hono } from 'hono';
+import { getCookie, setCookie } from 'hono/cookie';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
 import type { LocalBacklog } from '../backlog/local.js';
@@ -94,6 +95,18 @@ import {
 } from '../workspace/git.js';
 import { acceptanceResults } from './acceptance.js';
 import { agentSummaries } from './agents.js';
+import {
+  clientAddress,
+  isLocalRequest,
+  type LoginLimiter,
+  type RequestOrigin,
+  readApiToken,
+  rotateApiToken,
+  SESSION_COOKIE,
+  SESSION_TTL_MS,
+  type Sessions,
+  tokensMatch,
+} from './auth.js';
 import { isCostUnknown } from './cost.js';
 import { diffView, runDiffRange } from './diff.js';
 import { iterationView } from './iterations.js';
@@ -109,12 +122,15 @@ import type {
   CliInfo,
   ConfigView,
   GitHubStatus,
+  HealthBrief,
   HealthView,
   IterationView,
   KeepAwakeView,
   KeptWorkspace,
   LiveAgentEvent,
   LiveNotice,
+  LoginLocked,
+  LoginRequired,
   NotifyTestResult,
   ProposalAccepted,
   ProposalRestarted,
@@ -138,7 +154,9 @@ import type {
   RepoView,
   RunDetail,
   RunSummary,
+  SessionView,
   StatsView,
+  TokenRotated,
   UpgradeStatus,
 } from './types.js';
 import { keptWorkspaces } from './workspaces.js';
@@ -193,7 +211,101 @@ export interface ApiDeps {
    * stops their clones and waits until what they made is removed. Omitted = never stopped.
    */
   newRepos?: StoppableWork;
+  /** The sessions logins made, in memory: a restart logs everybody out. */
+  sessions: Sessions;
+  /** Wrong access tokens in a row by source address, each locking it out for longer. */
+  loginLimiter: LoginLimiter;
+  /**
+   * The peer address of a request's connection; default `socketAddress`, what @hono/node-server
+   * gives. Undefined = unknown: never taken for this machine.
+   */
+  remoteAddress?: (c: Context) => string | undefined;
 }
+
+/**
+ * The peer address of a request's connection, as @hono/node-server gives it (`c.env.incoming`);
+ * undefined when there is none, e.g. a request made in-process.
+ */
+export function socketAddress(c: Context): string | undefined {
+  const env = c.env as SocketBindings & { server?: SocketBindings };
+  const address = (env?.server ?? env)?.incoming?.socket?.remoteAddress;
+  return typeof address === 'string' && address !== '' ? address : undefined;
+}
+
+interface SocketBindings {
+  incoming?: { socket?: { remoteAddress?: unknown } };
+}
+
+/** Whether `path` is the API's: `/api` and below, the live stream included. */
+function isApiPath(path: string): boolean {
+  return path === '/api' || path.startsWith('/api/');
+}
+
+/**
+ * The API's requests answered without a login: whether the Master answers, the login itself,
+ * and replacing the token, which its handler allows from this machine only.
+ */
+function openToAll(method: string, path: string): boolean {
+  if (path === '/api/health') return method === 'GET' || method === 'HEAD';
+  if (path === '/api/session') return ['GET', 'HEAD', 'POST', 'DELETE'].includes(method);
+  return path === '/api/session/rotate' && method === 'POST';
+}
+
+/** Who a request of the API is, as the login middleware found. */
+interface Identity {
+  /** From this machine itself (`isLocalRequest`): no login needed. */
+  local: boolean;
+  /** How it showed it knows the token: a session cookie, a bearer token; null = neither. */
+  by: 'session' | 'bearer' | null;
+}
+
+/** The token of an `Authorization: Bearer <token>` header; null when there is none. */
+function bearerToken(header: string | undefined): string | null {
+  const match = header ? /^Bearer[ \t]+(\S+)[ \t]*$/i.exec(header) : null;
+  return match?.[1] ?? null;
+}
+
+/** The longest token POST /api/session reads; a valid one is far shorter. */
+const LOGIN_TOKEN_MAX = 1024;
+
+/** The body of POST /api/session. */
+const LoginInput = z.strictObject({ token: z.string().max(LOGIN_TOKEN_MAX) });
+
+/** The 400 of POST /api/session: fixed, so that nothing of what was sent comes back. */
+const loginBodyInvalid = () =>
+  t({
+    zh: `请求体应为 {"token": "访问令牌"}，令牌是不超过 ${LOGIN_TOKEN_MAX} 个字符的字符串`,
+    en: `The body should be {"token": "<access token>"}, a string of at most ${LOGIN_TOKEN_MAX} characters`,
+  });
+
+/** What the 401s say when the data directory holds no token yet: how to make one. */
+const noTokenYet = () =>
+  t({
+    zh: '还没有访问令牌：请配置 master.listen，或在本机调用 POST /api/session/rotate 生成令牌',
+    en: 'There is no access token yet: set master.listen, or call POST /api/session/rotate on this machine to make one',
+  });
+
+const loginNeeded = () =>
+  t({
+    zh: '需要登录：在看板输入访问令牌，或在请求里带上 Authorization: Bearer <令牌>',
+    en: 'Log in first: enter the access token on the dashboard, or send Authorization: Bearer <token>',
+  });
+
+const tokenWrong = () => t({ zh: '访问令牌不对', en: 'The access token is wrong' });
+
+function loginLockedText(retryAfterMs: number): string {
+  const seconds = Math.max(1, Math.ceil(retryAfterMs / 1000));
+  return t({
+    zh: `访问令牌输错太多次，请 ${seconds} 秒后再试`,
+    en: `Too many wrong access tokens; try again in ${seconds} ${seconds === 1 ? 'second' : 'seconds'}`,
+  });
+}
+
+const rotateLocalOnly = () =>
+  t({
+    zh: '只能在 Master 所在的机器上换访问令牌：从回环地址直接访问，不经过代理',
+    en: "The access token can only be replaced on the Master's own machine: from a loopback address, through no proxy",
+  });
 
 function noBranch(branch: string): string {
   return t({ zh: `分支 ${branch} 不存在`, en: `Branch ${branch} does not exist` });
@@ -560,13 +672,22 @@ function sourceRejected(problems: readonly string[]): RepoSourceRejected {
 
 /**
  * HTTP API of the Master. The dashboard uses these endpoints; so can scripts and tests.
- * Listens on 127.0.0.1 only: there is no login.
+ *
+ * A request from this machine itself (`isLocalRequest`: a loopback peer, a loopback Host, no
+ * proxy's headers) needs no login. Any other request of the API needs the access token: a
+ * session cookie a login (POST /api/session) set, or the token as `Authorization: Bearer`;
+ * without either it gets a 401 with `login: true`. Wrong tokens count against the source address
+ * (`LoginLimiter`), which is locked out for longer after each (429). Open to all are GET
+ * /api/health (only `{ ok }` without a login), the login and logout, and replacing the token
+ * (POST /api/session/rotate), which answers this machine only. The dashboard's files need no
+ * login: it shows its login page when the API answers 401.
  */
 export function createApi(deps: ApiDeps): Hono {
   const { store, engine, issues, gitlabIssues, backlog, upgrader, version, config } = deps;
-  const { configStatus, webDir } = deps;
+  const { configStatus, webDir, sessions, loginLimiter } = deps;
   const platform = deps.platform ?? process.platform;
   const now = deps.now ?? Date.now;
+  const remoteAddress = deps.remoteAddress ?? socketAddress;
   const startedAt = new Date().toISOString();
   const status =
     configStatus ?? (() => ({ loadedAt: startedAt, reloadError: null, restartNeeded: [] }));
@@ -582,6 +703,124 @@ export function createApi(deps: ApiDeps): Hono {
             ? 400
             : 500;
     return c.json({ error: err.message }, status);
+  });
+
+  // ---- login ---------------------------------------------------------------
+  /** Who each request of the API is, as the middleware found, for the handlers to read. */
+  const identities = new WeakMap<Request, Identity>();
+  const identityOf = (c: Context): Identity =>
+    identities.get(c.req.raw) ?? { local: false, by: null };
+
+  const origin = (c: Context): RequestOrigin => ({
+    remoteAddress: remoteAddress(c),
+    hostname: new URL(c.req.url).hostname,
+    headers: c.req.raw.headers,
+  });
+
+  /** Whether `given` is the access token in the data directory; never when there is none. */
+  const tokenAccepted = (given: string): boolean => {
+    const token = readApiToken(deps.paths);
+    return token !== null && tokensMatch(given, token);
+  };
+
+  /** The 401 of a request with no login, or a wrong token. */
+  const loginRequired = (c: Context, text: () => string) => {
+    const error = readApiToken(deps.paths) === null ? noTokenYet() : text();
+    return c.json({ error, login: true } satisfies LoginRequired, 401);
+  };
+
+  /** The 429 of a source address locked out after wrong tokens; null when it may try now. */
+  const lockedOut = (c: Context, address: string) => {
+    const retryAfterMs = loginLimiter.retryAfterMs(address);
+    if (retryAfterMs <= 0) return null;
+    return c.json(
+      { error: loginLockedText(retryAfterMs), retryAfterMs } satisfies LoginLocked,
+      429,
+      {
+        'Retry-After': String(Math.ceil(retryAfterMs / 1000)),
+      },
+    );
+  };
+
+  /**
+   * A wrong token from `address`, at login or as a bearer token: counted against the address, and
+   * recorded with the address and the count only, never what was given.
+   */
+  const loginFailed = (c: Context, address: string) => {
+    store.tx(() => {
+      const failures = loginLimiter.fail(address);
+      store.event(null, 'api.login_failed', { address, failures });
+    });
+    return loginRequired(c, tokenWrong);
+  };
+
+  /** The attributes of the session cookie; Secure when the browser reached us over https. */
+  const sessionCookie = (c: Context, maxAge: number) => ({
+    httpOnly: true,
+    sameSite: 'Strict' as const,
+    path: '/',
+    maxAge,
+    secure:
+      new URL(c.req.url).protocol === 'https:' ||
+      c.req.header('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase() === 'https',
+  });
+
+  app.use('*', async (c, next) => {
+    // The dashboard's files: it shows its login page itself when the API answers 401.
+    if (!isApiPath(c.req.path)) return next();
+    const from = origin(c);
+    const local = isLocalRequest(from);
+    let by: Identity['by'] = sessions.valid(getCookie(c, SESSION_COOKIE)) ? 'session' : null;
+    const bearer = local || by ? null : bearerToken(c.req.header('authorization'));
+    if (bearer !== null) {
+      const address = clientAddress(from);
+      const locked = lockedOut(c, address);
+      if (locked) return locked;
+      if (!tokenAccepted(bearer)) return loginFailed(c, address);
+      loginLimiter.succeed(address);
+      by = 'bearer';
+    }
+    identities.set(c.req.raw, { local, by });
+    if (local || by !== null || openToAll(c.req.method, c.req.path)) return next();
+    return loginRequired(c, loginNeeded);
+  });
+
+  // Whether this request needs no login, and whether it is logged in.
+  app.get('/api/session', (c) => {
+    const { local, by } = identityOf(c);
+    return c.json({ local, loggedIn: by !== null } satisfies SessionView);
+  });
+
+  // The login: the access token for a session cookie. A source address that gave wrong tokens
+  // waits longer after each before it may try again.
+  app.post('/api/session', async (c) => {
+    const address = clientAddress(origin(c));
+    const locked = lockedOut(c, address);
+    if (locked) return locked;
+    const parsed = LoginInput.safeParse(await rawBody(c));
+    if (!parsed.success) return c.json({ error: loginBodyInvalid() }, 400);
+    if (!tokenAccepted(parsed.data.token)) return loginFailed(c, address);
+    loginLimiter.succeed(address);
+    // A login over an older one ends that one: one browser, one session.
+    sessions.delete(getCookie(c, SESSION_COOKIE));
+    const session = sessions.create();
+    setCookie(c, SESSION_COOKIE, session.id, sessionCookie(c, SESSION_TTL_MS / 1000));
+    return c.json({ ok: true });
+  });
+
+  // The logout: the session ends and the browser drops its cookie.
+  app.delete('/api/session', (c) => {
+    sessions.delete(getCookie(c, SESSION_COOKIE));
+    setCookie(c, SESSION_COOKIE, '', sessionCookie(c, 0));
+    return c.json({ ok: true });
+  });
+
+  // A new access token, from this machine only: the old one and every session end with it.
+  app.post('/api/session/rotate', (c) => {
+    if (!identityOf(c).local) return c.json({ error: rotateLocalOnly() }, 403);
+    const { file } = rotateApiToken(deps.paths);
+    sessions.clear();
+    return c.json({ ok: true, file } satisfies TokenRotated);
   });
 
   const health = (): HealthView => {
@@ -600,7 +839,12 @@ export function createApi(deps: ApiDeps): Hono {
     };
   };
 
-  app.get('/api/health', (c) => c.json(health()));
+  // Open to all, for the scripts that look whether the Master answers; what it runs only to this
+  // machine and to those logged in.
+  app.get('/api/health', (c) => {
+    const { local, by } = identityOf(c);
+    return c.json(local || by !== null ? health() : ({ ok: true } satisfies HealthBrief));
+  });
 
   // A test notification through each channel the Master notifies by, so that a human can check
   // them right after changing config.yaml; answers once every channel has ended.

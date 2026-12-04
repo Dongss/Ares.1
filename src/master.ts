@@ -3,12 +3,13 @@ import { openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type { Server } from 'node:http';
 import { join } from 'node:path';
 import { serve } from '@hono/node-server';
-import type { Hono } from 'hono';
+import type { Context, Hono } from 'hono';
 import { ClaudeCodeAdapter } from './adapters/claude-code.js';
 import { CodexAdapter } from './adapters/codex.js';
 import { CursorAgentAdapter } from './adapters/cursor-agent.js';
 import { agentEnv } from './adapters/process.js';
 import { type AgentAdapter, readOnlyClis as readOnlyClisOf } from './adapters/types.js';
+import { LoginLimiter, Sessions } from './api/auth.js';
 import { createApi } from './api/server.js';
 import { defaultWebDir } from './api/static.js';
 import { LocalBacklog } from './backlog/local.js';
@@ -155,6 +156,11 @@ export interface MasterOptions {
    * default a real one, every SLEEP_CHECK_MS.
    */
   sleepTimer?: SleepWatchTimer;
+  /**
+   * The peer address of a request of the API, which tells whether it comes from this machine
+   * (tests give one to requests made in-process); default the connection's (`socketAddress`).
+   */
+  remoteAddress?: (c: Context) => string | undefined;
 }
 
 /**
@@ -503,6 +509,9 @@ export class Master {
         readOnly: a.supportsReadOnly === true,
       })),
       keepAwake: () => keepAwake.state(),
+      sessions: new Sessions(opts.now),
+      loginLimiter: new LoginLimiter(opts.now),
+      remoteAddress: opts.remoteAddress,
     });
     // Leftover worktrees of failed and cancelled Runs, and of trials a Master stopped in, go with
     // the raw logs: at start, once the engine has recovered the Runs, and then daily; so do the

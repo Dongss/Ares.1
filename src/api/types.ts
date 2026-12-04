@@ -877,6 +877,46 @@ export interface HealthView {
 }
 
 /**
+ * GET /api/health for a request from elsewhere than this machine without a login: only that the
+ * Master answers, nothing of what it runs.
+ */
+export interface HealthBrief {
+  ok: true;
+}
+
+/**
+ * GET /api/session: whether the dashboard needs no login (`local`), and whether it is logged in,
+ * so that it shows the login page or a logout button.
+ */
+export interface SessionView {
+  /** From this machine itself, through no proxy: no login needed. */
+  local: boolean;
+  /** With a session cookie of a login, or the access token as a bearer token. */
+  loggedIn: boolean;
+}
+
+/** The 401 of the API to a request that needs a login and has none, or a wrong token. */
+export interface LoginRequired {
+  error: string;
+  /** Always true: tells the dashboard to show its login page. */
+  login: true;
+}
+
+/** The 429 of the API while the request's source address may not try a token again. */
+export interface LoginLocked {
+  error: string;
+  /** How long until it may try again. */
+  retryAfterMs: number;
+}
+
+/** POST /api/session/rotate: the token was replaced; never the token itself. */
+export interface TokenRotated {
+  ok: true;
+  /** The file that holds the new token. */
+  file: string;
+}
+
+/**
  * Why the Master holds no lock against sleep though it could on this machine: `disabled` =
  * config.yaml's keep_awake is false; `not_working` = the work switch is off; `restarting` = the
  * program holding it ended by itself, and is started again after a wait; `stopped` = the Master
