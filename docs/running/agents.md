@@ -1,0 +1,161 @@
+# Agent：CLI、按难度选、出错和拆分任务
+
+[返回目录](../running.md)
+
+## Agent 用的 CLI
+
+`agents.yaml` 里每个 Agent 的 `cli` 决定用哪个 CLI 运行它。可执行文件默认从 PATH 里找，不在 PATH 上时在 `config.yaml` 的 `bins` 里写路径（键就是 `cli` 的值，改了要重启 Master）。看板「配置」页的 Agent 一节列出了 Master 支持的 CLI 和其中能以只读方式运行的（API `GET /api/config` 的 `clis`：每项是 `{ cli, readOnly }`）；某个 Agent 的设置它的 CLI 做不到时（比如下面 Codex 的 `permission: safe`），「配置」页和「Agent」页在这个 Agent 的状态下面写明，API 里是 `agentEntries` 各项的 `warnings`，键为 `agents.yaml#<id>` 的 `warnings` 里也有一份。
+
+| `cli` | 默认的可执行文件 | 能以只读方式运行 | `effort` | 花费 |
+|---|---|---|---|---|
+| `claude-code` | `claude` | 能 | 传给 `--effort` | CLI 自己报 |
+| `cursor-agent` | `cursor-agent` | 不能 | 写在模型名里（比如 `grok-4.7-high`），不能配 `effort` 字段 | 不报，配了 `price` 由 Master 估算 |
+| `codex` | `codex` | 能 | 传给 `-c model_reasoning_effort=…` | 不报，配了 `price` 由 Master 估算 |
+
+需求评估、拆分任务（`planning: auto` / `llm`）和侦察都以只读方式运行，只能用能以只读方式运行的 CLI 的 Agent，否则加载模板时报错、侦察不启动；出错换 Agent 时，这几步也只换到这些 CLI 的 Agent。同时配上 claude-code 和 codex 的 Agent，一家的额度用完时，这几步还能换另一家接着做。
+
+### Codex CLI
+
+Master 用 `codex exec` 非交互地运行它（按 codex-cli 0.172 的 `codex exec --help` 核对过）：
+
+```
+codex exec --json --skip-git-repo-check --ignore-user-config --ignore-rules --model <model>
+  --sandbox <read-only | workspace-write> -c approval_policy="never"
+  [-c sandbox_workspace_write.network_access=true] [-c model_reasoning_effort="<effort>"]
+  [--ephemeral] [--output-schema <临时文件>] [<args>] [resume <会话 id>] -
+```
+
+- 提示词从 stdin 传入（最后的 `-`），工作目录就是进程的当前目录。
+- 只读运行（需求评估、拆分任务、侦察）：只读沙箱（`--sandbox read-only`），Codex 仍会运行读文件、搜索的命令，但写不了任何东西；加 `--ephemeral`，不保留会话，也从不恢复会话。不看 Agent 的 `permission`。
+- `permission: full`（默认）：工作目录可写的沙箱（`--sandbox workspace-write`），可以改工作目录里的文件、执行命令、联网；`approval_policy="never"`，不等交互审批（没人能审批）。不用 `--dangerously-bypass-approvals-and-sandbox`：命令照样在沙箱里运行，写不了工作目录以外的地方（临时目录除外）。
+- `permission: safe`：Codex 没有「只改文件、不执行命令」的模式，它改文件本身就要用命令或补丁工具，所以同样用工作目录可写的沙箱，只是不能联网。加载 `agents.yaml` 时会对 `cli: codex` 配 `permission: safe` 给出警告，看板「配置」页和「Agent」页都会显示。只拿它做需求评估、拆分任务和侦察时不受影响。
+- `effort`：`low` / `medium` / `high` / `xhigh` / `max` 也是 Codex 自己的推理强度名，原样传过去；模型不一定每档都支持（比如有的模型没有 `max`），配了模型不支持的档位时以 Codex 的处理为准，它报错的话这次执行按出错处理。
+- 输出格式：Master 要的 JSON Schema 写到一个临时文件里，用 `--output-schema` 传入，执行结束后删掉。Codex 背后的接口只接受严格形式的 Schema（每个对象列出全部属性、不允许多余的属性），所以传过去之前先改写：可选的属性改成必填、可以为 `null`，去掉 `minLength`、`default` 这类约束；结果回来后再把这些 `null` 去掉，照常按完整的格式校验。Codex 最后一条回复就是这个 JSON。
+- 返工时用 `codex exec … resume <会话 id> -` 接着上一次的会话。
+- 不读 `~/.codex/config.toml` 和执行规则（`--ignore-user-config`、`--ignore-rules`），就像 Claude Code 不读用户级设置一样：个人配的 MCP 服务器、hooks、交互时批准过的命令不会带进 Agent 的执行，它们可能带着 GitHub 凭据，或者能在沙箱外执行命令。登录信息照常从 `~/.codex`（`CODEX_HOME`）读。需要改 Codex 的设置时写在 Agent 的 `args` 里，比如 `args: ["-c", "model_verbosity=low"]`；`args` 加在 `resume` 之前，`--add-dir` 这类 `codex exec` 自己的选项也能用。`--sandbox` 由上面的规则决定，不要写在 `args` 里。
+- Master 解析它的 JSONL 输出：`thread.started` 里的 `thread_id` 是会话 id；`item.completed` 里的 `agent_message` 是回复，`command_execution`、`file_change`、`mcp_tool_call`、`web_search` 显示成工具调用；`turn.completed` 的 `usage` 是 token 用量（`cached_input_tokens` 单独记为缓存，不算进输入）。Codex 的 JSONL 不报实际用的模型，看板上显示配置的模型。
+- 环境变量和别的 Agent 一样去掉了 GitHub 和 GitLab 凭据（见「Agent 拿不到 GitHub 和 GitLab 凭据」），Master 不另外给它任何凭据。
+
+## 按难度选 Agent
+
+模板里由 Agent 执行的阶段（`kind` 为 `agent`、`review`、`acceptance`、`assess`）可以用 `agent` 指定一个 Agent，总由它做；也可以改写 `agent_candidates`，列出几个候选，由 Master 按需求的难度挑一个。小需求交给档次低、便宜的 Agent，同样的预算（`budget_usd`、`daily_budget_usd`）就能做更多 Run，自动侦察、自动采纳和重做也不容易因为当天的预算用完而停下：
+
+```yaml
+stages:
+  - id: assess
+    kind: assess
+    agent: claude-reviewer
+  - id: implement
+    kind: agent
+    agent_candidates: [claude-coder, claude-reviewer, claude-docs]
+    inputs: [assessment]
+```
+
+- 难度来自需求评估：`kind: assess` 给出 go 时还要给出需求的难度 `difficulty`，三档的值在各种语言下都一样：
+  - `low`：局部的小改动，比如改一处文案、补测试；
+  - `mid`：跨模块的行为改动；
+  - `high`：涉及核心的状态机、git 操作、数据库迁移，或者对正确性要求很高的改动。
+
+  评估提示词里的说明和 Run 详情页显示的含义来自 `src/config/flow.ts` 的同一个定义。难度记在讨论记录里，Run 详情页「需求评估」的结论旁边、规模后面显示「难度 mid」和它的含义。起作用的是最近一次 go 的难度；评估没给难度不算出错，照常开工，按没有难度处理；ask、drop 时给了也照样记下，但不起作用。
+- 写了 `agent_candidates` 的阶段每一轮开始时挑一次（规则在 `src/config/flow.ts` 的 `chooseStageAgent`），只看能跑这一轮的候选：已启用（在 `agents.yaml` 里、没被停用），CLI 有对应的 Adapter，这一轮要以只读方式运行（需求评估、要拆分的轮次）时 CLI 还要支持只读。在这些候选里：
+  - 有难度时，在档次（`tier`）不低于难度的候选里挑成本（`cost`）最低的，成本一样就按列表的顺序；
+  - 没有一个候选的档次够时，挑档次最高的，再一样挑成本低的，再一样按列表的顺序；
+  - 没有难度时（模板里没有需求评估阶段，评估没给，Run 的评估是在评估会给出难度之前做的，或者是需求评估阶段自己，它在给出 go 之前还没有难度），用列表里第一个。
+
+  按示例的 `agents.yaml`，上面的编码阶段难度为 `low` 时挑 `claude-docs`（low / low），`mid` 时挑 `claude-reviewer`（mid / mid），`high` 时挑 `claude-coder`（high / high），没有难度时用第一个 `claude-coder`。所以把拿不准时想用的 Agent 写在第一个。
+- 选中的 Agent 做完这一轮：检查没过的返工沿用同一个 Agent，不重新挑；只有出错换 Agent（见下面）会换人。评审打回、审批驳回等回退到这个阶段时，新一轮重新挑一次；难度在 Run 里不变，通常还是同一个，除非这期间 `agents.yaml` 变了（比如候选被停用）。
+- 要拆分的轮次（`planning: llm`，或者规模为 L 时的 `planning: auto`，见下面的「拆分任务」）只在支持只读的候选里挑，拆分和拆出的各步都交给选中的这个 Agent；拆分时换过 Agent，各步也仍由它做。
+- 没有一个候选能跑这一轮时，先交给列表里第一个，它没法启动，按 `on_agent_error` 处理（见下面「Agent 出错时」里的「Agent 不可用」）。
+- 每次挑选都和建这一轮的 Task 在同一个事务里记一条 `agent.selected` 事件，数据有：阶段（`stageId`）、轮次（`round`）、这一轮的第一个 Task（`taskId`，要拆分时是拆分任务）、选中的 Agent（`agentId`）、难度（`difficulty`，没有难度时为 `null`）、为什么选它（`reason`：`fit` = 档次够的里成本最低，`highest` = 没有档次够的、挑了档次最高的，`first` = 没有难度、用第一个，`unavailable` = 没有能用的候选、先交给第一个）和候选列表（`candidates`，模板里的顺序）。Run 详情页的事件里用看板的语言写成一句话，比如「阶段 implement 第 1 轮：按难度 mid，从候选（claude-coder、claude-reviewer、claude-docs）里选了 claude-reviewer：档次够用、成本最低」。只写 `agent` 的阶段不记。
+- 看板的流程图（「配置」页和 Run 详情页）里，写了候选的阶段按模板的顺序列出每个候选的模型、effort、档次和成本，并写明按难度挑选的规则；「说明」页讲到这个阶段由谁做时也写成「按难度从……中选出的 Agent」。
+- 出错换 Agent（`on_agent_error: switch_agent`）时只在这个阶段的候选里换，见下面的「Agent 出错时」。
+- 加载模板时检查，有错误的模板被停用，看板「配置」页写明原因：
+  - `agent` 和 `agent_candidates` 只能写一个；Agent 执行的阶段两个都不写也是错误。
+  - `agent_candidates` 不能是空列表，同一个 Agent 不能写两次。
+  - `command`、`merge`、`placeholder` 阶段不调用 Agent，不能写 `agent_candidates`（也不能写 `agent`）。
+  - 每个候选都要在 `agents.yaml` 里存在且已启用。
+  - 要以只读方式运行的阶段，每个候选都要用支持只读的 CLI（claude-code、codex），因为哪个候选都可能被选中：需求评估阶段，以及 `planning: llm` 或 `auto` 的 Agent 阶段。评审阶段和验收阶段不以只读方式运行，没有这个要求。
+  - 评审阶段的候选和它前面编码阶段的 Agent 或候选有重叠时给出警告：选中的可能正好是写代码的那个，等于评审自己的代码。这只是提醒，模板照常可用。
+- 带 `agent_candidates` 的完整模板见 [`docs/examples/workflows/cross-review.yaml`](../examples/workflows/cross-review.yaml)，注释写了每种难度会挑到谁、出错时换给谁。
+
+## Agent 出错时
+
+Agent 执行出错（CLI 报错、超时等）时怎么处理，由流程模板的 `escalate` 决定，可以写在 `defaults` 里，也可以按阶段写：
+
+```yaml
+defaults:
+  escalate:
+    max_retries: 2               # 不写也是 2
+    on_agent_error: switch_agent # 不写也是 switch_agent
+```
+
+- 出错后先等一会儿再用同一个 Agent 重试，最多 `max_retries` 次。第一次等 30 秒，之后每次翻倍，最长 10 分钟。等待期间 Run 仍算在正在执行的 Run 里，占着仓库 `concurrency.per_repo` 的一个名额；暂停、终止或停止 Master 会马上结束等待。出错重试和返工分开计数，`max_retries` 对两者各自生效。
+- 同一个 Agent 的重试用完后，按 `on_agent_error` 处理：
+  - `switch_agent`（默认）：挑一个这个 Task 还没用过、已启用的 Agent 接着做，需求评估阶段和拆分任务（见下面的「拆分任务」）只挑支持只读的。先挑档次（`tier`）不低于当前 Agent 的，其中挑成本（`cost`）低的，再一样就按顺序；没有档次不低于它的，就在剩下的里挑成本低的。从哪些 Agent 里挑看阶段怎么写：只写 `agent` 时在 `agents.yaml` 的所有 Agent 里挑，按文件里的顺序；写了 `agent_candidates` 时只在这个阶段的候选里挑，按候选列表的顺序，不会换到候选以外的 Agent（见上面的「按难度选 Agent」）。换上的 Agent 同样有 `max_retries` 次重试。没有可换的 Agent 时，Run 结束、标为失败。
+  - `retry`：不换 Agent，重试用完后 Run 结束、标为失败。
+  - `human`：重试用完后 Run 卡住，等人重试（可以换 Agent）或终止。没人在场时 Run 会一直停在那里，加载模板时会提示改成 `switch_agent`。
+- Run 因此失败时，`error` 里写明最后是哪个 Agent 出了什么错、试过哪些 Agent。工作目录和分支保留，Master 接着做别的；issue 按 `max_run_attempts` 自动重做（见上面的「Run 失败后自动重做」），重做时这个错误会交给新 Run 的 Agent。
+- Agent 不可用（`agents.yaml` 里改了名、删掉、设了 `enabled: false` 或校验失败被停用，没有对应的 Adapter，或者需求评估阶段、拆分任务时它的 CLI 不支持只读）时，Agent 根本没法启动，所以不重试、不消耗重试次数，直接按 `on_agent_error` 处理：
+  - `switch_agent`（默认）：按上面同样的规则换一个可用的 Agent 接着做，需求评估阶段和拆分任务只换到支持只读的，写了 `agent_candidates` 的阶段只在候选里换；事件列表里记一条 `task.agent_switched`（数据里 `reason` 为 `unavailable`）。原来的 Agent 已不在 `agents.yaml` 里时，不看档次，直接挑成本低的。没有可换的 Agent 时，Run 结束、标为失败。
+  - `retry`：用同一个 Agent 重试也不会成功，Run 直接结束、标为失败。
+  - `human`：Run 卡住（Agent 不可用），等人确认 Agent 可用或换一个 Agent 后重试。
+  - Run 因此失败时，`error` 里写明是哪个 Task、哪个 Agent、为什么不可用，以及按哪种 `on_agent_error` 结束；还没开始执行，工作目录不回滚，和分支一起保留。issue 同样按 `max_run_attempts` 自动重做。
+- 人在看板上重试卡住的 Run 后，返工次数和出错重试次数都重新计算。
+- 额度用尽或被限流不算出错：不消耗重试次数，不换 Agent，也不卡住等人。Run 回到队首排队，不再算在正在执行的 Run 里，别的 Run 照常执行；CLI 给了额度重置时间就等到那时再多等 1 分钟，没给就按连续被限流的次数等 5、10、20、40 分钟，之后每次 1 小时。到时间后从同一个 Task 接着做（返工意见不变）。等待期间 Run 详情页和事件列表会写明「额度用尽或被限流，预计 HH:mm 继续」。这个时间记在 `task.rate_limited` 事件的 `retryAt` 里，Master 重启（自动升级、保活脚本拉起、崩溃）后从事件里取回，Run 照样等到那时再继续，详情页也照样显示预计时间。想马上再试，可以暂停后再恢复，等待就此解除，重启后也不会再等。侦察遇到额度用尽或限流时按同样的规则等待，见上面「接入 GitHub」里侦察退避之后的一段。各个 CLI 的限流这样识别：
+  - Claude Code：以它输出的限流事件（`rate_limit_event`）为准，重置时间也从事件里取。没有限流事件时，再看失败结果里 CLI 自己的错误文字，按下面同样的规则兜底。
+  - cursor-agent：它不输出限流事件，只看失败时 CLI 自己的错误文字：失败的 `result` 事件里的文字，没有 `result` 事件、进程自己退出时则看 stderr 的末尾。超时、被停止或没能启动的不算限流。Agent 在回复里写的文字一律不看（Agent 讨论限流时不会被误判），成功的结果也不看。
+  - Codex CLI：同样只看失败时 CLI 自己的错误文字：`turn.failed` 事件和最后一个 `error` 事件里的文字，没有这些事件、进程自己退出时则看 stderr 的末尾（比如额度用完时它报 `Quota exceeded. Check your plan and billing details.`）。中途重连时它也会发 `error` 事件（比如 `Reconnecting... 1/5 (… 429 …)`），这一轮最后完成了就不算失败，也不算限流。超时、被停止或没能启动的不算限流，Agent 回复的文字一律不看。
+  - 错误文字的规则（不区分大小写）：含 usage limit、rate limit（rate-limit、rate limited、rate_limit 等写法）、too many requests、resource exhausted（`RESOURCE_EXHAUSTED`）、hit your limit，配额用尽的说法（quota exceeded、exceeded … quota、out of quota、insufficient quota；单独的 quota 不算，disk quota 磁盘配额也不算），或者紧跟在 HTTP、status、code 后面的 429（比如 `HTTP 429`、`status code 429`；4290、行号 429 之类的数字不算）。误判成限流的 Run 会一直等下去，所以规则宁紧勿松：没识别出来的限流照常按出错处理。
+  - 错误文字里的重置时间按这个顺序找：Claude 老格式 `limit reached|<epoch>`、ISO 8601 时间、reset 或 retry 后面不远处 10 位的 epoch 秒数（13 位的毫秒数也行），然后是 Codex 的两种写法：`try again in 2 hours 5 minutes`（`retry in 90s` 之类也行，从现在算起）和 `try again at 3:15 PM`、`try again at Nov 25th, 2026 3:15 PM`（按本机时区；只有钟点时取下一次到这个钟点的时间）。找不到、已经过去或在 31 天以后的，当作没给重置时间。
+- Agent 连不上它的 API（请求没有到达 API，或者 API 没有处理：网络或地区被拒、连不上、连接中断、服务过载）也不算出错。这种故障说明不了需求和代码，可能持续几个小时，等环境恢复就好：
+  - 不消耗 `max_retries` 的重试次数，不换 Agent，不卡住等人，Run 也不会因此失败，所以 issue 和本地提案的尝试次数（`max_run_attempts`）都不变。连不上 API 的执行既不计入连续出错的次数，也不让它重新计数：之前出错过一次，中间连不上几次，再出错就算连续第二次。
+  - Run 原地等待：这次执行的结果记为 `unreachable`（看板上是「连不上 API」），Task 回到待执行，Agent 和返工意见不变（返工时接着上次的会话，工作目录保留已有的改动），Run 回到队首排队，不再算在正在执行的 Run 里，别的 Run 照常执行。按这个 Task 连续连不上的次数等 1、2、4、8 分钟，之后每次 15 分钟，次数不限，到时间后用同一个 Agent 重试同一个 Task，直到连上为止；连上之后这次执行通过、要返工还是出错，都照常处理。连不上和额度用尽分开计数：中间夹着一次额度用尽，连不上的等待从 1 分钟重新算起。
+  - 事件列表里每次记一条 `task.unreachable`，数据里有 `taskId`、`agentId`、下次重试的时间 `retryAt`、这次等多久 `delayMs`、这一串等待从什么时候开始 `since`（这个 Task 连续连不上的第一次执行的开始时间）和 CLI 的报错原文 `error`。API（`GET /api/runs` 的各项和 `GET /api/runs/:id`）的 `rateLimited` 字段给出正在进行的等待：`kind`（`unreachable`，额度用尽时为 `rate_limited`）、`agentId`、`retryAt`、`since` 和 `error`；额度用尽的 `since` 同样是那一串连续额度用尽的开始时间，`task.rate_limited` 事件里也记了 `since`。不在等待时为 `null`。
+  - 看板上：首页排队的卡片写明「Agent X 连不上 API（从 HH:mm 起），预计 HH:mm 再试」（额度用尽时是「额度用尽或被限流，预计 HH:mm 继续」）；Run 详情页同样写明，再说明这不算出错、不消耗重试和重做次数、不换 Agent，恢复后从同一个 Task 接着做，并贴出最后一次的报错原文；事件列表里的 `task.unreachable` 写明这次等多久、预计什么时候再试。
+  - Master 重启（自动升级、保活脚本拉起、崩溃）后从 `task.unreachable` 事件里取回等待，照样等到 `retryAt` 再试，`since` 不变；重启后再连不上，等待接着按连续的次数算。暂停后再恢复、终止，和额度用尽时一样会解除等待：恢复后马上再试，重启后也不会再等；终止的 Run 不再重试。
+  - 侦察连不上 API 时按同样的间隔等待再侦察，不算失败，不计入侦察的退避，也不计入「侦察连续失败」通知的连续次数，见上面「接入 GitHub」里侦察退避之后的两段。
+  - 故障按 Agent 算，Run 里的执行和侦察一起看，按它们结束的先后排：从这个 Agent 第一次连不上 API 的执行或侦察结束时算起，到它之后第一次拿到 API 回应的执行或侦察为止，算一次故障。拿到回应指执行跑完了（`completed`，不论通过、要返工还是输出不合约定）或者额度用尽、被限流，侦察正常结束（`completed`）或者额度用尽、被限流；被停止、中断、超时的，以及别的出错，既不开始故障，也不结束故障。
+  - 一次故障从开始到最近一次连不上已经过了 30 分钟时，记一条全局事件 `agent.unreachable`（数据里有 `agentId`、故障开始的时间 `since`、最后一次的报错原文 `error`，以及这次连不上的是 Run 的执行还是侦察：`scope` 为 `run` 或 `scout`），并通知「Agent 连不上 API：<Agent>」。这条事件和那次执行或侦察的记录在同一个事务里写下。故障记过 `agent.unreachable` 后，它下一次拿到 API 的回应时记一条 `agent.reachable`（数据里有 `agentId`、`since` 和恢复的时间 `reachableAt`），并通知「Agent 又连上了 API：<Agent>」，写明连不上了多久。每次故障只记、只通知这一对；不到 30 分钟就恢复的短暂抖动两条都不记，也不通知，Run 和侦察自己等过去就好。见下面的「通知」。
+  - 故障是否在进行、记没记过这两条事件，每次都从执行、侦察的记录和这两种事件里推出来，不另外保存：Master 重启后照样接着算，同一次故障不会重复记或重复通知。
+  - 看板首页最上面显示正在发生的故障（不到 30 分钟的也显示，没有故障时不显示）：每个 Agent 一行，写明「Agent X 从 HH:mm 起连不上 API」、已经持续多久、最后一次连不上的时间、是否已经通知（还没通知的写明持续满 30 分钟时通知），以及最后一次报错原文的第一行（最多 200 个字），报错不止这些时点开看全文；面板里说明相关的 Run 和侦察在原地按退避再试，不消耗次数，不用人处理，API 恢复后自动接着做。首页在执行结束、侦察、`task.unreachable` 和这两种事件时刷新，持续时间每 30 秒更新一次。
+  - API 是 `GET /api/outages`：按开始时间从早到晚列出 `agents.yaml` 里各 Agent 正在发生的故障，每项是 `{ agentId, since, lastAt, lastError, notified }`：`since` 是故障开始的时间，`lastAt` 是最近一次连不上的执行或侦察结束的时间，`lastError` 是最后一次的报错原文（CLI 什么都没说时为 `null`），`notified` 表示这次故障已经记过 `agent.unreachable`、通知过你（恢复时还会通知一次）。都能连上时是 `[]`；故障在 Agent 下一次拿到 API 回应时结束，从列表里消失。已经不在 `agents.yaml` 里的 Agent 不列：它不会再运行，也就结束不了故障。
+  - 怎么认出连不上：和限流一样，只看 CLI 自己的报错，不看 Agent 的回答（Agent 讨论网络时不会被误判），成功的结果也不看；超时、被停止或没能启动的不算。Claude Code 看失败结果里的错误文字，没有结果时看 stderr 的末尾；cursor-agent 看失败的 `result` 事件里的文字，没有 `result` 事件时看 stderr 的末尾；Codex CLI 看 `turn.failed` 事件和最后一个 `error` 事件里的文字，没有这些事件时看 stderr 的末尾（中途重连后这一轮完成了的，不算失败）。
+  - 错误文字的规则（不区分大小写）：`Request blocked before it reached … API`，network … isn't allowed（网络或地区被拒，比如 `API Error: Request blocked before it reached Anthropic's API (HTTP 403) · the network this request came from isn't allowed`）；`ECONNREFUSED`、`ECONNRESET`、`ETIMEDOUT`、`ENOTFOUND`、`EAI_AGAIN`；`fetch failed`、`error sending request for url`、`stream disconnected before completion`；紧跟在 API Error 后面的 `Connection error`、`Request timed out`，以及 `APIConnectionError`、`APIConnectionTimeoutError`；`overloaded_error`（Claude 的服务过载）；紧跟在 HTTP、status 或 API Error 后面的 529、502、503、504（比如 `HTTP 503`、`unexpected status 503`、`API Error: 529`；5290、行号之类的数字不算）。同时像限流的算限流。单独的 401、403，以及 invalid api key、unauthorized、authentication failed、not logged in 这类登录和权限错误不算，文字里同时有网络错误也不算：那要人来处理。认错了 Run 会一直等下去，所以规则宁紧勿松：没认出来的照常按出错处理，只是多用一次重试。
+
+数据目录里已经装好的 `workflows/self-dev.yaml` 不会自动更新。旧版本写的是 `on_agent_error: human`：出错时会先自动重试，重试用完后才卡住等人，加载时也会提示。想让它出错时也不等人，就手动改成 `switch_agent`；给 Ares.1 自己用的，也可以改用仓库自带的 `.ares1/workflows/self-dev.yaml`，它跟着代码更新（见「从数据目录的模板切换到仓库自带的」）。
+
+## 拆分任务
+
+编码这类 `kind: agent` 阶段不写 `planning` 时是 `planning: single`：整个阶段是一个 Task，由一个 Agent 一次做完、一次检查、一次提交。需求大了，容易超时，或者返工到 `max_retries` 用完、回退超过 `max_loops`。写成 `planning: llm` 后，阶段每一轮都先拆分、再一步一步做；写成 `planning: auto` 后，按需求评估给出的规模决定，只有大需求才拆分：
+
+```yaml
+  - id: implement
+    name: 编码
+    kind: agent
+    agent: claude-coder
+    planning: auto       # 需求评估给出的规模是 L 时，先由这个 Agent 以只读方式把需求拆成几步，再一步一步做
+    inputs: [assessment]
+```
+
+- 需求评估（`kind: assess`）给出 go 时还会给出需求的规模 `size`，三档按改动范围区分，字母在各种语言下都一样：
+  - `S`：一处小改动，比如改一个函数、一段文字或一项配置；
+  - `M`：不用拆分、一次就能做完的普通需求；
+  - `L`：要改多个模块、一次做完容易超时或返工的需求，可能先拆成几步，再一步一步做。
+
+  侦察给提案标的大小用的是同一套字母和含义（两处的说明来自 `src/config/flow.ts` 的同一个定义），所以侦察和评估对同一条需求的判断一致。规模记在讨论记录里，Run 详情页「需求评估」的结论旁边显示「规模 L」和它的含义。评估没给规模不算出错，照常开工。ask、drop 时给了规模也照样记下，但不起作用。
+
+  go 时评估还会给出难度 `difficulty`（`low` / `mid` / `high`），写了 `agent_candidates` 的阶段按它挑 Agent，见上面的「按难度选 Agent」。规模决定要不要拆分，难度决定交给哪个 Agent，两者各自判断。
+
+  go 时评估还会列出预计会改的文件或目录 `touches`（仓库内的相对路径，最多 20 条）。`concurrency.per_repo` 大于 1 时，同一仓库里预计改同一处的 Run 按它错开，不同时进入编码，见下面的「同时执行几个 Run」。
+- `planning: auto` 的阶段每一轮开始时，看这个 Run 最近一次 go 的评估结论：规模是 `L` 就和 `planning: llm` 一样先拆分；`S`、`M`、没给规模，或者模板里没有需求评估阶段时，和 `planning: single` 一样整个阶段是一个 Task，提示词和提交信息也和 `single` 完全一样。评审打回、审批驳回后的新一轮重新判断一次；评估结论在 Run 里不变，所以每一轮的结果都一样。小需求拆分只会多花钱，所以只拆 `L`。Run 详情页里，这种阶段的每一轮都写明按规模拆分了还是没拆；流程图在阶段的「拆分」一行写着它怎么拆分。
+- 下面说的拆分和一步一步执行，对 `planning: llm` 和要拆分时的 `planning: auto` 都一样。
+- 每一轮阶段开始时，先以只读方式运行阶段的 Agent 拆分任务，Run 详情页里是一个叫「拆分任务」的 Task。它读到目标、阶段的 `instructions`、`inputs`（比如 `assessment`），从第 2 轮起还有上一轮被打回的原因和上一轮的计划（见下面），按依赖顺序拆成 1 到 8 步，每一步有标题和说明；需求本来就小时只给一步。拆分不改文件、不运行检查命令、不提交；它留下的改动会被丢掉（记一条 `plan.changes_discarded` 事件）。拆分的结果列在这次执行的检查里。
+- 拆好后，Master 按顺序为每一步建一个 Task，记一条 `stage.planned` 事件，数据里有阶段（`stageId`）、轮次（`round`）、拆分任务的 Task（`taskId`）和各步的标题（`tasks`）。然后一步一步执行，每一步都由阶段的 Agent 做（写了 `agent_candidates` 时是这一轮开始时选中的那个；拆分换过 Agent 也一样）：提示词里有目标、阶段的 `instructions`、这一步的说明和整个计划（哪些已经完成，哪些留给后面的步骤）。已完成的步骤下面附着它的「结果」，也就是做那一步的 Agent 最后一次通过时写的 summary（每条最多 400 字），后面的步骤由此知道前面实际做了什么、做了哪些取舍。做完后照常运行检查命令，通过后单独提交，提交信息里写着「第 2/3 步：标题」；没通过就在这一步里返工，`max_retries` 对每一步各自计算。只拆成一步时，这一步就是整个阶段，提示词和提交信息都和不拆分时一样。
+- 步骤的进度在两处能看到：
+  - Run 详情页：拆分任务排在这一轮的最前面，每一步的标题前写着「第 2/3 步」，阶段标题旁写着「已完成 1/3 步」（数的是已通过的步骤）。
+  - 侦察摘要（侦察提示词里的「最近的 Run」）：拆成几步的轮次先写一行「编码第 1 轮：拆成 3 步」，下面每一步只算自己的执行：返工过的写「第 2/3 步「标题」：执行 2 次，返工原因：…」，没通过的写一行状态（失败，或者 Run 结束时还没执行到、还没做完；Run 被终止或者因为别的原因失败时，没做完的步骤都算后两种），顺利通过的不写；拆分本身返工过也单独写一行「编码第 1 轮的拆分：…」，不算进任何一步。没拆分、只拆成一步的轮次和以前一样，整轮的执行合在一起写一行。这样侦察和人都能看出拆得好不好、卡在哪一步。
+- 拆分出错（CLI 报错、超时）或者输出不符合格式（没有 JSON、步数不在 1 到 8 之间、缺标题或说明）时，按 `on_agent_error` 处理（见上面的「Agent 出错时」），一步也不会建；格式的问题会交给下一次拆分。
+- 拆分要以只读方式运行，所以阶段的 Agent 要用支持只读的 CLI（claude-code、codex），写了 `agent_candidates` 时每个候选都要，否则加载模板时报错、模板被停用。`planning: auto` 只拆分一部分 Run，但哪个 Run 都可能要拆分，所以同样要求。`planning: llm` 和 `planning: auto` 只能用在 `kind: agent` 阶段，写在评审、验收、需求评估、命令、合并、占位阶段上同样报错。
+- 评审打回、审批驳回、命令阶段失败、验收没通过或合并冲突回退到这个阶段时，新一轮重新拆分；打回的原因既交给拆分，也交给每一步。新一轮的拆分还会读到这个阶段上一轮的计划：每一步的标题、说明、是否通过和「结果」（summary，每条最多 400 字；没通过的步骤没有）。上一轮没有拆分时，整个阶段算一步；只拆成一步的也照样写上；拆分格式出错后重试的每一次都有。上一轮通过的步骤都已经提交，改动还在工作目录里，所以提示词要求拆分只列出这次需要做的修改步骤：改正打回的问题、补上没通过的步骤，不要重做已经通过、和打回原因无关的步骤。拆分输出的格式和之后依次执行的方式都不变。
+- 拆分进行到一半被暂停、Master 重启或崩溃时，恢复后重新拆分。各步的 Task 和拆分的结果在同一个事务里记下，不会重复，也不会只建一半。
+- 默认的 `self-dev.yaml` 的编码阶段是 `planning: auto`。数据目录里已经装好的 `workflows/self-dev.yaml` 不会自动更新，旧版本写的是 `planning: single`：想让大需求先拆分，就手动把编码阶段的 `planning: single` 改成 `planning: auto`（编码阶段的 Agent 要用支持只读的 CLI，默认的 `claude-coder` 就是）。保存后 Master 自动重新加载，新建的 Run 生效；已经建好的 Run 仍按建 Run 时的模板走。给 Ares.1 自己用的，也可以删掉数据目录里那份，改用仓库自带的 `.ares1/workflows/self-dev.yaml`（见「从数据目录的模板切换到仓库自带的」）。带 `planning: auto` 的完整模板见 [`docs/examples/workflows/strict.yaml`](../examples/workflows/strict.yaml) 的编码阶段。
