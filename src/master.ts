@@ -17,7 +17,7 @@ import {
   LoginLimiter,
   Sessions,
 } from './api/auth.js';
-import { createApi } from './api/server.js';
+import { createApi, type Listening } from './api/server.js';
 import { defaultWebDir } from './api/static.js';
 import { LocalBacklog } from './backlog/local.js';
 import { Scouting } from './backlog/scouting.js';
@@ -530,6 +530,7 @@ export class Master {
       sessions: new Sessions(opts.now),
       loginLimiter: new LoginLimiter(opts.now),
       remoteAddress: opts.remoteAddress,
+      listening: () => master?.listening ?? null,
     });
     // Leftover worktrees of failed and cancelled Runs, and of trials a Master stopped in, go with
     // the raw logs: at start, once the engine has recovered the Runs, and then daily; so do the
@@ -626,6 +627,15 @@ export class Master {
    */
   remoteListen: RemoteListen | null = null;
 
+  /** The address `listen` listens on; null before it does. */
+  private listenHost: string | null = null;
+
+  /** Where `listen` listens (GET /api/access); null before it does. */
+  get listening(): Listening | null {
+    if (this.listenHost === null) return null;
+    return { host: this.listenHost, port: this.port, remote: this.remoteListen !== null };
+  }
+
   /**
    * Start the HTTP server on `host` (default config.yaml's `listen`). Other than a loopback
    * address, the access token is made first when there is none, so that it exists before any
@@ -645,6 +655,7 @@ export class Master {
       throw err;
     }
     this.remoteListen = token ? { host, tokenFile: token.file, tokenCreated: token.created } : null;
+    this.listenHost = host;
     return `http://127.0.0.1:${this.port}`;
   }
 

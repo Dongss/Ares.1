@@ -96,11 +96,13 @@ import {
 import { acceptanceResults } from './acceptance.js';
 import { agentSummaries } from './agents.js';
 import {
+  apiTokenFile,
   clientAddress,
   hasForwardingHeaders,
   isLocalRequest,
   isLoopbackAddress,
   isLoopbackHost,
+  isLoopbackListen,
   type LoginLimiter,
   type RequestOrigin,
   readApiToken,
@@ -118,6 +120,7 @@ import { stageServices } from './services.js';
 import { mountDashboard } from './static.js';
 import { collectStats, STATS_RANGES } from './stats.js';
 import type {
+  AccessView,
   AgentOutageView,
   AgentSummary,
   AvailabilityView,
@@ -224,6 +227,20 @@ export interface ApiDeps {
    * gives. Undefined = unknown: never taken for this machine.
    */
   remoteAddress?: (c: Context) => string | undefined;
+  /**
+   * Where the Master listens (`Master.listening`); null before it does, and omitted in tests:
+   * then config.yaml's `listen` and `port` are told.
+   */
+  listening?: () => Listening | null;
+}
+
+/** Where the Master listens, as GET /api/access tells it. */
+export interface Listening {
+  /** The address: the CLI's `--listen`, else config.yaml's `listen`. */
+  host: string;
+  port: number;
+  /** Beyond this machine, so that it made sure of the access token first (`remoteListen`). */
+  remote: boolean;
 }
 
 /**
@@ -803,7 +820,8 @@ function sourceRejected(problems: readonly string[]): RepoSourceRejected {
  * without either it gets a 401 with `login: true` and why (`reason`). Wrong tokens count against
  * the source address (`LoginLimiter`), which is locked out for longer after each (429). Open to
  * all are GET /api/health (only `{ ok }` without a login), the login and logout, and replacing the
- * token (POST /api/session/rotate), which answers this machine only. A live stream ends with the
+ * token (POST /api/session/rotate), which answers this machine only. GET /api/access tells where
+ * the Master listens and where the token is kept, never the token. A live stream ends with the
  * login it was opened with (a logout, a new token, the session's end). The dashboard's files need
  * no login: it shows its login page when the API answers 401.
  */
@@ -978,6 +996,23 @@ export function createApi(deps: ApiDeps): Hono {
     sessions.clear();
     loginsMayHaveEnded();
     return c.json({ ok: true, file } satisfies TokenRotated);
+  });
+
+  // Whether the dashboard can be opened from elsewhere, and where the token is kept: for the
+  // Config page, which offers to replace the token on this machine. Never the token itself.
+  app.get('/api/access', (c) => {
+    const listening = deps.listening?.() ?? null;
+    const configured = config().master;
+    const listen = listening?.host ?? configured.listen;
+    return c.json({
+      listen,
+      port: listening?.port ?? configured.port,
+      remote: listening?.remote ?? !isLoopbackListen(listen),
+      tokenRequired: true,
+      tokenFile: apiTokenFile(deps.paths),
+      tokenExists: readApiToken(deps.paths) !== null,
+      local: identityOf(c).local,
+    } satisfies AccessView);
   });
 
   const health = (): HealthView => {

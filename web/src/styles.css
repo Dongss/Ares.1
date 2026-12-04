@@ -2195,6 +2195,25 @@ button.flow-stage-body:hover:not(:disabled) {
   color: var(--text-2);
 }
 
+/* the Config page's remote access: where the Master listens, the token, replacing it */
+.access-meta {
+  margin: 0 0 10px;
+}
+.access-meta code {
+  overflow-wrap: anywhere;
+}
+.access-rotate {
+  margin-top: 12px;
+}
+.access-rotated {
+  margin: 10px 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--success-bg);
+  color: var(--success);
+  overflow-wrap: anywhere;
+}
+
 /* work switch */
 .work-toggle {
   flex-shrink: 0;
@@ -2797,6 +2816,23 @@ button.flow-stage-body:hover:not(:disabled) {
   }
   .conn {
     display: none;
+  }
+  /* The login page: its box near the top, and the logout and the token's replacing big enough to
+     tap. 16px keeps phones from zooming in on the token's box when it gets the focus. */
+  .login {
+    padding-top: 0;
+  }
+  .login-card {
+    padding: 16px;
+  }
+  .login-card input {
+    min-height: 40px;
+    font-size: 16px;
+  }
+  .login-card button,
+  .logout button,
+  .access-rotate button {
+    min-height: 40px;
   }
   /* A part scrolled to lands below the taller top bar. */
   .stage,

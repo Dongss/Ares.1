@@ -925,6 +925,36 @@ export interface TokenRotated {
 }
 
 /**
+ * GET /api/access: whether the dashboard can be opened from elsewhere than this machine, and
+ * where the access token is kept; never the token itself.
+ */
+export interface AccessView {
+  /**
+   * The address the Master listens on: the CLI's `--listen`, else config.yaml's `listen`. Before
+   * it listens (in-process tests), config.yaml's.
+   */
+  listen: string;
+  /** The port it listens on; before it listens, config.yaml's. */
+  port: number;
+  /**
+   * Whether it listens beyond this machine (`listen` is no loopback address), so that other
+   * devices reach it directly. Without, they reach it only through an SSH tunnel or a proxy.
+   */
+  remote: boolean;
+  /**
+   * Whether requests from elsewhere than this machine need the access token: always, those a
+   * proxy on this machine forwards included.
+   */
+  tokenRequired: boolean;
+  /** The file the access token is kept in. */
+  tokenFile: string;
+  /** Whether that file holds a valid token: without one, no login from elsewhere succeeds. */
+  tokenExists: boolean;
+  /** Whether this request came from this machine itself: only then may it replace the token. */
+  local: boolean;
+}
+
+/**
  * Why the Master holds no lock against sleep though it could on this machine: `disabled` =
  * config.yaml's keep_awake is false; `not_working` = the work switch is off; `restarting` = the
  * program holding it ended by itself, and is started again after a wait; `stopped` = the Master

@@ -1,10 +1,24 @@
-import { useEffect } from 'react';
+import { type ReactNode, useEffect, useState } from 'react';
 import type { ConfigView } from '../../../src/api/types.js';
 import { REPO_WORKFLOWS_DIR } from '../../../src/config/flow.js';
 import type { SourceFile } from '../../../src/config/schema.js';
 import { join, LANG_NAMES, t } from '../../../src/i18n.js';
 import { FlowChart } from '../components/FlowChart.js';
-import { Badge, Collapsible, Empty, ErrorBox, Pre } from '../components/ui.js';
+import { Badge, Collapsible, ConfirmButton, Empty, ErrorBox, Pre } from '../components/ui.js';
+import {
+  listenAddress,
+  listenBadge,
+  listenText,
+  rotatedText,
+  rotateHint,
+  rotateLabels,
+  rotateLocalOnlyText,
+  tokenBadge,
+  tokenMissingText,
+  tokenRequiredText,
+  viewerLabel,
+} from '../lib/access.js';
+import { api } from '../lib/api.js';
 import {
   AGENT_STATE,
   type AgentRow,
@@ -23,6 +37,8 @@ import {
 } from '../lib/config.js';
 import { buildFlow } from '../lib/flow.js';
 import { formatTime, shortSha } from '../lib/format.js';
+import { useAction, useReloadOn, useResource } from '../lib/hooks.js';
+import { href } from '../lib/router.js';
 
 /** Read-only view of the Master's configuration files. */
 export function ConfigPage(props: {
@@ -221,7 +237,117 @@ export function ConfigPage(props: {
           />
         </div>
       </section>
+
+      <AccessSection />
     </div>
+  );
+}
+
+/**
+ * Whether the dashboard can be opened from elsewhere than this machine, and where the access
+ * token is kept; on this machine, replacing the token (or making the first one).
+ */
+function AccessSection() {
+  const access = useResource(() => api.access(), 'access');
+  // After a reconnect: the Master may have restarted on another address.
+  useReloadOn(access.reload, () => false);
+  const rotate = useAction();
+  const [rotated, setRotated] = useState<string>();
+  const view = access.data;
+
+  const replace = async (hadToken: boolean) => {
+    setRotated(undefined);
+    const result = await rotate.run(() => api.rotateToken());
+    if (!result) return;
+    setRotated(rotatedText(result.file, hadToken));
+    access.reload();
+  };
+
+  let body: ReactNode;
+  if (!view) {
+    body = access.error ? (
+      <ErrorBox>{access.error}</ErrorBox>
+    ) : (
+      <Empty>{t({ zh: '加载中…', en: 'Loading…' })}</Empty>
+    );
+  } else {
+    const listen = listenBadge(view);
+    const token = tokenBadge(view);
+    const missing = tokenMissingText(view);
+    const labels = rotateLabels(view);
+    body = (
+      <>
+        <dl className="meta access-meta">
+          <div>
+            <dt>{t({ zh: '监听地址', en: 'Listening on' })}</dt>
+            <dd>
+              <code>{listenAddress(view)}</code> <Badge tone={listen.tone}>{listen.label}</Badge>
+            </dd>
+          </div>
+          <div>
+            <dt>{t({ zh: '本机以外的请求', en: 'Requests from elsewhere' })}</dt>
+            <dd>{tokenRequiredText(view)}</dd>
+          </div>
+          <div>
+            <dt>{t({ zh: '这个浏览器', en: 'This browser' })}</dt>
+            <dd>{viewerLabel(view)}</dd>
+          </div>
+          <div className="wide">
+            <dt>{t({ zh: '令牌文件', en: 'Token file' })}</dt>
+            <dd>
+              <code>{view.tokenFile}</code> <Badge tone={token.tone}>{token.label}</Badge>
+            </dd>
+          </div>
+        </dl>
+        <p className="hint">{listenText(view)}</p>
+        {missing && <div className="warn-box">{missing}</div>}
+        {view.local ? (
+          <div className="access-rotate">
+            <p className="hint">{rotateHint(view)}</p>
+            <ConfirmButton
+              label={rotate.busy ? labels.busy : labels.label}
+              confirmLabel={labels.confirmLabel}
+              disabled={rotate.busy}
+              onConfirm={() => void replace(view.tokenExists)}
+            />
+            {rotated && (
+              <p className="access-rotated" role="status">
+                {rotated}
+              </p>
+            )}
+            <ErrorBox>
+              {rotate.error &&
+                (view.tokenExists
+                  ? t({
+                      zh: `换令牌失败：${rotate.error}`,
+                      en: `Replacing failed: ${rotate.error}`,
+                    })
+                  : t({
+                      zh: `生成令牌失败：${rotate.error}`,
+                      en: `Making the token failed: ${rotate.error}`,
+                    }))}
+            </ErrorBox>
+          </div>
+        ) : (
+          <p className="hint">{rotateLocalOnlyText()}</p>
+        )}
+        <p className="hint">
+          <a href={href.guideSection('remote')}>
+            {t({
+              zh: '怎么在手机或别的机器上打开看板',
+              en: 'How to open the dashboard on a phone or another machine',
+            })}
+          </a>
+        </p>
+      </>
+    );
+  }
+
+  return (
+    <section className="section">
+      <h2>{t({ zh: '远程访问', en: 'Remote access' })}</h2>
+      <div className="card">{body}</div>
+    </section>
   );
 }
 

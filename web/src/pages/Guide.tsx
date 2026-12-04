@@ -10,6 +10,7 @@ import { changeRequestTerms } from '../../../src/config/flow.js';
 import { join, t } from '../../../src/i18n.js';
 import type { HostPlatform, Repo } from '../../../src/store/types.js';
 import { Badge, Empty, ErrorBox, Pre } from '../components/ui.js';
+import { accessNow, rotateCommand, sshTunnelCommand } from '../lib/access.js';
 import { api } from '../lib/api.js';
 import { BLOCK_KIND, blockKindText, shortSha } from '../lib/format.js';
 import {
@@ -155,6 +156,7 @@ export function GuidePage(props: {
         webhookNotify={health.data.webhookNotify}
       />
     ),
+    remote: <RemoteSection />,
     labels: <LabelsSection autoAccept={input.github?.autoAccept ?? null} />,
     guards: <GuardsSection input={input} working={working} />,
     faq: (
@@ -816,6 +818,194 @@ function NotifySection({
           </tbody>
         </table>
       </div>
+    </>
+  );
+}
+
+/**
+ * Opening the dashboard from elsewhere than the Master's machine: the ways to come, the token,
+ * logging in, replacing the token. Where the Master listens now comes from GET /api/access.
+ */
+function RemoteSection() {
+  const access = useResource(() => api.access(), 'access');
+  // After a reconnect: the Master may have restarted on another address.
+  useReloadOn(access.reload, () => false);
+  const view = access.data;
+  if (!view) {
+    return access.error ? (
+      <ErrorBox>{access.error}</ErrorBox>
+    ) : (
+      <Empty>{t({ zh: '加载中…', en: 'Loading…' })}</Empty>
+    );
+  }
+  const { port } = view;
+  return (
+    <>
+      <p>
+        {t({
+          zh: 'Master 默认只监听 127.0.0.1，看板只能在它所在的机器上打开。从 issue 来的 Run 可以在 issue 下回复命令，本地提案池的提案和 Run 却只能在看板上处理：要在人离开这台机器时也能批准、回复和重试，就从手机或别的电脑打开看板。本机以外的请求都要用访问令牌登录。',
+          en: "By default the Master listens on 127.0.0.1 only, and the dashboard opens on its machine alone. Runs from issues take commands in replies on the issue, but the local backlog's proposals and Runs are handled on the dashboard only: to approve, reply and retry while away from this machine, open the dashboard on a phone or another computer. Every request from elsewhere than this machine logs in with the access token.",
+        })}
+      </p>
+      <p className="guide-now">{accessNow(view)}</p>
+      <h3>{t({ zh: '怎么连过来', en: 'How to come in' })}</h3>
+      <ul className="guide-list">
+        <li>
+          {t({
+            zh: (
+              <>
+                <strong>Tailscale（推荐）</strong>：两台设备登进同一个 tailnet，在{' '}
+                <code>config.yaml</code> 里把 <code>listen</code> 设为这台机器的 Tailscale IP（
+                <code>tailscale ip -4</code> 查到的 <code>100.x.y.z</code>），重启
+                Master，在手机上打开 <code>http://100.x.y.z:{port}</code>，用访问令牌登录。流量由
+                WireGuard 加密，只有 tailnet 里的设备连得上。
+              </>
+            ),
+            en: (
+              <>
+                <strong>Tailscale (recommended)</strong>: with both devices in the same tailnet, set{' '}
+                <code>listen</code> in <code>config.yaml</code> to this machine's Tailscale IP (the{' '}
+                <code>100.x.y.z</code> of <code>tailscale ip -4</code>), restart the Master, open{' '}
+                <code>http://100.x.y.z:{port}</code> on the phone and log in with the access token.
+                WireGuard encrypts the traffic, and only the tailnet's devices get through.
+              </>
+            ),
+          })}
+        </li>
+        <li>
+          {t({
+            zh: (
+              <>
+                <strong>SSH 隧道</strong>：不用改 <code>listen</code>
+                ，也不用令牌。在别的电脑上运行下面的命令，再打开{' '}
+                <code>http://127.0.0.1:{port}</code>：请求从这台机器的回环地址来，算本机请求。
+              </>
+            ),
+            en: (
+              <>
+                <strong>An SSH tunnel</strong>: no change to <code>listen</code> and no token. Run
+                the command below on the other computer, then open{' '}
+                <code>http://127.0.0.1:{port}</code>: the requests come from this machine's loopback
+                and count as its own.
+              </>
+            ),
+          })}
+          <Pre>{sshTunnelCommand(port)}</Pre>
+        </li>
+        <li>
+          {t({
+            zh: (
+              <>
+                <strong>带 TLS 的反向代理</strong>（nginx、Caddy、<code>tailscale serve</code>
+                ）：代理对外提供 https，转发到 <code>http://127.0.0.1:{port}</code>，加上{' '}
+                <code>X-Forwarded-For</code> 和 <code>X-Forwarded-Proto</code>，原样传{' '}
+                <code>Host</code>。<code>listen</code>{' '}
+                不用改，但启动时不会生成令牌，先在本机生成一个（见下面的换令牌）。
+              </>
+            ),
+            en: (
+              <>
+                <strong>A reverse proxy with TLS</strong> (nginx, Caddy,{' '}
+                <code>tailscale serve</code>): it serves https and forwards to{' '}
+                <code>http://127.0.0.1:{port}</code>, adding <code>X-Forwarded-For</code> and{' '}
+                <code>X-Forwarded-Proto</code> and passing <code>Host</code> on as it came.{' '}
+                <code>listen</code> stays as it is, but then no token is made at start: make one on
+                this machine first (see replacing the token below).
+              </>
+            ),
+          })}
+        </li>
+        <li>
+          {t({
+            zh: (
+              <>
+                <strong>直接监听局域网地址或 0.0.0.0</strong>：最简单，但看板走明文
+                HTTP，令牌和登录的 cookie 在网络上能被人截获，只在信得过的网络上用，不要暴露到公网。
+              </>
+            ),
+            en: (
+              <>
+                <strong>Listening on a LAN address or 0.0.0.0</strong>: the simplest, but the
+                dashboard goes over plain HTTP, where the token and the login cookie can be
+                intercepted. Use it on trusted networks only, and never expose it to the internet.
+              </>
+            ),
+          })}
+        </li>
+      </ul>
+      <p>
+        {t({
+          zh: (
+            <>
+              启动时的 <code>--listen</code> 优先于 <code>config.yaml</code> 的 <code>listen</code>
+              ，可保活脚本和自动升级重启 Master 时不带它，长期要用的地址写进{' '}
+              <code>config.yaml</code>。改了 <code>listen</code> 要重启 Master 才生效。
+            </>
+          ),
+          en: (
+            <>
+              <code>--listen</code> at start takes precedence over <code>listen</code> in{' '}
+              <code>config.yaml</code>, but the keepalive script and automatic upgrades restart the
+              Master without it, so put an address meant to last in <code>config.yaml</code>. A
+              changed <code>listen</code> takes effect once the Master restarts.
+            </>
+          ),
+        })}
+      </p>
+      <h3>{t({ zh: '令牌、登录和登出', en: 'The token, logging in and out' })}</h3>
+      <ul className="guide-list">
+        <li>
+          {t({
+            zh: (
+              <>
+                访问令牌在 <code>{view.tokenFile}</code>，只有运行 Master 的用户能读。在这台机器上用{' '}
+                <code>cat</code>{' '}
+                查看，复制到要登录的设备上（比如存进密码管理器）；它不会出现在看板、日志和通知里。
+              </>
+            ),
+            en: (
+              <>
+                The access token is in <code>{view.tokenFile}</code>, readable by the user running
+                the Master only. Read it on this machine with <code>cat</code> and copy it to the
+                device to log in on (into a password manager, say); it never shows on the dashboard,
+                in logs or in notifications.
+              </>
+            ),
+          })}
+        </li>
+        <li>
+          {t({
+            zh: '从别的设备打开看板时先看到登录页，输入令牌登录。登录 30 天有效；Master 重启后要重新登录。顶栏的「登出」结束这个设备的登录。连续输错令牌，每次要等得更久，第 5 次会通知你。',
+            en: "Opened on another device, the dashboard shows its login page first: log in with the token. A login lasts 30 days, and ends when the Master restarts. Log out in the top bar to end that device's login. Wrong tokens in a row make each wait longer, and the fifth notifies you.",
+          })}
+        </li>
+        <li>
+          {t({
+            zh: (
+              <>
+                怀疑令牌泄露时换掉它：在这台机器上打开的看板<a href={href.config}>「配置」</a>
+                页的「远程访问」里点「换令牌」，或者在这台机器上运行下面的命令。旧令牌和所有从别的设备的登录马上失效，新令牌到令牌文件里取。从别的设备换不了令牌。
+              </>
+            ),
+            en: (
+              <>
+                Replace the token when you suspect it leaked: under Remote access on the{' '}
+                <a href={href.config}>Config</a> page of the dashboard opened on this machine, or
+                with the command below on this machine. The old token and every login from another
+                device end at once; read the new token from the token file. Another device cannot
+                replace it.
+              </>
+            ),
+          })}
+          <Pre>{rotateCommand(port)}</Pre>
+        </li>
+      </ul>
+      <p className="muted">
+        {t({
+          zh: '各种连法的细节（反向代理的配置例子、什么算本机请求、限速）见 docs/running.md 的「人不在机器前：远程打开看板」。',
+          en: 'The details of each way (a reverse proxy configuration, what counts as a request from this machine, the rate limit) are in the section on opening the dashboard remotely of docs/running.md.',
+        })}
+      </p>
     </>
   );
 }

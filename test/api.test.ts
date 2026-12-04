@@ -21,6 +21,7 @@ import { stageServices } from '../src/api/services.js';
 import { statsSince } from '../src/api/stats.js';
 import type {
   AcceptanceResultView,
+  AccessView,
   AgentEventRecord,
   AgentOutageView,
   AgentSummary,
@@ -8367,6 +8368,94 @@ describe('logging in to the API from elsewhere than this machine', () => {
     expect((await send('/api/health', { headers: bearer(value) })).json).toEqual(local);
     // A wrong bearer token gets no answer of whether the Master runs: it is a guess.
     expect((await send('/api/health', { headers: bearer('wrong') })).status).toBe(401);
+  });
+
+  it('tells where the Master listens and where the token is kept, never the token', async () => {
+    h = await harness();
+    const paths = homePaths(h.home);
+    const port = h.master.config.master.port;
+
+    // From this machine, before the Master listens and before any token: config.yaml's address.
+    const before = await send('/api/access', { from: '127.0.0.1' });
+    expect(before.status).toBe(200);
+    expect(before.json).toEqual({
+      listen: '127.0.0.1',
+      port,
+      remote: false,
+      tokenRequired: true,
+      tokenFile: apiTokenFile(paths),
+      tokenExists: false,
+      local: true,
+    } satisfies AccessView);
+
+    // From elsewhere: a login first, like the rest of the API.
+    expect(await send('/api/access')).toMatchObject({
+      status: 401,
+      json: { login: true, reason: 'no_token' },
+    });
+    const value = token();
+    expect(await send('/api/access')).toMatchObject({
+      status: 401,
+      json: { login: true, reason: 'login' },
+    });
+    const { cookie } = await login(value);
+    const headers = cookieOf(cookie);
+    const remote = await send('/api/access', { headers });
+    expect(remote.status).toBe(200);
+    expect(remote.json).toEqual({
+      ...before.json,
+      tokenExists: true,
+      local: false,
+    } satisfies AccessView);
+    expect((await send('/api/access', { headers: bearer(value) })).json).toMatchObject({
+      local: false,
+    });
+    // Through a proxy on this machine: not this machine's own, so offered no new token.
+    const proxied = await send('http://localhost/api/access', {
+      from: '127.0.0.1',
+      headers: { ...headers, 'x-forwarded-for': REMOTE },
+    });
+    expect(proxied.json).toMatchObject({ local: false, tokenExists: true });
+
+    // A token file holding no valid token counts as none.
+    writeFile(apiTokenFile(paths), 'short\n');
+    expect((await send('/api/access', { from: '127.0.0.1' })).json).toMatchObject({
+      tokenExists: false,
+    });
+    writeFile(apiTokenFile(paths), `${value}\n`);
+
+    // Once the token is replaced, the old session gets a 401 here too; this machine sees it still.
+    expect((await send('/api/session/rotate', { method: 'POST', from: '127.0.0.1' })).status).toBe(
+      200,
+    );
+    expect(await send('/api/access', { headers })).toMatchObject({
+      status: 401,
+      json: { login: true, reason: 'login' },
+    });
+    expect((await send('/api/access', { from: '127.0.0.1' })).json).toMatchObject({
+      tokenExists: true,
+      local: true,
+    });
+
+    const fresh = readApiToken(paths) ?? '';
+    const all = seen.join('\n');
+    for (const secret of [value, fresh]) expect(all).not.toContain(secret);
+  });
+
+  it('tells the listen of config.yaml until the Master listens, then where it does', async () => {
+    h = await harness({ config: 'listen: 0.0.0.0\n' });
+    expect((await send('/api/access', { from: '127.0.0.1' })).json).toMatchObject({
+      listen: '0.0.0.0',
+      port: h.master.config.master.port,
+      remote: true,
+    });
+    // The CLI's --listen wins over config.yaml's.
+    await h.master.listen(0, '127.0.0.1');
+    expect((await send('/api/access', { from: '127.0.0.1' })).json).toMatchObject({
+      listen: '127.0.0.1',
+      port: h.master.port,
+      remote: false,
+    });
   });
 
   it('replaces the token from this machine only, ending every login', async () => {

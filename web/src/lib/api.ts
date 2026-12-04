@@ -1,4 +1,5 @@
 import type {
+  AccessView,
   AgentEventRecord,
   AgentOutageView,
   AgentSummary,
@@ -31,6 +32,7 @@ import type {
   RunSummary,
   SessionView,
   StatsView,
+  TokenRotated,
   UpgradeStatus,
 } from '../../../src/api/types.js';
 import { t } from '../../../src/i18n.js';
@@ -185,6 +187,13 @@ export const api = {
   login: (token: string) => request<{ ok: true }>('POST', '/api/session', { token }),
   /** Ends this browser's session; the Master drops its cookie. */
   logout: () => request<{ ok: true }>('DELETE', '/api/session'),
+  /** Where the Master listens and where the access token is kept; never the token. */
+  access: () => request<AccessView>('GET', '/api/access'),
+  /**
+   * A new access token, on the Master's machine only (a 403 elsewhere): the old one and every
+   * login end. Answers the file to read the new one from.
+   */
+  rotateToken: () => request<TokenRotated>('POST', '/api/session/rotate'),
   setWorking: (on: boolean) => request<HealthView>('PUT', '/api/working', { on }),
   /** Sends a test notification through each channel the Master notifies by. */
   notifyTest: () => request<NotifyTestResult>('POST', '/api/notify/test'),

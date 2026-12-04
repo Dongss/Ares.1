@@ -3,7 +3,7 @@ import { createServer, type Server } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import { afterEach, describe, expect, it } from 'vitest';
 import { apiTokenFile, readApiToken } from '../src/api/auth.js';
-import type { HealthView } from '../src/api/types.js';
+import type { AccessView, HealthView } from '../src/api/types.js';
 import { type Harness, harness, tmpDir } from './helpers.js';
 
 // The Master listening for real, on port 0: on 127.0.0.1 alone by default; on another address
@@ -77,6 +77,7 @@ describe('Master.listen', () => {
     expect(health.ok).toBe(true);
     expect((await get(`${url}/api/runs`)).status).toBe(200);
     expect(h.master.remoteListen).toBeNull();
+    expect(h.master.listening).toEqual({ host: '127.0.0.1', port, remote: false });
     expect(existsSync(apiTokenFile(h.master.paths))).toBe(false);
     // Nothing answers on this machine's other addresses.
     if (lan) await expect(get(`http://${lan}:${port}/api/health`)).rejects.toThrow();
@@ -101,6 +102,20 @@ describe('Master.listen', () => {
     const health = (await (await get(`${url}/api/health`)).json()) as HealthView;
     expect(health).toHaveProperty('version');
     expect((await get(`${url}/api/runs`)).status).toBe(200);
+    // Where it listens and where the token is, never the token.
+    expect(h.master.listening).toEqual({ host: '0.0.0.0', port, remote: true });
+    const access = await get(`${url}/api/access`);
+    const accessText = await access.text();
+    expect(JSON.parse(accessText)).toEqual({
+      listen: '0.0.0.0',
+      port,
+      remote: true,
+      tokenRequired: true,
+      tokenFile: file,
+      tokenExists: true,
+      local: true,
+    } satisfies AccessView);
+    expect(accessText).not.toContain(token);
 
     // From this machine's other address: like a request from elsewhere.
     if (lan) {

@@ -105,6 +105,15 @@ export const GUIDE_SECTIONS = [
     },
   },
   {
+    id: 'remote',
+    get title() {
+      return t({
+        zh: '在手机或别的机器上打开看板',
+        en: 'Opening the dashboard on a phone or another machine',
+      });
+    },
+  },
+  {
     id: 'labels',
     get title() {
       return t({ zh: '标签的含义', en: 'What the labels mean' });
