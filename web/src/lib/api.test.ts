@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, api } from './api.js';
+import { loginNeeded, loginSucceeded } from './session.js';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -50,5 +51,62 @@ describe('setting where a repo gets its requirements', () => {
     answer(409, { error: '配置现在加载不了' });
     const err = await thrown(api.setRepoSource('r', { platform: 'none' }));
     expect(err).toMatchObject({ message: '配置现在加载不了', status: 409, problems: [] });
+  });
+});
+
+describe('logging in', () => {
+  afterEach(() => loginSucceeded());
+
+  it('reads the session, logs in with the token and out again', async () => {
+    const sent = answer(200, { local: false, loggedIn: true });
+    expect(await api.session()).toEqual({ local: false, loggedIn: true });
+    await api.login('the-token');
+    await api.logout();
+    expect(sent.map((s) => [s.init.method, s.url])).toEqual([
+      ['GET', '/api/session'],
+      ['POST', '/api/session'],
+      ['DELETE', '/api/session'],
+    ]);
+    expect(JSON.parse(String(sent[1]?.init.body))).toEqual({ token: 'the-token' });
+    expect(loginNeeded()).toBeNull();
+  });
+
+  it('needs a login after a 401 that asks for one, and throws all the same', async () => {
+    answer(401, { error: '需要登录', login: true, reason: 'no_token' });
+    const err = await thrown(api.runs());
+    expect(err).toMatchObject({ message: '需要登录', status: 401, loginReason: 'no_token' });
+    expect(loginNeeded()).toBe('no_token');
+  });
+
+  it('needs no login after other refusals', async () => {
+    answer(401, { error: 'Unauthorized' });
+    expect(await thrown(api.runs())).toMatchObject({ status: 401, loginReason: null });
+    answer(403, { error: '只能在 Master 所在的机器上换访问令牌' });
+    expect(await thrown(api.runs())).toMatchObject({ status: 403, loginReason: null });
+    expect(loginNeeded()).toBeNull();
+  });
+
+  it("carries a 429's wait", async () => {
+    answer(429, { error: '访问令牌输错太多次，请 8 秒后再试', retryAfterMs: 8000 });
+    expect(await thrown(api.login('wrong'))).toMatchObject({ status: 429, retryAfterMs: 8000 });
+    answer(429, { error: 'Slow down', retryAfterMs: 'soon' });
+    expect(await thrown(api.login('wrong'))).toMatchObject({ status: 429, retryAfterMs: null });
+    answer(400, { error: 'x', retryAfterMs: 8000 });
+    expect(await thrown(api.login('wrong'))).toMatchObject({ status: 400, retryAfterMs: null });
+  });
+
+  it('keeps a login made while a request was on its way', async () => {
+    let refuse: (res: Response) => void = () => {};
+    vi.stubGlobal('fetch', () => new Promise<Response>((r) => (refuse = r)));
+    const pending = thrown(api.runs());
+    loginSucceeded();
+    refuse(
+      new Response(JSON.stringify({ error: 'x', login: true, reason: 'login' }), {
+        status: 401,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    expect((await pending).status).toBe(401);
+    expect(loginNeeded()).toBeNull();
   });
 });

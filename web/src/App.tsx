@@ -1,18 +1,20 @@
 import { type ReactNode, useEffect, useState } from 'react';
-import type { ConfigView, RepoView, RunSummary } from '../../src/api/types.js';
+import type { ConfigView, LoginReason, RepoView, RunSummary } from '../../src/api/types.js';
 import { brandName } from '../../src/brand.js';
 import { join, LANG_NAMES, type Lang, lang, t } from '../../src/i18n.js';
 import { NotifyBanner, NotifyToggle } from './components/Notifications.js';
-import { Empty, ErrorBox } from './components/ui.js';
+import { ConfirmButton, Empty, ErrorBox } from './components/ui.js';
 import { useWorkSwitch, WorkOffBanner, WorkToggle } from './components/WorkSwitch.js';
 import { api } from './lib/api.js';
 import { formatTime } from './lib/format.js';
-import { type Resource, useReloadOn, useResource } from './lib/hooks.js';
+import { type Resource, useAction, useReloadOn, useResource } from './lib/hooks.js';
 import { applyLang, dashboardLang, storedLang, storeLang } from './lib/lang.js';
+import { offersLogout } from './lib/login.js';
 import { useNotifications } from './lib/notifications.js';
 import { href, type Route, useRoute } from './lib/router.js';
 import { attentionCount, pageTitle } from './lib/runs.js';
-import { useConnected } from './lib/stream.js';
+import { markLoginNeeded, useLoginNeeded } from './lib/session.js';
+import { stopStream, useConnected } from './lib/stream.js';
 import { AgentsPage } from './pages/Agents.js';
 import { ConfigPage } from './pages/Config.js';
 import { EventsPage } from './pages/Events.js';
@@ -20,17 +22,74 @@ import { GuidePage } from './pages/Guide.js';
 import { HomePage } from './pages/Home.js';
 import { IssuesPage } from './pages/Issues.js';
 import { IterationsPage } from './pages/Iterations.js';
+import { LoginPage } from './pages/Login.js';
 import { ReposPage } from './pages/Repos.js';
 import { RunDetailPage } from './pages/RunDetail.js';
 import { StatsPage } from './pages/Stats.js';
 import { WorkspacesPage } from './pages/Workspaces.js';
 
+/**
+ * The dashboard, or its login page while the API asks for a login. The pages are unmounted
+ * meanwhile, so that a login mounts them anew and they load their data again.
+ */
 export function App() {
+  const login = useLoginNeeded();
+  // Re-rendered (and the page remounted) when the language changes; texts are picked at render.
+  const [language, setLanguage] = useState<Lang>(lang());
+  const switchLang = (l: Lang) => {
+    applyLang(l);
+    setLanguage(l);
+  };
+  const chooseLang = (l: Lang) => {
+    storeLang(l);
+    switchLang(l);
+  };
+  if (login !== null) {
+    return <LoginScreen reason={login} language={language} onChooseLang={chooseLang} />;
+  }
+  return <Dashboard language={language} onSwitchLang={switchLang} onChooseLang={chooseLang} />;
+}
+
+/** The login page with a top bar of the name and the language switch only. */
+function LoginScreen(props: {
+  reason: LoginReason;
+  language: Lang;
+  onChooseLang: (l: Lang) => void;
+}) {
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the title is worded in the language in use
+  useEffect(() => {
+    document.title = pageTitle(0);
+  }, [props.language]);
+  return (
+    <div className="app">
+      <header className="topbar">
+        <a className="brand" href={href.home}>
+          {brandName()}
+        </a>
+        <span className="topbar-fill" />
+        <LangToggle language={props.language} onSwitch={props.onChooseLang} />
+      </header>
+      <main>
+        <LoginPage reason={props.reason} />
+      </main>
+    </div>
+  );
+}
+
+function Dashboard(props: {
+  language: Lang;
+  /** The language to use now; the browser's choice stays as it is. */
+  onSwitchLang: (l: Lang) => void;
+  /** The language this browser chose: remembered. */
+  onChooseLang: (l: Lang) => void;
+}) {
+  const { language, onSwitchLang } = props;
   const route = useRoute();
   const connected = useConnected();
   const runs = useResource(() => api.runs(), 'runs');
   const repos = useResource(() => api.repos(), 'repos');
   const config = useResource(() => api.config(), 'config');
+  const session = useResource(() => api.session(), 'session');
   useReloadOn(runs.reload, () => true);
   // After a reload of the files, and after a reconnect (the Master may have restarted).
   useReloadOn(
@@ -38,21 +97,21 @@ export function App() {
     (e) => e.type === 'config.reloaded' || e.type === 'config.reload_failed',
   );
   useReloadOn(repos.reload, () => false);
+  useReloadOn(session.reload, () => false);
 
-  // Re-rendered (and the page remounted) when the language changes; texts are picked at render.
-  const [language, setLanguage] = useState<Lang>(lang());
-  const switchLang = (l: Lang) => {
-    applyLang(l);
-    setLanguage(l);
-  };
   const masterLang = config.data?.language;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only the Master's language decides
   useEffect(() => {
     const want = dashboardLang(storedLang(), masterLang);
-    if (want !== lang()) {
-      applyLang(want);
-      setLanguage(want);
-    }
+    if (want !== lang()) onSwitchLang(want);
   }, [masterLang]);
+
+  const logout = useAction();
+  const logOut = async () => {
+    if ((await logout.run(() => api.logout())) === undefined) return;
+    stopStream();
+    markLoginNeeded('login');
+  };
 
   const work = useWorkSwitch();
   const notifications = useNotifications(runs.data, work.systemNotify);
@@ -119,13 +178,17 @@ export function App() {
         </nav>
         <WorkToggle work={work} />
         <NotifyToggle notifications={notifications} webhook={work.webhookNotify} />
-        <LangToggle
-          language={language}
-          onSwitch={(l) => {
-            storeLang(l);
-            switchLang(l);
-          }}
-        />
+        <LangToggle language={language} onSwitch={props.onChooseLang} />
+        {offersLogout(session.data) && (
+          <span className="logout">
+            <ConfirmButton
+              label={t({ zh: '登出', en: 'Log out' })}
+              confirmLabel={t({ zh: '确认登出', en: 'Log out now' })}
+              disabled={logout.busy}
+              onConfirm={() => void logOut()}
+            />
+          </span>
+        )}
         <span className={connected ? 'conn conn-ok' : 'conn conn-down'}>
           {connected
             ? t({ zh: '已连接', en: 'Connected' })
@@ -133,6 +196,14 @@ export function App() {
         </span>
       </header>
       <main key={language}>
+        {logout.error && (
+          <ErrorBox>
+            {t({
+              zh: `登出失败：${logout.error}`,
+              en: `Logging out failed: ${logout.error}`,
+            })}
+          </ErrorBox>
+        )}
         <WorkOffBanner work={work} />
         <NotifyBanner notifications={notifications} webhook={work.webhookNotify} />
         {config.data?.reloadError && (

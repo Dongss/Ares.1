@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from 'node:child_process';
-import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -69,13 +69,19 @@ function alive(pid: number): boolean {
   }
 }
 
-function startMaster(args: string[], home: string, binDir: string): MasterProcess {
+/** Starts the CLI on `home` and a free port; `extra` are more of its arguments. */
+function startMaster(
+  args: string[],
+  home: string,
+  binDir: string,
+  extra: string[] = [],
+): MasterProcess {
   const env: NodeJS.ProcessEnv = { ...process.env, LANG: 'zh_CN.UTF-8', LC_ALL: 'zh_CN.UTF-8' };
   delete env.ARES1_HOME;
   delete env.LC_MESSAGES;
   env.PATH = `${binDir}${delimiter}${env.PATH ?? ''}`;
   // An empty home has no `github` section and automatic upgrades off: nothing reaches the network.
-  const proc = spawn(process.execPath, [...args, '--home', home, '--port', '0'], {
+  const proc = spawn(process.execPath, [...args, '--home', home, '--port', '0', ...extra], {
     cwd: root,
     env,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -240,5 +246,48 @@ describe('CLI smoke test', () => {
     for (const { pid } of keepAwakeCalls(fakes.log)) {
       expect(await until(() => !alive(pid), 5_000), `pid ${pid} still there`).toBe(true);
     }
+  }, 60_000);
+
+  it(`${label} --listen 0.0.0.0 makes the access token, still answers at 127.0.0.1, exits 0 on SIGTERM`, async () => {
+    home = tmpDir('ares1-smoke-');
+    const fakes = fakeKeepAwakeBin();
+    bin = fakes.dir;
+    const m = startMaster(args, home, fakes.dir, ['--listen', '0.0.0.0']);
+    started = m;
+
+    // The scripts (keepalive.sh, self-upgrade.sh) find the Master at 127.0.0.1, from this machine:
+    // the whole health, no login.
+    const deadline = Date.now() + STARTUP_MS;
+    const url = await waitForUrl(m, deadline);
+    const health = (await waitForHealth(m, url, deadline)) as HealthView;
+    expect(health, m.output()).toMatchObject({ ok: true, activeRuns: [] });
+    expect(health, m.output()).toHaveProperty('version');
+
+    // Made on start, readable by the owner only; the output names the file, never the token.
+    const file = join(home, 'secrets', 'api-token');
+    expect(existsSync(file), m.output()).toBe(true);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    const token = readFileSync(file, 'utf8').trim();
+    expect(token).toMatch(/^[A-Za-z0-9_-]{43,}$/);
+    expect(await until(() => m.output().includes(file), 5_000), m.output()).toBe(true);
+    expect(m.output()).toContain('0.0.0.0:');
+    expect(m.output()).not.toContain(token);
+
+    m.proc.kill('SIGTERM');
+    const exit = await waitForExit(m);
+    expect(exit, m.output()).toEqual({ code: 0, signal: null });
+    expect(m.output()).not.toContain(token);
+  }, 60_000);
+
+  it(`${label} refuses a --listen that is no address, exit code 1`, async () => {
+    home = tmpDir('ares1-smoke-');
+    const fakes = fakeKeepAwakeBin();
+    bin = fakes.dir;
+    const m = startMaster(args, home, fakes.dir, ['--listen', 'http://0.0.0.0:4870']);
+    started = m;
+    const exit = await waitForExit(m);
+    expect(exit, m.output()).toEqual({ code: 1, signal: null });
+    expect(m.output()).toContain('--listen：');
+    expect(m.output()).toContain('不是有效的监听地址');
   }, 60_000);
 });

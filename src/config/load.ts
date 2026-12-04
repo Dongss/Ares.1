@@ -62,7 +62,8 @@ export interface HomePaths {
   /**
    * Each repo's environment variables, one file per repo (`config/repo-env.ts`). Readable by
    * the owner only, and apart from config.yaml and the database: the dashboard shows the one
-   * and a rolled-back upgrade rolls back the other.
+   * and a rolled-back upgrade rolls back the other. The API's access token is kept here too,
+   * in `api-token` (`api/auth.ts`).
    */
   secretsDir: string;
 }

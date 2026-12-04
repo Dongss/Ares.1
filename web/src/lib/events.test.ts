@@ -32,6 +32,10 @@ const SAMPLES: [string, Record<string, unknown>][] = [
   ['master.working', { on: false }],
   ['logs.pruned', { runs: 3, scouts: 2, files: 12, bytes: 5 * 1024 * 1024 }],
   [
+    'service.leftover_killed',
+    { runId: 'run-gone', stageRunId: 'stage-1', pgid: 4321, command: 'npm start' },
+  ],
+  [
     'store.backup_restored',
     {
       backup: '/h/data/ares1.db.bak-v40-x',
@@ -258,6 +262,8 @@ const SAMPLES: [string, Record<string, unknown>][] = [
   ['upgrade.failed', { from: 'aaaaaaaa1111', to: 'bbbbbbbb2222', message: 'npm ci failed' }],
   ['upgrade.failed', { from: 'aaaaaaaa1111', to: 'bbbbbbbb2222', message: 'no npm', env: true }],
   ['upgrade.failed', { message: 'install directory is dirty' }],
+  ['api.login_failed', { address: '203.0.113.7', failures: 1 }],
+  ['api.login_failed', { address: '203.0.113.7', failures: 5 }],
 ];
 
 describe('globalEventText', () => {
@@ -347,6 +353,20 @@ describe('globalEventText', () => {
     );
     expect(text('master.slept', {})).toBe(
       'The machine slept for a while; the Master could do nothing meanwhile',
+    );
+  });
+
+  it('names the Run, no longer there, whose service a previous Master left running', () => {
+    const data = { runId: 'run-gone', stageRunId: 'stage-1', pgid: 4321, command: 'npm start' };
+    expect(text('service.leftover_killed', data)).toBe(
+      '上一个 Master 没停掉 Run run-gone 的服务就退出了（崩溃、被强行结束或机器断电），留下的进程组 4321（启动命令 `npm start`）已经结束',
+    );
+    expect(text('service.leftover_killed', {})).toBe(
+      '上一个 Master 没停掉一个 Run 的服务就退出了（崩溃、被强行结束或机器断电），留下的进程组已经结束',
+    );
+    setLang('en');
+    expect(text('service.leftover_killed', data)).toBe(
+      'A previous Master stopped without stopping the service of Run run-gone (it crashed, was killed or the machine lost power); the process group 4321 it left (start command `npm start`) was ended',
     );
   });
 
@@ -883,6 +903,35 @@ describe('globalEventText', () => {
       `Agent claude reaches its API again: it could not from ${from} to ${to}, for 1h 21m; the Runs and scouts waiting for it go on`,
     );
     expect(globalEventLink(ev('agent.reachable', over))?.label).toBe('See the agents');
+  });
+
+  it('says where a wrong access token came from and how many in a row, and when it was told', () => {
+    const at = (failures: unknown) => ({ address: '203.0.113.7', failures });
+    expect(text('api.login_failed', at(1))).toBe(
+      '来自 203.0.113.7 的登录输错了访问令牌，连续第 1 次',
+    );
+    expect(text('api.login_failed', at(5))).toBe(
+      '来自 203.0.113.7 的登录输错了访问令牌，连续第 5 次，已通知你',
+    );
+    expect(text('api.login_failed', at(6))).toBe(
+      '来自 203.0.113.7 的登录输错了访问令牌，连续第 6 次',
+    );
+    expect(text('api.login_failed', {})).toBe('有登录输错了访问令牌');
+    expect(text('api.login_failed', { address: 7, failures: 'many' })).toBe('有登录输错了访问令牌');
+    // Worth a look from the first; red from as many in a row as are notified.
+    expect(globalEventTone(ev('api.login_failed', at(1)))).toBe('attention');
+    expect(globalEventTone(ev('api.login_failed', at(4)))).toBe('attention');
+    expect(globalEventTone(ev('api.login_failed', at(5)))).toBe('danger');
+    expect(globalEventTone(ev('api.login_failed', at(9)))).toBe('danger');
+    expect(globalEventTone(ev('api.login_failed', {}))).toBe('attention');
+    setLang('en');
+    expect(text('api.login_failed', at(1))).toBe(
+      'A login from 203.0.113.7 gave a wrong access token (1 in a row)',
+    );
+    expect(text('api.login_failed', at(5))).toBe(
+      'A login from 203.0.113.7 gave a wrong access token (5 in a row), and you were told',
+    );
+    expect(text('api.login_failed', {})).toBe('A login gave a wrong access token');
   });
 
   it('says a change to the plan was dropped and why, the rest of the scout taken', () => {

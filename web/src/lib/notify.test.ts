@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { setLang } from '../../../src/i18n.js';
 import type { EventRow } from '../../../src/store/types.js';
 import { noticeFor, notifyState, webhookNote } from './notify.js';
+import { href, parseRoute } from './router.js';
 
 describe('webhookNote', () => {
   afterEach(() => setLang('zh'));
@@ -132,6 +133,26 @@ describe('noticeFor automation', () => {
     // Recorded without its id: the Issues page.
     expect(noticeFor(ev('iteration.blocked', { repo: 'demo' }, null), undefined)?.href).toBe(
       '#/issues',
+    );
+  });
+
+  it("leads to the dashboard's own routes, ids that need escaping included", () => {
+    // The rule is shared with the webhook's links (noticePath): it must give the router's routes.
+    const id = 'run x/#1';
+    const run = noticeFor(ev('approval.requested', {}, id), undefined)?.href;
+    expect(run).toBe(href.run(id));
+    expect(parseRoute(run ?? '')).toEqual({ name: 'run', id });
+    const iteration = 'iteration ?/7';
+    const blocked = noticeFor(
+      ev('iteration.blocked', { repo: 'demo', iterationId: iteration }, null),
+      undefined,
+    )?.href;
+    expect(blocked).toBe(href.iteration(iteration));
+    expect(parseRoute(blocked ?? '')).toEqual({ name: 'iteration', id: iteration });
+    const scout = { repo: 'demo', pending: 1, backlog: true };
+    expect(noticeFor(ev('scout.completed', scout, null), undefined)?.href).toBe(href.issues);
+    expect(noticeFor(ev('upgrade.failed', { message: 'x' }, null), undefined)?.href).toBe(
+      href.home,
     );
   });
 

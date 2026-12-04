@@ -12,6 +12,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { FakeAdapter, type FakeContext, type FakeOutcome } from '../src/adapters/fake.js';
+import { socketAddress } from '../src/api/server.js';
 import { githubAuthor } from '../src/github/client.js';
 import { gitlabAuthor } from '../src/gitlab/client.js';
 import {
@@ -819,6 +820,9 @@ export async function harness(opts: HarnessOptions = {}): Promise<Harness> {
     keepAwake: fakeKeepAwake().system,
     // Never looks at the clock by itself: tests move theirs on by hours, which is no sleep.
     sleepTimer: fakeSleepTimer().timer,
+    // `app.request` makes requests with no connection: from this machine unless a test gives
+    // the address, as `app.request(path, init, { incoming: { socket: { remoteAddress } } })`.
+    remoteAddress: (c) => socketAddress(c) ?? '127.0.0.1',
     ...opts.master,
   });
   const repoDir = opts.repoDir ?? initRepo();

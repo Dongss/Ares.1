@@ -102,6 +102,9 @@ export class ConfigWatcher {
     if (this.config.master.port !== this.startup.port) {
       restartNeeded.push(t({ zh: '端口（port）', en: 'the port (port)' }));
     }
+    if (this.config.master.listen !== this.startup.listen) {
+      restartNeeded.push(t({ zh: '监听地址（listen）', en: 'the listen address (listen)' }));
+    }
     if (JSON.stringify(this.config.master.bins) !== JSON.stringify(this.startup.bins)) {
       restartNeeded.push(t({ zh: 'CLI 路径（bins）', en: 'the CLI paths (bins)' }));
     }

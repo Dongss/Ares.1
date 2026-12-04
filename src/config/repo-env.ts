@@ -449,6 +449,15 @@ function writeSecretObject(paths: HomePaths, file: string, data: Record<string, 
     rmSync(file, { force: true });
     return;
   }
+  writeSecretFile(paths, file, `${JSON.stringify(data, null, 2)}\n`);
+}
+
+/**
+ * Writes `content` to `file` under the secrets directory, replacing what it held. The directory
+ * is 0700 and the file 0600, whatever the umask: they hold secrets. Written to a temporary file
+ * that is renamed over it, so that nobody ever reads half of it. Throws when it cannot be written.
+ */
+export function writeSecretFile(paths: HomePaths, file: string, content: string): void {
   mkdirSync(paths.secretsDir, { recursive: true, mode: 0o700 });
   // Made earlier with a wider mode, or the umask took away the owner's bits.
   chmodSync(paths.secretsDir, 0o700);
@@ -456,7 +465,7 @@ function writeSecretObject(paths: HomePaths, file: string, data: Record<string, 
   try {
     // Created anew, so that it never has the wider mode of one left over.
     rmSync(tmp, { force: true });
-    writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+    writeFileSync(tmp, content, { mode: 0o600, flag: 'wx' });
     chmodSync(tmp, 0o600);
     renameSync(tmp, file);
   } catch (err) {
