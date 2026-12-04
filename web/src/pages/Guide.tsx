@@ -777,6 +777,37 @@ function YouSection(props: { input: GuideInput; home: string; working: boolean }
           })}
         </p>
       </div>
+      <div>
+        <h3>{t({ zh: '增减、换用 Agent', en: 'Add, change or swap agents' })}</h3>
+        <p>
+          {t({
+            zh: (
+              <>
+                在<a href={href.agents}>「Agent」页</a>点「新增 Agent」，或者在某个 Agent
+                下面点「修改」「停用」「删除」：Master 改写 <code>agents.yaml</code> 里这一项，别的
+                Agent 和注释原样保留，校验通过才保存，马上生效，和手改效果相同。选 CLI
+                时看得到本机找没找到它、能不能以只读方式运行；表单只显示这个 CLI
+                用得上的项。停用一个模板或侦察还用着的 Agent
+                时，页面写明哪些模板和需求来源跟着停用；还有地方用着的 Agent
+                删不掉，先让它们换用别的 Agent，或者只停用它。
+              </>
+            ),
+            en: (
+              <>
+                On the <a href={href.agents}>Agents page</a>, click "Add an agent", or "Edit",
+                "Disable" or "Delete" under an agent: the Master rewrites that entry in{' '}
+                <code>agents.yaml</code>, leaving the other agents and the comments as they are,
+                saves it only once it loads and puts it in use at once, the same as editing the file
+                by hand. Choosing a CLI shows whether it was found on this machine and whether it
+                can run read-only, and the form has only the fields that CLI takes. Disabling an
+                agent that templates or scouts use says which templates and requirements sources are
+                disabled with it; an agent still in use cannot be deleted: have them use another
+                agent first, or only disable it.
+              </>
+            ),
+          })}
+        </p>
+      </div>
     </div>
   );
 }

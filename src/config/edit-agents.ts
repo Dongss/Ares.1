@@ -24,7 +24,7 @@ import type {
 } from '../api/types.js';
 import { join as joinList, t } from '../i18n.js';
 import { errorMessage } from '../util.js';
-import { stageAgentIds } from './flow.js';
+import { AGENT_ID, agentIdProblem, stageAgentIds } from './flow.js';
 import { ConfigError, type LoadedConfig } from './load.js';
 import { AgentSchema, type TemplateFile } from './schema.js';
 import type { ConfigWatcher } from './watch.js';
@@ -43,9 +43,6 @@ const FILE = 'agents.yaml';
 // ---------------------------------------------------------------------------
 // The request bodies
 // ---------------------------------------------------------------------------
-
-/** What a new agent's id may be: as a stage's or a template's id. */
-export const AGENT_ID = /^[a-z][a-z0-9_-]*$/;
 
 // The fields validate as in agents.yaml, with the same messages; only the defaults are taken off,
 // so that a field the request leaves out stays out of the file instead of being filled in. What
@@ -71,13 +68,7 @@ export const AgentInputSchema = z.strictObject(agentFields) satisfies z.ZodType<
 
 /** Body of POST /api/agents (`NewAgentInput`): the entry and the new agent's id. */
 export const NewAgentInputSchema = z.strictObject({
-  id: z.string().regex(AGENT_ID, {
-    error: () =>
-      t({
-        zh: 'Agent 的 id 要以小写字母开头，只能包含小写字母、数字、- 和 _',
-        en: "An agent's id starts with a lowercase letter and may only contain lowercase letters, digits, - and _",
-      }),
-  }),
+  id: z.string().regex(AGENT_ID, { error: (issue) => agentIdProblem(String(issue.input)) }),
   ...agentFields,
 }) satisfies z.ZodType<NewAgentInput>;
 

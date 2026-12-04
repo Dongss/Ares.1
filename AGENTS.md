@@ -220,7 +220,10 @@ test/
     requirements come from, GitHub, GitLab or the local backlog (`requirementSource`: a name in
     more than one of `github.repos`, `gitlab.repos`, `backlog.repos` is the first's), and how
     often that source is polled (`sourcePollMinutes`), the defaults of a repo's entry there, which
-    the schema fills in and the dashboard's form starts from (`REPO_SOURCE_DEFAULTS`), which git
+    the schema fills in and the dashboard's form starts from (`REPO_SOURCE_DEFAULTS`), the
+    defaults of an agent's entry in agents.yaml, likewise (`AGENT_DEFAULTS`), which ids a new
+    agent may have (`agentIdProblem`), which of an agent's settings its CLI cannot honor exactly,
+    which loading warns of and the dashboard's form says (`agentSettingWarnings`), which git
     remote names a local backlog repo's `remote` may have, which the schema and the dashboard's
     form both go by (`gitRemoteNameProblem` / `MAX_GIT_REMOTE_NAME_LENGTH`), the
     defaults and limits of a repo's service settings, which the API and the dashboard's form both
@@ -253,6 +256,9 @@ test/
     (`parseIssueCommand` / `commandsAfterMaster`), which commands a Run takes in what it is at
     (`commandState` / `commandsFor`), and what the Master answers to them (`commandReply`):
     `src/github/issues.ts`
+  - which CLIs take their effort in the model name, so that their agents have no `effort` field
+    (`effortInModelName` / `effortFieldProblem`), and the efforts there are (`EFFORTS`):
+    `src/config/effort.ts`
   - notification rules: `src/notify/notice.ts`
   - assessment conclusion rules: `src/engine/discussion.ts`
   - how a Run's time is split, and the names and groups of the parts: `src/engine/times.ts`

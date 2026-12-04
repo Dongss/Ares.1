@@ -1645,9 +1645,22 @@ codex exec --json --skip-git-repo-check --ignore-user-config --ignore-rules --mo
 - Master 解析它的 JSONL 输出：`thread.started` 里的 `thread_id` 是会话 id；`item.completed` 里的 `agent_message` 是回复，`command_execution`、`file_change`、`mcp_tool_call`、`web_search` 显示成工具调用；`turn.completed` 的 `usage` 是 token 用量（`cached_input_tokens` 单独记为缓存，不算进输入）。Codex 的 JSONL 不报实际用的模型，看板上显示配置的模型。
 - 环境变量和别的 Agent 一样去掉了 GitHub 和 GitLab 凭据（见「Agent 拿不到 GitHub 和 GitLab 凭据」），Master 不另外给它任何凭据。
 
+### 在看板上新增、修改、停用、删除 Agent
+
+想加一个 Agent，或者把编码换成 Codex，在看板「Agent」页就能做：Agent 列表上面有「新增 Agent」按钮，`agents.yaml` 里的每个 Agent 在 id 下面有「修改」「停用」（停用了的是「启用」）和「删除」。它们调用下一节的 API，结果和手改 `agents.yaml` 一样：Master 只改写这一项，别的 Agent 和注释原样保留，校验通过才保存，马上生效。
+
+- 表单每一项按 `agents.yaml` 里的键命名：`id`（只有新增时能填，保存后不能改）、`cli`、`model`、`effort`、`tier`、`cost`、`permission`、`tags`（用逗号分隔）、`timeout_minutes`、`price` 的 `input` 和 `output`（两项都填或都不填）、`args`（每行一个）。修改时从这一项现在的设置开始；`enabled` 不在表单里，保存时保持原样。
+- `cli` 下拉框只列 Master 支持的 CLI，每个后面写着本机检查的结果（找到了、没找到、不能执行、检查中…，和「本机的 CLI」一节一样，见「本机装没装这些 CLI」）和能不能以只读方式运行。选中的 CLI 下面再写一遍：没找到时写明怎么办，不能以只读方式运行的写明它不能用来做需求评估、拆分任务和侦察。
+- 表单只显示所选 CLI 用得上的项：选 cursor-agent 时没有 `effort`，原地说明 effort 写在模型名里（如 `grok-4.7-high`）；选 Codex 再选 `permission: safe` 时，下面显示和加载 `agents.yaml` 时一样的警告（见「Codex CLI」）。
+- 请求体只带和默认值不同的项（`tier: mid`、`cost: mid`、`permission: full`、`enabled: true`、空的 `tags` 和 `args` 都不带），所以这些不写进文件；这一项原来写着的、和默认值一样的行会删掉，原来有、表单里空着的项也会删掉（`PUT` 整项改写）。
+- 「停用」「启用」把这一项现在的全部设置原样提交，只改 `enabled`。加载不了的项（状态「无效」）没有这个按钮，用「修改」改好它或者「删除」；修改时表单只认得出它写的 `cli` 和 `model`，其余各项从默认值开始。已经不在 `agents.yaml` 里、只留有记录的 Agent 没有按钮。「删除」要再点一次确认。
+- 表单发送前先查看得出的问题（id 的格式、重名、Master 不支持的 CLI、没填 `model`、`price` 只填了一项等），有问题时列在表单下面，「保存」点不了。Master 拒绝时，400 逐条显示它说的问题；删除被拒绝时（409，还有模板或侦察用着这个 Agent），按看板的语言列出是哪些模板的哪些阶段、哪些仓库的侦察。
+- 保存成功后表单关掉，列表上面写明做了什么；停用一个还有模板或侦察用着的 Agent 时，一并显示跟着停用的模板和需求来源（`notice`），这次改动带来的警告（`warnings`）也列在那里，用 Master 的语言。页面收到 `agents.changed` 事件就刷新，在别的浏览器或用 API 改的也跟着变。
+- 窄屏（手机）上表单一项一行，按钮和输入框加高到方便点，Agent 列表在自己的框里横向滚动。
+
 ### 用 API 新增、修改、停用、删除 Agent
 
-想加一个 Agent，或者把编码换成 Codex，不用去数据目录手改 `agents.yaml`：Master 替你改写 `agents.yaml` 里这个 Agent 的条目，校验通过才保存，马上重新加载。它改的就是 `agents.yaml`，没有另存一份：手改和用 API 改效果完全相同，之后也可以接着手改。看板上还没有增删改的表单，先用 API。
+不用去数据目录手改 `agents.yaml`：Master 替你改写 `agents.yaml` 里这个 Agent 的条目，校验通过才保存，马上重新加载。它改的就是 `agents.yaml`，没有另存一份：手改和用 API 改效果完全相同，之后也可以接着手改。看板「Agent」页的表单和按钮用的就是这几个接口（见上一节）。
 
 - `POST /api/agents`：新增。请求体是 Agent 的 id 加上它的设置，id 要以小写字母开头，只能有小写字母、数字、`-` 和 `_`，不能和 `agents.yaml` 里已有的重名（停用的、无效的也算）。成功返回 201。
 - `PUT /api/agents/:id`：整项改写 `agents.yaml` 里已有的这个 Agent（停用的、无效的也行），请求体是它的设置，不带 id。停用就是带上 `"enabled": false`，重新启用就是去掉它或写 `true`。成功返回 200。
