@@ -42,6 +42,7 @@ import {
   plansStage,
   RATE_LIMIT_WAIT,
   type RateLimitWait,
+  REPO_SOURCE_DEFAULTS,
   REPO_WORKFLOWS_DIR,
   type RunLimitWait,
   type RunTouches,
@@ -94,7 +95,8 @@ import {
   secretMasker,
   secretStream,
 } from '../github/redact.js';
-import { join as joinList, t } from '../i18n.js';
+import { join as joinList, t, zhAfter } from '../i18n.js';
+import { enRemote, zhRemote } from '../notify/notice.js';
 import { ConflictError, NotFoundError, type Store } from '../store/store.js';
 import {
   type Artifact,
@@ -379,7 +381,7 @@ interface Active {
 
 /**
  * A merge in the worktree that a task's agent resolves (`conflictMerge`): of the target branch, or
- * of the commit from GitHub the Run merges.
+ * of the commit from the code host or git remote the Run merges.
  */
 interface ConflictMerge extends MergeInProgress {
   /** Started for this attempt: no earlier session saw the worktree as it is now. */
@@ -2986,7 +2988,7 @@ export class Engine {
         stageRunId: sr.id,
         attemptId: attempt.id,
         kind: 'merge',
-        name: t({ zh: `合并 ${mergeSubject(merge)}`, en: `Merge ${mergeSubject(merge)}` }),
+        name: t({ zh: `合并${zhAfter(mergeSubject(merge))}`, en: `Merge ${mergeSubject(merge)}` }),
         passed: unresolved === null,
         detail: unresolved ?? resolved,
       });
@@ -3226,8 +3228,8 @@ export class Engine {
     if (!wanted) return null;
     const { source, targetHead } = wanted;
     const target = this.store.getRepo(run.repoId).targetBranch;
-    // Where a commit the Run merges from the code host comes from, for the texts that name it.
-    const { host } = this.changeRequestTermsOf(run);
+    // Where a commit the Run merges comes from, for the texts that name it.
+    const host = this.mergeRemoteHost(run);
     if (wanted.merging) {
       // The files that conflicted when it started; the agent may have staged some since.
       const recorded = this.store
@@ -3286,16 +3288,19 @@ export class Engine {
     return { source, targetHead, merging: false };
   }
 
-  /** The commit from GitHub the Run merges, as a full hash; throws `MergeCommitMissing`. */
+  /**
+   * The commit from the code host or git remote the Run merges, as a full hash; throws
+   * `MergeCommitMissing`.
+   */
   private async remoteCommit(run: Run, workdir: string): Promise<string> {
     const commit = run.mergeRemote ?? '';
     const sha = await revParse(workdir, commit).catch(() => null);
     if (sha) return sha;
     const target = this.store.getRepo(run.repoId).targetBranch;
-    const { host } = this.changeRequestTermsOf(run);
+    const host = this.mergeRemoteHost(run);
     throw new MergeCommitMissing(
       t({
-        zh: `要合并的 ${host} 上 ${target} 的提交 ${commit} 在仓库里找不到（可能被垃圾回收了），没法开始合并。Run 结束，工作目录和分支已保留；需要的话请手动合并 ${host} 上的 ${target}。`,
+        zh: `要合并的${zhAfter(host)} 上 ${target} 的提交 ${commit} 在仓库里找不到（可能被垃圾回收了），没法开始合并。Run 结束，工作目录和分支已保留；需要的话请手动合并${zhAfter(host)} 上的 ${target}。`,
         en: `Commit ${commit} from ${target} on ${host}, which this Run merges, is not in the repo (it may have been garbage-collected), so the merge cannot start. The Run ended; the working directory and branch are kept. Merge ${target} from ${host} by hand if it is still needed.`,
       }),
     );
@@ -3316,7 +3321,7 @@ export class Engine {
       if (await isAncestor(workdir, merge.targetHead, 'HEAD')) return null;
       const subject = mergeSubject(merge);
       return t({
-        zh: `工作目录里合并 ${subject} 的操作被中止了。不要执行 git merge --abort、git reset 或 git commit；下一次尝试前 Master 会重新开始合并。`,
+        zh: `工作目录里合并${zhAfter(subject)} 的操作被中止了。不要执行 git merge --abort、git reset 或 git commit；下一次尝试前 Master 会重新开始合并。`,
         en: `The merge of ${subject} in the working directory was given up. Do not run git merge --abort, git reset or git commit; the Master starts the merge again before the next attempt.`,
       });
     }
@@ -3328,7 +3333,7 @@ export class Engine {
     });
     if (merge.source === 'remote') {
       return t({
-        zh: `${markers}请解决这些冲突，删掉所有冲突标记，同时保留本地 ${merge.target} 的改动和 ${mergeSubject(merge)} 带来的改动。`,
+        zh: `${markers}请解决这些冲突，删掉所有冲突标记，同时保留本地 ${merge.target} 的改动和${zhAfter(mergeSubject(merge))} 带来的改动。`,
         en: `${markers} Resolve those conflicts and remove every conflict marker, keeping both the changes of the local ${merge.target} and those ${mergeSubject(merge)} brings.`,
       });
     }
@@ -4926,6 +4931,29 @@ export class Engine {
     return changeRequestTerms(this.platformOf(run));
   }
 
+  /**
+   * Where the commit a merge Run (`mergeRemote`) merges comes from, as its texts name it in the
+   * language in use: a local backlog repo's git remote (`backlogRemoteOf`), 「远端仓库 origin」 /
+   * "the remote origin"; else the code host the Run goes with, GitHub or GitLab.
+   */
+  private mergeRemoteHost(run: Pick<Run, 'issue' | 'repoId'>): string {
+    const remoteName = this.backlogRemoteOf(run);
+    if (remoteName !== null) return t({ zh: zhRemote(remoteName), en: enRemote(remoteName) });
+    return this.changeRequestTermsOf(run).host;
+  }
+
+  /**
+   * The git remote a Run of no issue pulls from and pushes to, by name, when its repo's
+   * requirements come from the local backlog (`requirementSource`): its entry's `remote`. Null
+   * for a Run of an issue, or of a repo of another source or of none.
+   */
+  private backlogRemoteOf(run: Pick<Run, 'issue' | 'repoId'>): string | null {
+    if (run.issue) return null;
+    const name = this.store.getRepo(run.repoId).name;
+    if (requirementSource(this.cfg.master, name) !== 'backlog') return null;
+    return this.cfg.master.backlog?.repos[name]?.remote ?? REPO_SOURCE_DEFAULTS.remote;
+  }
+
   /** The Run's pull request as the engine's texts name it: 「PR #12」, 「MR !12」 on GitLab. */
   private pullRequestRef(run: Pick<Run, 'issue' | 'repoId'>, number: number): string {
     const { short, number: numbered } = this.changeRequestTermsOf(run);
@@ -5502,6 +5530,10 @@ export class Engine {
     locked: boolean,
   ): Promise<void> {
     const target = this.store.getRepo(run.repoId).targetBranch;
+    // A local backlog repo's merge Run merges a commit of its git remote, which the dashboard
+    // names; the code hosts' go as before.
+    const remoteName = this.backlogRemoteOf(run);
+    const from = remoteName === null ? {} : { platform: 'git', remoteName };
     this.store.tx(() => {
       for (const task of this.store.listRunTasks(run.id)) {
         if (task.status !== 'passed' && task.status !== 'failed') {
@@ -5517,6 +5549,7 @@ export class Engine {
         target,
         targetHead: merged.targetHead,
         stageId: sr?.stageId ?? null,
+        ...from,
       });
       this.setStatus(run.id, 'completed', { queuePos: null, finishedAt: nowIso() });
     });

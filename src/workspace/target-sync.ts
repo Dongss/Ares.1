@@ -3,7 +3,8 @@
 // remote. The remote's commits are pulled by fast-forwarding, the target branch is pushed once
 // it moved, and what was pushed and why a fast-forward was refused are remembered here. How the
 // remote is reached is the caller's (`TargetTransport`; a plain git remote's is `gitTransport`),
-// and so is what happens when the two diverge (`TargetSyncHooks.diverged`).
+// and so is what happens when the two diverge (`TargetSyncHooks.diverged`): that is handed to
+// remote-merge.ts, where the Master merges by itself or hands the merge to a Run.
 
 import type { Store } from '../store/store.js';
 import type { Repo, Run } from '../store/types.js';
@@ -64,7 +65,7 @@ export interface TargetSyncHooks {
   merging(repo: Repo): boolean;
   /**
    * The target branch (`local`) and the remote's (`remote`) have diverged, each with commits the
-   * other lacks.
+   * other lacks. What is done about it is remote-merge.ts' (`RemoteMerges.diverged`).
    */
   diverged(repo: Repo, local: string, remote: string): Promise<void>;
   /** The two no longer diverge: the same, one ahead of the other, or no branch on the remote. */

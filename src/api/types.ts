@@ -1083,10 +1083,18 @@ export interface BacklogRemoteSync {
   lastPush: { at: string; commit: string } | null;
   /**
    * The target branch (`local`) and the remote's (`remote`) have diverged, each with commits the
-   * other lacks: nothing is pushed until a human merges the two. `since`: when the Master first
-   * saw this pair.
+   * other lacks, not merged yet: nothing is pushed until they are. `since`: when the Master first
+   * saw this pair. `mergedBy`: who merges them now: the Master by itself (not tried yet, waiting
+   * for a missing program, or its checked merge waiting to be fast-forwarded to), the Run `runId`
+   * the merge was handed to after the Master's merge conflicted or failed the checks, or a human.
    */
-  diverged: { local: string; remote: string; since: string } | null;
+  diverged: {
+    local: string;
+    remote: string;
+    since: string;
+    mergedBy: 'master' | 'run' | 'human';
+    runId: string | null;
+  } | null;
   /**
    * The last fetch (`op: 'pull'`) or push that failed, git's message in the Master's language;
    * null once a round reached the remote with no failure.

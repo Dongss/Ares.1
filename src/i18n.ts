@@ -54,6 +54,15 @@ export function join(items: readonly string[]): string {
 }
 
 /**
+ * `text` as it follows a Chinese word in a Chinese sentence: spaced off it when it starts with
+ * anything but a Chinese character, as in 「合并 GitHub 上的」, run on when it starts with one, as
+ * in 「合并远端仓库 origin 上的」.
+ */
+export function zhAfter(text: string): string {
+  return /^\p{Script=Han}/u.test(text) ? text : ` ${text}`;
+}
+
+/**
  * The language a system locale such as `zh_CN.UTF-8`, `en-US` or `zh-Hans` asks for;
  * Chinese for any zh locale, English for every other one, null when there is none.
  */

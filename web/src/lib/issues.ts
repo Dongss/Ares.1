@@ -312,12 +312,14 @@ export function backlogPushText(repo: Pick<BacklogRepoStatus, 'push' | 'remote'>
 export interface RemoteSyncLine {
   text: string;
   tone: Extract<Tone, 'muted' | 'attention' | 'danger'>;
+  /** The Run the line is about, to link to: the one merging a divergence. */
+  runId?: string;
 }
 
 /**
  * What was seen of a local backlog repo's git remote since the Master started (`remoteSync`), a
- * line each: the last pull and the last push with their commits, then a divergence and the
- * latest failure when there are. None when push is off.
+ * line each: the last pull and the last push with their commits, then a divergence not merged
+ * yet, with who merges it, and the latest failure when there are. None when push is off.
  */
 export function remoteSyncLines(
   repo: Pick<BacklogRepoStatus, 'remote' | 'remoteSync'>,
@@ -361,12 +363,30 @@ export function remoteSyncLines(
   if (diverged) {
     const local = shortSha(diverged.local);
     const theirs = shortSha(diverged.remote);
+    const head = t({
+      zh: `已分叉（${time(diverged.since)} 起）：目标分支和${zhRemote(remote, '上的')}各有对方没有的提交（本地 ${local}，${remote} ${theirs}）`,
+      en: `Diverged since ${time(diverged.since)}: the target branch and the one on ${enRemote(remote)} each have commits the other lacks (local ${local}, ${remote} ${theirs})`,
+    });
+    const runId = diverged.mergedBy === 'run' ? diverged.runId : null;
+    const who =
+      diverged.mergedBy === 'human'
+        ? t({
+            zh: 'Master 自己合并时冲突或检查没过，要你手动合并后推送；在此之前不推送',
+            en: "The Master's merge conflicted or failed the checks: merge them by hand and push; until then nothing is pushed",
+          })
+        : runId
+          ? t({
+              zh: 'Master 自己合并时冲突或检查没过，交给了一个 Run 合并；它合并后推送',
+              en: "The Master's merge conflicted or failed the checks, so a Run merges them; pushed once it has",
+            })
+          : t({
+              zh: 'Master 自己合并，检查通过后推送；在此之前不推送',
+              en: 'The Master merges them and pushes once the checks pass; until then nothing is pushed',
+            });
     lines.push({
-      tone: 'attention',
-      text: t({
-        zh: `已分叉（${time(diverged.since)} 起）：目标分支和${zhRemote(remote, '上的')}各有对方没有的提交（本地 ${local}，${remote} ${theirs}），不会自动合并，要你手动合并后推送；在此之前不推送`,
-        en: `Diverged since ${time(diverged.since)}: the target branch and the one on ${enRemote(remote)} each have commits the other lacks (local ${local}, ${remote} ${theirs}), and they are not merged by themselves. Merge them by hand and push; until then nothing is pushed`,
-      }),
+      tone: diverged.mergedBy === 'human' ? 'danger' : 'attention',
+      text: t({ zh: `${head}。${who}`, en: `${head}. ${who}` }),
+      ...(runId ? { runId } : {}),
     });
   }
   if (error) {

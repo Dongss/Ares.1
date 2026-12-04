@@ -1,6 +1,5 @@
 import { brandName } from '../brand.js';
 import {
-  type ChangeRequestTerms,
   difficultyMeanings,
   isReservedEnvName,
   MAX_TOUCHES,
@@ -8,7 +7,7 @@ import {
   sizeMeanings,
 } from '../config/flow.js';
 import type { AgentConfig, StageDef } from '../config/schema.js';
-import { join, t } from '../i18n.js';
+import { join, t, zhAfter } from '../i18n.js';
 import {
   type AssessmentEntry,
   DIFFICULTIES,
@@ -335,10 +334,11 @@ export interface MergeInProgress {
   /** Files that conflicted; empty when everything merged cleanly. */
   files: string[];
   /**
-   * The code host a `remote` commit comes from, as people know it (`changeRequestTerms`); GitHub
-   * when not given.
+   * Where a `remote` commit comes from, as a sentence names it in the language in use: the code
+   * host as people know it (`changeRequestTerms`), or a local backlog repo's git remote,
+   * 「远端仓库 origin」 / "the remote origin"; GitHub when not given.
    */
-  host?: ChangeRequestTerms['host'];
+  host?: string;
 }
 
 /** What a merge brings in, as prompts and checks name it. */
@@ -394,7 +394,7 @@ function remoteMergeSection(merge: MergeInProgress): string {
   const conflicts =
     merge.files.length > 0
       ? t({
-          zh: `下面这些文件有冲突，冲突的地方用 \`<<<<<<<\`、\`=======\`、\`>>>>>>>\` 标出来了：\n\n${files}\n\n解决每一处冲突：两边的改动都要保留，本地 ${merge.target} 上的和 ${host} 上的都不能丢，把两边的意图合在一起，并删掉所有冲突标记。冲突标记没清干净的话，这次结果不算通过，要返工。`,
+          zh: `下面这些文件有冲突，冲突的地方用 \`<<<<<<<\`、\`=======\`、\`>>>>>>>\` 标出来了：\n\n${files}\n\n解决每一处冲突：两边的改动都要保留，本地 ${merge.target} 上的和${zhAfter(host)} 上的都不能丢，把两边的意图合在一起，并删掉所有冲突标记。冲突标记没清干净的话，这次结果不算通过，要返工。`,
           en: `These files have conflicts, marked with \`<<<<<<<\`, \`=======\` and \`>>>>>>>\`:\n\n${files}\n\nResolve every conflict: keep the changes of both sides, those of the local ${merge.target} and those from ${host}, bringing together what each side meant, and remove every conflict marker. If any conflict marker is left, this result does not pass and has to be reworked.`,
         })
       : t({
@@ -404,7 +404,7 @@ function remoteMergeSection(merge: MergeInProgress): string {
   return t({
     zh: `## 未完成的合并
 
-这个 Run 要把 ${subject} 合并进本地的 ${merge.target}：两边已经分叉，Master 自己合并没有成功。Master 已经在工作目录里开始合并这个提交（git merge --no-ff --no-commit），还没有提交。${conflicts}
+这个 Run 要把${zhAfter(subject)} 合并进本地的 ${merge.target}：两边已经分叉，Master 自己合并没有成功。Master 已经在工作目录里开始合并这个提交（git merge --no-ff --no-commit），还没有提交。${conflicts}
 
 合并后，检查命令要能通过。
 

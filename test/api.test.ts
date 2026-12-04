@@ -3591,6 +3591,8 @@ backlog:
       config: 'backlog:\n  repos:\n    demo:\n      template: dev\n      push: true\n',
       github: gh,
       repoDir,
+      // The Master's merge of the remote's commits goes through whenever it does not conflict.
+      verifyCommands: [],
     });
     h = t;
     const repoStatus = async () =>
@@ -3622,20 +3624,48 @@ backlog:
       error: null,
     });
 
-    // Commits on both sides: diverged, and nothing pushed.
     const other = tmpDir('ares1-other-');
     git(other, 'clone', '-q', remote, '.');
     git(other, 'config', 'user.email', 'other@example.com');
     git(other, 'config', 'user.name', 'Other');
-    const theirs = commit(other, 'theirs.txt');
+
+    // Commits on both sides that merge cleanly: the Master merges them and pushes the merge in
+    // the same round, so no divergence is left to show.
+    const theirsClean = commit(other, 'theirs.txt');
     git(other, 'push', '-q', 'origin', 'main');
-    const ours = commit(repoDir, 'ours.txt');
+    commit(repoDir, 'ours.txt');
     await t.master.backlog.poll();
+    const mergedByMaster = git(repoDir, 'rev-parse', 'main');
+    expect(await sync()).toEqual({
+      lastPull: { at: expect.any(String), commit: theirsClean },
+      lastPush: { at: expect.any(String), commit: mergedByMaster },
+      diverged: null,
+      error: null,
+    });
+    git(other, 'pull', '-q', 'origin', 'main');
+
+    // Both sides change README.md: the merge conflicts and goes to a Run, which stays queued
+    // with the work switch off; nothing is pushed meanwhile.
+    t.master.engine.setWorking(false);
+    writeFile(join(other, 'README.md'), '# theirs\n');
+    const theirs = commit(other, 'theirs-readme.txt');
+    git(other, 'push', '-q', 'origin', 'main');
+    writeFile(join(repoDir, 'README.md'), '# ours\n');
+    const ours = commit(repoDir, 'ours-readme.txt');
+    await t.master.backlog.poll();
+    const mergeRun = t.master.store.listRuns().find((r) => r.mergeRemote === theirs);
+    if (!mergeRun) throw new Error('no merge Run');
     const diverged = await sync();
     expect(diverged).toEqual({
       lastPull: { at: expect.any(String), commit: theirs },
-      lastPush: created?.lastPush,
-      diverged: { local: ours, remote: theirs, since: expect.any(String) },
+      lastPush: { at: expect.any(String), commit: mergedByMaster },
+      diverged: {
+        local: ours,
+        remote: theirs,
+        since: expect.any(String),
+        mergedBy: 'run',
+        runId: mergeRun.id,
+      },
       error: null,
     });
     // Seen again: still since it was first seen, the pull of this round.
@@ -3644,13 +3674,21 @@ backlog:
     expect(again?.diverged).toEqual(diverged?.diverged);
     expect(again?.lastPull).toEqual({ at: expect.any(String), commit: theirs });
 
+    // The Run is terminated: a human merges now.
+    await t.master.engine.cancel(mergeRun.id);
+    expect((await sync())?.diverged).toEqual({
+      ...diverged?.diverged,
+      mergedBy: 'human',
+      runId: null,
+    });
+
     // Out of reach: the latest failure, what was seen before kept.
     git(repoDir, 'remote', 'set-url', 'origin', join(tmpDir('ares1-gone-'), 'nothing-here'));
     await t.master.backlog.poll();
     expect(await sync()).toEqual({
       lastPull: again?.lastPull,
-      lastPush: created?.lastPush,
-      diverged: diverged?.diverged,
+      lastPush: diverged?.lastPush,
+      diverged: { ...diverged?.diverged, mergedBy: 'human', runId: null },
       error: {
         op: 'pull',
         message: expect.stringMatching(/^从远端 origin 拉取 main 失败：/),
@@ -3660,7 +3698,7 @@ backlog:
 
     // Reached again, the two merged by a human: no divergence, no failure.
     git(repoDir, 'remote', 'set-url', 'origin', remote);
-    git(repoDir, 'merge', '-q', '--no-edit', theirs);
+    git(repoDir, 'merge', '-q', '--no-edit', '-X', 'ours', theirs);
     const merged = git(repoDir, 'rev-parse', 'main');
     await t.master.backlog.poll();
     expect(await sync()).toEqual({

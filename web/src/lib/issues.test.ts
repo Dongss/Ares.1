@@ -439,11 +439,21 @@ describe("a local backlog repo's git remote", () => {
     remoteSync: {
       lastPull: { at: at(17, 55), commit: 'cccc3333dddd4444' },
       lastPush: { at: at(17, 50), commit: 'abcdef1234567890' },
-      diverged: { local: 'aaaa1111bbbb2222', remote: 'cccc3333dddd4444', since: at(17, 40) },
+      diverged: {
+        local: 'aaaa1111bbbb2222',
+        remote: 'cccc3333dddd4444',
+        since: at(17, 40),
+        mergedBy: 'human',
+        runId: null,
+      },
       error: { op: 'push', message: 'Permission denied', at: at(17, 55) },
     },
   } satisfies Pick<BacklogRepoStatus, 'remote' | 'remoteSync'>;
   const nothing = { lastPull: null, lastPush: null, diverged: null, error: null };
+  const mergedBy = (by: 'master' | 'run', runId: string | null = null) => ({
+    remote: 'origin',
+    remoteSync: { ...nothing, diverged: { ...seen.remoteSync.diverged, mergedBy: by, runId } },
+  });
 
   it('tells whether it pushes, and to which remote', () => {
     expect(backlogPushText({ push: true, remote: 'upstream' })).toBe(
@@ -459,8 +469,8 @@ describe("a local backlog repo's git remote", () => {
       { tone: 'muted', text: '上次拉取：17:55:00，origin 上的目标分支在 cccc3333' },
       { tone: 'muted', text: '上次推送：17:50:00（abcdef12）' },
       {
-        tone: 'attention',
-        text: '已分叉（17:40:00 起）：目标分支和远端仓库 origin 上的各有对方没有的提交（本地 aaaa1111，origin cccc3333），不会自动合并，要你手动合并后推送；在此之前不推送',
+        tone: 'danger',
+        text: '已分叉（17:40:00 起）：目标分支和远端仓库 origin 上的各有对方没有的提交（本地 aaaa1111，origin cccc3333）。Master 自己合并时冲突或检查没过，要你手动合并后推送；在此之前不推送',
       },
       {
         tone: 'danger',
@@ -474,6 +484,19 @@ describe("a local backlog repo's git remote", () => {
     expect(remoteSyncLines(pullFailed, now).at(-1)?.text).toBe(
       '从远端仓库 origin 拉取失败（17:55:00），下一轮检查重试：Permission denied',
     );
+  });
+
+  it('tells who merges a divergence: the Master, a Run, linked to, or a human', () => {
+    expect(remoteSyncLines(mergedBy('master'), now).at(-1)).toEqual({
+      tone: 'attention',
+      text: '已分叉（17:40:00 起）：目标分支和远端仓库 origin 上的各有对方没有的提交（本地 aaaa1111，origin cccc3333）。Master 自己合并，检查通过后推送；在此之前不推送',
+    });
+    expect(remoteSyncLines(mergedBy('run', 'run-7'), now).at(-1)).toEqual({
+      tone: 'attention',
+      text: '已分叉（17:40:00 起）：目标分支和远端仓库 origin 上的各有对方没有的提交（本地 aaaa1111，origin cccc3333）。Master 自己合并时冲突或检查没过，交给了一个 Run 合并；它合并后推送',
+      runId: 'run-7',
+    });
+    expect(remoteSyncLines(seen, now)[2]).not.toHaveProperty('runId');
   });
 
   it('tells a remote without the target branch, and nothing seen yet', () => {
@@ -511,19 +534,27 @@ describe("a local backlog repo's git remote", () => {
         now,
       ).map((l) => l.text),
       ...remoteSyncLines({ remote: 'origin', remoteSync: nothing }, now).map((l) => l.text),
+      ...remoteSyncLines(mergedBy('master'), now).map((l) => l.text),
+      ...remoteSyncLines(mergedBy('run', 'run-7'), now).map((l) => l.text),
     ];
     expect(texts).toEqual([
       'Pushed to the remote origin: each check first pulls from it and fast-forwards the target branch, and last pushes what was merged',
       'Not pushed: merges stay in the local target branch, and you push',
       'Last pull: 17:55:00, the target branch on origin at cccc3333',
       'Last push: 17:50:00 (abcdef12)',
-      'Diverged since 17:40:00: the target branch and the one on the remote origin each have commits the other lacks (local aaaa1111, origin cccc3333), and they are not merged by themselves. Merge them by hand and push; until then nothing is pushed',
+      "Diverged since 17:40:00: the target branch and the one on the remote origin each have commits the other lacks (local aaaa1111, origin cccc3333). The Master's merge conflicted or failed the checks: merge them by hand and push; until then nothing is pushed",
       'Pushing to the remote origin failed (17:55:00); retrying at the next check: Permission denied',
       'Last pull: 17:55:00; origin has no target branch yet, which the push creates',
       'Last push: none since the Master started',
       'Pulling from the remote origin failed (17:55:00); retrying at the next check: denied',
       'Last pull: none since the Master started',
       'Last push: none since the Master started',
+      'Last pull: none since the Master started',
+      'Last push: none since the Master started',
+      'Diverged since 17:40:00: the target branch and the one on the remote origin each have commits the other lacks (local aaaa1111, origin cccc3333). The Master merges them and pushes once the checks pass; until then nothing is pushed',
+      'Last pull: none since the Master started',
+      'Last push: none since the Master started',
+      "Diverged since 17:40:00: the target branch and the one on the remote origin each have commits the other lacks (local aaaa1111, origin cccc3333). The Master's merge conflicted or failed the checks, so a Run merges them; pushed once it has",
     ]);
     expect(texts.join('\n')).not.toMatch(/[一-鿿]/);
   });

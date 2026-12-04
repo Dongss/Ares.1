@@ -855,6 +855,12 @@ function RemoteSync({ repo }: { repo: BacklogRepoStatus }) {
         {remoteSyncLines(repo).map((line) => (
           <div key={line.text} className={REMOTE_SYNC_CLASS[line.tone]}>
             {line.text}
+            {line.runId && (
+              <>
+                {' '}
+                <a href={href.run(line.runId)}>{t({ zh: '查看 Run', en: 'View Run' })}</a>
+              </>
+            )}
           </div>
         ))}
       </dd>

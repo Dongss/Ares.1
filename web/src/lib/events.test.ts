@@ -588,6 +588,59 @@ describe('globalEventText', () => {
     }
   });
 
+  it("names the git remote in a local backlog repo's merge of a divergence (platform: git)", () => {
+    const git = { platform: 'git', remoteName: 'origin', repo: 'demo', branch: 'main' };
+    const pair = { ...git, local: 'aaaaaaaa1111', remote: 'cccc33334444' };
+    const created = { ...pair, runId: 'run-7' };
+    const merged = { ...pair, merge: 'dddddddd5555' };
+    const { remoteName: _, ...unnamed } = git;
+    expect(text('github.diverged_run', created)).toBe(
+      'demo 的 main 和远端仓库 origin 上的分叉了（本地 aaaaaaaa，origin cccc3333），Master 自己没能合并，建了 Run run-7：由编码 Agent 合并远端仓库 origin 上的提交 cccc3333，评审并合并后推送到远端仓库 origin',
+    );
+    expect(text('github.diverged_run', git)).toBe(
+      'demo 的 main 和远端仓库 origin 上的分叉了，Master 自己没能合并，建了一个 Run：由编码 Agent 合并远端仓库 origin 上的新提交，评审并合并后推送到远端仓库 origin',
+    );
+    expect(text('github.diverged_run', unnamed)).toBe(
+      'demo 的 main 和远端仓库上的分叉了，Master 自己没能合并，建了一个 Run：由编码 Agent 合并远端仓库上的新提交，评审并合并后推送到远端仓库',
+    );
+    expect(text('github.merged_remote', merged)).toBe(
+      'demo 的 main 和远端仓库 origin 上的分叉了，Master 自己合并了远端仓库 origin 上的新提交，仓库的检查通过后把分支快进到合并提交（本地 aaaaaaaa 和 origin cccc3333 → dddddddd），随后推送到远端仓库 origin',
+    );
+    for (const [type, data] of [
+      ['github.diverged_run', created],
+      ['github.merged_remote', merged],
+    ] as const) {
+      const zh = text(type, data);
+      expect(zh, type).not.toMatch(/GitHub|GitLab|issue/);
+      // No space between a Chinese word and 远端仓库.
+      expect(zh, type).not.toMatch(/[一-鿿] 远端仓库/);
+      // The same tone and link as GitHub's.
+      const { platform: _p, remoteName: _r, ...github } = data;
+      expect(globalEventTone(ev(type, data)), type).toBe(globalEventTone(ev(type, github)));
+      expect(globalEventLink(ev(type, data)), type).toEqual(globalEventLink(ev(type, github)));
+    }
+
+    setLang('en');
+    expect(text('github.diverged_run', created)).toBe(
+      'Diverged from the remote origin: the Master could not merge main of demo (local aaaaaaaa, origin cccc3333) by itself, so it created Run run-7, whose coding agent merges commit cccc3333 from the remote origin; pushed to the remote origin once the Run is reviewed and merged',
+    );
+    expect(text('github.diverged_run', git)).toBe(
+      'Diverged from the remote origin: the Master could not merge main of demo by itself, so it created a Run, whose coding agent merges the new commits from the remote origin; pushed to the remote origin once the Run is reviewed and merged',
+    );
+    expect(text('github.merged_remote', merged)).toBe(
+      "main of demo had diverged from the remote origin: the Master merged the new commits from the remote origin, and with the repo's checks passing, fast-forwarded the branch to the merge (local aaaaaaaa and origin cccc3333 → dddddddd), to be pushed to the remote origin",
+    );
+    for (const [type, data] of [
+      ['github.diverged_run', created],
+      ['github.diverged_run', unnamed],
+      ['github.merged_remote', merged],
+    ] as const) {
+      const en = text(type, data);
+      expect(en, type).not.toMatch(/GitHub|GitLab|issue/);
+      expect(en, type).not.toMatch(/[一-鿿]/);
+    }
+  });
+
   it("says how the Master's merge of a divergence went", () => {
     const pair = { repo: 'demo', branch: 'main', local: 'aaaaaaaa1111', remote: 'cccc33334444' };
     const conflict = { ...pair, conflict: true, files: ['a.ts', 'b.ts'] };
