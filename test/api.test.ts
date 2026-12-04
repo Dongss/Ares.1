@@ -1,4 +1,5 @@
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -13,6 +14,8 @@ import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parse as parseYaml } from 'yaml';
+import { ClaudeCodeAdapter } from '../src/adapters/claude-code.js';
+import { CodexAdapter } from '../src/adapters/codex.js';
 import { FakeAdapter, type FakeContext } from '../src/adapters/fake.js';
 import { AGENT_GH_TOKEN, AGENT_GITLAB_TOKEN } from '../src/adapters/process.js';
 import { apiTokenFile, ensureApiToken, readApiToken } from '../src/api/auth.js';
@@ -31,6 +34,7 @@ import type {
   AvailabilityView,
   BacklogRepoStatus,
   BacklogStatus,
+  CliInfo,
   ConfigView,
   ConflictWait,
   GitHubStatus,
@@ -84,6 +88,7 @@ import {
 import { TemplateSchema } from '../src/config/schema.js';
 import { InvalidInputError, InvalidStateError } from '../src/engine/engine.js';
 import { storedRunTimes } from '../src/engine/times.js';
+import { redactForGitHub } from '../src/github/redact.js';
 import { setLang } from '../src/i18n.js';
 import { type ExecFile, noticeScript } from '../src/notify/system.js';
 import { testNoticeText } from '../src/notify/test-notice.js';
@@ -2804,8 +2809,21 @@ agents:
     expect(json.warnings['config.yaml']).toEqual([
       expect.stringMatching(/^未知的配置项 upgarde，已忽略/),
     ]);
-    // The CLIs it has adapters for, and whether they run read-only.
-    expect(json.clis).toEqual([{ cli: 'fake', readOnly: true }]);
+    // The CLIs it has adapters for, and whether they run read-only; the fake one starts no
+    // executable, so nothing of it is checked.
+    expect(json.clis).toEqual([
+      {
+        cli: 'fake',
+        readOnly: true,
+        bin: null,
+        found: null,
+        path: null,
+        version: null,
+        problem: null,
+        checkedAt: null,
+        checking: false,
+      },
+    ] satisfies CliInfo[]);
   });
 
   it('exposes config sources, disabled agents and invalid template files', async () => {
@@ -5970,6 +5988,111 @@ github:
       entry: null,
       runs: { attempts: 1, passed: 1, costUnknown: 1 },
     });
+  });
+});
+
+describe('the CLIs on this machine (GET /api/config, POST /api/clis/refresh)', () => {
+  /** An executable sh script at `path`. */
+  function sh(path: string, body: string): string {
+    writeFile(path, `#!/bin/sh\n${body}\n`);
+    chmodSync(path, 0o755);
+    return path;
+  }
+
+  /** A Master whose claude-code and codex start the executables given, beside the fake agents. */
+  const withBins = (claude: string, codex: string) =>
+    harness({
+      master: {
+        adapters: [
+          new ClaudeCodeAdapter(claude),
+          new CodexAdapter(codex),
+          new FakeAdapter(() => done()),
+        ],
+      },
+    });
+
+  const clis = async () => ((await call('GET', '/api/config')).json as ConfigView).clis;
+
+  it('tells whether each CLI is there, where, which version, and checks again when asked', async () => {
+    const bins = tmpDir('ares1-bins-');
+    // Its version names a path under the home directory, which shows as ~.
+    const claude = sh(join(bins, 'claude'), 'echo "2.1.0 (Claude Code) $HOME/.claude"');
+    const codex = join(bins, 'codex');
+    h = await withBins(claude, codex);
+    await waitFor(() => !(h as Harness).master.cliChecks.checking, 'the first check');
+
+    const unchecked = {
+      bin: null,
+      found: null,
+      path: null,
+      version: null,
+      problem: null,
+      checkedAt: null,
+      checking: false,
+    };
+    expect(await clis()).toEqual([
+      {
+        cli: 'claude-code',
+        readOnly: true,
+        bin: claude,
+        found: true,
+        path: redactForGitHub(claude),
+        version: '2.1.0 (Claude Code) ~/.claude',
+        problem: null,
+        checkedAt: expect.any(String),
+        checking: false,
+      },
+      {
+        cli: 'codex',
+        readOnly: true,
+        bin: codex,
+        found: false,
+        path: null,
+        version: null,
+        problem: 'not_found',
+        checkedAt: expect.any(String),
+        checking: false,
+      },
+      // The fake adapter starts no executable: nothing to check.
+      { cli: 'fake', readOnly: true, ...unchecked },
+    ] satisfies CliInfo[]);
+
+    // Installed since, and the other one broken: a refresh answers once it has looked again.
+    sh(codex, 'echo codex-cli 0.172.0');
+    sh(claude, 'exit 1');
+    const refreshed = await call('POST', '/api/clis/refresh');
+    expect(refreshed.status).toBe(200);
+    expect(refreshed.json).toEqual(await clis());
+    expect(refreshed.json).toMatchObject([
+      { cli: 'claude-code', found: true, version: null, problem: 'version_failed' },
+      { cli: 'codex', found: true, version: 'codex-cli 0.172.0', problem: null },
+      { cli: 'fake', found: null },
+    ]);
+  });
+
+  it('opens without waiting for the check, which closing stops', async () => {
+    const bins = tmpDir('ares1-bins-');
+    const claude = sh(join(bins, 'claude'), 'exec sleep 30');
+    h = await withBins(claude, sh(join(bins, 'codex'), 'echo codex-cli 0.172.0'));
+    // Opened while --version still runs (it would take 10 seconds to be given up).
+    expect((await clis())[0]).toMatchObject({ cli: 'claude-code', found: null, checking: true });
+    const started = Date.now();
+    await h.close();
+    h = undefined;
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  it('refuses a refresh from another site, or from elsewhere without a login', async () => {
+    h = await withBins(join(tmpDir('ares1-bins-'), 'claude'), join(tmpDir('ares1-bins-'), 'codex'));
+    const refresh = (headers: Record<string, string>, from = '127.0.0.1') =>
+      (h as Harness).master.app.request(
+        '/api/clis/refresh',
+        { method: 'POST', headers },
+        { incoming: { socket: { remoteAddress: from } } },
+      );
+    expect((await refresh({ origin: 'https://evil.example' })).status).toBe(403);
+    expect((await refresh({}, '203.0.113.5')).status).toBe(401);
+    expect((await refresh({})).status).toBe(200);
   });
 });
 

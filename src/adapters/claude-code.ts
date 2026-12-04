@@ -24,7 +24,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
   readonly cli = 'claude-code';
   readonly supportsReadOnly = true;
 
-  constructor(private readonly bin = 'claude') {}
+  constructor(readonly bin = 'claude') {}
 
   buildArgs(input: StartInput, sessionId: string | undefined): string[] {
     const args = ['-p', '--output-format', 'stream-json', '--verbose', '--model', input.model];

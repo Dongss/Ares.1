@@ -61,7 +61,8 @@ src/
   store/              SQLite store (node:sqlite): store.ts, migrations.ts, types.ts (entity types)
   adapters/           agent adapters: types.ts (interface), claude-code.ts, cursor-agent.ts, codex.ts,
                       fake.ts (tests), process.ts (processes, agents' env), rate-limit.ts,
-                      tool-summary.ts
+                      tool-summary.ts, detect.ts (whether each adapter's CLI is on this machine:
+                      its executable and version, checked in the background and kept)
   engine/
     engine.ts         workflow engine: queue, state machine, checks, rework, agent errors, rollback,
                       approvals, merge, recovery after restart, removing Runs' worktrees
@@ -207,6 +208,7 @@ test/
     (`outageEventDue` after `AGENT_UNREACHABLE_NOTIFY_AFTER_MS`, `outageTold`),
     how often the Master looks at the clock, which gap between two looks is a sleep of the
     machine and which sleeps are one (`SLEEP_CHECK_MS` / `SLEEP_GAP_MS` / `SLEEP_MERGE_MS`),
+    how long a CLI's `--version` may take when the Master checks for it (`CLI_VERSION_TIMEOUT_MS`),
     the redo wait of issues and local proposals (`redoDelayMs` / `redoDueAfter` / `redoDueAt` /
     `proposalRedoDueAt`), how many Runs a requirement gets (`attemptsAllowed`), which local
     proposals a human may start over (`proposalRestartable`) or edit (`proposalEditable`), which local proposals are a

@@ -1,26 +1,48 @@
+import { useEffect } from 'react';
+import type { CliInfo } from '../../../src/api/types.js';
 import { t } from '../../../src/i18n.js';
 import { Badge, Empty, ErrorBox } from '../components/ui.js';
 import {
   type AgentPageRow,
+  agentCliMissing,
   agentPageRow,
   agentStatus,
   agentTotals,
+  cliCheckRow,
+  clisCheckedAt,
+  clisChecking,
   isAgentPageEvent,
 } from '../lib/agents.js';
 import { api } from '../lib/api.js';
 import { formatTime } from '../lib/format.js';
-import { useReloadOn, useResource } from '../lib/hooks.js';
+import { useAction, useReloadOn, useResource } from '../lib/hooks.js';
 import { href } from '../lib/router.js';
+
+/** How often the page asks again while the Master checks the CLIs. */
+const CLI_CHECK_POLL_MS = 1000;
 
 /** Every agent with its executions, outcomes, cost and latest error. */
 export function AgentsPage() {
   const agents = useResource(() => api.agents(), 'agents');
   useReloadOn(agents.reload, isAgentPageEvent, 500);
+  const config = useResource(() => api.config(), 'config');
+  useReloadOn(config.reload, (e) => e.type === 'config.reloaded', 500);
+  const clis = config.data?.clis;
   const rows = agents.data?.map(agentPageRow) ?? [];
+
+  // The Master checks in the background (at start, after a reload): ask again until it is done.
+  const reloadConfig = config.reload;
+  useEffect(() => {
+    if (!clis || !clisChecking(clis)) return;
+    const timer = setTimeout(reloadConfig, CLI_CHECK_POLL_MS);
+    return () => clearTimeout(timer);
+  }, [clis, reloadConfig]);
 
   return (
     <div className="agents-page">
       <h1>Agent</h1>
+      <CliSection clis={clis} error={config.error} reload={reloadConfig} />
+      <h2>{t({ zh: 'Agent 列表', en: 'Agents' })}</h2>
       <p className="hint">
         {t({
           zh: (
@@ -61,7 +83,7 @@ export function AgentsPage() {
         </Empty>
       ) : (
         <div className={agents.loading ? 'card table-wrap reloading' : 'card table-wrap'}>
-          <AgentTable rows={rows} totals={agentTotals(agents.data)} />
+          <AgentTable rows={rows} totals={agentTotals(agents.data)} clis={clis ?? []} />
         </div>
       )}
       <div className="hint agents-notes">
@@ -99,8 +121,103 @@ export function AgentsPage() {
   );
 }
 
-function AgentTable(props: { rows: AgentPageRow[]; totals: ReturnType<typeof agentTotals> }) {
-  const { rows, totals } = props;
+/**
+ * 「本机的 CLI」: whether each CLI the Master has an adapter for is on this machine, where and
+ * which version, and a button to look again (after installing one, say).
+ */
+function CliSection(props: {
+  clis: CliInfo[] | undefined;
+  error: string | undefined;
+  reload: () => void;
+}) {
+  const { clis, error, reload } = props;
+  const action = useAction();
+  const checkedAt = clis ? clisCheckedAt(clis) : null;
+  const checking = action.busy || (clis !== undefined && clisChecking(clis));
+  const dash = <span className="muted">—</span>;
+  return (
+    <section className="agents-clis">
+      <h2>{t({ zh: '本机的 CLI', en: 'CLIs on this machine' })}</h2>
+      <div className="issues-poll">
+        <button
+          type="button"
+          disabled={checking}
+          onClick={async () => {
+            await action.run(() => api.refreshClis());
+            reload();
+          }}
+        >
+          {checking
+            ? t({ zh: '检查中…', en: 'Checking…' })
+            : t({ zh: '重新检查', en: 'Check again' })}
+        </button>
+        {checkedAt && (
+          <span className="muted" title={checkedAt}>
+            {t({ zh: '上次检查 ', en: 'Last checked ' })}
+            {formatTime(checkedAt)}
+          </span>
+        )}
+      </div>
+      <p className="hint">
+        {t({
+          zh: 'Master 在启动时、配置重新加载时找一遍每个 CLI 的可执行文件（config.yaml 的 bins，没写就用默认的名字，在 Master 的 PATH 里找），再运行它的 --version 读版本，不调用任何 Agent 的 API。',
+          en: "At start and whenever the configuration reloads, the Master looks for each CLI's executable (config.yaml's bins, else the default name, looked for in the Master's PATH) and runs its --version; it calls no agent's API.",
+        })}
+      </p>
+      <ErrorBox>{error ?? action.error}</ErrorBox>
+      {!clis ? (
+        !error && <Empty>{t({ zh: '加载中…', en: 'Loading…' })}</Empty>
+      ) : clis.length === 0 ? (
+        <Empty>{t({ zh: 'Master 没有说有哪些 CLI。', en: 'The Master told no CLIs.' })}</Empty>
+      ) : (
+        <div className="card table-wrap">
+          <table className="table">
+            <thead>
+              <tr>
+                <th>CLI</th>
+                <th>{t({ zh: '状态', en: 'State' })}</th>
+                <th>{t({ zh: '可执行文件', en: 'Executable' })}</th>
+                <th>{t({ zh: '版本', en: 'Version' })}</th>
+                <th>{t({ zh: '能以只读方式运行', en: 'Can run read-only' })}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {clis.map(cliCheckRow).map((row) => (
+                <tr key={row.cli}>
+                  <td>
+                    <code>{row.cli}</code>
+                  </td>
+                  <td>
+                    <Badge tone={row.status.tone}>{row.status.label}</Badge>
+                    {row.note && (
+                      <div
+                        className={
+                          row.status.tone === 'danger' ? 'text-danger hint' : 'text-attention hint'
+                        }
+                      >
+                        {row.note}
+                      </div>
+                    )}
+                  </td>
+                  <td>{row.where ? <code>{row.where}</code> : dash}</td>
+                  <td>{row.version ?? dash}</td>
+                  <td>{row.readOnly}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function AgentTable(props: {
+  rows: AgentPageRow[];
+  totals: ReturnType<typeof agentTotals>;
+  clis: readonly CliInfo[];
+}) {
+  const { rows, totals, clis } = props;
   const dash = <span className="muted">—</span>;
   return (
     <table className="table agents-table">
@@ -122,6 +239,7 @@ function AgentTable(props: { rows: AgentPageRow[]; totals: ReturnType<typeof age
       <tbody>
         {rows.map((row) => {
           const status = agentStatus(row.state);
+          const cliMissing = agentCliMissing(row.cli, clis);
           return (
             <tr key={row.id} className={row.state === 'enabled' ? undefined : 'row-off'}>
               <td>
@@ -139,6 +257,7 @@ function AgentTable(props: { rows: AgentPageRow[]; totals: ReturnType<typeof age
               </td>
               <td>
                 <Badge tone={status.tone}>{status.label}</Badge>
+                {cliMissing && <div className="text-danger hint">{cliMissing}</div>}
                 {row.reason && (
                   <div className={row.state === 'invalid' ? 'text-danger hint' : 'hint'}>
                     {row.reason}

@@ -9,7 +9,8 @@
 // Run or a scout waits for an agent that is out of quota or rate-limited, and how long a Run
 // waits for an agent that could not reach its API, when a human is told of an agent's outage (it
 // could not reach its API) and of its end, how often the Master looks at the clock to tell that
-// the machine slept and which gaps are one sleep, how long the raw output of agents is kept, which
+// the machine slept and which gaps are one sleep, how long a CLI's `--version` may take when the
+// Master checks whether it is on this machine, how long the raw output of agents is kept, which
 // worktrees of failed or cancelled Runs of issues are left over for the Master to remove, where a
 // repo's requirements come from (GitHub, GitLab or the local backlog) and how often that source is
 // polled, whether a repo delivers
@@ -1866,6 +1867,12 @@ export function outageTold(events: readonly Pick<EventRow, 'type'>[]): boolean {
   );
   return latest?.type === 'agent.unreachable';
 }
+
+/**
+ * How long `<bin> --version` of a CLI may take when the Master checks whether it is on this
+ * machine (`src/adapters/detect.ts`); past it, it counts as failed (`version_failed`).
+ */
+export const CLI_VERSION_TIMEOUT_MS = 10_000;
 
 /**
  * How often the Master looks at the clock to tell whether the machine slept. Its timers run on a

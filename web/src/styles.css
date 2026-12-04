@@ -2516,6 +2516,12 @@ button.flow-stage-body:hover:not(:disabled) {
 .agents-notes p {
   margin: 4px 0;
 }
+.agents-clis {
+  margin-bottom: 24px;
+}
+.agents-clis .hint {
+  max-width: 720px;
+}
 .agents-error {
   min-width: 220px;
   max-width: 360px;
