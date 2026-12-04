@@ -29,7 +29,7 @@ import {
   pendingTimeout,
   verdictLabel,
 } from '../../../src/engine/discussion.js';
-import { join, t } from '../../../src/i18n.js';
+import { join, t, zhAfter } from '../../../src/i18n.js';
 import { enRemote, eventHost, zhRemote } from '../../../src/notify/notice.js';
 import {
   type AssessmentEntry,
@@ -1170,6 +1170,34 @@ function serviceEventText(
 }
 
 /**
+ * A service a previous Master left running on this machine, whose process group the Master ended
+ * (`service.leftover_killed`): on the Run's page (`run`), or among the Master's events when the
+ * Run is no longer there (`master`), naming it by the id in the data. Fields the data lacks are
+ * left out.
+ */
+export function leftoverServiceKilledText(
+  data: EventRow['data'],
+  where: 'run' | 'master' = 'run',
+): string {
+  const { pgid, command, runId } = data;
+  const group = typeof pgid === 'number' ? ` ${pgid}` : '';
+  const started =
+    typeof command === 'string' && command !== ''
+      ? t({ zh: `（启动命令 \`${command}\`）`, en: ` (start command \`${command}\`)` })
+      : '';
+  const of =
+    where === 'run'
+      ? t({ zh: '这个 Run 的服务', en: "this Run's service" })
+      : typeof runId === 'string' && runId !== ''
+        ? t({ zh: `Run ${runId} 的服务`, en: `the service of Run ${runId}` })
+        : t({ zh: '一个 Run 的服务', en: 'the service of a Run' });
+  return t({
+    zh: `上一个 Master 没停掉${zhAfter(of)}就退出了（崩溃、被强行结束或机器断电），留下的进程组${group}${started}已经结束`,
+    en: `A previous Master stopped without stopping ${of} (it crashed, was killed or the machine lost power); the process group${group} it left${started} was ended`,
+  });
+}
+
+/**
  * What a review or an acceptance left in the worktree and the Master dropped, as they change no
  * code (`review.changes_discarded` / `acceptance.changes_discarded`): its commits, uncommitted
  * changes, and the Run's branch checked out again when it had switched away. null for other
@@ -1327,6 +1355,7 @@ export function eventText(
   if (command !== null) return command;
   const service = serviceEventText(event, stages);
   if (service !== null) return service;
+  if (event.type === 'service.leftover_killed') return leftoverServiceKilledText(event.data);
   const discarded = checkerDiscardText(event);
   if (discarded !== null) return discarded;
   if (event.type === 'task.rate_limited') {

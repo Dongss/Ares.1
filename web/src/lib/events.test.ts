@@ -32,6 +32,10 @@ const SAMPLES: [string, Record<string, unknown>][] = [
   ['master.working', { on: false }],
   ['logs.pruned', { runs: 3, scouts: 2, files: 12, bytes: 5 * 1024 * 1024 }],
   [
+    'service.leftover_killed',
+    { runId: 'run-gone', stageRunId: 'stage-1', pgid: 4321, command: 'npm start' },
+  ],
+  [
     'store.backup_restored',
     {
       backup: '/h/data/ares1.db.bak-v40-x',
@@ -347,6 +351,20 @@ describe('globalEventText', () => {
     );
     expect(text('master.slept', {})).toBe(
       'The machine slept for a while; the Master could do nothing meanwhile',
+    );
+  });
+
+  it('names the Run, no longer there, whose service a previous Master left running', () => {
+    const data = { runId: 'run-gone', stageRunId: 'stage-1', pgid: 4321, command: 'npm start' };
+    expect(text('service.leftover_killed', data)).toBe(
+      '上一个 Master 没停掉 Run run-gone 的服务就退出了（崩溃、被强行结束或机器断电），留下的进程组 4321（启动命令 `npm start`）已经结束',
+    );
+    expect(text('service.leftover_killed', {})).toBe(
+      '上一个 Master 没停掉一个 Run 的服务就退出了（崩溃、被强行结束或机器断电），留下的进程组已经结束',
+    );
+    setLang('en');
+    expect(text('service.leftover_killed', data)).toBe(
+      'A previous Master stopped without stopping the service of Run run-gone (it crashed, was killed or the machine lost power); the process group 4321 it left (start command `npm start`) was ended',
     );
   });
 
