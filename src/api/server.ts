@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
-import { Hono } from 'hono';
+import { Hono, type MiddlewareHandler } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
 import type { LocalBacklog } from '../backlog/local.js';
@@ -518,6 +518,90 @@ function issueLines(error: z.ZodError, whole: string): string[] {
 
 const joinProblems = (problems: readonly string[]) => problems.join(t({ zh: '；', en: '; ' }));
 
+/** The host names of this machine's loopback the API answers to, lower case. */
+const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(['127.0.0.1', 'localhost', '[::1]']);
+
+/**
+ * Whether a Host header (or a URL's host) names this machine's loopback: 127.0.0.1, localhost or
+ * [::1], any port, any case. Anything else, an address with user info or a path included, is not.
+ */
+export function isLoopbackHost(host: string): boolean {
+  const m = /^(\[[^\]]*\]|[^:[\]/@\s]*)(?::\d*)?$/.exec(host);
+  return m !== null && LOOPBACK_HOSTS.has((m[1] as string).toLowerCase());
+}
+
+/**
+ * Whether an Origin header is a page served from this machine's loopback over http: the
+ * dashboard from the Master, or from its dev server. Any port: a process on this machine can reach
+ * the API directly anyway, and the Master's port is configurable. `null` (sandboxed frames, files)
+ * is not.
+ */
+export function isLoopbackOrigin(origin: string): boolean {
+  const m = /^http:\/\/(.+)$/i.exec(origin);
+  return m !== null && isLoopbackHost(m[1] as string);
+}
+
+const WRITE_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+/** Whether a Content-Type header says JSON, whatever its parameters (charset and the like). */
+function isJsonType(contentType: string | undefined): boolean {
+  return contentType?.split(';')[0]?.trim().toLowerCase() === 'application/json';
+}
+
+/**
+ * The checks every request goes through before any route. The API has no login, and listening on
+ * 127.0.0.1 alone does not keep out the web pages the user opens on this machine:
+ * - the Host must be a loopback name, so that a page whose own domain was rebound to 127.0.0.1
+ *   (DNS rebinding) can neither read the API nor write to it as its own origin (403);
+ * - a write (POST, PUT, PATCH, DELETE) carrying an Origin must come from a loopback page, so that
+ *   another site cannot send one cross-site (403); without an Origin (curl, scripts) it passes;
+ * - a write with a body must say it is JSON, so that a form or a text/plain request, which
+ *   browsers send cross-site without asking first, is never read as one (415).
+ */
+const localOnly: MiddlewareHandler = async (c, next) => {
+  const host = c.req.header('host') ?? new URL(c.req.url).host;
+  if (!isLoopbackHost(host)) {
+    return c.json(
+      {
+        error: t({
+          zh: `拒绝请求：Host 头 ${host} 不是本机地址，只接受 127.0.0.1、localhost 或 [::1]`,
+          en: `Request refused: the Host header ${host} is not this machine; only 127.0.0.1, localhost or [::1] are accepted`,
+        }),
+      },
+      403,
+    );
+  }
+  if (WRITE_METHODS.has(c.req.method)) {
+    const origin = c.req.header('origin');
+    if (origin !== undefined && !isLoopbackOrigin(origin)) {
+      return c.json(
+        {
+          error: t({
+            zh: `拒绝跨站请求：来源 ${origin} 不是本机的页面`,
+            en: `Cross-site request refused: the origin ${origin} is not a page on this machine`,
+          }),
+        },
+        403,
+      );
+    }
+    // Read through the request, which keeps the body for the route. Real HTTP requests other than
+    // GET and HEAD always have a body stream, empty or not, so whether there is a body is told by
+    // its bytes.
+    if (!isJsonType(c.req.header('content-type')) && (await c.req.arrayBuffer()).byteLength > 0) {
+      return c.json(
+        {
+          error: t({
+            zh: '请求体要用 JSON：Content-Type 必须是 application/json',
+            en: 'The request body must be JSON: Content-Type must be application/json',
+          }),
+        },
+        415,
+      );
+    }
+  }
+  await next();
+};
+
 /** A request's JSON body; an empty object when it has none or it is not JSON. */
 async function rawBody(c: { req: { json: () => Promise<unknown> } }): Promise<unknown> {
   try {
@@ -560,7 +644,8 @@ function sourceRejected(problems: readonly string[]): RepoSourceRejected {
 
 /**
  * HTTP API of the Master. The dashboard uses these endpoints; so can scripts and tests.
- * Listens on 127.0.0.1 only: there is no login.
+ * There is no login: the Master listens on 127.0.0.1 only, and `localOnly` turns away what a web
+ * page could still send there (a foreign Host, a foreign Origin on a write, a body not JSON).
  */
 export function createApi(deps: ApiDeps): Hono {
   const { store, engine, issues, gitlabIssues, backlog, upgrader, version, config } = deps;
@@ -583,6 +668,9 @@ export function createApi(deps: ApiDeps): Hono {
             : 500;
     return c.json({ error: err.message }, status);
   });
+
+  // Before every route, the health check, the stream and the dashboard's files included.
+  app.use(localOnly);
 
   const health = (): HealthView => {
     const activeRuns = engine.activeRunIds;

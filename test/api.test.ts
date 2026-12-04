@@ -8,12 +8,14 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parse as parseYaml } from 'yaml';
 import type { FakeContext } from '../src/adapters/fake.js';
 import { AGENT_GH_TOKEN, AGENT_GITLAB_TOKEN } from '../src/adapters/process.js';
+import { isLoopbackHost, isLoopbackOrigin } from '../src/api/server.js';
 import { stageServices } from '../src/api/services.js';
 import { statsSince } from '../src/api/stats.js';
 import type {
@@ -7719,5 +7721,289 @@ describe('PUT /api/repos/:id/source', () => {
     expect(JSON.stringify([missing.json, invalid.json, pushed.json, conflict.json])).not.toMatch(
       /[一-鿿]/,
     );
+  });
+});
+
+describe('requests a web page could send (Host, Origin, Content-Type)', () => {
+  const CONFIG = `
+backlog:
+  repos:
+    demo:
+      template: dev
+`;
+  const REQUIREMENT = { repo: 'demo', title: '导出 CSV', what: '在 Run 列表页加导出按钮' };
+
+  /** A request through the app, with the headers given and no others. */
+  async function send(
+    method: string,
+    path: string,
+    headers: Record<string, string>,
+    body?: string,
+  ): Promise<{ status: number; json: { error?: string } | null }> {
+    const res = await (h as Harness).master.app.request(path, { method, headers, body });
+    const text = await res.text();
+    const isJson = res.headers.get('content-type')?.includes('application/json');
+    return { status: res.status, json: isJson && text ? JSON.parse(text) : null };
+  }
+
+  /** A real HTTP request to the listening Master, with the headers given (Host included). */
+  function http(
+    port: number,
+    method: string,
+    path: string,
+    headers: Record<string, string>,
+    body?: string,
+  ): Promise<{ status: number; text: string }> {
+    return new Promise((resolve, reject) => {
+      const req = httpRequest({ host: '127.0.0.1', port, method, path, headers }, (res) => {
+        let text = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk: string) => {
+          text += chunk;
+        });
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, text }));
+      });
+      req.on('error', reject);
+      req.end(body);
+    });
+  }
+
+  const counts = () => ({
+    proposals: (h as Harness).master.store.listProposals().length,
+    runs: (h as Harness).master.store.listRuns().length,
+  });
+
+  it('tells loopback hosts and origins from others', () => {
+    for (const host of [
+      '127.0.0.1',
+      '127.0.0.1:4870',
+      'localhost',
+      'LocalHost:4871',
+      '[::1]',
+      '[::1]:4870',
+    ]) {
+      expect(isLoopbackHost(host), host).toBe(true);
+    }
+    for (const host of [
+      '',
+      'evil.example',
+      'evil.example:4870',
+      'localhost.evil.example',
+      '127.0.0.1.nip.io:4870',
+      'evil.example@127.0.0.1',
+      '127.0.0.1:abc',
+      '127.0.0.2',
+      '0.0.0.0',
+      '[::2]:4870',
+      'localhost/',
+    ]) {
+      expect(isLoopbackHost(host), host).toBe(false);
+    }
+    for (const origin of [
+      'http://127.0.0.1:4870',
+      'http://localhost:4871',
+      'http://[::1]:4870',
+      'http://localhost',
+    ]) {
+      expect(isLoopbackOrigin(origin), origin).toBe(true);
+    }
+    for (const origin of [
+      'null',
+      'https://evil.example',
+      'http://evil.example:4870',
+      'https://127.0.0.1:4870',
+      'file://',
+      'http://127.0.0.1:4870/',
+      'http://localhost.evil.example',
+    ]) {
+      expect(isLoopbackOrigin(origin), origin).toBe(false);
+    }
+  });
+
+  it('refuses a write from another site, keeping nothing of it', async () => {
+    h = await harness({ config: CONFIG });
+    const json = { 'content-type': 'application/json' };
+    const before = counts();
+    const res = await send(
+      'POST',
+      '/api/proposals',
+      { ...json, origin: 'https://evil.example' },
+      JSON.stringify(REQUIREMENT),
+    );
+    expect(res).toEqual({
+      status: 403,
+      json: { error: '拒绝跨站请求：来源 https://evil.example 不是本机的页面' },
+    });
+    // A write with no body, and a sandboxed page's origin, are refused all the same.
+    const run = h.run();
+    expect(
+      (await send('POST', `/api/runs/${run.id}/cancel`, { origin: 'https://evil.example' })).status,
+    ).toBe(403);
+    expect(
+      (await send('PUT', '/api/working', { ...json, origin: 'null' }, '{"on":false}')).status,
+    ).toBe(403);
+    expect(counts()).toEqual({ proposals: before.proposals, runs: before.runs + 1 });
+    expect(h.master.store.getRun(run.id).status).not.toBe('cancelled');
+    expect(h.master.store.working).toBe(true);
+    expect(h.master.store.listGlobalEventsOfType('proposal.created')).toEqual([]);
+    // Reading carries no Origin check: the browser keeps another site from reading the answer.
+    expect((await send('GET', '/api/runs', { origin: 'https://evil.example' })).status).toBe(200);
+  });
+
+  it('refuses a body that is not JSON', async () => {
+    h = await harness({ config: CONFIG });
+    for (const type of ['text/plain', 'application/x-www-form-urlencoded', undefined]) {
+      const headers: Record<string, string> = type ? { 'content-type': type } : {};
+      expect(await send('POST', '/api/proposals', headers, JSON.stringify(REQUIREMENT))).toEqual({
+        status: 415,
+        json: { error: '请求体要用 JSON：Content-Type 必须是 application/json' },
+      });
+    }
+    expect(counts()).toEqual({ proposals: 0, runs: 0 });
+    // JSON with its charset is JSON.
+    const kept = await send(
+      'POST',
+      '/api/proposals',
+      { 'content-type': 'Application/JSON; charset=utf-8' },
+      JSON.stringify({ ...REQUIREMENT, start: false }),
+    );
+    expect(kept.status).toBe(201);
+    // A write without a body needs no Content-Type.
+    const run = h.run();
+    expect((await send('POST', `/api/runs/${run.id}/cancel`, {})).status).toBe(200);
+    expect(h.master.store.getRun(run.id).status).toBe('cancelled');
+  });
+
+  it('refuses a Host that is not this machine, reads included', async () => {
+    h = await harness({ config: CONFIG });
+    for (const path of ['/api/runs', '/api/health', '/api/stream', '/']) {
+      expect(await send('GET', path, { host: 'evil.example:4870' }), path).toEqual({
+        status: 403,
+        json: {
+          error:
+            '拒绝请求：Host 头 evil.example:4870 不是本机地址，只接受 127.0.0.1、localhost 或 [::1]',
+        },
+      });
+    }
+    expect(
+      (
+        await send(
+          'POST',
+          '/api/proposals',
+          { host: 'evil.example:4870', 'content-type': 'application/json' },
+          JSON.stringify(REQUIREMENT),
+        )
+      ).status,
+    ).toBe(403);
+    expect(counts()).toEqual({ proposals: 0, runs: 0 });
+    for (const host of ['127.0.0.1:4870', 'localhost:4871', '[::1]:4870']) {
+      expect((await send('GET', '/api/runs', { host })).status, host).toBe(200);
+    }
+  });
+
+  it('lets the dashboard, its dev server and curl in', async () => {
+    h = await harness({ config: CONFIG });
+    const json = { 'content-type': 'application/json' };
+    // The dashboard served by the Master, and by its dev server: the proxy keeps their Host.
+    const pages = [
+      { host: '127.0.0.1:4870', origin: 'http://127.0.0.1:4870' },
+      { host: 'localhost:4871', origin: 'http://localhost:4871' },
+    ];
+    for (const page of pages) {
+      const written = await send(
+        'POST',
+        '/api/proposals',
+        { ...json, ...page },
+        JSON.stringify({ ...REQUIREMENT, start: false }),
+      );
+      expect(written.status, page.origin).toBe(201);
+    }
+    // curl and scripts send no Origin.
+    expect(
+      (await send('POST', '/api/proposals', json, JSON.stringify({ ...REQUIREMENT, start: false })))
+        .status,
+    ).toBe(201);
+    expect(counts()).toEqual({ proposals: 3, runs: 0 });
+    expect((await send('GET', '/api/health', {})).status).toBe(200);
+  });
+
+  it('applies over real HTTP, where every write has a body stream', async () => {
+    h = await harness({ config: CONFIG });
+    await h.master.listen(0);
+    const port = h.master.port;
+    // The health check of scripts/keepalive.sh and scripts/self-upgrade.sh.
+    const health = await http(port, 'GET', '/api/health', {});
+    expect(health.status).toBe(200);
+    expect(JSON.parse(health.text)).toMatchObject({ ok: true });
+    expect((await http(port, 'GET', '/api/runs', { host: 'evil.example:4870' })).status).toBe(403);
+    // curl -X POST with no data: no body, so no Content-Type needed.
+    const run = h.run();
+    const cancelled = await http(port, 'POST', `/api/runs/${run.id}/cancel`, {});
+    expect(cancelled.status).toBe(200);
+    // The dashboard's fetch of a write with no body sends Content-Length: 0.
+    const fetched = await http(port, 'POST', '/api/backlog/poll', {
+      origin: `http://127.0.0.1:${port}`,
+      'content-length': '0',
+    });
+    expect(fetched.status).toBe(200);
+    const plain = await http(
+      port,
+      'POST',
+      '/api/proposals',
+      { 'content-type': 'text/plain' },
+      JSON.stringify(REQUIREMENT),
+    );
+    expect(plain.status).toBe(415);
+    const chunked = await http(
+      port,
+      'POST',
+      '/api/proposals',
+      { 'transfer-encoding': 'chunked' },
+      JSON.stringify(REQUIREMENT),
+    );
+    expect(chunked.status).toBe(415);
+    const foreign = await http(
+      port,
+      'POST',
+      '/api/proposals',
+      { 'content-type': 'application/json', origin: 'https://evil.example' },
+      JSON.stringify(REQUIREMENT),
+    );
+    expect(foreign.status).toBe(403);
+    expect(counts()).toEqual({ proposals: 0, runs: 1 });
+    const written = await http(
+      port,
+      'POST',
+      '/api/proposals',
+      { 'content-type': 'application/json', origin: `http://127.0.0.1:${port}` },
+      JSON.stringify({ ...REQUIREMENT, start: false }),
+    );
+    expect(written.status).toBe(201);
+  });
+
+  it('answers in English', async () => {
+    h = await harness({ config: `language: en\n${CONFIG}` });
+    const refused = [
+      await send('GET', '/api/runs', { host: 'evil.example' }),
+      await send(
+        'POST',
+        '/api/proposals',
+        { 'content-type': 'application/json', origin: 'https://evil.example' },
+        JSON.stringify(REQUIREMENT),
+      ),
+      await send('POST', '/api/proposals', { 'content-type': 'text/plain' }, '{}'),
+    ];
+    expect(refused.map((r) => [r.status, r.json?.error])).toEqual([
+      [
+        403,
+        'Request refused: the Host header evil.example is not this machine; only 127.0.0.1, localhost or [::1] are accepted',
+      ],
+      [
+        403,
+        'Cross-site request refused: the origin https://evil.example is not a page on this machine',
+      ],
+      [415, 'The request body must be JSON: Content-Type must be application/json'],
+    ]);
+    expect(JSON.stringify(refused)).not.toMatch(/[一-鿿]/);
   });
 });

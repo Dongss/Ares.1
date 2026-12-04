@@ -14,6 +14,16 @@ node dist/cli.js      # 数据目录 ~/.ares1（或 $ARES1_HOME），端口 4870
 
 第一次启动时，Master 会在数据目录写入默认配置：`config.yaml`、`agents.yaml` 和 `workflows/self-dev.yaml`。`config.yaml` 的 `language` 会按系统语言写成 `zh` 或 `en`，它决定 issue 评论、通知和给 Agent 的提示词用哪种语言，也是看板的默认语言。看板顶栏可以单独切换语言，选择保存在浏览器里。
 
+### HTTP API 只接受本机的请求
+
+看板用的 HTTP API（`/api/…`）没有登录。只监听 127.0.0.1 挡不住同一台机器上打开的网页：任何网页都能向 `http://127.0.0.1:4870` 发跨站请求，比如写一条马上开工的需求，让 Agent 照着网页给的文字改代码、跑命令；把自己的域名重新解析到 127.0.0.1（DNS 重绑定）的网页还能读取 API 的数据。所以 Master 在所有路由之前检查每个请求（健康检查、`/api/stream` 和看板的页面文件也在内）：
+
+- **Host**：主机名只能是 `127.0.0.1`、`localhost` 或 `[::1]`（不分大小写，端口不限），否则返回 403。用别的名字（包括指向本机的域名、`0.0.0.0`）访问 Master 都不行。
+- **Origin**：写请求（`POST`、`PUT`、`PATCH`、`DELETE`）带了 `Origin` 头时，它必须是本机回环地址上的 http 页面：`http://127.0.0.1`、`http://localhost` 或 `http://[::1]`，端口不限（Master 自己的端口、看板开发服务器的 4871 都行），否则返回 403，`Origin: null`（沙箱里的页面、本地文件）也是 403。不带 `Origin` 的请求（curl、脚本）照常放行。读请求不检查 `Origin`：别的网站读不到 Master 的应答，因为它不发 CORS 头。
+- **Content-Type**：带请求体的写请求，`Content-Type` 必须是 `application/json`（可以带 `charset` 等参数），否则返回 415；没有请求体的写请求（比如 `curl -X POST http://127.0.0.1:4870/api/runs/<id>/approve`）不用写。浏览器跨站发 `text/plain` 或表单的请求不用先问服务器，所以这类请求体一律不读。
+
+三种拒绝的应答和别的错误一样是 `{ "error": "…" }`，文字用 Master 的语言。看板（无论由 Master 提供，还是 `npm run dev:web` 的开发服务器转发过来）、`scripts/keepalive.sh` 和 `scripts/self-upgrade.sh` 的健康检查都满足这些条件，不受影响。用脚本调用 API 时，带请求体的要加 `-H 'content-type: application/json'`。
+
 ## 数据目录
 
 | 路径 | 内容 |
