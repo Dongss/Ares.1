@@ -10,6 +10,7 @@ import type {
   HealthView,
   IterationView,
   KeptWorkspace,
+  LoginReason,
   NotifyTestResult,
   ProposalAccepted,
   ProposalRestarted,
@@ -28,6 +29,7 @@ import type {
   RepoView,
   RunDetail,
   RunSummary,
+  SessionView,
   StatsView,
   UpgradeStatus,
 } from '../../../src/api/types.js';
@@ -41,9 +43,23 @@ import type {
   Scout,
   ScoutProposal,
 } from '../../../src/store/types.js';
+import { loginGeneration, loginRequiredReason, markLoginNeeded } from './session.js';
 import { type StatsFilter, statsQuery } from './stats.js';
 
+/** What an error answer says besides its message and problems, by its structured fields. */
+export interface ApiErrorDetails {
+  /** A 429's wait before the source address may try a token again (`LoginLocked`). */
+  retryAfterMs?: number | null;
+  /** A 401's reason when it asks for a login (`LoginRequired`). */
+  loginReason?: LoginReason | null;
+}
+
 export class ApiError extends Error {
+  /** A 429's wait before the source address may try a token again; null for other answers. */
+  readonly retryAfterMs: number | null;
+  /** Why the API asks for a login, when this is a 401 that does; else null. */
+  readonly loginReason: LoginReason | null;
+
   constructor(
     message: string,
     readonly status: number,
@@ -51,9 +67,21 @@ export class ApiError extends Error {
     readonly problems: readonly string[] = [],
     /** The variables with a problem, when the answer says which (`RepoEnvRejected`); else empty. */
     readonly variables: readonly RepoEnvVarProblem[] = [],
+    details: ApiErrorDetails = {},
   ) {
     super(message);
+    this.retryAfterMs = details.retryAfterMs ?? null;
+    this.loginReason = details.loginReason ?? null;
   }
+}
+
+/** The `retryAfterMs` of a 429's answer (`LoginLocked`); null when it has none. */
+function retryAfterOf(status: number, data: unknown): number | null {
+  if (status !== 429 || !data || typeof data !== 'object' || !('retryAfterMs' in data)) return null;
+  const { retryAfterMs } = data as { retryAfterMs: unknown };
+  return typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs >= 0
+    ? retryAfterMs
+    : null;
 }
 
 /** The `problems` of an error answer: its strings, when it has such a list. */
@@ -77,12 +105,17 @@ function variablesOf(data: unknown): RepoEnvVarProblem[] {
   );
 }
 
+/**
+ * A request of the API. An error answer throws an ApiError; a 401 asking for a login also marks
+ * the dashboard as needing one, so that it shows its login page.
+ */
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const init: RequestInit = { method };
   if (body !== undefined) {
     init.headers = { 'content-type': 'application/json' };
     init.body = JSON.stringify(body);
   }
+  const since = loginGeneration();
   let res: Response;
   try {
     res = await fetch(path, init);
@@ -105,7 +138,12 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
             zh: `请求失败（HTTP ${res.status}）`,
             en: `Request failed (HTTP ${res.status})`,
           });
-    throw new ApiError(message, res.status, problemsOf(data), variablesOf(data));
+    const loginReason = loginRequiredReason(res.status, data);
+    if (loginReason !== null) markLoginNeeded(loginReason, since);
+    throw new ApiError(message, res.status, problemsOf(data), variablesOf(data), {
+      retryAfterMs: retryAfterOf(res.status, data),
+      loginReason,
+    });
   }
   return data as T;
 }
@@ -138,6 +176,15 @@ export type ProposalEdit = Partial<Omit<RequirementInput, 'repo' | 'start'>>;
 
 export const api = {
   health: () => request<HealthView>('GET', '/api/health'),
+  /** Whether this browser needs no login (it is on the Master's machine), and is logged in. */
+  session: () => request<SessionView>('GET', '/api/session'),
+  /**
+   * Logs in with the access token: the Master sets a session cookie. A wrong token is a 401; a
+   * source address locked out after wrong ones a 429 with `retryAfterMs`.
+   */
+  login: (token: string) => request<{ ok: true }>('POST', '/api/session', { token }),
+  /** Ends this browser's session; the Master drops its cookie. */
+  logout: () => request<{ ok: true }>('DELETE', '/api/session'),
   setWorking: (on: boolean) => request<HealthView>('PUT', '/api/working', { on }),
   /** Sends a test notification through each channel the Master notifies by. */
   notifyTest: () => request<NotifyTestResult>('POST', '/api/notify/test'),

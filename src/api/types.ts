@@ -895,11 +895,19 @@ export interface SessionView {
   loggedIn: boolean;
 }
 
+/**
+ * Why the API asks for a login: `login` = the request showed no token, `wrong_token` = the token
+ * it gave is not the access token, `no_token` = the data directory holds no token yet, so no
+ * login can succeed until one is made.
+ */
+export type LoginReason = 'login' | 'wrong_token' | 'no_token';
+
 /** The 401 of the API to a request that needs a login and has none, or a wrong token. */
 export interface LoginRequired {
   error: string;
   /** Always true: tells the dashboard to show its login page. */
   login: true;
+  reason: LoginReason;
 }
 
 /** The 429 of the API while the request's source address may not try a token again. */

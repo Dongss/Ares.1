@@ -147,14 +147,16 @@ scripts/
   find-node.sh        finds the node to run the Master with (sourced by the other scripts)
   webhook.sh          the scripts' webhook notification when the Master is down
 web/                  dashboard (React + Vite)
-  src/App.tsx         top bar (navigation, work, notification and language switches) and routing
+  src/App.tsx         top bar (navigation, work, notification and language switches, logout) and
+                      routing; the login page instead of the pages while the API asks for a login
   src/pages/          Home, RunDetail, Issues, Iterations, Stats, Agents, Events, Workspaces, Repos,
-                      Config, Guide
+                      Config, Guide, Login (the access token form, for a browser on another machine)
   src/components/     ui.tsx (common), AgentOutput, Attempts, DiffPanel, FlowChart, IterationCard,
                       Notifications, WorkSwitch, RepoForms (a repo's register, commands, service,
                       trial and source forms), OnboardWizard (the Repos page's wizard bringing a
                       project in)
-  src/lib/            API calls, SSE, routing, language choice, formatting, each page's pure logic
+  src/lib/            API calls, SSE, whether a login is needed (session.ts), routing, language
+                      choice, formatting, each page's pure logic
   src/styles.css      all styles
 docs/                 documents for people besides the README (in Chinese)
   examples/           configuration examples laid out like a data directory

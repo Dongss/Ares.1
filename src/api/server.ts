@@ -130,6 +130,7 @@ import type {
   LiveAgentEvent,
   LiveNotice,
   LoginLocked,
+  LoginReason,
   LoginRequired,
   NotifyTestResult,
   ProposalAccepted,
@@ -264,6 +265,9 @@ function bearerToken(header: string | undefined): string | null {
   const match = header ? /^Bearer[ \t]+(\S+)[ \t]*$/i.exec(header) : null;
   return match?.[1] ?? null;
 }
+
+/** How often an open stream looks whether the session it was opened with has ended. */
+const STREAM_LOGIN_CHECK_MS = 60_000;
 
 /** The longest token POST /api/session reads; a valid one is far shorter. */
 const LOGIN_TOKEN_MAX = 1024;
@@ -676,11 +680,12 @@ function sourceRejected(problems: readonly string[]): RepoSourceRejected {
  * A request from this machine itself (`isLocalRequest`: a loopback peer, a loopback Host, no
  * proxy's headers) needs no login. Any other request of the API needs the access token: a
  * session cookie a login (POST /api/session) set, or the token as `Authorization: Bearer`;
- * without either it gets a 401 with `login: true`. Wrong tokens count against the source address
- * (`LoginLimiter`), which is locked out for longer after each (429). Open to all are GET
- * /api/health (only `{ ok }` without a login), the login and logout, and replacing the token
- * (POST /api/session/rotate), which answers this machine only. The dashboard's files need no
- * login: it shows its login page when the API answers 401.
+ * without either it gets a 401 with `login: true` and why (`reason`). Wrong tokens count against
+ * the source address (`LoginLimiter`), which is locked out for longer after each (429). Open to
+ * all are GET /api/health (only `{ ok }` without a login), the login and logout, and replacing the
+ * token (POST /api/session/rotate), which answers this machine only. A live stream ends with the
+ * login it was opened with (a logout, a new token, the session's end). The dashboard's files need
+ * no login: it shows its login page when the API answers 401.
  */
 export function createApi(deps: ApiDeps): Hono {
   const { store, engine, issues, gitlabIssues, backlog, upgrader, version, config } = deps;
@@ -723,10 +728,12 @@ export function createApi(deps: ApiDeps): Hono {
     return token !== null && tokensMatch(given, token);
   };
 
-  /** The 401 of a request with no login, or a wrong token. */
-  const loginRequired = (c: Context, text: () => string) => {
-    const error = readApiToken(deps.paths) === null ? noTokenYet() : text();
-    return c.json({ error, login: true } satisfies LoginRequired, 401);
+  /** The 401 of a request with no login (`login`), or a wrong token (`wrong_token`). */
+  const loginRequired = (c: Context, given: 'login' | 'wrong_token') => {
+    const reason: LoginReason = readApiToken(deps.paths) === null ? 'no_token' : given;
+    const error =
+      reason === 'no_token' ? noTokenYet() : reason === 'login' ? loginNeeded() : tokenWrong();
+    return c.json({ error, login: true, reason } satisfies LoginRequired, 401);
   };
 
   /** The 429 of a source address locked out after wrong tokens; null when it may try now. */
@@ -751,7 +758,31 @@ export function createApi(deps: ApiDeps): Hono {
       const failures = loginLimiter.fail(address);
       store.event(null, 'api.login_failed', { address, failures });
     });
-    return loginRequired(c, tokenWrong);
+    return loginRequired(c, 'wrong_token');
+  };
+
+  /**
+   * Called when logins may have ended (a logout, a new token): each open stream looks whether
+   * the login it was opened with still holds.
+   */
+  const loginEndWatchers = new Set<() => void>();
+  const loginsMayHaveEnded = () => {
+    for (const watcher of loginEndWatchers) watcher();
+  };
+
+  /**
+   * Whether the login the request came with still holds, asked again later: its session has not
+   * ended, its bearer token is still the access token. From this machine always.
+   */
+  const loginHolds = (c: Context): (() => boolean) => {
+    const { local, by } = identityOf(c);
+    if (local) return () => true;
+    if (by === 'session') {
+      const id = getCookie(c, SESSION_COOKIE);
+      return () => sessions.valid(id);
+    }
+    const bearer = by === 'bearer' ? bearerToken(c.req.header('authorization')) : null;
+    return () => bearer !== null && tokenAccepted(bearer);
   };
 
   /** The attributes of the session cookie; Secure when the browser reached us over https. */
@@ -782,7 +813,7 @@ export function createApi(deps: ApiDeps): Hono {
     }
     identities.set(c.req.raw, { local, by });
     if (local || by !== null || openToAll(c.req.method, c.req.path)) return next();
-    return loginRequired(c, loginNeeded);
+    return loginRequired(c, 'login');
   });
 
   // Whether this request needs no login, and whether it is logged in.
@@ -811,6 +842,7 @@ export function createApi(deps: ApiDeps): Hono {
   // The logout: the session ends and the browser drops its cookie.
   app.delete('/api/session', (c) => {
     sessions.delete(getCookie(c, SESSION_COOKIE));
+    loginsMayHaveEnded();
     setCookie(c, SESSION_COOKIE, '', sessionCookie(c, 0));
     return c.json({ ok: true });
   });
@@ -820,6 +852,7 @@ export function createApi(deps: ApiDeps): Hono {
     if (!identityOf(c).local) return c.json({ error: rotateLocalOnly() }, 403);
     const { file } = rotateApiToken(deps.paths);
     sessions.clear();
+    loginsMayHaveEnded();
     return c.json({ ok: true, file } satisfies TokenRotated);
   });
 
@@ -1674,6 +1707,7 @@ export function createApi(deps: ApiDeps): Hono {
   // ---- live stream (Server-Sent Events) --------------------------------------
   app.get('/api/stream', (c) => {
     const runId = c.req.query('run');
+    const holds = loginHolds(c);
     return streamSSE(c, async (stream) => {
       const queue: { event: string; data: string }[] = [];
       let wake: (() => void) | undefined;
@@ -1695,10 +1729,19 @@ export function createApi(deps: ApiDeps): Hono {
       engine.live.on('agent', onAgent);
       deps.trials.live.on('notice', onNotice);
       let closed = false;
-      stream.onAbort(() => {
+      const close = () => {
         closed = true;
         wake?.();
-      });
+      };
+      stream.onAbort(close);
+      // A stream lasts no longer than the login it was opened with: a logout, a new token or the
+      // session's end closes it, and the browser connecting again is asked for a login.
+      const recheck = () => {
+        if (!holds()) close();
+      };
+      loginEndWatchers.add(recheck);
+      const expiry = setInterval(recheck, STREAM_LOGIN_CHECK_MS);
+      expiry.unref();
       try {
         while (!closed) {
           const next = queue.shift();
@@ -1714,6 +1757,8 @@ export function createApi(deps: ApiDeps): Hono {
           if (queue.length === 0 && !closed) await stream.writeSSE({ event: 'ping', data: '{}' });
         }
       } finally {
+        loginEndWatchers.delete(recheck);
+        clearInterval(expiry);
         store.bus.off('event', onEvent);
         engine.live.off('agent', onAgent);
         deps.trials.live.off('notice', onNotice);

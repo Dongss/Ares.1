@@ -2170,6 +2170,38 @@ button.flow-stage-body:hover:not(:disabled) {
   }
 }
 
+/* login: the page asking for the access token, and the top bar's logout */
+.topbar-fill {
+  flex: 1 1 auto;
+}
+.login {
+  display: flex;
+  justify-content: center;
+  padding-top: 8vh;
+}
+.login-card {
+  width: 100%;
+  max-width: 440px;
+  padding: 22px 24px;
+}
+.login-card .hint {
+  margin: 0 0 12px;
+}
+.login-card .form-actions {
+  margin: 4px 0 14px;
+}
+.logout {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.logout button {
+  padding: 3px 10px;
+  font-size: 12px;
+}
+.logout button:not(.btn-danger) {
+  color: var(--text-2);
+}
+
 /* work switch */
 .work-toggle {
   flex-shrink: 0;

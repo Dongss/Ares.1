@@ -7798,6 +7798,7 @@ describe('logging in to the API from elsewhere than this machine', () => {
       expect(res.json, path).toEqual({
         error: '需要登录：在看板输入访问令牌，或在请求里带上 Authorization: Bearer <令牌>',
         login: true,
+        reason: 'login',
       });
     }
     expect(
@@ -7848,10 +7849,14 @@ describe('logging in to the API from elsewhere than this machine', () => {
     expect(readApiToken(paths)).toBeNull();
     const noToken =
       '还没有访问令牌：请配置 master.listen，或在本机调用 POST /api/session/rotate 生成令牌';
-    expect((await send('/api/runs')).json).toEqual({ error: noToken, login: true });
+    expect((await send('/api/runs')).json).toEqual({
+      error: noToken,
+      login: true,
+      reason: 'no_token',
+    });
     const wrong = await login('x'.repeat(43));
     expect(wrong.status).toBe(401);
-    expect(wrong.json).toEqual({ error: noToken, login: true });
+    expect(wrong.json).toEqual({ error: noToken, login: true, reason: 'no_token' });
     expect(wrong.cookie).toBeNull();
     expect((await send('/api/runs', { headers: bearer('x'.repeat(43)) })).status).toBe(429);
     // Still none: nothing but rotate makes one before master.listen does.
@@ -7946,7 +7951,7 @@ describe('logging in to the API from elsewhere than this machine', () => {
 
     const wrong = await send('/api/runs', { headers: bearer(`${value}x`) });
     expect(wrong.status).toBe(401);
-    expect(wrong.json).toEqual({ error: '访问令牌不对', login: true });
+    expect(wrong.json).toEqual({ error: '访问令牌不对', login: true, reason: 'wrong_token' });
     expect(loginEvents().map((e) => e.data)).toEqual([{ address: REMOTE, failures: 1 }]);
     // Locked out for a while, even with the right token now.
     const locked = await send('/api/runs', { headers: bearer(value) });
@@ -8108,6 +8113,53 @@ describe('logging in to the API from elsewhere than this machine', () => {
     }
   });
 
+  it('ends the open streams of a login that ended', async () => {
+    h = await harness();
+    const value = token();
+    const first = cookieOf((await login(value)).cookie);
+    const second = cookieOf((await login(value, { from: '198.51.100.9' })).cookie);
+
+    /** GET /api/stream as `send` would, and whether it ended within `ms`, read to its end. */
+    const open = async (headers: Record<string, string>, from = REMOTE) => {
+      const res = await (h as Harness).master.app.request(
+        '/api/stream',
+        { headers },
+        { incoming: { socket: { remoteAddress: from } } },
+      );
+      expect(res.status).toBe(200);
+      const reader = (res.body as ReadableStream<Uint8Array>).getReader();
+      const ended = (async () => {
+        for (;;) if ((await reader.read()).done) return true;
+      })();
+      return {
+        endsWithin: (ms: number) =>
+          Promise.race([ended, new Promise<false>((r) => setTimeout(() => r(false), ms))]),
+        cancel: () => reader.cancel(),
+      };
+    };
+    const byFirst = await open(first);
+    const bySecond = await open(second, '198.51.100.9');
+    const byBearer = await open(bearer(value));
+
+    // A logout ends the streams of that session only.
+    expect((await send('/api/session', { method: 'DELETE', headers: first })).status).toBe(200);
+    expect(await byFirst.endsWithin(2000)).toBe(true);
+    expect(await bySecond.endsWithin(50)).toBe(false);
+    expect(await byBearer.endsWithin(50)).toBe(false);
+
+    // A new token ends every login's, but not this machine's, which needs none.
+    const fromHere = await open({}, '127.0.0.1');
+    expect((await send('/api/session/rotate', { method: 'POST', from: '127.0.0.1' })).status).toBe(
+      200,
+    );
+    expect(await bySecond.endsWithin(2000)).toBe(true);
+    expect(await byBearer.endsWithin(2000)).toBe(true);
+    expect(await fromHere.endsWithin(50)).toBe(false);
+    await fromHere.cancel();
+    // Connecting again with them is asked for a login.
+    expect((await send('/api/stream', { headers: second })).status).toBe(401);
+  });
+
   it('tells about logins in English', async () => {
     h = await harness({ config: 'language: en\n' });
     // After the Master took config.yaml's language.
@@ -8117,6 +8169,7 @@ describe('logging in to the API from elsewhere than this machine', () => {
       error:
         'There is no access token yet: set master.listen, or call POST /api/session/rotate on this machine to make one',
       login: true,
+      reason: 'no_token',
     });
     token();
     const needed = await send('/api/runs');
