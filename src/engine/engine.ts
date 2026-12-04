@@ -2196,19 +2196,20 @@ export class Engine {
    * Ends the process groups of the services (`serve: true` stages) a Master left running on this
    * machine, having stopped without stopping them (crashed, killed, the machine losing power), by
    * their records in the Runs' directories (`sweepLeftoverServiceGroups`): those of the Runs not
-   * executing now, never a process given a recorded pid since. Each group ended gets a
+   * executing now, never a group whose id went to other processes since. Each group ended gets a
    * `service.leftover_killed` event ({ runId, stageRunId, pgid, command }) on its Run, or among
    * the Master's events when the Run is no longer there. Called as the engine starts, before any
    * Run executes again, so that a recovered Run's stage round starting its service anew finds
    * none of the old one; then with the leftover worktrees: once the Runs are recovered, and daily.
    * A service in a container is the container sweep's (`Master.sweepServiceContainers`). Ends after
    * the group in progress when the engine stops. A call while one is in progress joins it.
-   * Rejects naming the groups still there after the SIGKILL, which the next sweep tries again.
+   * Rejects naming the groups still there after the SIGKILL, which the next sweep tries again, or
+   * when ps cannot list the processes.
    */
   sweepLeftoverServiceGroups(): Promise<ServiceGroupRecord[]> {
     this.sweepingGroups ??= sweepLeftoverServiceGroups({
       logsDir: this.deps.paths.logsDir,
-      activeRunIds: () => this.active.keys(),
+      executing: (runId) => this.active.has(runId),
       killed: (record) => this.recordLeftoverServiceKilled(record),
       stopped: () => this.stopping,
     }).finally(() => {

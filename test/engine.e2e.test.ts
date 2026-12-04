@@ -43,7 +43,9 @@ import { NotFoundError } from '../src/store/store.js';
 import type { BlockInfo, EventRow, Run, StageRun, Task } from '../src/store/types.js';
 import { runScriptDir } from '../src/verify/run-script.js';
 import {
-  processStartTime,
+  bootId,
+  listProcesses,
+  type RecordedProcess,
   type ServiceGroupRecord,
   serviceContainerLabels,
   serviceGroupRecordPath,
@@ -1215,6 +1217,16 @@ const groupGone = (pgid: number) => {
   }
 };
 
+/** The processes running now: a process by its pid, with when it started, as a record has it. */
+const processesNow = async (): Promise<(pid: number) => RecordedProcess> => {
+  const listed = await listProcesses();
+  return (pid) => {
+    const found = listed.find((p) => p.pid === pid);
+    if (!found) throw new Error(`no process ${pid}`);
+    return { pid, start: found.start };
+  };
+};
+
 /** What SERVICE_SCRIPT records of itself as it starts. */
 interface ServiceSeen {
   pgid: number;
@@ -1541,12 +1553,16 @@ describe('engine: command stages with a service (serve: true)', () => {
     const service = s.services()[0] as ServiceSeen;
     const e2e = stageRun(run.id, 'e2e') as StageRun;
     const path = serviceGroupRecordPath(t.master.paths.logsDir, run.id, e2e.id);
+    const boot = await bootId();
+    // The server, the group's leader once the shell exec'd it, and the sleep it started.
+    const started = await processesNow();
     expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({
       runId: run.id,
       stageRunId: e2e.id,
       pgid: service.pgid,
       command: s.startCommand,
-      processStart: await processStartTime(service.pgid),
+      ...(boot ? { boot } : {}),
+      processes: expect.arrayContaining([started(service.pgid), started(service.child as number)]),
     });
 
     expect(await t.master.engine.sweepLeftoverServiceGroups()).toEqual([]);
@@ -1579,8 +1595,15 @@ describe('engine: command stages with a service (serve: true)', () => {
           stdio: 'ignore',
         });
         const pgid = child.pid as number;
-        const processStart = (await processStartTime(pgid)) ?? undefined;
-        const record = { runId, stageRunId, pgid, command: 'npm start', processStart };
+        const boot = await bootId();
+        const record: ServiceGroupRecord = {
+          runId,
+          stageRunId,
+          pgid,
+          command: 'npm start',
+          ...(boot ? { boot } : {}),
+          processes: [(await processesNow())(pgid)],
+        };
         writeFile(serviceGroupRecordPath(logsDir, runId, stageRunId), JSON.stringify(record));
         left.push(record);
       }
@@ -1594,7 +1617,12 @@ describe('engine: command stages with a service (serve: true)', () => {
           false,
         );
       }
-      const [ofRun, ofGone] = left.map(({ processStart: _, ...data }) => data);
+      const [ofRun, ofGone] = left.map(({ runId, stageRunId, pgid, command }) => ({
+        runId,
+        stageRunId,
+        pgid,
+        command,
+      }));
       expect(
         store()
           .listEvents(run.id)

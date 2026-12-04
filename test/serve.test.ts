@@ -6,13 +6,15 @@ import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { serviceContainerName, trialServiceContainerName } from '../src/config/flow.js';
 import { setLang } from '../src/i18n.js';
 import {
+  bootId,
   formatServiceFailure,
   freePort,
   type LeftoverServiceContainersOptions,
   type LeftoverServiceGroupsOptions,
+  type ListedProcess,
   leftoverGroupAction,
   leftoverServiceGroupsWarning,
-  processStartTime,
+  listProcesses,
   removeLeftoverServiceContainers,
   type ServiceContainer,
   type ServiceFailure,
@@ -991,8 +993,44 @@ describe('formatServiceFailure', () => {
 const RUN = 'run-aaaaaaaaaa';
 const ROUND = 'stage-0000000001';
 
+/** When the process `pid` started, as `listProcesses` lists it. */
+async function startOf(pid: number): Promise<string> {
+  const found = (await listProcesses()).find((p) => p.pid === pid);
+  if (!found) throw new Error(`no process ${pid}`);
+  return found.start;
+}
+
+/** The boot of this machine as a record has it: left out when it cannot be read. */
+async function bootField(): Promise<{ boot?: string }> {
+  const boot = await bootId();
+  return boot ? { boot } : {};
+}
+
+describe('listProcesses and bootId', () => {
+  it('lists the processes with their group and when each started', async () => {
+    const self = (await listProcesses()).find((p) => p.pid === process.pid);
+    expect(self?.pgid).toBeGreaterThan(0);
+    // As ps prints it in the C locale, e.g. "Fri Dec 4 10:00:00 2026".
+    expect(self?.start).toMatch(/^[A-Z][a-z]{2} [A-Z][a-z]{2} \d{1,2} \d\d:\d\d:\d\d \d{4}$/);
+  });
+
+  it('reads which boot of the machine this is', async () => {
+    const boot = await bootId();
+    if (process.platform === 'darwin' || process.platform === 'linux') {
+      expect(boot).toMatch(
+        /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/,
+      );
+    }
+    expect(await bootId()).toBe(boot);
+  });
+});
+
 describe('startService: the record of its process group', () => {
   const where = (logsDir: string) => ({ logsDir, runId: RUN, stageRunId: ROUND });
+  const readRecord = (logsDir: string) =>
+    JSON.parse(
+      readFileSync(serviceGroupRecordPath(logsDir, RUN, ROUND), 'utf8'),
+    ) as ServiceGroupRecord;
 
   it('records the group once the service started, its command masked, and removes it once stopped', async () => {
     const dir = worktree();
@@ -1005,22 +1043,41 @@ describe('startService: the record of its process group', () => {
 
     const path = serviceGroupRecordPath(logsDir, RUN, ROUND);
     expect(path).toBe(join(logsDir, RUN, `service-${ROUND}.json`));
-    const record = JSON.parse(readFileSync(path, 'utf8')) as ServiceGroupRecord;
-    expect(record).toEqual({
+    // Its leader, the server once the shell exec'd it, is all the group has.
+    expect(readRecord(logsDir)).toEqual({
       runId: RUN,
       stageRunId: ROUND,
       pgid: service.pid,
       command: `echo "***" >/dev/null; exec ${NODE} server.mjs`,
-      processStart: await processStartTime(service.pid),
+      ...(await bootField()),
+      processes: [{ pid: service.pid, start: await startOf(service.pid) }],
     });
-    // As ps prints it in the C locale, e.g. "Fri Dec 4 10:00:00 2026".
-    expect(record.processStart).toMatch(
-      /^[A-Z][a-z]{2} [A-Z][a-z]{2} \d{1,2} \d\d:\d\d:\d\d \d{4}$/,
-    );
 
     await service.stop();
     expect(groupGone(service.pid)).toBe(true);
     expect(existsSync(path)).toBe(false);
+  });
+
+  it('records the server a start command put in the background, by which a sweep ends it', async () => {
+    const dir = worktree();
+    const logsDir = join(dir, 'data', 'logs');
+    const pidFile = join(dir, 'pid');
+    // The shell exits at once; the server keeps the service's output open.
+    const command = `${NODE} server.mjs & echo $! > ${pidFile}`;
+    const service = ready(await start(dir, { command, groupRecord: where(logsDir) }));
+    const server = await readPid(pidFile);
+    await waitFor(() => !alive(service.pid), 'the leader to exit');
+    expect(readRecord(logsDir).processes).toContainEqual({
+      pid: server,
+      start: await startOf(server),
+    });
+
+    // As the next Master finds it, this one having stopped without stopping it.
+    const ended = await sweepLeftoverServiceGroups({ logsDir, executing: () => false });
+    expect(ended.map((record) => record.pgid)).toEqual([service.pid]);
+    expect(groupGone(service.pid)).toBe(true);
+    expect(alive(server)).toBe(false);
+    expect(existsSync(serviceGroupRecordPath(logsDir, RUN, ROUND))).toBe(false);
   });
 
   it('removes the record of a service that did not become ready', async () => {
@@ -1084,11 +1141,38 @@ describe('sweepLeftoverServiceGroups', () => {
     return path;
   }
 
+  /** The record of the group `pgid`, with the processes the Master saw in it. */
+  function recordOf(
+    pgid: number,
+    processes: ServiceGroupRecord['processes'],
+    over: Partial<ServiceGroupRecord> = {},
+  ): ServiceGroupRecord {
+    return { runId: RUN, stageRunId: ROUND, pgid, command: 'npm start', processes, ...over };
+  }
+
+  /** The record of the group of `pid`, its leader, as it started. */
+  async function recordOfLeader(
+    pid: number,
+    over: Partial<ServiceGroupRecord> = {},
+  ): Promise<ServiceGroupRecord> {
+    return recordOf(pid, [{ pid, start: await startOf(pid) }], over);
+  }
+
+  /** A group whose leader put `sleep` in the background and exited: the sleep's pid. */
+  async function backgrounded(): Promise<{ pgid: number; server: number }> {
+    const pidFile = join(logs(), 'pid');
+    const pgid = group(`sleep 60 & echo $! > ${pidFile}`);
+    const server = await readPid(pidFile);
+    await waitFor(() => !alive(pgid), 'the leader to exit');
+    expect(alive(server)).toBe(true);
+    return { pgid, server };
+  }
+
   function sweep(logsDir: string, over: Partial<LeftoverServiceGroupsOptions> = {}) {
     const killed: ServiceGroupRecord[] = [];
     const swept = sweepLeftoverServiceGroups({
       logsDir,
-      activeRunIds: () => [],
+      executing: () => false,
       killed: (record) => killed.push(record),
       killGraceMs: 300,
       ...over,
@@ -1099,9 +1183,7 @@ describe('sweepLeftoverServiceGroups', () => {
   it('ends the group a Master left, its leader started when recorded, and removes the record', async () => {
     const logsDir = logs();
     const pgid = group();
-    const processStart = await processStartTime(pgid);
-    if (!processStart) throw new Error('no start time');
-    const record = { runId: RUN, stageRunId: ROUND, pgid, command: 'npm start', processStart };
+    const record = await recordOfLeader(pgid, await bootField());
     const path = leave(logsDir, record);
 
     const { swept, killed } = sweep(logsDir);
@@ -1119,8 +1201,8 @@ describe('sweepLeftoverServiceGroups', () => {
     // An ignored signal stays ignored across exec; the pid is written once it is.
     const pgid = group(`trap '' TERM; echo $$ > ${pidFile}; exec sleep 60`);
     expect(await readPid(pidFile)).toBe(pgid);
-    const processStart = (await processStartTime(pgid)) ?? undefined;
-    const record = { runId: RUN, stageRunId: ROUND, pgid, command: 'npm start', processStart };
+    // Of a boot that could not be read: the processes alone tell.
+    const record = await recordOfLeader(pgid);
     leave(logsDir, record);
     const began = Date.now();
     expect(await sweep(logsDir).swept).toEqual([record]);
@@ -1129,21 +1211,21 @@ describe('sweepLeftoverServiceGroups', () => {
   });
 
   it.each([
-    ['started at another time', 'Thu Jan 1 00:00:00 1970'],
-    ['of no known start time', undefined],
+    ['started at another time', [{ start: 'Thu Jan 1 00:00:00 1970' }]],
+    ['of no known start time', []],
   ])(
     'kills nothing when the leader running was %s, and only removes the record',
-    async (_, processStart) => {
+    async (_, recorded) => {
       const logsDir = logs();
       // The service's pid given to another process since, as far as the record can tell.
       const pgid = group();
-      const path = leave(logsDir, {
-        runId: RUN,
-        stageRunId: ROUND,
-        pgid,
-        command: 'npm start',
-        processStart,
-      });
+      const path = leave(
+        logsDir,
+        recordOf(
+          pgid,
+          recorded.map(({ start }) => ({ pid: pgid, start })),
+        ),
+      );
 
       const { swept, killed } = sweep(logsDir);
       expect(await swept).toEqual([]);
@@ -1153,16 +1235,14 @@ describe('sweepLeftoverServiceGroups', () => {
     },
   );
 
-  it('ends what is left of a group whose leader exited', async () => {
+  it('ends what is left of a group whose leader exited, by a process the Master saw in it', async () => {
     const logsDir = logs();
-    const dir = logs();
-    const pidFile = join(dir, 'pid');
-    // The start command puts the server in the background and exits.
-    const pgid = group(`sleep 60 & echo $! > ${pidFile}`);
-    const server = await readPid(pidFile);
-    await waitFor(() => !alive(pgid), 'the leader to exit');
-    expect(alive(server)).toBe(true);
-    const record = { runId: RUN, stageRunId: ROUND, pgid, command: 'npm start &' };
+    // The start command put the server in the background and exited.
+    const { pgid, server } = await backgrounded();
+    const record = recordOf(pgid, [{ pid: server, start: await startOf(server) }], {
+      command: 'npm start &',
+      ...(await bootField()),
+    });
     const path = leave(logsDir, record);
 
     expect(await sweep(logsDir).swept).toEqual([record]);
@@ -1171,11 +1251,54 @@ describe('sweepLeftoverServiceGroups', () => {
     expect(existsSync(path)).toBe(false);
   });
 
+  it('kills nothing of a group with the id of the service but none of its processes', async () => {
+    const logsDir = logs();
+    // The service ended, and its pid went to a process that made a group of its own and exited,
+    // leaving a child, as a daemon that detaches does: the group the record names, its leader
+    // gone, as if the service had put its server in the background.
+    const { pgid, server } = await backgrounded();
+    const path = leave(
+      logsDir,
+      recordOf(pgid, [{ pid: pgid, start: 'Thu Jan 1 00:00:00 1970' }], await bootField()),
+    );
+
+    const { swept, killed } = sweep(logsDir);
+    expect(await swept).toEqual([]);
+    expect(killed).toEqual([]);
+    expect(alive(server)).toBe(true);
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it.each([
+    ['its leader', false],
+    ['what its leader left', true],
+  ])(
+    'kills nothing recorded in another boot of the machine, though %s runs as recorded',
+    async (_, leaderGone) => {
+      const logsDir = logs();
+      // The process recorded, still running in the group.
+      let pid: number;
+      let pgid: number;
+      if (leaderGone) ({ pgid, server: pid } = await backgrounded());
+      else pid = pgid = group();
+      const path = leave(
+        logsDir,
+        recordOf(pgid, [{ pid, start: await startOf(pid) }], { boot: 'a-boot-before-this-one' }),
+      );
+
+      const { swept, killed } = sweep(logsDir);
+      expect(await swept).toEqual([]);
+      expect(killed).toEqual([]);
+      expect(alive(pid)).toBe(true);
+      expect(existsSync(path)).toBe(false);
+    },
+  );
+
   it('only removes the record of a service that ended by itself', async () => {
     const logsDir = logs();
     const pgid = group('exit 0');
     await waitFor(() => groupGone(pgid), 'the service to end');
-    const path = leave(logsDir, { runId: RUN, stageRunId: ROUND, pgid, command: 'npm start' });
+    const path = leave(logsDir, recordOf(pgid, [{ pid: pgid, start: 'Fri Dec 4 10:00:00 2026' }]));
 
     const { swept, killed } = sweep(logsDir);
     expect(await swept).toEqual([]);
@@ -1186,11 +1309,17 @@ describe('sweepLeftoverServiceGroups', () => {
   it('leaves the services of the Runs executing alone', async () => {
     const logsDir = logs();
     const pgid = group();
-    const processStart = (await processStartTime(pgid)) ?? undefined;
-    const record = { runId: RUN, stageRunId: ROUND, pgid, command: 'npm start', processStart };
+    const record = await recordOfLeader(pgid);
     const path = leave(logsDir, record);
 
-    expect(await sweep(logsDir, { activeRunIds: () => [RUN] }).swept).toEqual([]);
+    expect(await sweep(logsDir, { executing: (runId) => runId === RUN }).swept).toEqual([]);
+    expect(alive(pgid)).toBe(true);
+    expect(existsSync(path)).toBe(true);
+
+    // A Run that begins executing again while ps lists the processes.
+    const executing = vi.fn().mockReturnValueOnce(false).mockReturnValue(true);
+    expect(await sweep(logsDir, { executing }).swept).toEqual([]);
+    expect(executing).toHaveBeenCalledTimes(2);
     expect(alive(pgid)).toBe(true);
     expect(existsSync(path)).toBe(true);
 
@@ -1203,15 +1332,21 @@ describe('sweepLeftoverServiceGroups', () => {
     const logsDir = logs();
     const garbage = join(logsDir, RUN, 'service-stage-garbage.json');
     writeFile(garbage, 'not json');
+    const pgid = group();
+    const processes = [{ pid: pgid, start: await startOf(pgid) }];
     // Group ids no record may name: 0 is the Master's own group, -1 every process it may signal.
-    const own = leave(logsDir, { runId: RUN, stageRunId: 'stage-own', pgid: 0, command: 'x' });
-    const all = leave(logsDir, { runId: RUN, stageRunId: 'stage-all', pgid: 1, command: 'x' });
+    const own = leave(logsDir, { ...recordOf(0, processes), stageRunId: 'stage-own' });
+    const all = leave(logsDir, { ...recordOf(1, processes), stageRunId: 'stage-all' });
+    // Without the processes that tell its group.
+    const bare = join(logsDir, RUN, 'service-stage-bare.json');
+    writeFile(bare, JSON.stringify({ runId: RUN, stageRunId: 'stage-bare', pgid, command: 'x' }));
     // Not a record of a service: left as it is.
     const log = join(logsDir, RUN, `serve-${ROUND}.log`);
     writeFile(log, '$ npm start\n');
 
     expect(await sweep(logsDir).swept).toEqual([]);
-    for (const path of [garbage, own, all]) expect(existsSync(path)).toBe(false);
+    for (const path of [garbage, own, all, bare]) expect(existsSync(path)).toBe(false);
+    expect(alive(pgid)).toBe(true);
     expect(existsSync(log)).toBe(true);
   });
 
@@ -1219,7 +1354,7 @@ describe('sweepLeftoverServiceGroups', () => {
     expect(await sweep(join(logs(), 'none')).swept).toEqual([]);
     const logsDir = logs();
     const pgid = group();
-    const path = leave(logsDir, { runId: RUN, stageRunId: ROUND, pgid, command: 'npm start' });
+    const path = leave(logsDir, await recordOfLeader(pgid));
     expect(await sweep(logsDir, { stopped: () => true }).swept).toEqual([]);
     expect(alive(pgid)).toBe(true);
     expect(existsSync(path)).toBe(true);
@@ -1240,27 +1375,55 @@ describe('sweepLeftoverServiceGroups', () => {
 
 describe('leftoverGroupAction', () => {
   const START = 'Fri Dec 4 10:00:00 2026';
-  const state = (over: Partial<Parameters<typeof leftoverGroupAction>[0]>) => ({
-    recordedStart: START,
-    leaderAlive: true,
-    leaderStart: START,
-    groupAlive: true,
-    masterGroup: false,
+  const LATER = 'Fri Dec 4 10:00:01 2026';
+  // The service's group 100: its leader, and the server it put in the background.
+  const record = (over: Partial<ServiceGroupRecord> = {}) => ({
+    pgid: 100,
+    boot: 'boot-1',
+    processes: [
+      { pid: 100, start: START },
+      { pid: 101, start: START },
+    ],
     ...over,
   });
+  const now = (processes: ListedProcess[], boot: string | null = 'boot-1') => ({ boot, processes });
 
-  it('kills a leader that started when recorded, and nothing else that runs under its pid', () => {
-    expect(leftoverGroupAction(state({}))).toBe('kill');
-    expect(leftoverGroupAction(state({ leaderStart: 'Fri Dec 4 10:00:01 2026' }))).toBe('drop');
-    expect(leftoverGroupAction(state({ recordedStart: undefined }))).toBe('drop');
-    expect(leftoverGroupAction(state({ leaderStart: null }))).toBe('drop');
+  it('kills the group while a process recorded in it runs in it, started when recorded', () => {
+    expect(leftoverGroupAction(record(), now([{ pid: 100, pgid: 100, start: START }]))).toBe(
+      'kill',
+    );
+    // Its leader gone, what it left.
+    expect(leftoverGroupAction(record(), now([{ pid: 101, pgid: 100, start: START }]))).toBe(
+      'kill',
+    );
   });
 
-  it("kills a group whose leader is gone, unless it is the Master's own", () => {
-    const gone = { leaderAlive: false, leaderStart: null };
-    expect(leftoverGroupAction(state(gone))).toBe('kill');
-    expect(leftoverGroupAction(state({ ...gone, recordedStart: undefined }))).toBe('kill');
-    expect(leftoverGroupAction(state({ ...gone, masterGroup: true }))).toBe('drop');
-    expect(leftoverGroupAction(state({ ...gone, groupAlive: false }))).toBe('drop');
+  it('kills nothing given a recorded pid or group id since', () => {
+    // The leader's pid, another process's.
+    expect(leftoverGroupAction(record(), now([{ pid: 100, pgid: 100, start: LATER }]))).toBe(
+      'drop',
+    );
+    // A group of the service's id, its leader gone, of processes the Master never saw in it.
+    expect(leftoverGroupAction(record(), now([{ pid: 102, pgid: 100, start: LATER }]))).toBe(
+      'drop',
+    );
+    // A recorded process in a group of its own since.
+    expect(leftoverGroupAction(record(), now([{ pid: 101, pgid: 101, start: START }]))).toBe(
+      'drop',
+    );
+    // Nothing recorded to tell the group by.
+    expect(
+      leftoverGroupAction(record({ processes: [] }), now([{ pid: 100, pgid: 100, start: START }])),
+    ).toBe('drop');
+    // Nothing of it running.
+    expect(leftoverGroupAction(record(), now([]))).toBe('drop');
+  });
+
+  it('kills nothing recorded in another boot of the machine', () => {
+    const running = [{ pid: 100, pgid: 100, start: START }];
+    expect(leftoverGroupAction(record(), now(running, 'boot-2'))).toBe('drop');
+    // Either boot unknown: the processes alone tell.
+    expect(leftoverGroupAction(record(), now(running, null))).toBe('kill');
+    expect(leftoverGroupAction(record({ boot: undefined }), now(running))).toBe('kill');
   });
 });
