@@ -254,8 +254,8 @@ defaults:
     expect(cfg.master.notify.system).toBe(false);
     expect(cfg.master.defaults).toEqual({ timeout_minutes: 60, command_timeout_minutes: 10 });
     expect(cfg.warnings['config.yaml']).toEqual([
-      '未知的配置项 upgarde，已忽略（是不是写错了？可用：language、port、listen、bins、defaults、concurrency、github、gitlab、backlog、notify、upgrade、keep_awake）',
-      '未知的配置项 notfy，已忽略（是不是写错了？可用：language、port、listen、bins、defaults、concurrency、github、gitlab、backlog、notify、upgrade、keep_awake）',
+      '未知的配置项 upgarde，已忽略（是不是写错了？可用：language、port、listen、dashboard_url、bins、defaults、concurrency、github、gitlab、backlog、notify、upgrade、keep_awake）',
+      '未知的配置项 notfy，已忽略（是不是写错了？可用：language、port、listen、dashboard_url、bins、defaults、concurrency、github、gitlab、backlog、notify、upgrade、keep_awake）',
       '未知的配置项 defaults.timeout_minute，已忽略（是不是写错了？可用：timeout_minutes、command_timeout_minutes）',
     ]);
     expect(cfg.errors).toEqual({});
@@ -532,6 +532,39 @@ upgrade: { auto: true }
     const value = invalid('{ url: "https://example.com", headers: { X-Token: "tk\\nsecret" } }');
     expect(value).toContain('请求头的值不能有换行');
     expect(value).not.toContain('secret');
+  });
+
+  it('takes the dashboard address of other devices: http or https, without credentials', () => {
+    const paths = home();
+    writeFile(paths.configFile, 'language: zh\n');
+    expect(loadConfig(paths, ['claude-code']).master.dashboard_url).toBeUndefined();
+    writeFile(paths.configFile, 'dashboard_url: https://ares.example.com/ares1/\n');
+    const cfg = loadConfig(paths, ['claude-code']);
+    expect(cfg.master.dashboard_url).toBe('https://ares.example.com/ares1/');
+    expect(cfg.warnings).toEqual({});
+
+    const invalid = (url: string) => {
+      writeFile(paths.configFile, `dashboard_url: "${url}"\n`);
+      try {
+        loadConfig(paths, ['claude-code']);
+      } catch (err) {
+        expect(err).toBeInstanceOf(ConfigError);
+        return (err as Error).message;
+      }
+      throw new Error(`accepted ${url}`);
+    };
+    for (const url of ['ftp://example.com/x', 'not a url', 'localhost:4870']) {
+      expect(invalid(url)).toContain('dashboard_url: 应为 http:// 或 https:// 开头的地址');
+    }
+    const credentials = invalid('https://me:secret@example.com/');
+    expect(credentials).toContain('dashboard_url: 看板地址里不能带用户名和密码');
+    expect(credentials).not.toContain('secret');
+    setLang('en');
+    const english = invalid('https://me:secret@example.com/');
+    expect(english).toContain(
+      'dashboard_url: the dashboard address cannot carry a user name and password',
+    );
+    expect(english).not.toMatch(/\p{Script=Han}/u);
   });
 
   it('sets the interval between automatic scouts in minutes; the old key in hours is an error', () => {

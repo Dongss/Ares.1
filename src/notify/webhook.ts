@@ -1,13 +1,13 @@
 import { chmodSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { LoadedConfig } from '../config/load.js';
-import type { WebhookConfig } from '../config/schema.js';
+import type { MasterConfig, WebhookConfig } from '../config/schema.js';
 import { maskSecrets, redactForGitHub } from '../github/redact.js';
 import { t } from '../i18n.js';
 import type { Store } from '../store/store.js';
 import type { EventRow } from '../store/types.js';
 import { errorMessage, nowIso } from '../util.js';
-import { type Notice, type NoticeKind, noticeFor } from './notice.js';
+import { dashboardLink, type Notice, type NoticeKind, noticeFor, noticePath } from './notice.js';
 
 /** The part of the global fetch the notifier uses (tests may replace it). */
 export type Fetch = (url: string, init: RequestInit) => Promise<Response>;
@@ -36,7 +36,10 @@ export interface WebhookPayload {
   kind: WebhookKind;
   title: string;
   body: string;
-  /** "title\nbody": what services that show one text (a Slack incoming webhook) display. */
+  /**
+   * "title\nbody": what services that show one text (a Slack incoming webhook) display; with a
+   * link to the dashboard, its line (webhookLinkLine) after them.
+   */
   text: string;
   runId: string | null;
   about: Notice['about'];
@@ -44,6 +47,16 @@ export interface WebhookPayload {
   eventType: string;
   /** When the event happened (ISO time). */
   at: string;
+  /**
+   * The dashboard's page it is about (noticePath) under `master.dashboard_url`; only when that is
+   * set, so that without it the body stays as it was.
+   */
+  url?: string;
+}
+
+/** The line a link to the dashboard goes on, after the title and the body of a notification. */
+export function webhookLinkLine(link: string): string {
+  return t({ zh: `看板：${link}`, en: `Dashboard: ${link}` });
 }
 
 /**
@@ -61,20 +74,30 @@ export function webhookHeaders(webhook: WebhookConfig): Headers {
 /**
  * The request for a notification. The texts leave the machine for a service of the user's, so
  * they go as they would on GitHub (`redactForGitHub`): `secrets` (the values of the repos'
- * variables) masked, and paths under the home directory turned into `~`, so that the system
- * user name stays private. Headers configured with the same name (in any case) replace the
- * default ones.
+ * variables) masked, and paths under the home directory (`home`) turned into `~`, so that the
+ * system user name stays private. Headers configured with the same name (in any case) replace
+ * the default ones.
+ *
+ * With `dashboardUrl` (`master.dashboard_url`), the notification links to the dashboard's page
+ * it is about (noticePath of the event and the notice; Home for one about nothing in
+ * particular): `url` in JSON, and a line after the title and the body in the text of either
+ * format. The link is added after the texts are redacted: it is no secret, the schema keeps
+ * user names and passwords out of it, and masking or `~` must not break it. Without it the body
+ * is the same as before there were links.
  */
 export function webhookRequest(
   webhook: WebhookConfig,
   notice: WebhookNotice,
-  event: Pick<EventRow, 'type' | 'ts'>,
-  home?: string,
-  secrets: readonly string[] = [],
+  event: Pick<EventRow, 'type' | 'ts'> & { data?: EventRow['data'] },
+  opts: { home?: string; secrets?: readonly string[]; dashboardUrl?: string } = {},
 ): { headers: Headers; body: string } {
+  const { home, secrets = [], dashboardUrl } = opts;
   const title = redactForGitHub(notice.title, home, secrets);
   const body = redactForGitHub(notice.body, home, secrets);
-  const text = `${title}\n${body}`;
+  const url = dashboardUrl
+    ? dashboardLink(dashboardUrl, noticePath({ type: event.type, data: event.data ?? {} }, notice))
+    : undefined;
+  const text = `${title}\n${body}${url ? `\n${webhookLinkLine(url)}` : ''}`;
   const headers = webhookHeaders(webhook);
   if (webhook.format === 'text') return { headers, body: text };
   const payload: WebhookPayload = {
@@ -87,6 +110,7 @@ export function webhookRequest(
     eventType: event.type,
     at: event.ts,
   };
+  if (url) payload.url = url;
   return { headers, body: JSON.stringify(payload) };
 }
 
@@ -121,23 +145,34 @@ export function escapeCurlConfigValue(value: string): string {
 export const WEBHOOK_FORMAT_COMMENT = '# ares1-format:';
 
 /**
- * The webhook's settings as a curl config file (`curl -K`): the address, a POST, and one line
- * per request header, merged as webhookRequest merges them; the format is in a comment line
- * (WEBHOOK_FORMAT_COMMENT), which curl skips. The scripts add the body, the timeout and where
- * the answer goes. The address is written as fetch requests it (parsed, so with spaces and
- * quotes percent-encoded), which curl would otherwise refuse or send differently.
+ * The comment line of webhookCurlConfig that gives the scripts the link to the dashboard's Home
+ * (`dashboardLink` of `master.dashboard_url`), when that is set.
  */
-export function webhookCurlConfig(webhook: WebhookConfig): string {
+export const WEBHOOK_LINK_COMMENT = '# ares1-dashboard-link:';
+
+/**
+ * The webhook's settings as a curl config file (`curl -K`): the address, a POST, and one line
+ * per request header, merged as webhookRequest merges them; the format, and with `dashboardUrl`
+ * the link to the dashboard's Home, are in comment lines (WEBHOOK_FORMAT_COMMENT,
+ * WEBHOOK_LINK_COMMENT), which curl skips. The scripts add the body, the timeout and where the
+ * answer goes. The address is written as fetch requests it (parsed, so with spaces and quotes
+ * percent-encoded), which curl would otherwise refuse or send differently.
+ */
+export function webhookCurlConfig(webhook: WebhookConfig, dashboardUrl?: string): string {
   const quoted = (value: string) => `"${escapeCurlConfigValue(value)}"`;
   const lines = [
     '# Written by the Master from notify.webhook in config.yaml, for keepalive.sh and',
     '# self-upgrade.sh to notify when the Master is down; rewritten when the configuration changes.',
     `${WEBHOOK_FORMAT_COMMENT} ${webhook.format}`,
+  ];
+  // A parsed address: percent-encoded, so on one line without spaces.
+  if (dashboardUrl) lines.push(`${WEBHOOK_LINK_COMMENT} ${dashboardLink(dashboardUrl)}`);
+  lines.push(
     `url = ${quoted(URL.parse(webhook.url)?.href ?? webhook.url)}`,
     'request = "POST"',
     // Brackets and braces in the address are part of it, not a pattern of addresses.
     'globoff',
-  ];
+  );
   for (const [name, value] of webhookHeaders(webhook)) {
     // curl drops a header given as "Name:" with nothing after it; "Name;" sends it empty.
     lines.push(`header = ${quoted(value ? `${name}: ${value}` : `${name};`)}`);
@@ -149,9 +184,14 @@ export function webhookCurlConfig(webhook: WebhookConfig): string {
  * Leaves the webhook's settings in `<home>/webhook.curl` (webhookCurlConfig), or deletes the file
  * when there is no webhook. Only its owner may read it: the address and the headers may carry
  * tokens. Written to a temporary file that is renamed over it, so that a script never reads half
- * of it. Throws when it cannot.
+ * of it. `dashboardUrl` (`master.dashboard_url`) gives the scripts the dashboard's link. Throws
+ * when it cannot.
  */
-export function writeWebhookCurlFile(home: string, webhook: WebhookConfig | undefined): void {
+export function writeWebhookCurlFile(
+  home: string,
+  webhook: WebhookConfig | undefined,
+  dashboardUrl?: string,
+): void {
   const file = webhookCurlFile(home);
   if (!webhook) {
     rmSync(file, { force: true });
@@ -161,7 +201,7 @@ export function writeWebhookCurlFile(home: string, webhook: WebhookConfig | unde
   try {
     // Created anew, so that it never has the wider mode of one left over.
     rmSync(tmp, { force: true });
-    writeFileSync(tmp, webhookCurlConfig(webhook), { mode: 0o600, flag: 'wx' });
+    writeFileSync(tmp, webhookCurlConfig(webhook, dashboardUrl), { mode: 0o600, flag: 'wx' });
     // The umask may have taken away the owner's bits, which the scripts need.
     chmodSync(tmp, 0o600);
     renameSync(tmp, file);
@@ -172,17 +212,17 @@ export function writeWebhookCurlFile(home: string, webhook: WebhookConfig | unde
 }
 
 /**
- * writeWebhookCurlFile at start and after each reload of the configuration. A failure is logged,
- * without the file's contents, and the Master goes on: only the scripts' webhook notifications
- * miss it.
+ * writeWebhookCurlFile at start and after each reload of the configuration, with the webhook
+ * and the dashboard's address of `master`. A failure is logged, without the file's contents, and
+ * the Master goes on: only the scripts' webhook notifications miss it.
  */
 export function saveWebhookCurlFile(
   home: string,
-  webhook: WebhookConfig | undefined,
+  master: Pick<MasterConfig, 'notify' | 'dashboard_url'>,
   log: (message: string) => void = (message) => console.warn(message),
 ): void {
   try {
-    writeWebhookCurlFile(home, webhook);
+    writeWebhookCurlFile(home, master.notify.webhook, master.dashboard_url);
   } catch (err) {
     log(
       t({
@@ -275,12 +315,13 @@ export class WebhookNotifier {
   private readonly secrets: (runId: string | null) => readonly string[];
 
   private readonly onEvent = (e: EventRow) => {
-    const webhook = this.config().master.notify.webhook;
+    const { master } = this.config();
+    const webhook = master.notify.webhook;
     if (!webhook) return;
     const goal = e.runId ? this.goal(e.runId) : undefined;
     const notice = noticeFor(e, goal);
     if (!notice) return;
-    const sent = this.post(webhook, notice, e);
+    const sent = this.post(webhook, notice, e, master.dashboard_url);
     this.pending.add(sent);
     void sent.finally(() => this.pending.delete(sent));
   };
@@ -324,9 +365,14 @@ export class WebhookNotifier {
   }
 
   /** Never rejects: every failure ends in `failed`. */
-  private async post(webhook: WebhookConfig, notice: Notice, event: EventRow): Promise<void> {
+  private async post(
+    webhook: WebhookConfig,
+    notice: Notice,
+    event: EventRow,
+    dashboardUrl: string | undefined,
+  ): Promise<void> {
     try {
-      const outcome = await this.send(webhook, notice, event);
+      const outcome = await this.send(webhook, notice, event, dashboardUrl);
       if (outcome.reason !== null) {
         // Given up on by `drain`: nothing to tell, and the streak of failures stays as it was.
         if (!outcome.stopped) this.failed(webhook, outcome);
@@ -340,15 +386,22 @@ export class WebhookNotifier {
     }
   }
 
-  /** POSTs one notification; never rejects: a webhook that gave no answer is a failure too. */
+  /**
+   * POSTs one notification, linking to the dashboard under `dashboardUrl` if any; never rejects:
+   * a webhook that gave no answer is a failure too.
+   */
   private async send(
     webhook: WebhookConfig,
     notice: WebhookNotice,
-    event: Pick<EventRow, 'type' | 'ts'>,
+    event: Pick<EventRow, 'type' | 'ts'> & { data?: EventRow['data'] },
+    dashboardUrl: string | undefined,
   ): Promise<Outcome> {
     try {
-      const secrets = this.secrets(notice.runId ?? null);
-      const { headers, body } = webhookRequest(webhook, notice, event, this.home, secrets);
+      const { headers, body } = webhookRequest(webhook, notice, event, {
+        home: this.home,
+        secrets: this.secrets(notice.runId ?? null),
+        dashboardUrl,
+      });
       const response = await this.fetch(webhook.url, {
         method: 'POST',
         headers,
@@ -393,13 +446,17 @@ export class WebhookNotifier {
    * wait for it, but aborts it along with the notifications it gives up on.
    */
   async sendTest(title: string, body: string): Promise<WebhookTestOutcome | null> {
-    const webhook = this.config().master.notify.webhook;
+    const { master } = this.config();
+    const webhook = master.notify.webhook;
     if (!webhook) return null;
+    // About nothing in particular: with a dashboard address, it links to Home.
     const notice: WebhookNotice = { kind: 'test', title, body, runId: null, about: 'master' };
-    const { reason, status } = await this.send(webhook, notice, {
-      type: TEST_NOTICE_EVENT,
-      ts: nowIso(),
-    });
+    const { reason, status } = await this.send(
+      webhook,
+      notice,
+      { type: TEST_NOTICE_EVENT, ts: nowIso() },
+      master.dashboard_url,
+    );
     return { ok: reason === null, status, reason };
   }
 

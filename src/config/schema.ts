@@ -209,10 +209,12 @@ export const BacklogSchema = z.strictObject({
 });
 export type BacklogConfig = z.infer<typeof BacklogSchema>;
 
-/** Notifications POSTed to an address of the user's (ntfy, a Slack incoming webhook, ...). */
-export const WebhookSchema = z.strictObject({
-  /** Only http and https: the Master sends nothing anywhere else. */
-  url: z
+/**
+ * An http or https address without a user name and password; `credentials` says why the
+ * address cannot carry them.
+ */
+function httpUrl(credentials: () => string) {
+  return z
     .url({
       protocol: /^https?$/,
       error: () =>
@@ -221,21 +223,28 @@ export const WebhookSchema = z.strictObject({
           en: 'should be an http:// or https:// URL',
         }),
     })
-    // fetch refuses such URLs, and would put the whole address in its error message.
     .refine(
       (url) => {
         // An address that does not parse is already reported above.
         const parsed = URL.parse(url);
         return !parsed?.username && !parsed?.password;
       },
-      {
-        error: () =>
-          t({
-            zh: '地址里不能带用户名和密码，请放到 headers 的 Authorization 里',
-            en: 'the address cannot carry a user name and password; put them in an Authorization header',
-          }),
-      },
-    ),
+      { error: credentials },
+    );
+}
+
+/** Notifications POSTed to an address of the user's (ntfy, a Slack incoming webhook, ...). */
+export const WebhookSchema = z.strictObject({
+  /**
+   * Only http and https: the Master sends nothing anywhere else. No user name and password:
+   * fetch refuses such URLs, and would put the whole address in its error message.
+   */
+  url: httpUrl(() =>
+    t({
+      zh: '地址里不能带用户名和密码，请放到 headers 的 Authorization 里',
+      en: 'the address cannot carry a user name and password; put them in an Authorization header',
+    }),
+  ),
   /** Extra request headers, e.g. for authorization; they override the defaults. */
   headers: z
     .record(
@@ -309,6 +318,18 @@ export const MasterConfigSchema = z.object({
       if (problem !== null) ctx.addIssue({ code: 'custom', message: problem });
     })
     .default(DEFAULT_LISTEN),
+  /**
+   * The address people open the dashboard at from another device (through an SSH tunnel or a
+   * reverse proxy, e.g. https://ares.example.com): the webhook's notifications link to the page
+   * they are about under it (`dashboardLink`). Not a secret, so never masked: no user name and
+   * password in it. Omitted = no links.
+   */
+  dashboard_url: httpUrl(() =>
+    t({
+      zh: '看板地址里不能带用户名和密码',
+      en: 'the dashboard address cannot carry a user name and password',
+    }),
+  ).optional(),
   /** Override the executable used for a CLI, e.g. { "claude-code": "/opt/bin/claude" }. */
   bins: z.record(z.string(), z.string()).default({}),
   defaults: z

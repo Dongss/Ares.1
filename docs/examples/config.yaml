@@ -20,6 +20,11 @@ port: 4870
 # 明文 HTTP 在局域网上能被别人看到令牌，建议用 Tailscale、SSH 隧道或带 TLS 的反向代理，见 docs/running.md
 # listen: 0.0.0.0
 
+# 人在别的设备上打开看板用的地址（经 Tailscale、SSH 隧道或反向代理访问时的地址）。写了之后，webhook 通知带上直接打开
+# 相关 Run、需求页或迭代页的链接（json 多一个 url 字段，text 末尾多一行），Master 停了时脚本发的通知带首页链接。
+# 不写 = 不带链接。只能是 http:// 或 https:// 开头，不能带用户名和密码；Master 不会因此监听别的地址（那是上面的 listen）
+# dashboard_url: https://ares.example.com
+
 # 各个 CLI 的可执行文件，键是 agents.yaml 里的 cli。写命令名就从 PATH 里找（和不写一样），
 # 不在 PATH 上或者想用指定的版本时写绝对路径，比如 /opt/homebrew/bin/claude
 bins:

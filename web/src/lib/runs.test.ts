@@ -1279,6 +1279,29 @@ describe('a command stage with serve: true in a repo without a start command', (
   });
 });
 
+describe('a service a previous Master left running', () => {
+  afterEach(() => setLang('zh'));
+  const killed = {
+    type: 'service.leftover_killed',
+    data: { runId: 'run-1', stageRunId: 'stage-1', pgid: 4321, command: 'npm start' },
+  };
+
+  it("says its process group was ended, on the Run's page", () => {
+    expect(eventText(killed)).toBe(
+      '上一个 Master 没停掉这个 Run 的服务就退出了（崩溃、被强行结束或机器断电），留下的进程组 4321（启动命令 `npm start`）已经结束',
+    );
+  });
+
+  it('in English', () => {
+    setLang('en');
+    const text = eventText(killed);
+    expect(text).toBe(
+      "A previous Master stopped without stopping this Run's service (it crashed, was killed or the machine lost power); the process group 4321 it left (start command `npm start`) was ended",
+    );
+    expect(text).not.toMatch(/[一-鿿]/);
+  });
+});
+
 describe("a stage's service, by the kind of the stage", () => {
   afterEach(() => setLang('zh'));
   const stages = [

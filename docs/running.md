@@ -18,11 +18,11 @@ node dist/cli.js      # 数据目录 ~/.ares1（或 $ARES1_HOME），端口 4870
 
 | 路径 | 内容 |
 |---|---|
-| `config.yaml` | 全局配置：语言、端口、监听地址（`listen`）、同时执行几个 Run、GitHub、GitLab、本地提案池、通知、自动升级、防止机器睡眠（`keep_awake`） |
+| `config.yaml` | 全局配置：语言、端口、监听地址（`listen`）、看板地址（`dashboard_url`，通知里的链接用）、同时执行几个 Run、GitHub、GitLab、本地提案池、通知、自动升级、防止机器睡眠（`keep_awake`） |
 | `agents.yaml` | Agent 定义（CLI + 模型 + 运行参数） |
 | `workflows/` | 流程模板（仓库也可以自带，见「仓库自带的流程模板」） |
 | `data/ares1.db` | 运行状态（SQLite），升级迁移前自动备份成 `ares1.db.bak-v<版本>-<时间>`，只保留最近 5 份，更早的在迁移成功后自动删掉；旧版本遇到比自己新的库时恢复备份，较新的库改名成 `ares1.db.newer-v<版本>-<时间>` 留着（见「稳定副本和自动升级」） |
-| `data/logs/` | 执行日志：`<Run id>/` 下每次 Agent 执行的原始输出（`<执行 id>.jsonl` 和 `.jsonl.stderr`）、看板展示用的精简事件（`.events.jsonl`）、检查命令的输出（`.verify.log`），以及 `setup.log`、`command-*.log`、`serve-*.log`（命令阶段、验收阶段起的服务的输出）、`merge-*.log`；`scouts/` 下是侦察的原始输出；`trial-<仓库名>.log` 是仓库最近一次试运行的输出，命令和试的服务的都在里面（见「试运行准备命令和检查命令」）。原始输出在 Run 或侦察结束 30 天后自动删掉，其余一直保留（见下面「原始日志的保留期」） |
+| `data/logs/` | 执行日志：`<Run id>/` 下每次 Agent 执行的原始输出（`<执行 id>.jsonl` 和 `.jsonl.stderr`）、看板展示用的精简事件（`.events.jsonl`）、检查命令的输出（`.verify.log`），以及 `setup.log`、`command-*.log`、`serve-*.log`（命令阶段、验收阶段起的服务的输出）、`merge-*.log`，以及本机上正在运行的服务的记录 `service-*.json`（服务停掉就删，见「起服务再跑命令（`serve: true`）」）；`scouts/` 下是侦察的原始输出；`trial-<仓库名>.log` 是仓库最近一次试运行的输出，命令和试的服务的都在里面（见「试运行准备命令和检查命令」）。原始输出在 Run 或侦察结束 30 天后自动删掉，其余一直保留（见下面「原始日志的保留期」） |
 | `data/artifacts/` | 评审意见等产物 |
 | `data/agent-gh-config/` | 给 Agent 用的空 gh 配置目录，每次用之前清空（见「Agent 拿不到 GitHub 和 GitLab 凭据」） |
 | `data/agent-run/` | 登记了容器镜像的仓库，编码、评审、验收 Agent 运行期间，每个 Run 一个 `<Run id>/`，放 `ares1-run`、它的 env-file 和它起容器前留下的标记文件 `used`，Agent 结束就删（见「运行环境（容器镜像）」的「Agent 用 ares1-run 在容器里运行命令」） |
@@ -30,7 +30,7 @@ node dist/cli.js      # 数据目录 ~/.ares1（或 $ARES1_HOME），端口 4870
 | `data/master-running.json` | Master 运行时的标记，正常停止时删掉（见「保活」） |
 | `data/self-upgrade.sh`、`data/find-node.sh`、`data/webhook.sh` | 自动升级时从安装目录复制过来的升级脚本、找 node 的脚本和发 webhook 通知的脚本（见「稳定副本和自动升级」） |
 | `master.out`、`upgrade.log`、`keepalive.log` | 后台运行时的输出、自动升级的日志、保活脚本的日志 |
-| `webhook.curl` | 配置了 `notify.webhook` 时，Master 留给保活脚本和升级脚本的 webhook 设置，权限 0600（见「通知」的「webhook」） |
+| `webhook.curl` | 配置了 `notify.webhook` 时，Master 留给保活脚本和升级脚本的 webhook 设置（配了 `dashboard_url` 时还有看板首页的链接），权限 0600（见「通知」的「webhook」） |
 | `secrets/` | 各仓库登记的环境变量和私密文件，每个仓库一个 `<仓库 id>.json`（变量）和一个 `<仓库 id>.files.json`（私密文件）（见「登记仓库」的「仓库的环境变量」和「仓库的私密文件」）；还有访问令牌 `api-token`，本机以外的请求用它登录看板和 API，`listen` 不是回环地址时启动生成，或者本机调用换令牌时生成（见「人不在机器前：远程打开看板」）。目录权限 0700、文件权限 0600 |
 
 配置文件改动后会自动重新加载，仓库自带的模板跟着目标分支重新加载。改端口、监听地址（`listen`）或 CLI 路径（`bins`）需要重启 Master。
@@ -48,7 +48,7 @@ Agent CLI 的原始输出（stream-json）带着工具调用的完整结果：�
 
 ### 全局事件
 
-Master 把不属于任何 Run 的事记成全局事件（事件的 Run 为空）：上一个 Master 异常退出（`master.restarted`）、清理原始日志（`logs.pruned`）、恢复数据库备份（`store.backup_restored`）、node 不见了（`master.node_missing`）、这台机器上没法阻止睡眠（`master.keep_awake_unavailable`，见「防止机器睡眠」）、机器睡眠了一段时间（`master.slept`，见「记录机器睡眠」）、打开或关闭工作开关（`master.working`）、配置重新加载（`config.reloaded`、`config.reload_failed`）、访问 GitHub 出错（`github.error`，同一串连续失败里同一个错误只记一次，见「通知」）、webhook 通知发送失败（`notify.webhook_failed`）、系统通知发送失败（`notify.system_failed`）、推送目标分支（`github.pushed`）、从 GitHub 拉取目标分支（`github.pulled`、`github.merged_remote`、`github.diverged`、`github.diverged_run`、`github.pull_blocked`，见「拉取 GitHub 上的新提交」；GitLab 的和本地提案池仓库的 git 远端的也记这些类型，数据里分别带 `platform: 'gitlab'` 和 `platform: 'git'`，见「推送到 git 远端」）、自动采纳提案（`issue.auto_accepted`）、人写需求、人修改本地提案、本地提案的采纳、拒绝、失败后的重做和重新开始（`proposal.created`、`proposal.edited`、`proposal.auto_accepted`、`proposal.accepted`、`proposal.rejected`、`proposal.redo_scheduled`、`proposal.redone`、`proposal.failed`、`proposal.restarted`，见「不用 GitHub 时」）、迭代（`iteration.auto_accepted`、`iteration.accepted`、`iteration.child_status`、`iteration.blocked`、`iteration.unblocked`、`iteration.adjusted`、`iteration.completed`、`iteration.cancelled`，见「迭代」）、侦察（`scout.started`、`scout.completed`、`scout.failed`、`scout.rate_limited`、`scout.unreachable`、`scout.update_dropped`）、Agent 连不上 API 超过 30 分钟和恢复（`agent.unreachable`、`agent.reachable`，见「Agent 出错时」）、本机以外的登录或 Bearer 令牌输错了访问令牌（`api.login_failed`，数据是 `{ address, failures }`：来源地址和它连续第几次输错，不带输入的令牌；见「人不在机器前：远程打开看板」）和升级（`upgrade.started`、`upgrade.done`、`upgrade.failed`）。这篇文档里说「事件列表里记一条」这些事件的地方，都指这里。
+Master 把不属于任何 Run 的事记成全局事件（事件的 Run 为空）：上一个 Master 异常退出（`master.restarted`）、清理原始日志（`logs.pruned`）、结束上一个 Master 留下的服务进程组而它的 Run 已经不在（`service.leftover_killed`，Run 还在时记在 Run 上，见「起服务再跑命令（`serve: true`）」）、恢复数据库备份（`store.backup_restored`）、node 不见了（`master.node_missing`）、这台机器上没法阻止睡眠（`master.keep_awake_unavailable`，见「防止机器睡眠」）、机器睡眠了一段时间（`master.slept`，见「记录机器睡眠」）、打开或关闭工作开关（`master.working`）、配置重新加载（`config.reloaded`、`config.reload_failed`）、访问 GitHub 出错（`github.error`，同一串连续失败里同一个错误只记一次，见「通知」）、webhook 通知发送失败（`notify.webhook_failed`）、系统通知发送失败（`notify.system_failed`）、推送目标分支（`github.pushed`）、从 GitHub 拉取目标分支（`github.pulled`、`github.merged_remote`、`github.diverged`、`github.diverged_run`、`github.pull_blocked`，见「拉取 GitHub 上的新提交」；GitLab 的和本地提案池仓库的 git 远端的也记这些类型，数据里分别带 `platform: 'gitlab'` 和 `platform: 'git'`，见「推送到 git 远端」）、自动采纳提案（`issue.auto_accepted`）、人写需求、人修改本地提案、本地提案的采纳、拒绝、失败后的重做和重新开始（`proposal.created`、`proposal.edited`、`proposal.auto_accepted`、`proposal.accepted`、`proposal.rejected`、`proposal.redo_scheduled`、`proposal.redone`、`proposal.failed`、`proposal.restarted`，见「不用 GitHub 时」）、迭代（`iteration.auto_accepted`、`iteration.accepted`、`iteration.child_status`、`iteration.blocked`、`iteration.unblocked`、`iteration.adjusted`、`iteration.completed`、`iteration.cancelled`，见「迭代」）、侦察（`scout.started`、`scout.completed`、`scout.failed`、`scout.rate_limited`、`scout.unreachable`、`scout.update_dropped`）、Agent 连不上 API 超过 30 分钟和恢复（`agent.unreachable`、`agent.reachable`，见「Agent 出错时」）、本机以外的登录或 Bearer 令牌输错了访问令牌（`api.login_failed`，数据是 `{ address, failures }`：来源地址和它连续第几次输错，不带输入的令牌；见「人不在机器前：远程打开看板」）和升级（`upgrade.started`、`upgrade.done`、`upgrade.failed`）。这篇文档里说「事件列表里记一条」这些事件的地方，都指这里。
 
 Master 大部分时间没人看着，人回来时在看板的「事件」页查这段时间发生过什么：
 
@@ -1123,6 +1123,7 @@ github:
 - 记录：删掉时照旧在那个 Run 上记一条 `workspace.removed`（数据和当时那次一样：路径、分支、`reason` 和对应的 Run id）。已经记过 `workspace.cleanup_failed` 的 Run 照样再试，还是删不掉就再记一条 `workspace.cleanup_failed`，接着删下一个，不影响 Master。已经删掉或者本来就不在的不再处理，所以重复补删不会重复记事件。补删整体出错（比如读数据库失败）只在 Master 的输出里打一行警告，下一轮再试。
 - 试运行的临时工作目录（见「试运行准备命令和检查命令」）：同样的时机，`worktrees/` 下以 `trial-` 开头、对应的仓库当前没有在试运行的目录都删掉（试运行自己总是先删掉目录才算结束，所以这些只会是 Master 在试运行中途崩溃留下的），再让对应仓库的 git 忘掉它们（`git worktree prune`）；目录名里看不出仓库、或者仓库已经移除的，删掉后对所有登记的仓库都 prune 一遍。某个目录删不掉时接着删下一个，这一轮做完后在 Master 的输出里写一条警告，列出没删掉的目录，下一轮再试。不记事件。
 - 服务容器：登记了容器镜像的仓库，Master 异常退出时留下的服务容器（`ares1-serve-…`、`ares1-trial-…`）也在同样的时机删掉，仓库之后去掉了镜像或者被移除也一样，规则见「运行环境（容器镜像）」的「异常退出时留下的容器」。
+- 服务进程组：没登记镜像的仓库，Master 异常退出时留下的服务进程组也在同样的时机结束（启动时另外在恢复 Run 之前先扫一次），规则见「起服务再跑命令（`serve: true`）」里 Master 崩溃时留下的服务。
 
 ### 只信任仓库成员写的内容
 
@@ -1822,7 +1823,17 @@ defaults:
 - 每轮都重新起服务：回退后再走到这一阶段、暂停后接着做、Master 重启后恢复，都会拿一个新端口重新起服务。
 - Master 崩溃（不是正常停止，比如被 `kill -9`、机器断电）时，正在运行的服务没人停。Master 重启后这一阶段会拿新端口重新起服务，不受影响。留下的服务：
   - 仓库登记了容器镜像的：服务容器由重启后的 Master 删掉：启动、恢复完 Run 之后清扫一次，之后每天一次，删掉带本数据目录 label、又不属于正在执行的 Run 的服务容器（仓库在这期间去掉了镜像也照样删）；恢复后接着执行的 Run 重新起服务时也先删同名的容器（见「运行环境（容器镜像）」的「异常退出时留下的容器」）。容器删掉后，留下的 docker CLI 进程也随之退出。
-  - 没登记镜像的：服务的进程组会一直留着成为孤儿进程，这次不处理，要手动结束，日志里 `[ready after …ms at http://127.0.0.1:<端口>]` 一行写着它占的端口。
+  - 没登记镜像的：服务的进程组由重启后的 Master 结束。服务在本机起来后，Master 马上在数据目录的 `data/logs/<Run id>/` 下写一个小文件 `service-<阶段轮次 id>.json`（和服务日志 `serve-<阶段轮次 id>.log` 放在一起），记下 Run id、阶段轮次 id、进程组 id（`pgid`，就是启动命令那个 `/bin/sh` 的 pid）、启动命令（仓库变量的值照样遮掉）、这次开机的标识（Linux 读 `/proc/sys/kernel/random/boot_id`，macOS 读 `sysctl -n kern.bootsessionuuid`，每次开机都换一个；读不到就不记），以及 Master 看到的这组进程，每个进程记 pid 和启动时间（`LC_ALL=C ps -A -o pid=,pgid=,lstart=` 列出来的）。进程在三个时候记：服务刚起来时记 leader；leader 退出时（比如启动命令把服务放到后台后自己退出了）和服务就绪时，再把组里这时的进程补进去。`ps` 列进程时 leader 如果已经退出，列出来的那个 pid 可能已经是别的进程了，就不记它。`ps` 列不出来时，这组进程就是空的。服务停掉、整个进程组都没了之后删掉这个文件，没就绪、被中止也一样。所以 Master 正常停止后不会留下这种文件，留下的都是上一个 Master 来不及停的服务。试运行起的服务不属于任何 Run，不记。
+    - 时机：Master 启动时，在恢复上次没做完的 Run 之前清扫一次（这时还没有 Run 在执行，恢复后接着执行的 Run 重新起服务时，旧的那组已经结束了）；恢复完之后和之后每天，和服务容器的清扫一起再各扫一次，跳过正在执行的 Run 的记录（列完进程、发信号之前再看一次，这期间又开始执行的 Run 也跳过）。
+    - 怎么判断：只认进程，不认组号。记录里记的进程只要有一个还在这个进程组里，pid 和启动时间都和记录的一样，这组就还是当初的服务，结束它。这样 leader 还在的（启动时间对得上）和 leader 已经退出、留下后台服务的，都能结束。别的情况都不杀，只删记录：
+      - 开机标识和现在的对不上：机器重启过（比如断电），当初的服务一个都不会剩下，pid 也从头重新分配了，不管现在有什么进程都不杀。两边有一边读不到开机标识时，只按进程判断。
+      - 记录里的进程都不在了，或者 pid 还在但启动时间对不上（pid 已经被别的进程复用）。这时即使有一个进程组的组号和记录的一样、leader 也不在，也不杀：服务结束后，它的 pid 可能给了一个自己建组又退出、留下子进程的进程（比如脱离终端的守护进程、终端里的管道作业），只看组号会把这组当成服务误杀。
+      - 记录里没有进程（`ps` 列不出来），无从比对。
+      - leader 和进程组都不在了：服务自己结束了。
+      - 读不出来的文件也删掉。启动时间只精确到秒，同一秒里起来、又用了同一个 pid 的两个进程分不出来。
+    - `ps` 列不出进程时，这一轮什么都不动，记录都留着，在 Master 的输出里写一条警告，下一轮再试。
+    - 怎么结束：给整个进程组发 SIGTERM，宽限 5 秒后还有进程就发 SIGKILL，等进程组没了再删记录。SIGKILL 之后 10 秒还没结束的留着记录，这一轮做完后在 Master 的输出里写一条警告，下一轮再试。
+    - 记录：每结束一组，在它的 Run 上记一条 `service.leftover_killed` 事件，数据是 `{ runId, stageRunId, pgid, command }`；Run 已经不在数据库里时记成全局事件（看板「事件」页能看到），数据一样。只记录，不通知。
 
 默认的 `self-dev.yaml`（和 Ares.1 仓库自带的 `.ares1/workflows/self-dev.yaml`）里，合并前的 E2E 阶段（id 仍是 `e2e`，名字是「验收」）是写了 `serve: true` 的验收阶段：仓库登记了服务启动命令时，Agent 对着跑起来的服务核对验收标准；没登记时 Agent 用项目自己的命令核对，见下面「验收阶段」的「默认模板的验收」。项目有自己的端到端测试、想用它们时，照模板里的注释把这一阶段改成 `kind: command`（去掉 `agent`），`serve: true` 留着，在 `verify.commands` 里写上命令，就是上面的「起服务再跑命令」。数据目录里已经装好的旧模板不会自动更新，E2E 阶段还是 `kind: placeholder`（照常直接通过），怎样手动更新见「默认模板的验收」里的「更新数据目录里的旧模板」；放在仓库 `.ares1/workflows/` 里的模板跟着代码一起改（见「仓库自带的流程模板」）。命令阶段和验收阶段都有的完整模板见 [`docs/examples/workflows/with-e2e.yaml`](examples/workflows/with-e2e.yaml)。
 
@@ -2159,8 +2170,19 @@ notify:
   }
   ```
 
-  `kind` 是通知的种类（`approval`、`discussion`、`blocked`、`failed`、`proposals`、`iteration`、`scout`、`unreachable`、`github`、`pull`、`upgrade`、`login`；只由脚本在 Master 停了、起不来时发的 `master_down`，见下面；以及人在看板上点「发一条测试通知」时发的 `test`，见下面的「测试通知」），`title`、`body` 是通知的标题和正文（按 `language` 的语言），`text` 是「标题\n正文」，`runId` 是相关的 Run（没有时为 `null`），`about` 说明点开该去哪里（`run` 是 Run 详情页，`issues` 是「需求」页，`master` 没有特定页面），`eventType` 是引起通知的事件类型，`at` 是事件发生的时间。Slack 的入站 webhook 会显示 `text`、忽略其他字段，可以直接接。
+  配了 `dashboard_url` 时还多一个 `url`（见下面的「直达链接」）。`kind` 是通知的种类（`approval`、`discussion`、`blocked`、`failed`、`proposals`、`iteration`、`scout`、`unreachable`、`github`、`pull`、`upgrade`、`login`；只由脚本在 Master 停了、起不来时发的 `master_down`，见下面；以及人在看板上点「发一条测试通知」时发的 `test`，见下面的「测试通知」），`title`、`body` 是通知的标题和正文（按 `language` 的语言），`text` 是「标题\n正文」，`runId` 是相关的 Run（没有时为 `null`），`about` 说明点开该去哪里（`run` 是 Run 详情页，`issues` 是「需求」页，`master` 没有特定页面），`eventType` 是引起通知的事件类型，`at` 是事件发生的时间。Slack 的入站 webhook 会显示 `text`、忽略其他字段，可以直接接。
 - `format: text`：`Content-Type: text/plain; charset=utf-8`，正文就是「标题\n正文」，适合 ntfy 这类直接显示正文的服务。
+- 直达链接：在 `config.yaml` 顶层写上 `dashboard_url`（人在别的设备上打开看板用的地址，比如经 SSH 隧道或反向代理访问时的地址），每条通知就带上直接打开相关页面的链接，人在手机上点一下就到了要处理的地方：
+
+  ```yaml
+  dashboard_url: https://ares.example.com   # 只能是 http:// 或 https:// 开头；不能带用户名和密码
+  ```
+
+  - 链接是 `dashboard_url` 后面接看板的页面：关于某个 Run 的（等审批、卡住、失败，交给合并 Run 的分叉）是 `#/runs/<id>`；迭代受阻是这个迭代的页面 `#/iterations/<id>`（事件里没有迭代 id 时是「需求」页）；提案等人决定（GitHub、GitLab 和本地提案池的都是）、侦察连续失败、访问 GitHub 或 git 远端失败等是「需求」页 `#/issues`；其余的（升级失败、Agent 连不上 API、看板登录连续输错、测试通知）是首页 `#/`。规则和浏览器通知点开去的页面是同一套（`src/notify/notice.ts` 的 `noticePath`）。
+  - 地址末尾的 `/` 有没有都一样：`https://ares.example.com` 和 `https://ares.example.com/` 都得到 `https://ares.example.com/#/runs/<id>`。反向代理把看板放在某个路径下时写上路径（`https://example.com/ares1` 得到 `https://example.com/ares1/#/…`）；从浏览器地址栏复制来的地址带着 `#/…` 也没关系，会换成通知要去的页面。
+  - `format: json` 时多一个 `url` 字段，值就是这个链接，`text` 末尾也多一行「看板：<链接>」（英文为 `Dashboard: <链接>`），只显示 `text` 的服务（Slack）也看得到；`format: text` 时正文末尾多这一行。
+  - 链接在标题和正文打码、换 `~` 之后才接上：`dashboard_url` 不是密钥，不打码，也不把里面的路径换成 `~`，所以仓库变量的值碰巧出现在地址里也不会把链接打坏。地址里不能有用户名和密码（配置校验时拒绝）：本机以外的请求由 Master 自己用访问令牌鉴权（见「人不在机器前：远程打开看板」），反向代理也可以再加一层。
+  - 不写 `dashboard_url` 时不带链接，请求体和以前完全一样。改了保存后随配置重新加载立即生效。它只是通知里链接用的地址，Master 不会因为它去监听别的地址：别的设备怎么连过来（Tailscale、SSH 隧道、反向代理，或者让 Master 也监听别的地址的 `listen`）见「人不在机器前：远程打开看板」，`dashboard_url` 填那里打开看板用的地址，比如 Tailscale 的 `http://100.x.y.z:4870`。
 - 飞书、钉钉的机器人 webhook 要求固定的消息格式，不能直接接：要经过一层转发（自己的小服务把正文改成它们要的格式），或者先发到 ntfy 这类服务。
 - 发出去的标题、正文和 `text` 都先把用户目录下的路径换成 `~`（和发到 GitHub 的文字一样，见「发到 GitHub 的文字不带用户目录」），不把系统用户名发给外部服务；仓库登记的环境变量的值和私密文件的内容换成 `***`：关于某个 Run 的通知按它所在仓库的，其他的按所有已登记仓库的（见「仓库的环境变量」和「仓库的私密文件」的「打码」）。
 - `/api/health` 的 `webhookNotify` 只说明有没有配 webhook，不返回地址和请求头；看板的「说明」页和顶栏的通知开关会提一句已配置 webhook。
@@ -2171,6 +2193,7 @@ notify:
   - `webhook.curl` 里有地址和请求头，可能带 token，所以权限是 0600，只有你能读。Master 正常停止时不删它，脚本正是要在 Master 不在运行时用它。
   - 每条通知 POST 一次，用 `curl`（`-q -K webhook.curl`，最多等 10 秒），不需要 node 和 jq（这时可能正是 node 找不到）；没有这个文件或者没有 `curl` 就不发，其他照旧。`-q` 让 curl 不读你自己的 curl 配置（`~/.curlrc`，或者 `$CURL_HOME`、`$XDG_CONFIG_HOME` 下的），只用 Master 写下的设置：那里的代理、`--trace`、额外请求头之类的设置不会改变这次发送，也不会把地址和请求头写进跟踪文件。保活脚本和系统通知一样，同一次停转只发一次。
   - `format: json` 时字段和上面一样：`kind` 是 `master_down`，`title` 是通知标题（展示名），`body` 是系统通知里的那句话，`text` 是「标题\n正文」，`runId` 为 `null`，`about` 是 `master`，`eventType` 保活脚本是 `keepalive.alert`、升级脚本是 `upgrade.master_down`，`at` 是发送的时间（精确到秒，比如 `2026-11-23T08:00:00Z`）。`format: text` 时正文是「标题\n正文」。正文里以用户目录开头的路径同样换成 `~`。
+  - 配了 `dashboard_url` 时，Master 把看板首页的链接（`<dashboard_url>/#/`）写进 `webhook.curl` 的注释行 `# ares1-dashboard-link: <链接>`（curl 跳过注释行），脚本读出来后和 Master 自己的通知一样附上：`format: json` 时多 `url` 字段，`text` 末尾多一行「看板：<链接>」（英文为 `Dashboard: <链接>`）；`format: text` 时正文末尾多这一行。链接在正文换 `~` 之后才接上，不受影响。没有这一行（没配 `dashboard_url`，或者文件是旧版 Master 写的）时请求和以前一样。
   - 失败时（不是 2xx、连不上或 10 秒内没有响应）不重试，不影响脚本的退出码，只在各自的日志里记一行（保活脚本在 `keepalive.log`，升级脚本在 `upgrade.log`），只写 curl 的退出码（比如 7 是连不上，22 是返回了错误状态码，28 是超时），不写地址和请求头。
 
 ### 测试通知
@@ -2178,7 +2201,7 @@ notify:
 配好 `notify.system` 或 `notify.webhook` 后，不用等到真有 Run 卡住才知道通道通不通：在看板「说明」页的「会在什么时候通知你」一节点「发一条测试通知」，Master 立即按当前的配置（改了 `config.yaml` 保存后不用重启）向打开的每条通道各发一条，等结果都回来（webhook 最多等 10 秒）再在按钮旁逐条显示：
 
 - 系统通知：在 macOS、Linux 上打开了 `notify.system` 时发，标题是「测试通知」，正文是「这是一条测试通知，收到说明通知通道可用。」（按 `language` 的语言）。命令正常结束显示「已交给系统显示」：这不保证一定弹出来了，勿扰、专注模式或者没允许通知都可能拦下，没看到要去检查系统的通知设置。命令失败时显示原因，写法和 `notify.system_failed` 的原因一样，比如 Linux 上没装 `notify-send`、命令的退出码加上它错误输出的第一行、10 秒内无响应被终止；不显示完整的命令行。没打开时显示「没有打开」，Master 所在的平台不支持（比如 Windows）时显示「不支持」，都不执行任何命令。
-- webhook：配了 `notify.webhook` 时 POST 一条，格式和真实的通知一样（`format: json` 时 `kind` 是 `test`，`eventType` 是 `notify.test`，`runId` 为 `null`，`about` 是 `master`，`at` 是发送的时间；`format: text` 时正文是「标题\n正文」），文字同样把用户目录换成 `~`。返回 2xx 时显示「对方已接收」和状态码；失败时显示 HTTP 状态码或错误原因（连不上、10 秒内没有响应等），不显示地址和请求头。没配时显示「没有配置」。
+- webhook：配了 `notify.webhook` 时 POST 一条，格式和真实的通知一样（`format: json` 时 `kind` 是 `test`，`eventType` 是 `notify.test`，`runId` 为 `null`，`about` 是 `master`，`at` 是发送的时间；`format: text` 时正文是「标题\n正文」；配了 `dashboard_url` 时带上看板首页的链接，见「webhook」的「直达链接」），文字同样把用户目录换成 `~`。返回 2xx 时显示「对方已接收」和状态码；失败时显示 HTTP 状态码或错误原因（连不上、10 秒内没有响应等），不显示地址和请求头。没配时显示「没有配置」。
 
 两条通道都没有（没打开 `notify.system` 或平台不支持，也没配 `notify.webhook`）时按钮不能点，旁边写明要先配哪个。浏览器通知不经过 Master，不在测试之列。
 
@@ -2252,6 +2275,7 @@ listen: 100.64.0.1     # 这台机器的 Tailscale IP；也可以是某个网卡
 - 改了 `listen` 要重启 Master 才生效：配置照常自动重新加载，监听的地址却不变，看板顶部提示「监听地址（listen）的修改要重启 Master 才生效」（`GET /api/config` 的 `restartNeeded`），直到重启。
 - 填的是具体地址（不是 `0.0.0.0` 或 `::`，比如 Tailscale 的 IP）时，Master 在 `127.0.0.1` 上也监听同一个端口：保活脚本和自动升级脚本都固定连 `http://127.0.0.1:<端口>/api/health`，本机的浏览器和脚本也照旧用这个地址。填 `0.0.0.0` 或 `::` 时本来就包括 `127.0.0.1`。两个地址有一个监听不了（端口被占用、这个地址不是本机的等），Master 两个都不监听，启动失败。
 - 启动后，Master 的输出（后台运行时在数据目录的 `master.out` 里）在看板地址那一行后面再写一行：「Master 也在 `<地址>:<端口>` 上监听，本机以外的访问要用访问令牌登录；令牌刚生成（或沿用已有的），在 `<令牌文件>`」。只写文件在哪里，不写令牌。
+- 想让 webhook 通知带上在手机上点开就能处理的链接，把从别的设备打开看板用的地址（比如 `http://100.x.y.z:4870`，或反向代理的 https 地址）写进 `dashboard_url`，见「通知」的「webhook」的「直达链接」。点开后没登录的话先显示登录页，登录后停在链接要去的页面。
 
 ### 访问令牌
 

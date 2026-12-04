@@ -118,7 +118,7 @@ h3 {
 }
 /* When the top bar runs out of room, only the nav gives way: it scrolls sideways. The name, the
    switches and the connection status keep their width, and nothing in the bar wraps onto a
-   second line. */
+   second line. On narrow screens the nav takes a row of its own (see the end of this file). */
 .brand {
   flex-shrink: 0;
   white-space: nowrap;
@@ -1797,15 +1797,8 @@ button.flow-stage-body:hover:not(:disabled) {
   main {
     padding: 16px;
   }
-  .topbar {
-    gap: 12px;
-    padding: 0 16px;
-  }
-  .conn {
-    display: none;
-  }
   .form-row {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .env-row-fields {
     grid-template-columns: 1fr auto;
@@ -2767,5 +2760,177 @@ button.flow-stage-body:hover:not(:disabled) {
   }
   .cycle-stage {
     max-width: none;
+  }
+}
+
+/* ---- narrow screens: the top bar and the pages where a human is waited for ---- */
+
+/*
+ * A phone: the top bar, and Home, a Run, Issues and Iterations, where whatever waits for a human
+ * is handled. Nothing makes the whole page scroll sideways: long words wrap, and what cannot wrap
+ * (a diff) scrolls in its own box. What a finger taps is at least 40px high. Last in the file so
+ * that these rules win over the ones above; wider screens keep the layout above unchanged.
+ */
+@media (max-width: 720px) {
+  /* Two rows: the name and the switches, then the nav alone, scrolling sideways. */
+  .topbar {
+    flex-wrap: wrap;
+    height: auto;
+    gap: 0 8px;
+    padding: 4px 16px;
+  }
+  .brand {
+    margin-right: auto;
+  }
+  .topbar nav {
+    order: 1;
+    flex: 1 1 100%;
+  }
+  .brand,
+  .topbar nav a,
+  .work-toggle,
+  .notify-toggle,
+  .lang-toggle {
+    display: inline-flex;
+    align-items: center;
+    min-height: 40px;
+  }
+  .conn {
+    display: none;
+  }
+  /* A part scrolled to lands below the taller top bar. */
+  .stage,
+  .config-template,
+  .guide-section {
+    scroll-margin-top: 104px;
+  }
+
+  .card,
+  .panel {
+    padding: 12px 14px;
+  }
+  :is(.home, .run-detail, .issues, .iterations, .iteration-detail) {
+    overflow-wrap: anywhere;
+  }
+  /* A long label (an assessment's conclusion in English) wraps inside its badge; a status badge
+     beside a title keeps its width and the title wraps instead. */
+  :is(.home, .run-detail, .issues, .iterations, .iteration-detail) .badge {
+    white-space: normal;
+  }
+  .run-card-top .badge,
+  .run-title .badge {
+    flex-shrink: 0;
+  }
+  :is(.home, .run-detail, .issues, .iteration-detail, .notice-banner) button:not(.link),
+  :is(.run-detail, .issues, .iteration-detail)
+    :is(input:not([type="checkbox"], [type="radio"], [type="file"]), select, textarea) {
+    min-height: 40px;
+  }
+  /* 16px keeps phones from zooming in on a box when it gets the focus. */
+  :is(.run-detail, .issues, .iteration-detail) :is(input, select, textarea) {
+    font-size: 16px;
+  }
+  .form-actions,
+  .diff-head,
+  .artifacts,
+  .confirm {
+    flex-wrap: wrap;
+  }
+  /* A reason to reject takes a row of its own, its button right below it. */
+  .proposal-actions input,
+  .scout-action input {
+    flex-basis: 100%;
+  }
+  .proposal summary,
+  .iteration-step summary {
+    padding: 8px 0;
+  }
+
+  /* Home: a card's goal on up to two lines rather than cut short on one. */
+  .run-card-top {
+    align-items: flex-start;
+  }
+  .run-card-top .badge {
+    margin-top: 1px;
+  }
+  .run-card-goal {
+    display: -webkit-box;
+    white-space: normal;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+  }
+  .run-card-link {
+    padding: 12px 14px;
+  }
+  .run-card-after {
+    padding: 0 14px 12px;
+  }
+  .filter-chip {
+    padding: 6px 12px;
+  }
+
+  /* A Run: what waits for a human (approving, replying to the assessment, retrying, pausing,
+     resuming, cancelling) comes right under the header, before the flow and the assessment. */
+  .run-detail {
+    display: flex;
+    flex-direction: column;
+  }
+  .run-detail > * {
+    order: 2;
+  }
+  .run-detail > .run-header {
+    order: 0;
+  }
+  .run-detail > .run-actions {
+    order: 1;
+  }
+  .run-actions:empty {
+    display: none;
+  }
+  .run-actions > :first-child {
+    margin-top: 0;
+  }
+  .run-actions > :last-child {
+    margin-bottom: 0;
+  }
+  .meta {
+    grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+    gap: 8px 16px;
+  }
+  .collapsible-head {
+    min-height: 40px;
+  }
+  .collapsible-body {
+    padding-left: 12px;
+  }
+  /* A grid as wide as its longest line, so that each line's color spans the scrolled width. */
+  .diff {
+    display: grid;
+  }
+  /* A Run's events: one block each, its time and type above what it says. */
+  .run-detail .events,
+  .run-detail .events tbody,
+  .run-detail .events tr,
+  .run-detail .events td {
+    display: block;
+  }
+  .run-detail .events tr {
+    padding: 6px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .run-detail .events tr:last-child {
+    border-bottom: none;
+  }
+  .run-detail .events td {
+    padding: 0;
+    border-bottom: none;
+  }
+  .run-detail .events td:first-child,
+  .run-detail .events td:nth-child(2) {
+    display: inline;
+  }
+  .run-detail .events td:first-child {
+    margin-right: 8px;
   }
 }

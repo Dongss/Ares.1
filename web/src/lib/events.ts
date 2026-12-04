@@ -11,6 +11,7 @@ import {
 import type { EventRow } from '../../../src/store/types.js';
 import { formatBytes, formatSpan, formatTime, shortSha, type Tone } from './format.js';
 import { href } from './router.js';
+import { leftoverServiceKilledText } from './runs.js';
 
 // The Events page: events the Master records outside any Run (restarts, pruned logs, a restored
 // database, upgrades, configuration reloads, errors of GitHub, GitLab and the local backlog's git
@@ -255,6 +256,9 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
         en: `Deleted ${what}${size}${of}${kept}`,
       });
     }
+    case 'service.leftover_killed':
+      // Among the Master's events only once its Run is no longer there.
+      return leftoverServiceKilledText(d, 'master');
     case 'store.backup_restored': {
       const backup = str(d.backup);
       const movedTo = str(d.movedTo);

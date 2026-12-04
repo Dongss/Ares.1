@@ -10,19 +10,33 @@
  * on the same port of 127.0.0.1 here, and the container is removed (`docker rm -f`) once the
  * group is stopped. Those a Master left behind, having stopped first, are removed by the next one
  * (`removeLeftoverServiceContainers`).
+ *
+ * On this machine, a Run's service is recorded in the Run's directory under the data directory
+ * while it runs (`ServiceGroupRecord`): its process group, start command, the machine's boot and
+ * the processes seen in the group with when each started. The groups a Master left running,
+ * having stopped first, the next one ends by them (`sweepLeftoverServiceGroups`), never a group
+ * whose id went to other processes since.
  */
 import { type ChildProcessByStdio, execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, mkdirSync, rmSync } from 'node:fs';
+import {
+  appendFileSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { request } from 'node:http';
 import { createServer } from 'node:net';
-import { dirname, resolve as resolvePath } from 'node:path';
+import { dirname, join, resolve as resolvePath } from 'node:path';
 import type { Readable } from 'node:stream';
-import { stopProcessGroup } from '../adapters/process.js';
+import { z } from 'zod';
+import { killProcessGroup, stopProcessGroup, waitGroupGone } from '../adapters/process.js';
 import { leftoverServiceContainers } from '../config/flow.js';
 import { maskSecrets, secretStream } from '../github/redact.js';
 import { t } from '../i18n.js';
-import { errorMessage, tail } from '../util.js';
+import { errorMessage, parseJson, tail } from '../util.js';
 import {
   COMMAND_ENV,
   COMMAND_NOT_FOUND,
@@ -93,6 +107,14 @@ export interface ServiceOptions {
   pollIntervalMs?: number;
   /** Grace period between SIGTERM and SIGKILL when the service is stopped. */
   killGraceMs?: number;
+  /**
+   * The Run and stage round the service is started for, recorded with its process group in the
+   * data directory while it runs on this machine (`serviceGroupRecordPath` under `logsDir`), so
+   * that should this Master stop without stopping it, the next one ends it
+   * (`sweepLeftoverServiceGroups`). Not recorded in a container, whose label tells a leftover
+   * (`removeLeftoverServiceContainers`), nor without it (a trial's service, of no Run).
+   */
+  groupRecord?: { logsDir: string; runId: string; stageRunId: string };
 }
 
 /** The variables the service and the stage's commands get to reach it. */
@@ -369,6 +391,334 @@ function dockerOutput(
 }
 
 /**
+ * The process group of a service a Run's stage round started on this machine, recorded in the
+ * Run's directory while it runs (`ServiceOptions.groupRecord`) and removed once it is stopped: a
+ * record still there with no Run executing it is a service a Master left running, having stopped
+ * without stopping it (`sweepLeftoverServiceGroups`).
+ */
+export interface ServiceGroupRecord {
+  runId: string;
+  stageRunId: string;
+  /** The process group's id: the pid of its leader, the /bin/sh running the start command. */
+  pgid: number;
+  /** The start command, masked (`maskSecrets`) as in the service's log. */
+  command: string;
+  /**
+   * The boot of the machine the service started in (`bootId`); absent when it could not be read.
+   * Once the machine started again, nothing of the service is left, and its pids may be anyone's.
+   */
+  boot?: string;
+  /**
+   * Processes of the group the Master saw while it watched the service (`listProcesses`), each
+   * with when it started: the leader as the service started, and those in the group once it
+   * answered and once the leader exited (a start command that put the server in the background).
+   * The same pid started at the same time is the same process: the group is still the service's
+   * while one of them runs in it (`leftoverGroupAction`). Empty when ps could not list them.
+   */
+  processes: RecordedProcess[];
+}
+
+/** A process by its pid and when it started, as `listProcesses` lists it. */
+export interface RecordedProcess {
+  pid: number;
+  start: string;
+}
+
+const serviceGroupRecordSchema = z.object({
+  runId: z.string().min(1),
+  stageRunId: z.string().min(1),
+  // Never 0 or 1: a signal to group 0 goes to the Master's own group, to -1 to every process.
+  pgid: z.number().int().min(2),
+  command: z.string(),
+  boot: z.string().min(1).optional(),
+  processes: z.array(z.object({ pid: z.number().int().min(1), start: z.string().min(1) })),
+});
+
+/**
+ * How many processes a record keeps (`ServiceGroupRecord.processes`): one still running in the
+ * group is enough to tell it, the first seen the likeliest to.
+ */
+const MAX_RECORDED_PROCESSES = 32;
+
+const GROUP_RECORD_PREFIX = 'service-';
+const GROUP_RECORD_SUFFIX = '.json';
+
+/**
+ * Where the service the stage round `stageRunId` of the Run `runId` starts on this machine is
+ * recorded: `<logsDir>/<runId>/service-<stageRunId>.json`, next to its log.
+ */
+export function serviceGroupRecordPath(logsDir: string, runId: string, stageRunId: string): string {
+  return join(logsDir, runId, `${GROUP_RECORD_PREFIX}${stageRunId}${GROUP_RECORD_SUFFIX}`);
+}
+
+/** `before`, then the processes of `seen` not in it yet, as many as a record keeps. */
+function mergeProcesses(
+  before: readonly RecordedProcess[],
+  seen: readonly RecordedProcess[],
+): RecordedProcess[] {
+  const merged = [...before];
+  for (const { pid, start } of seen) {
+    if (merged.length >= MAX_RECORDED_PROCESSES) break;
+    if (!merged.some((p) => p.pid === pid && p.start === start)) merged.push({ pid, start });
+  }
+  return merged;
+}
+
+/** Removes a service's record once its group is gone; never throws. */
+function removeGroupRecord(path: string): void {
+  try {
+    rmSync(path, { force: true });
+  } catch {
+    // A file that cannot go: the next sweep finds its group gone and tries again.
+  }
+}
+
+/** How long one `ps` or `sysctl` call may take, in ms. */
+const PS_TIMEOUT_MS = 10_000;
+
+/** The most output `ps -A` may print, in bytes: far more than the processes of any machine. */
+const PS_MAX_BUFFER = 64 * 1024 * 1024;
+
+/** A process on this machine as `listProcesses` lists it: its pid, group and start time. */
+export interface ListedProcess extends RecordedProcess {
+  pgid: number;
+}
+
+/**
+ * Every process on this machine, with its process group and when it started, as `ps -A -o
+ * pid=,pgid=,lstart=` prints them in the C locale (`Fri Dec 4 10:00:00 2026`, runs of whitespace
+ * made one space). Rejects when ps cannot list them. A start time goes down to the second: a
+ * process given the pid of one that started within the same second is not told from it.
+ */
+export function listProcesses(): Promise<ListedProcess[]> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'ps',
+      ['-A', '-o', 'pid=,pgid=,lstart='],
+      {
+        env: { ...process.env, LC_ALL: 'C' },
+        timeout: PS_TIMEOUT_MS,
+        maxBuffer: PS_MAX_BUFFER,
+        encoding: 'utf8',
+      },
+      (err, stdout) => {
+        if (err) {
+          reject(err);
+          return;
+        }
+        const listed: ListedProcess[] = [];
+        for (const line of stdout.split('\n')) {
+          const [, pid, pgid, start] = /^\s*(\d+)\s+(\d+)\s+(\S.*)$/.exec(line) ?? [];
+          if (pid === undefined || pgid === undefined || start === undefined) continue;
+          listed.push({
+            pid: Number(pid),
+            pgid: Number(pgid),
+            start: start.replace(/\s+/g, ' ').trim(),
+          });
+        }
+        resolve(listed);
+      },
+    );
+  });
+}
+
+/** The read of this machine's boot (`bootId`), kept once it could be read. */
+let bootRead: Promise<string | null> | undefined;
+
+/**
+ * Which boot of this machine this is: Linux's boot_id, macOS's kern.bootsessionuuid, both made
+ * anew each time the machine starts; null where it cannot be read. Read again until it could be,
+ * then kept: it does not change while the Master runs.
+ */
+export function bootId(): Promise<string | null> {
+  bootRead ??= readBootId().then((boot) => {
+    if (boot === null) bootRead = undefined;
+    return boot;
+  });
+  return bootRead;
+}
+
+function readBootId(): Promise<string | null> {
+  if (process.platform === 'linux') {
+    try {
+      return Promise.resolve(
+        readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() || null,
+      );
+    } catch {
+      return Promise.resolve(null);
+    }
+  }
+  if (process.platform !== 'darwin') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    execFile(
+      '/usr/sbin/sysctl',
+      ['-n', 'kern.bootsessionuuid'],
+      { timeout: PS_TIMEOUT_MS, encoding: 'utf8' },
+      (err, stdout) => resolve((err ? '' : stdout.trim()) || null),
+    );
+  });
+}
+
+/**
+ * What a sweep does with a leftover record (`ServiceGroupRecord`), by the boot of the machine
+ * now (`bootId`, null when it cannot be read) and the processes on it (`listProcesses`): `kill`
+ * its process group, or only `drop` the record.
+ *
+ * The group is the service's only while a process recorded in it still runs in it, the same pid
+ * started at the same time: its leader, or one of the group the Master saw once the leader
+ * exited. Otherwise the service ended, and its pids may have gone to other processes since. One
+ * of them may have made a group of its own and exited, leaving its children, as a daemon that
+ * detaches or a shell's pipeline does: its group has the service's id, its leader gone as when a
+ * start command put the server in the background, and only the processes in it tell it apart.
+ * A record of another boot is dropped whatever runs: nothing of the service can be left, and the
+ * machine gave out its pids anew. When either boot cannot be read, the processes alone tell.
+ */
+export function leftoverGroupAction(
+  record: Pick<ServiceGroupRecord, 'pgid' | 'boot' | 'processes'>,
+  now: { boot: string | null; processes: readonly ListedProcess[] },
+): 'kill' | 'drop' {
+  if (record.boot !== undefined && now.boot !== null && record.boot !== now.boot) return 'drop';
+  const running = new Map(now.processes.map((p) => [p.pid, p]));
+  const stillThere = record.processes.some(({ pid, start }) => {
+    const found = running.get(pid);
+    return found !== undefined && found.pgid === record.pgid && found.start === start;
+  });
+  return stillThere ? 'kill' : 'drop';
+}
+
+/**
+ * How long a sweep waits for a leftover group it signalled to be gone, after the SIGKILL; one
+ * still there then is tried again by the next sweep.
+ */
+const LEFTOVER_GONE_WAIT_MS = 10_000;
+
+export interface LeftoverServiceGroupsOptions {
+  /** The directory of the Runs' logs (`HomePaths.logsDir`), where services are recorded. */
+  logsDir: string;
+  /**
+   * Whether the Run `runId` executes now: its records are left alone. Asked of each record as it
+   * is read, and again before its group is signalled.
+   */
+  executing: (runId: string) => boolean;
+  /** Called for each group ended, once it is gone and before its record is removed. */
+  killed?: (record: ServiceGroupRecord) => void;
+  /** Whether to stop: read before each record, the group being ended being ended first. */
+  stopped?: () => boolean;
+  /** Grace period between SIGTERM and SIGKILL. */
+  killGraceMs?: number;
+}
+
+/**
+ * Ends the process groups of the services on this machine a Master left running, having stopped
+ * without stopping them (crashed, killed, the machine losing power): those recorded in the Runs'
+ * directories under `logsDir` (`serviceGroupRecordPath`) for Runs not executing now
+ * (`executing`). By the machine's boot and what runs on it (`leftoverGroupAction`), each group
+ * that is still the service's gets SIGTERM, and SIGKILL after `killGraceMs` when any of it is
+ * left, and is reported (`killed`) once gone; its record is removed then, or at once when there
+ * is nothing to kill: a group whose id went to processes of no service is never signalled. A
+ * record that cannot be read (not a record) is removed too. A record is removed only when it is
+ * still what was read, so that one a Run's stage round wrote anew meanwhile under the same name
+ * stays.
+ *
+ * Resolves with the records of the groups ended. A group still there after the SIGKILL keeps its
+ * record, and once each has been tried the call rejects naming those left, which the next sweep
+ * tries again. It rejects at once when ps cannot list the processes, every record left as it is.
+ */
+export async function sweepLeftoverServiceGroups(
+  opts: LeftoverServiceGroupsOptions,
+): Promise<ServiceGroupRecord[]> {
+  const ended: ServiceGroupRecord[] = [];
+  const failed: string[] = [];
+  for (const { runId, path } of serviceGroupRecords(opts.logsDir)) {
+    if (opts.stopped?.()) break;
+    if (opts.executing(runId)) continue;
+    let text: string;
+    try {
+      text = readFileSync(path, 'utf8');
+    } catch {
+      // Removed meanwhile, its service stopped.
+      continue;
+    }
+    const parsed = serviceGroupRecordSchema.safeParse(parseJson<unknown>(text, null));
+    if (!parsed.success) {
+      removeRecordIfUnchanged(path, text);
+      continue;
+    }
+    const record: ServiceGroupRecord = parsed.data;
+    // Listed anew for each record: the groups ended before it took time.
+    const [boot, processes] = await Promise.all([bootId(), listProcesses()]);
+    // The engine may have begun stopping meanwhile, or the Run executing again.
+    if (opts.stopped?.()) break;
+    if (opts.executing(runId)) continue;
+    if (leftoverGroupAction(record, { boot, processes }) === 'kill') {
+      await killProcessGroup(record.pgid, opts.killGraceMs);
+      if (!(await waitGroupGone(record.pgid, LEFTOVER_GONE_WAIT_MS, 20))) {
+        failed.push(`${record.pgid} (${record.command})`);
+        continue;
+      }
+      ended.push(record);
+      opts.killed?.(record);
+    }
+    removeRecordIfUnchanged(path, text);
+  }
+  if (failed.length > 0) {
+    throw new Error(
+      t({
+        zh: `${failed.length} 个服务进程组没结束，下次再试：\n${failed.join('\n')}`,
+        en: `${failed.length === 1 ? '1 process group of a service was' : `${failed.length} process groups of services were`} not ended and will be tried again next time:\n${failed.join('\n')}`,
+      }),
+    );
+  }
+  return ended;
+}
+
+/** The Master's warning for a sweep of leftover service groups that failed (`err`). */
+export function leftoverServiceGroupsWarning(err: unknown): string {
+  return t({
+    zh: `[服务] 结束上一个 Master 留下的服务进程组失败：${errorMessage(err)}`,
+    en: `[services] Could not end the process groups of services a previous Master left running: ${errorMessage(err)}`,
+  });
+}
+
+/** The records of services in the Runs' directories under `logsDir`, with their Run's id. */
+function serviceGroupRecords(logsDir: string): { runId: string; path: string }[] {
+  const records: { runId: string; path: string }[] = [];
+  let runs: string[];
+  try {
+    runs = readdirSync(logsDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name);
+  } catch (err) {
+    // No Run has written anything yet.
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return records;
+    throw err;
+  }
+  for (const runId of runs) {
+    let files: string[];
+    try {
+      files = readdirSync(join(logsDir, runId));
+    } catch {
+      // Gone meanwhile.
+      continue;
+    }
+    for (const file of files) {
+      if (!file.startsWith(GROUP_RECORD_PREFIX) || !file.endsWith(GROUP_RECORD_SUFFIX)) continue;
+      records.push({ runId, path: join(logsDir, runId, file) });
+    }
+  }
+  return records;
+}
+
+/** Removes the record at `path` when it still reads `text`; never throws. */
+function removeRecordIfUnchanged(path: string, text: string): void {
+  try {
+    if (readFileSync(path, 'utf8') === text) rmSync(path, { force: true });
+  } catch {
+    // Gone already, or a file the next sweep tries again.
+  }
+}
+
+/**
  * `docker run`'s arguments for a service in `container`, as the commands' containers are started
  * (`dockerRunArgs`), in the foreground: its name and labels, `cwd` mounted at its own path and the
  * working directory, its port `port` published on the same port of 127.0.0.1 only, the variables
@@ -504,6 +854,12 @@ function pause(ms: number, early: Promise<unknown>, signal?: AbortSignal): Promi
  *
  * `secrets` are masked in the log before it is written, a value cut between two pieces of the
  * output too (`secretStream`), and in every output tail before it is cut.
+ *
+ * With `groupRecord`, a service on this machine is recorded (`ServiceGroupRecord`, its command
+ * masked) as soon as it started, written again with the processes in its group as its leader
+ * exits and as it answers, and the record removed once its whole group is gone, however it stops:
+ * should the Master stop first, the next one ends the group (`sweepLeftoverServiceGroups`). A
+ * record that cannot be written is told in the log, and the service goes on.
  *
  * With `container`, the command runs in a container of its image instead: `docker run --rm
  * --init --name <name> --label <name=value>… --user <uid>:<gid> -v <cwd>:<cwd> -w <cwd>
@@ -709,10 +1065,27 @@ export async function startService(opts: ServiceOptions): Promise<ServiceResult>
     }
   };
 
+  // Where the group is recorded while it runs on this machine (`groupRecord`), and what was
+  // written there last.
+  const recordAt =
+    !container && opts.groupRecord && child.pid !== undefined
+      ? {
+          ...opts.groupRecord,
+          pgid: child.pid,
+          path: serviceGroupRecordPath(
+            opts.groupRecord.logsDir,
+            opts.groupRecord.runId,
+            opts.groupRecord.stageRunId,
+          ),
+        }
+      : null;
+  let recorded: ServiceGroupRecord | null = null;
   let stopping: Promise<void> | null = null;
   const stop = (why: string): Promise<void> => {
     stopping ??= (async () => {
       if (child.pid !== undefined) await stopProcessGroup(child.pid, opts.killGraceMs);
+      // Only once nothing of the group is left: until then a sweep may still have to end it.
+      if (recordAt && recorded) removeGroupRecord(recordAt.path);
       await pause(DRAIN_MS, endedPromise);
       // Killed, the docker CLI leaves its container running; ended, `--rm` may not be done yet.
       if (container) await removeServiceContainer(container, opts.cwd, opts.env);
@@ -727,6 +1100,56 @@ export async function startService(opts: ServiceOptions): Promise<ServiceResult>
     })();
     return stopping;
   };
+
+  // Writes of the record, one after the other; the first that failed.
+  let recording = Promise.resolve();
+  let recordError: string | null = null;
+  /**
+   * Writes the record anew, with the processes ps lists in the group now added to those seen
+   * before, once the writes before it are done. Never once the service is stopping: its record is
+   * then the stop's to remove. A write that fails is told in the log, the first only, and the
+   * service goes on.
+   */
+  const recordGroup = (): Promise<void> => {
+    if (!recordAt) return recording;
+    const { runId, stageRunId, pgid, path } = recordAt;
+    recording = recording
+      .then(async () => {
+        if (stopping) return;
+        const [boot, listed] = await Promise.all([bootId(), listProcesses().catch(() => null)]);
+        if (stopping) return;
+        // A leader reaped before ps listed its pid may have left it to another process: the
+        // process ps saw under it is the leader only while the leader has not exited.
+        const leaderRuns = child.exitCode === null && child.signalCode === null;
+        const seen = (listed ?? []).filter(
+          (p) => p.pgid === pgid && (leaderRuns || p.pid !== pgid),
+        );
+        const record: ServiceGroupRecord = {
+          runId,
+          stageRunId,
+          pgid,
+          command: maskSecrets(opts.command, secrets),
+          ...(boot ? { boot } : {}),
+          processes: mergeProcesses(recorded?.processes ?? [], seen),
+        };
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, `${JSON.stringify(record)}\n`);
+        recorded = record;
+      })
+      .catch((err: unknown) => {
+        if (recordError !== null) return;
+        recordError = errorMessage(err);
+        log(`[process group not recorded: ${maskSecrets(recordError, secrets)}]\n`);
+      });
+    return recording;
+  };
+  // Before the wait for it to answer: should this Master stop from now on without stopping it,
+  // the next one ends it by the record. A leader that exits leaves what it started in the group
+  // (a server put in the background), seen then while the Master still watches it.
+  if (recordAt) {
+    child.once('exit', () => void recordGroup());
+    await recordGroup();
+  }
 
   const deadline = started + opts.readyTimeoutMs;
   const readyUrl = `${url}${opts.readyPath}`;
@@ -752,6 +1175,8 @@ export async function startService(opts: ServiceOptions): Promise<ServiceResult>
     if (endedNow() || opts.signal?.aborted) continue;
     if (answered && child.pid !== undefined) {
       log(`\n[ready after ${Date.now() - started}ms at ${url}]\n`);
+      // The processes serving it now, such as those its leader started.
+      await recordGroup();
       // Read through a function: `stop` sets it while this waits.
       const stopped = () => stopping !== null;
       const exited = async (waitMs = 0): Promise<ServiceExit | null> => {

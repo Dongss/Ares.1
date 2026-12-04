@@ -53,7 +53,7 @@ import {
 } from './upgrade/upgrader.js';
 import { errorMessage, newId, nowIso, parseJson, StoppableWork } from './util.js';
 import { dockerBin, sweepEnvFileDirs } from './verify/commands.js';
-import { removeLeftoverServiceContainers } from './verify/serve.js';
+import { leftoverServiceGroupsWarning, removeLeftoverServiceContainers } from './verify/serve.js';
 import { RepoTrials } from './verify/trial.js';
 import { git, revParse } from './workspace/git.js';
 
@@ -383,7 +383,7 @@ export class Master {
     const readOnlyClis = opts.adapters ? readOnlyClisOf(opts.adapters) : BUILTIN_READ_ONLY_CLIS;
     const initial = loadConfig(paths, knownClis, readOnlyClis);
     // For the scripts that notify when this Master is down (keepalive.sh, self-upgrade.sh).
-    saveWebhookCurlFile(paths.home, initial.master.notify.webhook);
+    saveWebhookCurlFile(paths.home, initial.master);
     const adapters = new Map(
       (opts.adapters ?? builtinAdapters(initial.master.bins)).map((a) => [a.cli, a]),
     );
@@ -396,7 +396,7 @@ export class Master {
       (change) => {
         if (change.type === 'reloaded') {
           // A reload that failed keeps the configuration in use, and so the file.
-          saveWebhookCurlFile(paths.home, change.config.master.notify.webhook);
+          saveWebhookCurlFile(paths.home, change.config.master);
           store.event(null, 'config.reloaded', {
             errors: Object.keys(change.config.errors).length,
           });
@@ -533,9 +533,12 @@ export class Master {
     });
     // Leftover worktrees of failed and cancelled Runs, and of trials a Master stopped in, go with
     // the raw logs: at start, once the engine has recovered the Runs, and then daily; so do the
-    // containers of the services a Master stopped in, and the env-files of containers left a day
-    // in the system's temporary directory.
+    // services a Master stopped in, their process groups on this machine and their containers,
+    // and the env-files of containers left a day in the system's temporary directory.
     const logPruner = new RawLogPruner(store, opts.now, () => {
+      engine.sweepLeftoverServiceGroups().catch((err) => {
+        console.warn(leftoverServiceGroupsWarning(err));
+      });
       engine.sweepLeftoverWorkspaces().catch((err) => {
         console.warn(
           t({

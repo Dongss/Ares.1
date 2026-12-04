@@ -14,9 +14,11 @@ import { setLang } from '../src/i18n.js';
 import {
   BLOCK_KIND,
   blockKindText,
+  dashboardLink,
   LOGIN_FAILURE_NOTIFY_AFTER,
   NOTICE_KINDS,
   noticeFor,
+  noticePath,
 } from '../src/notify/notice.js';
 import {
   type ExecFile,
@@ -34,10 +36,12 @@ import {
   type Fetch,
   saveWebhookCurlFile,
   WEBHOOK_TIMEOUT_MS,
+  type WebhookNotice,
   WebhookNotifier,
   type WebhookPayload,
   webhookCurlConfig,
   webhookCurlFile,
+  webhookLinkLine,
   webhookRequest,
   writeWebhookCurlFile,
 } from '../src/notify/webhook.js';
@@ -1670,7 +1674,7 @@ describe('webhook notifications', () => {
       WebhookSchema.parse({ url: 'https://example.com/hook' }),
       { ...notice, body: '/home/someone/x 和 /home/someone2/y' },
       event,
-      '/home/someone',
+      { home: '/home/someone' },
     );
     expect(JSON.parse(json.body).body).toBe('~/x 和 /home/someone2/y');
     // So are the values given, in the title, the body and the text alike.
@@ -1678,8 +1682,7 @@ describe('webhook notifications', () => {
       WebhookSchema.parse({ url: 'https://example.com/hook' }),
       { ...notice, title: '用 hunter22 失败', body: '/home/someone/x：hunter22、abc' },
       event,
-      '/home/someone',
-      ['hunter22', 'abc'],
+      { home: '/home/someone', secrets: ['hunter22', 'abc'] },
     );
     expect(JSON.parse(masked.body)).toMatchObject({
       title: '用 *** 失败',
@@ -2246,13 +2249,207 @@ describe('webhook settings for the scripts (webhook.curl)', () => {
       url: `https://example.com/hook?auth=${TOKEN}`,
       headers: { Authorization: `Bearer ${TOKEN}` },
     });
-    saveWebhookCurlFile(home, webhook, (m) => logs.push(m));
+    const master = { notify: { system: false, webhook } };
+    saveWebhookCurlFile(home, master, (m) => logs.push(m));
     expect(logs).toHaveLength(1);
     expect(logs[0]).toMatch(/^\[通知\] 无法更新保活和升级脚本用的 webhook 设置/);
     expect(logs[0]).not.toContain(TOKEN);
     setLang('en');
-    saveWebhookCurlFile(home, webhook, (m) => logs.push(m));
+    saveWebhookCurlFile(home, master, (m) => logs.push(m));
     expect(logs[1]).toMatch(/^\[notify\] Could not update the webhook settings/);
     expect(logs[1]).not.toMatch(/[一-鿿]/);
+  });
+});
+
+describe('links to the dashboard (master.dashboard_url)', () => {
+  afterEach(() => setLang('zh'));
+
+  const at = '2026-12-04T08:00:00.000Z';
+  const ev = (type: string, data: Record<string, unknown> = {}, runId: string | null = null) =>
+    ({ id: 1, runId, ts: at, type, data }) satisfies EventRow;
+  const noticeOf = (event: EventRow, goal?: string) => {
+    const notice = noticeFor(event, goal);
+    if (!notice) throw new Error(`no notice for ${event.type}`);
+    return notice;
+  };
+  const pathOf = (event: EventRow) => noticePath(event, noticeOf(event));
+
+  const approval = ev('approval.requested', { stageId: 'merge' }, 'run-1');
+  const iterationBlocked = ev('iteration.blocked', {
+    repo: 'demo',
+    iterationId: 'iteration-7',
+    position: 2,
+    reason: 'failed',
+    backlog: true,
+  });
+  const proposals = ev('scout.completed', {
+    repo: 'demo',
+    created: 3,
+    auto: 1,
+    pending: 2,
+    backlog: true,
+  });
+  const json = WebhookSchema.parse({ url: 'https://example.com/hook' });
+  const text = WebhookSchema.parse({ url: 'https://example.com/hook', format: 'text' });
+  const dashboardUrl = 'https://ares.example.com';
+
+  it('leads each notification to the page it is about', () => {
+    expect(pathOf(approval)).toBe('#/runs/run-1');
+    expect(pathOf(ev('run.blocked', { kind: 'agent_error' }, 'run x/1'))).toBe(
+      '#/runs/run%20x%2F1',
+    );
+    // A divergence handed to a Run: that Run.
+    const handed = { repo: 'demo', branch: 'main', runId: 'run-9' };
+    expect(pathOf(ev('github.diverged', handed))).toBe('#/runs/run-9');
+    // An iteration's: its page, or the Issues page when the event does not name it.
+    expect(pathOf(iterationBlocked)).toBe('#/iterations/iteration-7');
+    expect(pathOf(ev('iteration.blocked', { repo: 'demo', backlog: true }))).toBe('#/issues');
+    // Proposals of the local backlog or of GitHub waiting for a human, a scout that keeps failing.
+    expect(pathOf(proposals)).toBe('#/issues');
+    expect(pathOf(ev('scout.completed', { repo: 'demo', pending: 1 }))).toBe('#/issues');
+    expect(pathOf(ev('scout.failed', scoutFailed(SCOUT_FAILURE_NOTIFY_AFTER)))).toBe('#/issues');
+    // About nothing in particular: Home.
+    expect(pathOf(ev('upgrade.failed', { message: '构建失败' }))).toBe('#/');
+    expect(noticePath({ type: 'notify.test', data: {} }, { runId: null, about: 'master' })).toBe(
+      '#/',
+    );
+  });
+
+  it('puts the page after the dashboard address, whatever its end', () => {
+    for (const url of ['https://ares.example.com', 'https://ares.example.com/']) {
+      expect(dashboardLink(url, '#/runs/run-1')).toBe('https://ares.example.com/#/runs/run-1');
+    }
+    expect(dashboardLink('http://127.0.0.1:4870')).toBe('http://127.0.0.1:4870/#/');
+    // Served under a path by a reverse proxy: that path, with one slash at its end.
+    for (const url of [
+      'https://example.com/ares1',
+      'https://example.com/ares1/',
+      'https://example.com/ares1//',
+    ]) {
+      expect(dashboardLink(url, '#/issues')).toBe('https://example.com/ares1/#/issues');
+    }
+    // Copied from the browser's address bar: the page replaces the one it was at.
+    expect(dashboardLink('http://localhost:4870/#/runs/run-1', '#/issues')).toBe(
+      'http://localhost:4870/#/issues',
+    );
+    // A query stays before the page.
+    expect(dashboardLink('https://example.com/a?k=v')).toBe('https://example.com/a/?k=v#/');
+  });
+
+  it('adds the link to the JSON and the text with dashboard_url, and nothing without it', () => {
+    const notice = noticeOf(approval, '加一个功能\n细节');
+    // Without it: the very body sent before there were links.
+    expect(webhookRequest(json, notice, approval).body).toBe(
+      `{"kind":"approval","title":"等待你审批","body":"加一个功能","text":"等待你审批\\n加一个功能","runId":"run-1","about":"run","eventType":"approval.requested","at":"${at}"}`,
+    );
+    expect(webhookRequest(text, notice, approval).body).toBe('等待你审批\n加一个功能');
+
+    const link = 'https://ares.example.com/#/runs/run-1';
+    const linked = webhookRequest(json, notice, approval, { dashboardUrl });
+    expect(JSON.parse(linked.body)).toEqual({
+      kind: 'approval',
+      title: '等待你审批',
+      body: '加一个功能',
+      // Services that show only the text (Slack) show the link too.
+      text: `等待你审批\n加一个功能\n看板：${link}`,
+      runId: 'run-1',
+      about: 'run',
+      eventType: 'approval.requested',
+      at,
+      url: link,
+    });
+    expect(webhookRequest(text, notice, approval, { dashboardUrl }).body).toBe(
+      `等待你审批\n加一个功能\n看板：${link}`,
+    );
+
+    // An iteration's page, the Issues page for proposals, Home for the test notification.
+    const urlOf = (event: EventRow) =>
+      (
+        JSON.parse(
+          webhookRequest(json, noticeOf(event), event, { dashboardUrl }).body,
+        ) as WebhookPayload
+      ).url;
+    expect(urlOf(iterationBlocked)).toBe('https://ares.example.com/#/iterations/iteration-7');
+    expect(urlOf(proposals)).toBe('https://ares.example.com/#/issues');
+    const test: WebhookNotice = {
+      kind: 'test',
+      title: '测试',
+      body: '正文',
+      runId: null,
+      about: 'master',
+    };
+    const sent = webhookRequest(json, test, { type: 'notify.test', ts: at }, { dashboardUrl });
+    expect(JSON.parse(sent.body).url).toBe('https://ares.example.com/#/');
+  });
+
+  it('keeps the link whole while the texts are masked and get ~ for the home directory', () => {
+    const notice: WebhookNotice = {
+      kind: 'approval',
+      title: '等待你审批',
+      body: '用 hunter22 跑 /home/someone/x',
+      runId: 'run-1',
+      about: 'run',
+    };
+    const url = 'https://hunter22.example.com/?from=/home/someone';
+    const payload = JSON.parse(
+      webhookRequest(json, notice, approval, {
+        home: '/home/someone',
+        secrets: ['hunter22'],
+        dashboardUrl: url,
+      }).body,
+    ) as WebhookPayload;
+    const link = 'https://hunter22.example.com/?from=/home/someone#/runs/run-1';
+    expect(payload.body).toBe('用 *** 跑 ~/x');
+    expect(payload.url).toBe(link);
+    expect(payload.text).toBe(`等待你审批\n用 *** 跑 ~/x\n看板：${link}`);
+  });
+
+  it('writes the link line in English with nothing Chinese left', () => {
+    setLang('en');
+    const notice = noticeOf(approval, 'Add a thing');
+    const sent = webhookRequest(text, notice, approval, { dashboardUrl }).body;
+    expect(sent).toBe(
+      'Waiting for your approval\nAdd a thing\nDashboard: https://ares.example.com/#/runs/run-1',
+    );
+    expect(sent).not.toMatch(/\p{Script=Han}/u);
+    expect(webhookLinkLine('https://x.example.com/#/')).toBe('Dashboard: https://x.example.com/#/');
+  });
+
+  it("gives the scripts the link to Home in webhook.curl's comment line", () => {
+    const withLink = webhookCurlConfig(json, 'https://ares.example.com/ares1');
+    expect(withLink.split('\n').slice(2, 5)).toEqual([
+      '# ares1-format: json',
+      '# ares1-dashboard-link: https://ares.example.com/ares1/#/',
+      'url = "https://example.com/hook"',
+    ]);
+    // Without it, the file is as before.
+    expect(webhookCurlConfig(json)).not.toContain('ares1-dashboard-link');
+    expect(
+      withLink.replace('# ares1-dashboard-link: https://ares.example.com/ares1/#/\n', ''),
+    ).toBe(webhookCurlConfig(json));
+  });
+
+  it('links what the Master POSTs, and leaves the link for the scripts, when it is set', async () => {
+    const hook = await startHook();
+    h = await harness({ config: `dashboard_url: ${dashboardUrl}/\n${webhookYaml(hook.url)}` });
+    const run = h.run('加一个功能');
+    await h.waitStatus(run.id, 'waiting_approval');
+    await h.master.webhook.idle();
+    expect(hook.received).toHaveLength(1);
+    const link = `https://ares.example.com/#/runs/${run.id}`;
+    expect(JSON.parse(hook.received[0]?.body ?? '')).toMatchObject({
+      kind: 'approval',
+      runId: run.id,
+      text: `等待你审批\n加一个功能\n看板：${link}`,
+      url: link,
+    });
+    expect(await h.master.webhook.sendTest('测试', '正文')).toMatchObject({ ok: true });
+    expect(JSON.parse(hook.received[1]?.body ?? '')).toMatchObject({
+      kind: 'test',
+      url: 'https://ares.example.com/#/',
+    });
+    expect(readFileSync(webhookCurlFile(h.home), 'utf8')).toContain(
+      '\n# ares1-dashboard-link: https://ares.example.com/#/\n',
+    );
   });
 });
