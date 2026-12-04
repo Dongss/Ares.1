@@ -607,8 +607,8 @@ export function cycleSteps(input: GuideInput, rule?: AutoAcceptRule): CycleStep[
         ['human'],
         upgrade.auto
           ? t({
-              zh: '由你来做：upgrade.auto 已打开，但 Master 不是从稳定副本的构建（dist/cli.js）启动的，不能升级自己；在稳定副本里手动升级（见 docs/running.md）',
-              en: 'Up to you: upgrade.auto is on, but the Master was not started from the stable copy’s build (dist/cli.js), so it cannot upgrade itself; upgrade the stable copy by hand (see docs/running.md)',
+              zh: '由你来做：upgrade.auto 已打开，但 Master 不是从稳定副本的构建（dist/cli.js）启动的，不能升级自己；在稳定副本里手动升级（见 docs/running/upgrade.md）',
+              en: 'Up to you: upgrade.auto is on, but the Master was not started from the stable copy’s build (dist/cli.js), so it cannot upgrade itself; upgrade the stable copy by hand (see docs/running/upgrade.md)',
             })
           : t({
               zh: '由你来做：自动升级没开（upgrade.auto）；在稳定副本里拉取、npm ci、npm run build，再重启 Master',
@@ -1524,8 +1524,8 @@ export function guardrails(input: GuideInput, working: boolean | undefined): Gua
           title: rollback,
           on: false,
           text: t({
-            zh: '没有自动升级，升级和回退由你手动做（见 docs/running.md）',
-            en: 'No automatic upgrades: you upgrade and roll back by hand (see docs/running.md)',
+            zh: '没有自动升级，升级和回退由你手动做（见 docs/running/upgrade.md）',
+            en: 'No automatic upgrades: you upgrade and roll back by hand (see docs/running/upgrade.md)',
           }),
         },
   );

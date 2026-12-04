@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Upgrade the Master in place and restart it (config.yaml: upgrade.auto; see docs/running.md).
+# Upgrade the Master in place and restart it (config.yaml: upgrade.auto; see
+# docs/running/upgrade.md).
 #
 # Started detached by the Master, which exits right after. The Master runs a copy of this file
 # so that `git pull` never rewrites the script while bash is reading it, and puts each new copy

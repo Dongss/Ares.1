@@ -16,7 +16,7 @@ language: ${lang()}
 port: 4870
 
 # 监听地址，默认 127.0.0.1，只有本机能访问。要从别的机器打开看板，填 0.0.0.0、某个网卡或 Tailscale 的 IP（改了要重启 Master）。
-# 不是回环地址时，本机以外的请求要用访问令牌登录，没有令牌时启动会生成一个，见 docs/running.md
+# 不是回环地址时，本机以外的请求要用访问令牌登录，没有令牌时启动会生成一个，见 docs/running/remote.md
 # listen: 0.0.0.0
 
 # 某个 CLI 不在 PATH 上时，在这里指定可执行文件路径（Master 自己用的 gh、glab 也一样）
@@ -37,7 +37,7 @@ defaults:
 #   per_repo: 1
 #   max_runs: 3
 
-# 用 GitHub Issues 管理需求，让 AI 侦察提需求（说明见${brandName()}仓库的 docs/running.md）：需要安装并登录 gh
+# 用 GitHub Issues 管理需求，让 AI 侦察提需求（说明见${brandName()}仓库的 docs/running/github.md）：需要安装并登录 gh
 # github:
 #   account: my-account          # 可选：用 gh 的哪个账号，不写则用当前账号
 #   poll_minutes: 5              # 多久查一次带 ares1:ready 标签的 issue
@@ -60,7 +60,7 @@ defaults:
 #       max_run_attempts: 3      # 一个 issue 最多跑几次 Run（含第一次）：失败后自动重做，带上失败原因；用完就关闭 issue 并写明每次的原因；1 = 不重做
 
 # 托管在 GitLab 上的仓库（gitlab.com 或自建的）用 GitLab Issues 管理需求，规则和 github 的一样（说明见${brandName()}仓库的
-# docs/running.md「接入 GitLab」）：需要安装 glab 并登录（glab auth login，自建的加 --hostname，和下面的 host 一样）。
+# docs/running/gitlab.md）：需要安装 glab 并登录（glab auth login，自建的加 --hostname，和下面的 host 一样）。
 # 登录的账号要能改 issue 和标签，push: true 时还要能推送目标分支（Developer 及以上，受保护分支要允许它推送；deliver: mr 时只推送 Run 的分支、开 MR）；
 # 作者对项目的权限在 Developer 及以上才受信任，其他人开的 issue 建出的 Run 先等你确认需求
 # gitlab:
@@ -77,7 +77,7 @@ defaults:
 # 没有 GitHub 或 GitLab issue 可用的仓库（只在本机的仓库、没有这两种账号、托管在内网其他服务上）用本地提案池：
 # 侦察的提案存在 Master 里，在看板上采纳，或按 auto_accept 自动采纳后直接建 Run；人也可以用 POST /api/proposals 写自己的需求，
 # 马上开工或先存着（先存着的不会自动采纳，也不计入挡住自动侦察的 max_proposals）；不需要 gh 或 glab。字段的含义和 github.repos
-# 里的同名字段一样（说明见${brandName()}仓库的 docs/running.md「不用 GitHub 时」）。一个仓库只能写在 github.repos、gitlab.repos、
+# 里的同名字段一样（说明见${brandName()}仓库的 docs/running/local-backlog.md）。一个仓库只能写在 github.repos、gitlab.repos、
 # backlog.repos 中的一处，按这个顺序检查，后出现的不生效
 # backlog:
 #   poll_minutes: 5              # 多久检查一次本地提案池：自动采纳范围内的提案、该侦察时侦察
@@ -116,7 +116,7 @@ port: 4870
 
 # The address to listen on, default 127.0.0.1: this machine only. To open the dashboard from other machines, give 0.0.0.0,
 # a network interface's or a Tailscale IP (needs a Master restart). Other than a loopback address, requests from elsewhere
-# than this machine need the access token to log in, made on start when there is none (see docs/running.md)
+# than this machine need the access token to log in, made on start when there is none (see docs/running/remote.md)
 # listen: 0.0.0.0
 
 # The executable of a CLI that is not on PATH (also of gh and glab, which the Master uses itself)
@@ -136,7 +136,7 @@ defaults:
 #   per_repo: 1
 #   max_runs: 3
 
-# Requirements as GitHub Issues, with an AI scout proposing them (see docs/running.md in the ${brandName()} repo); needs gh installed and logged in
+# Requirements as GitHub Issues, with an AI scout proposing them (see docs/running/github.md in the ${brandName()} repo); needs gh installed and logged in
 # github:
 #   account: my-account          # optional: which gh account to use; omitted = the active one
 #   poll_minutes: 5              # how often to look for issues labeled ares1:ready
@@ -158,8 +158,8 @@ defaults:
 #       daily_budget_usd: 20     # optional: stop automatic actions once the day's scouts, auto-accepted Runs and automatic redos cost this much; omitted = no limit
 #       max_run_attempts: 3      # Runs an issue gets at most, the first included: a failed Run is redone automatically with its reason; once they are used up, the issue is closed with every reason; 1 = never redone
 
-# Repos hosted on GitLab (gitlab.com or a self-hosted one) take requirements as GitLab Issues, by the same rules as github (see the GitLab section of
-# docs/running.md in the ${brandName()} repo); needs glab installed and logged in (glab auth login, with --hostname set to the host below for a self-hosted one).
+# Repos hosted on GitLab (gitlab.com or a self-hosted one) take requirements as GitLab Issues, by the same rules as github (see
+# docs/running/gitlab.md in the ${brandName()} repo); needs glab installed and logged in (glab auth login, with --hostname set to the host below for a self-hosted one).
 # The account must be able to edit issues and labels, and with push: true to push the target branch (Developer or above; a protected branch must let it push; with deliver: mr it pushes only the Runs' branches and opens merge requests).
 # Authors are trusted from Developer up on the project; a Run from anybody else's issue waits for you to confirm its goal
 # gitlab:
@@ -177,7 +177,7 @@ defaults:
 # proposals are kept by the Master, and become Runs once accepted on the dashboard or automatically by auto_accept. You can write requirements of your
 # own with POST /api/proposals, started at once or kept for later (those kept are never accepted automatically, and do not count toward the
 # max_proposals that hold the automatic scout back). No gh or glab needed. The fields
-# mean what they mean in github.repos (see the local backlog section of docs/running.md in the ${brandName()} repo). A repo can be in only one of github.repos,
+# mean what they mean in github.repos (see docs/running/local-backlog.md in the ${brandName()} repo). A repo can be in only one of github.repos,
 # gitlab.repos and backlog.repos; they are checked in that order, and a later one does not take effect
 # backlog:
 #   poll_minutes: 5              # how often to go over the local backlog: auto-accept proposals within range, scout when it is time

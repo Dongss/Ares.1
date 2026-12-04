@@ -167,7 +167,7 @@ describe('config', () => {
     expect(cfg.master.defaults.timeout_minutes).toBe(60);
     const comments = readFileSync(paths.configFile, 'utf8');
     expect(comments.startsWith('# 战神一号全局配置。')).toBe(true);
-    expect(comments).toContain('说明见战神一号仓库的 docs/running.md');
+    expect(comments).toContain('说明见战神一号仓库的 docs/running/github.md');
     const t = cfg.templates.get('self-dev');
     expect(t?.stages.map((s) => `${s.id}:${s.kind}`)).toEqual([
       'assess:assess',
