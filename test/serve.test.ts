@@ -1,4 +1,5 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
@@ -8,14 +9,21 @@ import {
   formatServiceFailure,
   freePort,
   type LeftoverServiceContainersOptions,
+  type LeftoverServiceGroupsOptions,
+  leftoverGroupAction,
+  leftoverServiceGroupsWarning,
+  processStartTime,
   removeLeftoverServiceContainers,
   type ServiceContainer,
   type ServiceFailure,
+  type ServiceGroupRecord,
   type ServiceOptions,
   type ServiceResult,
   serviceContainerLabels,
   serviceEnvironmentProblem,
+  serviceGroupRecordPath,
   startService,
+  sweepLeftoverServiceGroups,
 } from '../src/verify/serve.js';
 import {
   FAKE_DOCKER_MISSING_IMAGE,
@@ -977,5 +985,282 @@ describe('formatServiceFailure', () => {
     expect(texts[2]).toContain('(it was not ready within 1 second)');
     expect(texts[3]).toContain('(it was not ready within 120 seconds)');
     expect(texts[5]).toContain('(the Master could not start it: EMFILE)');
+  });
+});
+
+const RUN = 'run-aaaaaaaaaa';
+const ROUND = 'stage-0000000001';
+
+describe('startService: the record of its process group', () => {
+  const where = (logsDir: string) => ({ logsDir, runId: RUN, stageRunId: ROUND });
+
+  it('records the group once the service started, its command masked, and removes it once stopped', async () => {
+    const dir = worktree();
+    const logsDir = join(dir, 'data', 'logs');
+    const token = 'sk-record-0123456789';
+    const command = `echo "${token}" >/dev/null; exec ${NODE} server.mjs`;
+    const service = ready(
+      await start(dir, { command, secrets: [token], groupRecord: where(logsDir) }),
+    );
+
+    const path = serviceGroupRecordPath(logsDir, RUN, ROUND);
+    expect(path).toBe(join(logsDir, RUN, `service-${ROUND}.json`));
+    const record = JSON.parse(readFileSync(path, 'utf8')) as ServiceGroupRecord;
+    expect(record).toEqual({
+      runId: RUN,
+      stageRunId: ROUND,
+      pgid: service.pid,
+      command: `echo "***" >/dev/null; exec ${NODE} server.mjs`,
+      processStart: await processStartTime(service.pid),
+    });
+    // As ps prints it in the C locale, e.g. "Fri Dec 4 10:00:00 2026".
+    expect(record.processStart).toMatch(
+      /^[A-Z][a-z]{2} [A-Z][a-z]{2} \d{1,2} \d\d:\d\d:\d\d \d{4}$/,
+    );
+
+    await service.stop();
+    expect(groupGone(service.pid)).toBe(true);
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it('removes the record of a service that did not become ready', async () => {
+    const dir = worktree();
+    const logsDir = join(dir, 'data', 'logs');
+    const pidFile = join(dir, 'pid');
+    const result = failed(
+      await start(dir, { command: `echo $$ > ${pidFile}; exit 3`, groupRecord: where(logsDir) }),
+    );
+    expect(result).toMatchObject({ reason: 'exited', exitCode: 3 });
+    expect(await readPid(pidFile)).toBeGreaterThan(0);
+    expect(existsSync(serviceGroupRecordPath(logsDir, RUN, ROUND))).toBe(false);
+  });
+
+  it('records nothing without a Run to record it for, or in a container', async () => {
+    const dir = worktree();
+    const logsDir = join(dir, 'data', 'logs');
+    // A trial's service.
+    const trial = ready(await start(dir));
+    await trial.stop();
+    expect(existsSync(logsDir)).toBe(false);
+
+    const docker = fakeDocker();
+    const service = ready(
+      await start(dir, {
+        container: {
+          image: 'node:24',
+          bin: docker.bin,
+          env: {},
+          name: serviceContainerName(RUN, ROUND),
+          labels: serviceContainerLabels('/tmp/ares1-test-home'),
+        },
+        groupRecord: where(logsDir),
+      }),
+    );
+    expect(existsSync(serviceGroupRecordPath(logsDir, RUN, ROUND))).toBe(false);
+    await service.stop();
+  });
+});
+
+describe('sweepLeftoverServiceGroups', () => {
+  /** A process group of its own, as a service's: /bin/sh running `script`, its leader. */
+  function group(script = 'exec sleep 60'): number {
+    const child = spawn('/bin/sh', ['-c', script], { detached: true, stdio: 'ignore' });
+    if (child.pid === undefined) throw new Error('/bin/sh did not start');
+    groups.push(child.pid);
+    return child.pid;
+  }
+
+  /** The data directory's logs of a Master. */
+  function logs(): string {
+    const dir = tmpDir('ares1-logs-');
+    dirs.push(dir);
+    return dir;
+  }
+
+  /** A record a Master left, as `startService` writes it; its path. */
+  function leave(logsDir: string, record: ServiceGroupRecord): string {
+    const path = serviceGroupRecordPath(logsDir, record.runId, record.stageRunId);
+    writeFile(path, `${JSON.stringify(record)}\n`);
+    return path;
+  }
+
+  function sweep(logsDir: string, over: Partial<LeftoverServiceGroupsOptions> = {}) {
+    const killed: ServiceGroupRecord[] = [];
+    const swept = sweepLeftoverServiceGroups({
+      logsDir,
+      activeRunIds: () => [],
+      killed: (record) => killed.push(record),
+      killGraceMs: 300,
+      ...over,
+    });
+    return { swept, killed };
+  }
+
+  it('ends the group a Master left, its leader started when recorded, and removes the record', async () => {
+    const logsDir = logs();
+    const pgid = group();
+    const processStart = await processStartTime(pgid);
+    if (!processStart) throw new Error('no start time');
+    const record = { runId: RUN, stageRunId: ROUND, pgid, command: 'npm start', processStart };
+    const path = leave(logsDir, record);
+
+    const { swept, killed } = sweep(logsDir);
+    expect(await swept).toEqual([record]);
+    expect(killed).toEqual([record]);
+    expect(groupGone(pgid)).toBe(true);
+    expect(existsSync(path)).toBe(false);
+    // The Run's other files stay.
+    expect(readdirSync(dirname(path))).toEqual([]);
+  });
+
+  it('kills a leader that ignores SIGTERM after the grace period', async () => {
+    const logsDir = logs();
+    const pidFile = join(logs(), 'pid');
+    // An ignored signal stays ignored across exec; the pid is written once it is.
+    const pgid = group(`trap '' TERM; echo $$ > ${pidFile}; exec sleep 60`);
+    expect(await readPid(pidFile)).toBe(pgid);
+    const processStart = (await processStartTime(pgid)) ?? undefined;
+    const record = { runId: RUN, stageRunId: ROUND, pgid, command: 'npm start', processStart };
+    leave(logsDir, record);
+    const began = Date.now();
+    expect(await sweep(logsDir).swept).toEqual([record]);
+    expect(Date.now() - began).toBeGreaterThanOrEqual(250);
+    expect(groupGone(pgid)).toBe(true);
+  });
+
+  it.each([
+    ['started at another time', 'Thu Jan 1 00:00:00 1970'],
+    ['of no known start time', undefined],
+  ])(
+    'kills nothing when the leader running was %s, and only removes the record',
+    async (_, processStart) => {
+      const logsDir = logs();
+      // The service's pid given to another process since, as far as the record can tell.
+      const pgid = group();
+      const path = leave(logsDir, {
+        runId: RUN,
+        stageRunId: ROUND,
+        pgid,
+        command: 'npm start',
+        processStart,
+      });
+
+      const { swept, killed } = sweep(logsDir);
+      expect(await swept).toEqual([]);
+      expect(killed).toEqual([]);
+      expect(alive(pgid)).toBe(true);
+      expect(existsSync(path)).toBe(false);
+    },
+  );
+
+  it('ends what is left of a group whose leader exited', async () => {
+    const logsDir = logs();
+    const dir = logs();
+    const pidFile = join(dir, 'pid');
+    // The start command puts the server in the background and exits.
+    const pgid = group(`sleep 60 & echo $! > ${pidFile}`);
+    const server = await readPid(pidFile);
+    await waitFor(() => !alive(pgid), 'the leader to exit');
+    expect(alive(server)).toBe(true);
+    const record = { runId: RUN, stageRunId: ROUND, pgid, command: 'npm start &' };
+    const path = leave(logsDir, record);
+
+    expect(await sweep(logsDir).swept).toEqual([record]);
+    expect(groupGone(pgid)).toBe(true);
+    expect(alive(server)).toBe(false);
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it('only removes the record of a service that ended by itself', async () => {
+    const logsDir = logs();
+    const pgid = group('exit 0');
+    await waitFor(() => groupGone(pgid), 'the service to end');
+    const path = leave(logsDir, { runId: RUN, stageRunId: ROUND, pgid, command: 'npm start' });
+
+    const { swept, killed } = sweep(logsDir);
+    expect(await swept).toEqual([]);
+    expect(killed).toEqual([]);
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it('leaves the services of the Runs executing alone', async () => {
+    const logsDir = logs();
+    const pgid = group();
+    const processStart = (await processStartTime(pgid)) ?? undefined;
+    const record = { runId: RUN, stageRunId: ROUND, pgid, command: 'npm start', processStart };
+    const path = leave(logsDir, record);
+
+    expect(await sweep(logsDir, { activeRunIds: () => [RUN] }).swept).toEqual([]);
+    expect(alive(pgid)).toBe(true);
+    expect(existsSync(path)).toBe(true);
+
+    // Once the Run no longer executes, it is a leftover.
+    expect(await sweep(logsDir).swept).toEqual([record]);
+    expect(groupGone(pgid)).toBe(true);
+  });
+
+  it('removes what is no record, signalling nothing', async () => {
+    const logsDir = logs();
+    const garbage = join(logsDir, RUN, 'service-stage-garbage.json');
+    writeFile(garbage, 'not json');
+    // Group ids no record may name: 0 is the Master's own group, -1 every process it may signal.
+    const own = leave(logsDir, { runId: RUN, stageRunId: 'stage-own', pgid: 0, command: 'x' });
+    const all = leave(logsDir, { runId: RUN, stageRunId: 'stage-all', pgid: 1, command: 'x' });
+    // Not a record of a service: left as it is.
+    const log = join(logsDir, RUN, `serve-${ROUND}.log`);
+    writeFile(log, '$ npm start\n');
+
+    expect(await sweep(logsDir).swept).toEqual([]);
+    for (const path of [garbage, own, all]) expect(existsSync(path)).toBe(false);
+    expect(existsSync(log)).toBe(true);
+  });
+
+  it('does nothing without logs, or once told to stop', async () => {
+    expect(await sweep(join(logs(), 'none')).swept).toEqual([]);
+    const logsDir = logs();
+    const pgid = group();
+    const path = leave(logsDir, { runId: RUN, stageRunId: ROUND, pgid, command: 'npm start' });
+    expect(await sweep(logsDir, { stopped: () => true }).swept).toEqual([]);
+    expect(alive(pgid)).toBe(true);
+    expect(existsSync(path)).toBe(true);
+  });
+
+  it('says in either language that it failed', () => {
+    expect(leftoverServiceGroupsWarning(new Error('EACCES'))).toBe(
+      '[服务] 结束上一个 Master 留下的服务进程组失败：EACCES',
+    );
+    setLang('en');
+    const text = leftoverServiceGroupsWarning(new Error('EACCES'));
+    expect(text).toBe(
+      '[services] Could not end the process groups of services a previous Master left running: EACCES',
+    );
+    expect(text).not.toMatch(/[一-鿿]/);
+  });
+});
+
+describe('leftoverGroupAction', () => {
+  const START = 'Fri Dec 4 10:00:00 2026';
+  const state = (over: Partial<Parameters<typeof leftoverGroupAction>[0]>) => ({
+    recordedStart: START,
+    leaderAlive: true,
+    leaderStart: START,
+    groupAlive: true,
+    masterGroup: false,
+    ...over,
+  });
+
+  it('kills a leader that started when recorded, and nothing else that runs under its pid', () => {
+    expect(leftoverGroupAction(state({}))).toBe('kill');
+    expect(leftoverGroupAction(state({ leaderStart: 'Fri Dec 4 10:00:01 2026' }))).toBe('drop');
+    expect(leftoverGroupAction(state({ recordedStart: undefined }))).toBe('drop');
+    expect(leftoverGroupAction(state({ leaderStart: null }))).toBe('drop');
+  });
+
+  it("kills a group whose leader is gone, unless it is the Master's own", () => {
+    const gone = { leaderAlive: false, leaderStart: null };
+    expect(leftoverGroupAction(state(gone))).toBe('kill');
+    expect(leftoverGroupAction(state({ ...gone, recordedStart: undefined }))).toBe('kill');
+    expect(leftoverGroupAction(state({ ...gone, masterGroup: true }))).toBe('drop');
+    expect(leftoverGroupAction(state({ ...gone, groupAlive: false }))).toBe('drop');
   });
 });

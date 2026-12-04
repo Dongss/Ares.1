@@ -45,7 +45,7 @@ import {
 } from './upgrade/upgrader.js';
 import { errorMessage, newId, nowIso, parseJson, StoppableWork } from './util.js';
 import { dockerBin, sweepEnvFileDirs } from './verify/commands.js';
-import { removeLeftoverServiceContainers } from './verify/serve.js';
+import { leftoverServiceGroupsWarning, removeLeftoverServiceContainers } from './verify/serve.js';
 import { RepoTrials } from './verify/trial.js';
 import { git, revParse } from './workspace/git.js';
 
@@ -506,9 +506,12 @@ export class Master {
     });
     // Leftover worktrees of failed and cancelled Runs, and of trials a Master stopped in, go with
     // the raw logs: at start, once the engine has recovered the Runs, and then daily; so do the
-    // containers of the services a Master stopped in, and the env-files of containers left a day
-    // in the system's temporary directory.
+    // services a Master stopped in, their process groups on this machine and their containers,
+    // and the env-files of containers left a day in the system's temporary directory.
     const logPruner = new RawLogPruner(store, opts.now, () => {
+      engine.sweepLeftoverServiceGroups().catch((err) => {
+        console.warn(leftoverServiceGroupsWarning(err));
+      });
       engine.sweepLeftoverWorkspaces().catch((err) => {
         console.warn(
           t({

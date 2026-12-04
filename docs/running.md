@@ -22,7 +22,7 @@ node dist/cli.js      # 数据目录 ~/.ares1（或 $ARES1_HOME），端口 4870
 | `agents.yaml` | Agent 定义（CLI + 模型 + 运行参数） |
 | `workflows/` | 流程模板（仓库也可以自带，见「仓库自带的流程模板」） |
 | `data/ares1.db` | 运行状态（SQLite），升级迁移前自动备份成 `ares1.db.bak-v<版本>-<时间>`，只保留最近 5 份，更早的在迁移成功后自动删掉；旧版本遇到比自己新的库时恢复备份，较新的库改名成 `ares1.db.newer-v<版本>-<时间>` 留着（见「稳定副本和自动升级」） |
-| `data/logs/` | 执行日志：`<Run id>/` 下每次 Agent 执行的原始输出（`<执行 id>.jsonl` 和 `.jsonl.stderr`）、看板展示用的精简事件（`.events.jsonl`）、检查命令的输出（`.verify.log`），以及 `setup.log`、`command-*.log`、`serve-*.log`（命令阶段、验收阶段起的服务的输出）、`merge-*.log`；`scouts/` 下是侦察的原始输出；`trial-<仓库名>.log` 是仓库最近一次试运行的输出，命令和试的服务的都在里面（见「试运行准备命令和检查命令」）。原始输出在 Run 或侦察结束 30 天后自动删掉，其余一直保留（见下面「原始日志的保留期」） |
+| `data/logs/` | 执行日志：`<Run id>/` 下每次 Agent 执行的原始输出（`<执行 id>.jsonl` 和 `.jsonl.stderr`）、看板展示用的精简事件（`.events.jsonl`）、检查命令的输出（`.verify.log`），以及 `setup.log`、`command-*.log`、`serve-*.log`（命令阶段、验收阶段起的服务的输出）、`merge-*.log`，以及本机上正在运行的服务的记录 `service-*.json`（服务停掉就删，见「起服务再跑命令（`serve: true`）」）；`scouts/` 下是侦察的原始输出；`trial-<仓库名>.log` 是仓库最近一次试运行的输出，命令和试的服务的都在里面（见「试运行准备命令和检查命令」）。原始输出在 Run 或侦察结束 30 天后自动删掉，其余一直保留（见下面「原始日志的保留期」） |
 | `data/artifacts/` | 评审意见等产物 |
 | `data/agent-gh-config/` | 给 Agent 用的空 gh 配置目录，每次用之前清空（见「Agent 拿不到 GitHub 和 GitLab 凭据」） |
 | `data/agent-run/` | 登记了容器镜像的仓库，编码、评审、验收 Agent 运行期间，每个 Run 一个 `<Run id>/`，放 `ares1-run`、它的 env-file 和它起容器前留下的标记文件 `used`，Agent 结束就删（见「运行环境（容器镜像）」的「Agent 用 ares1-run 在容器里运行命令」） |
@@ -48,7 +48,7 @@ Agent CLI 的原始输出（stream-json）带着工具调用的完整结果：�
 
 ### 全局事件
 
-Master 把不属于任何 Run 的事记成全局事件（事件的 Run 为空）：上一个 Master 异常退出（`master.restarted`）、清理原始日志（`logs.pruned`）、恢复数据库备份（`store.backup_restored`）、node 不见了（`master.node_missing`）、这台机器上没法阻止睡眠（`master.keep_awake_unavailable`，见「防止机器睡眠」）、机器睡眠了一段时间（`master.slept`，见「记录机器睡眠」）、打开或关闭工作开关（`master.working`）、配置重新加载（`config.reloaded`、`config.reload_failed`）、访问 GitHub 出错（`github.error`，同一串连续失败里同一个错误只记一次，见「通知」）、webhook 通知发送失败（`notify.webhook_failed`）、系统通知发送失败（`notify.system_failed`）、推送目标分支（`github.pushed`）、从 GitHub 拉取目标分支（`github.pulled`、`github.merged_remote`、`github.diverged`、`github.diverged_run`、`github.pull_blocked`，见「拉取 GitHub 上的新提交」；GitLab 的和本地提案池仓库的 git 远端的也记这些类型，数据里分别带 `platform: 'gitlab'` 和 `platform: 'git'`，见「推送到 git 远端」）、自动采纳提案（`issue.auto_accepted`）、人写需求、人修改本地提案、本地提案的采纳、拒绝、失败后的重做和重新开始（`proposal.created`、`proposal.edited`、`proposal.auto_accepted`、`proposal.accepted`、`proposal.rejected`、`proposal.redo_scheduled`、`proposal.redone`、`proposal.failed`、`proposal.restarted`，见「不用 GitHub 时」）、迭代（`iteration.auto_accepted`、`iteration.accepted`、`iteration.child_status`、`iteration.blocked`、`iteration.unblocked`、`iteration.adjusted`、`iteration.completed`、`iteration.cancelled`，见「迭代」）、侦察（`scout.started`、`scout.completed`、`scout.failed`、`scout.rate_limited`、`scout.unreachable`、`scout.update_dropped`）、Agent 连不上 API 超过 30 分钟和恢复（`agent.unreachable`、`agent.reachable`，见「Agent 出错时」）和升级（`upgrade.started`、`upgrade.done`、`upgrade.failed`）。这篇文档里说「事件列表里记一条」这些事件的地方，都指这里。
+Master 把不属于任何 Run 的事记成全局事件（事件的 Run 为空）：上一个 Master 异常退出（`master.restarted`）、清理原始日志（`logs.pruned`）、结束上一个 Master 留下的服务进程组而它的 Run 已经不在（`service.leftover_killed`，Run 还在时记在 Run 上，见「起服务再跑命令（`serve: true`）」）、恢复数据库备份（`store.backup_restored`）、node 不见了（`master.node_missing`）、这台机器上没法阻止睡眠（`master.keep_awake_unavailable`，见「防止机器睡眠」）、机器睡眠了一段时间（`master.slept`，见「记录机器睡眠」）、打开或关闭工作开关（`master.working`）、配置重新加载（`config.reloaded`、`config.reload_failed`）、访问 GitHub 出错（`github.error`，同一串连续失败里同一个错误只记一次，见「通知」）、webhook 通知发送失败（`notify.webhook_failed`）、系统通知发送失败（`notify.system_failed`）、推送目标分支（`github.pushed`）、从 GitHub 拉取目标分支（`github.pulled`、`github.merged_remote`、`github.diverged`、`github.diverged_run`、`github.pull_blocked`，见「拉取 GitHub 上的新提交」；GitLab 的和本地提案池仓库的 git 远端的也记这些类型，数据里分别带 `platform: 'gitlab'` 和 `platform: 'git'`，见「推送到 git 远端」）、自动采纳提案（`issue.auto_accepted`）、人写需求、人修改本地提案、本地提案的采纳、拒绝、失败后的重做和重新开始（`proposal.created`、`proposal.edited`、`proposal.auto_accepted`、`proposal.accepted`、`proposal.rejected`、`proposal.redo_scheduled`、`proposal.redone`、`proposal.failed`、`proposal.restarted`，见「不用 GitHub 时」）、迭代（`iteration.auto_accepted`、`iteration.accepted`、`iteration.child_status`、`iteration.blocked`、`iteration.unblocked`、`iteration.adjusted`、`iteration.completed`、`iteration.cancelled`，见「迭代」）、侦察（`scout.started`、`scout.completed`、`scout.failed`、`scout.rate_limited`、`scout.unreachable`、`scout.update_dropped`）、Agent 连不上 API 超过 30 分钟和恢复（`agent.unreachable`、`agent.reachable`，见「Agent 出错时」）和升级（`upgrade.started`、`upgrade.done`、`upgrade.failed`）。这篇文档里说「事件列表里记一条」这些事件的地方，都指这里。
 
 Master 大部分时间没人看着，人回来时在看板的「事件」页查这段时间发生过什么：
 
@@ -1123,6 +1123,7 @@ github:
 - 记录：删掉时照旧在那个 Run 上记一条 `workspace.removed`（数据和当时那次一样：路径、分支、`reason` 和对应的 Run id）。已经记过 `workspace.cleanup_failed` 的 Run 照样再试，还是删不掉就再记一条 `workspace.cleanup_failed`，接着删下一个，不影响 Master。已经删掉或者本来就不在的不再处理，所以重复补删不会重复记事件。补删整体出错（比如读数据库失败）只在 Master 的输出里打一行警告，下一轮再试。
 - 试运行的临时工作目录（见「试运行准备命令和检查命令」）：同样的时机，`worktrees/` 下以 `trial-` 开头、对应的仓库当前没有在试运行的目录都删掉（试运行自己总是先删掉目录才算结束，所以这些只会是 Master 在试运行中途崩溃留下的），再让对应仓库的 git 忘掉它们（`git worktree prune`）；目录名里看不出仓库、或者仓库已经移除的，删掉后对所有登记的仓库都 prune 一遍。某个目录删不掉时接着删下一个，这一轮做完后在 Master 的输出里写一条警告，列出没删掉的目录，下一轮再试。不记事件。
 - 服务容器：登记了容器镜像的仓库，Master 异常退出时留下的服务容器（`ares1-serve-…`、`ares1-trial-…`）也在同样的时机删掉，仓库之后去掉了镜像或者被移除也一样，规则见「运行环境（容器镜像）」的「异常退出时留下的容器」。
+- 服务进程组：没登记镜像的仓库，Master 异常退出时留下的服务进程组也在同样的时机结束（启动时另外在恢复 Run 之前先扫一次），规则见「起服务再跑命令（`serve: true`）」里 Master 崩溃时留下的服务。
 
 ### 只信任仓库成员写的内容
 
@@ -1822,7 +1823,11 @@ defaults:
 - 每轮都重新起服务：回退后再走到这一阶段、暂停后接着做、Master 重启后恢复，都会拿一个新端口重新起服务。
 - Master 崩溃（不是正常停止，比如被 `kill -9`、机器断电）时，正在运行的服务没人停。Master 重启后这一阶段会拿新端口重新起服务，不受影响。留下的服务：
   - 仓库登记了容器镜像的：服务容器由重启后的 Master 删掉：启动、恢复完 Run 之后清扫一次，之后每天一次，删掉带本数据目录 label、又不属于正在执行的 Run 的服务容器（仓库在这期间去掉了镜像也照样删）；恢复后接着执行的 Run 重新起服务时也先删同名的容器（见「运行环境（容器镜像）」的「异常退出时留下的容器」）。容器删掉后，留下的 docker CLI 进程也随之退出。
-  - 没登记镜像的：服务的进程组会一直留着成为孤儿进程，这次不处理，要手动结束，日志里 `[ready after …ms at http://127.0.0.1:<端口>]` 一行写着它占的端口。
+  - 没登记镜像的：服务的进程组由重启后的 Master 结束。服务在本机起来后，Master 马上在数据目录的 `data/logs/<Run id>/` 下写一个小文件 `service-<阶段轮次 id>.json`（和服务日志 `serve-<阶段轮次 id>.log` 放在一起），记下 Run id、阶段轮次 id、进程组 id（`pgid`，就是启动命令那个 `/bin/sh` 的 pid）、启动命令（仓库变量的值照样遮掉）和这个进程的启动时间（`LC_ALL=C ps -o lstart= -p <pid>` 的输出，读不到就不记）；服务停掉、整个进程组都没了之后删掉这个文件，没就绪、被中止也一样。所以 Master 正常停止后不会留下这种文件，留下的都是上一个 Master 来不及停的服务。试运行起的服务不属于任何 Run，不记。
+    - 时机：Master 启动时，在恢复上次没做完的 Run 之前清扫一次（这时还没有 Run 在执行，恢复后接着执行的 Run 重新起服务时，旧的那组已经结束了）；恢复完之后和之后每天，和服务容器的清扫一起再各扫一次，跳过正在执行的 Run 的记录。
+    - 怎么判断：记录里的进程（进程组 leader）还在、而且启动时间和记录的一样，就是当初的服务；启动时间对不上（pid 已经被别的进程复用）或者记录里没有启动时间、无从比对时，不杀，只删记录。leader 已经不在、但进程组里还有进程时（比如启动命令把服务放到后台后自己退出了），操作系统不会把还在用的进程组 id 分给新进程，所以这组进程就是当初那一组，照样结束（这组进程里有 Master 自己时除外）。leader 和进程组都不在了，说明服务自己结束了，只删记录。读不出来的文件也删掉。
+    - 怎么结束：给整个进程组发 SIGTERM，宽限 5 秒后还有进程就发 SIGKILL，等进程组没了再删记录。SIGKILL 之后 10 秒还没结束的留着记录，这一轮做完后在 Master 的输出里写一条警告，下一轮再试。
+    - 记录：每结束一组，在它的 Run 上记一条 `service.leftover_killed` 事件，数据是 `{ runId, stageRunId, pgid, command }`；Run 已经不在数据库里时记成全局事件（看板「事件」页能看到），数据一样。只记录，不通知。
 
 默认的 `self-dev.yaml`（和 Ares.1 仓库自带的 `.ares1/workflows/self-dev.yaml`）里，合并前的 E2E 阶段（id 仍是 `e2e`，名字是「验收」）是写了 `serve: true` 的验收阶段：仓库登记了服务启动命令时，Agent 对着跑起来的服务核对验收标准；没登记时 Agent 用项目自己的命令核对，见下面「验收阶段」的「默认模板的验收」。项目有自己的端到端测试、想用它们时，照模板里的注释把这一阶段改成 `kind: command`（去掉 `agent`），`serve: true` 留着，在 `verify.commands` 里写上命令，就是上面的「起服务再跑命令」。数据目录里已经装好的旧模板不会自动更新，E2E 阶段还是 `kind: placeholder`（照常直接通过），怎样手动更新见「默认模板的验收」里的「更新数据目录里的旧模板」；放在仓库 `.ares1/workflows/` 里的模板跟着代码一起改（见「仓库自带的流程模板」）。命令阶段和验收阶段都有的完整模板见 [`docs/examples/workflows/with-e2e.yaml`](examples/workflows/with-e2e.yaml)。
 

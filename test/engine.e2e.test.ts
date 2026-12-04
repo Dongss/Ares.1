@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -42,7 +42,12 @@ import { noticeFor } from '../src/notify/notice.js';
 import { NotFoundError } from '../src/store/store.js';
 import type { BlockInfo, EventRow, Run, StageRun, Task } from '../src/store/types.js';
 import { runScriptDir } from '../src/verify/run-script.js';
-import { serviceContainerLabels } from '../src/verify/serve.js';
+import {
+  processStartTime,
+  type ServiceGroupRecord,
+  serviceContainerLabels,
+  serviceGroupRecordPath,
+} from '../src/verify/serve.js';
 import {
   ASSESS_AGENTS_YAML,
   ASSESS_WORKFLOW_YAML,
@@ -1522,6 +1527,96 @@ describe('engine: command stages with a service (serve: true)', () => {
       expect(groupGone(service.pgid)).toBe(true);
     },
   );
+
+  it('records its process group while it runs, which a sweep leaves to the Run executing', async () => {
+    const s = scripts();
+    const gate = tmpDir('ares1-gate-');
+    const t = await harness({
+      workflow: serveStage(`${s.client()} && while [ ! -f ${gate}/go ]; do sleep 0.02; done`),
+    });
+    h = t;
+    setServe(s.startCommand);
+    const run = t.run();
+    await waitFor(() => s.answers().length === 1, 'the command to reach the service');
+    const service = s.services()[0] as ServiceSeen;
+    const e2e = stageRun(run.id, 'e2e') as StageRun;
+    const path = serviceGroupRecordPath(t.master.paths.logsDir, run.id, e2e.id);
+    expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({
+      runId: run.id,
+      stageRunId: e2e.id,
+      pgid: service.pgid,
+      command: s.startCommand,
+      processStart: await processStartTime(service.pgid),
+    });
+
+    expect(await t.master.engine.sweepLeftoverServiceGroups()).toEqual([]);
+    expect(groupGone(service.pgid)).toBe(false);
+    expect(existsSync(path)).toBe(true);
+
+    writeFile(join(gate, 'go'), '');
+    await t.waitStatus(run.id, 'waiting_approval');
+    expect(groupGone(service.pgid)).toBe(true);
+    expect(existsSync(path)).toBe(false);
+    expect(eventTypes(run.id)).not.toContain('service.leftover_killed');
+  });
+
+  it('ends the services a Master left running as the next one starts, recording each', async () => {
+    const first = await harness();
+    h = first;
+    const run = first.run();
+    await first.waitStatus(run.id, 'waiting_approval');
+    const { home, repoDir } = first;
+    const logsDir = first.master.paths.logsDir;
+    const left: ServiceGroupRecord[] = [];
+    try {
+      // As a Master that crashed leaves them, the service of a Run still there and of one gone.
+      for (const [runId, stageRunId] of [
+        [run.id, 'stage-left000001'],
+        ['run-gone000001', 'stage-left000002'],
+      ] as const) {
+        const child = spawn('/bin/sh', ['-c', 'exec sleep 60'], {
+          detached: true,
+          stdio: 'ignore',
+        });
+        const pgid = child.pid as number;
+        const processStart = (await processStartTime(pgid)) ?? undefined;
+        const record = { runId, stageRunId, pgid, command: 'npm start', processStart };
+        writeFile(serviceGroupRecordPath(logsDir, runId, stageRunId), JSON.stringify(record));
+        left.push(record);
+      }
+      await first.close();
+      h = await harness({ home, repoDir });
+
+      // Ended by the time the Master has started, before any Run executes again.
+      for (const record of left) {
+        expect(groupGone(record.pgid)).toBe(true);
+        expect(existsSync(serviceGroupRecordPath(logsDir, record.runId, record.stageRunId))).toBe(
+          false,
+        );
+      }
+      const [ofRun, ofGone] = left.map(({ processStart: _, ...data }) => data);
+      expect(
+        store()
+          .listEvents(run.id)
+          .filter((e) => e.type === 'service.leftover_killed')
+          .map((e) => e.data),
+      ).toEqual([ofRun]);
+      // Its Run no longer there: among the Master's events, naming it.
+      expect(
+        store()
+          .listGlobalEventsOfType('service.leftover_killed')
+          .map((e) => e.data),
+      ).toEqual([ofGone]);
+    } finally {
+      for (const { pgid } of left) {
+        try {
+          process.kill(-pgid, 'SIGKILL');
+        } catch {
+          // Gone already.
+        }
+      }
+    }
+  });
 
   it('gives Runs executing side by side services on ports of their own', async () => {
     const s = scripts();

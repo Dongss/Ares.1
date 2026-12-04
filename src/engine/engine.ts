@@ -141,13 +141,16 @@ import {
 import {
   formatServiceExited,
   formatServiceFailure,
+  leftoverServiceGroupsWarning,
   type RunningService,
   type ServiceEnv,
   type ServiceExit,
   type ServiceFailure,
+  type ServiceGroupRecord,
   serviceContainerLabels,
   serviceEnvironmentProblem,
   startService,
+  sweepLeftoverServiceGroups,
 } from '../verify/serve.js';
 import {
   addExistingWorktree,
@@ -772,6 +775,8 @@ export class Engine {
   private readonly cleanups = new Map<string, Promise<Run>>();
   /** The `sweepLeftoverWorkspaces` in progress; a second call joins it, `stop` waits for it. */
   private sweeping: Promise<void> | undefined;
+  /** The `sweepLeftoverServiceGroups` in progress; a second call joins it, `stop` waits for it. */
+  private sweepingGroups: Promise<ServiceGroupRecord[]> | undefined;
   /** Wakes `checkReplyTimeouts` at the next discussion's deadline. */
   private replyTimer: ReturnType<typeof setTimeout> | undefined;
   /** Wakes `checkDirtyTargets` while Runs wait for their target branch's changes to clear. */
@@ -857,6 +862,12 @@ export class Engine {
       this.leftRunContainers.add(runId);
     }
     removeRunScript(this.deps.paths.agentRunDir);
+    // No Run executes yet: whatever service is recorded was left running by the last Master.
+    try {
+      await this.sweepLeftoverServiceGroups();
+    } catch (err) {
+      console.warn(leftoverServiceGroupsWarning(err));
+    }
     for (const run of this.store.listRuns({ status: 'running' })) {
       for (const attempt of this.store.listRunAttempts(run.id, 'running')) {
         await this.killOrphan(attempt);
@@ -963,8 +974,13 @@ export class Engine {
     this.limitWaits.clear();
     this.conflictWaits.clear();
     this.outlasted.clear();
-    // A sweep ends after the removal in progress; the store must stay open until it has.
-    await Promise.all([this.stopActive(), this.sweeping?.catch(() => {})]);
+    // A sweep ends after the removal in progress, or the process group it is ending; the store
+    // must stay open until it has.
+    await Promise.all([
+      this.stopActive(),
+      this.sweeping?.catch(() => {}),
+      this.sweepingGroups?.catch(() => {}),
+    ]);
   }
 
   /**
@@ -2174,6 +2190,50 @@ export class Engine {
       if (status !== 'failed' && status !== 'cancelled') continue;
       await this.removeKeptWorkspaceOrRecord(runId, why);
     }
+  }
+
+  /**
+   * Ends the process groups of the services (`serve: true` stages) a Master left running on this
+   * machine, having stopped without stopping them (crashed, killed, the machine losing power), by
+   * their records in the Runs' directories (`sweepLeftoverServiceGroups`): those of the Runs not
+   * executing now, never a process given a recorded pid since. Each group ended gets a
+   * `service.leftover_killed` event ({ runId, stageRunId, pgid, command }) on its Run, or among
+   * the Master's events when the Run is no longer there. Called as the engine starts, before any
+   * Run executes again, so that a recovered Run's stage round starting its service anew finds
+   * none of the old one; then with the leftover worktrees: once the Runs are recovered, and daily.
+   * A service in a container is the container sweep's (`Master.sweepServiceContainers`). Ends after
+   * the group in progress when the engine stops. A call while one is in progress joins it.
+   * Rejects naming the groups still there after the SIGKILL, which the next sweep tries again.
+   */
+  sweepLeftoverServiceGroups(): Promise<ServiceGroupRecord[]> {
+    this.sweepingGroups ??= sweepLeftoverServiceGroups({
+      logsDir: this.deps.paths.logsDir,
+      activeRunIds: () => this.active.keys(),
+      killed: (record) => this.recordLeftoverServiceKilled(record),
+      stopped: () => this.stopping,
+    }).finally(() => {
+      this.sweepingGroups = undefined;
+    });
+    return this.sweepingGroups;
+  }
+
+  /** `service.leftover_killed` for a leftover service's group a sweep ended. */
+  private recordLeftoverServiceKilled(record: ServiceGroupRecord): void {
+    let runId: string | null = record.runId;
+    try {
+      this.store.getRun(runId);
+    } catch (err) {
+      if (!(err instanceof NotFoundError)) throw err;
+      runId = null;
+    }
+    this.store.tx(() => {
+      this.store.event(runId, 'service.leftover_killed', {
+        runId: record.runId,
+        stageRunId: record.stageRunId,
+        pgid: record.pgid,
+        command: record.command,
+      });
+    });
   }
 
   /** `removeKeptWorkspace` done automatically: a failure is recorded on the Run, not thrown. */
@@ -4651,6 +4711,7 @@ export class Engine {
           : {}),
         secrets: runEnv.secrets,
         logPath: this.serveLogPath(run.id, sr.id),
+        groupRecord: { logsDir: this.deps.paths.logsDir, runId: run.id, stageRunId: sr.id },
         readyPath: serve.readyPath,
         readyTimeoutMs: serve.readyTimeoutSeconds * 1000,
         signal,
