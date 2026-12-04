@@ -85,23 +85,34 @@ webhook_json() {
 # webhook <message> <event type>: POSTs the notification that the Master is down to the webhook,
 # once, waiting at most ten seconds. With format: json (the default) the body has the fields the
 # Master sends (WebhookPayload in src/notify/webhook.ts) with kind master_down and about master;
-# with format: text it is "title\nmessage". A failure gets a line in the log with curl's exit code
-# only (what curl says may name the address), is not retried and changes nothing for the caller.
+# with format: text it is "title\nmessage". When the Master left a link to the dashboard's Home
+# (config.yaml's master.dashboard_url, in the comment line `# ares1-dashboard-link:`), it goes as
+# the Master's own links do (webhookRequest): the line webhookLinkLine writes after the title and
+# the message, in the text of either format, and `url` in JSON; added after ~ took the place of
+# the home directory, which it is no part of. Without it the body is as before there were links.
+# A failure gets a line in the log with curl's exit code only (what curl says may name the
+# address), is not retried and changes nothing for the caller.
 # curl reads the user's own config (~/.curlrc, or the one under ${CURL_HOME} or ${XDG_CONFIG_HOME})
 # before anything else, and -K does not skip it. -q, which curl only takes as its first argument,
 # does: only the settings the Master left are used, so a proxy, a trace, extra headers or the like
 # set there can neither change the request nor write its address and headers (tokens) to a file.
 webhook() {
-  local file=${home}/webhook.curl format title body text payload code
+  local file=${home}/webhook.curl format link title body text payload code
   [ -f "${file}" ] || return 0
   command -v curl >/dev/null 2>&1 || return 0
   format=$(sed -n 's/^# ares1-format:[[:space:]]*\([a-z]*\).*/\1/p' "${file}" 2>/dev/null |
     head -n 1)
+  # A parsed address the Master wrote: no spaces in it.
+  link=$(sed -n 's/^# ares1-dashboard-link:[[:space:]]*\([^[:space:]]*\).*/\1/p' "${file}" \
+    2>/dev/null | head -n 1)
   webhook_tilde "${name}"
   title=${tilded}
   webhook_tilde "${1}"
   body=${tilded}
   text=${title}$'\n'${body}
+  if [ -n "${link}" ]; then
+    text=${text}$'\n'$(pick '看板：' 'Dashboard: ')${link}
+  fi
   if [ "${format}" = text ]; then
     payload=${text}
   else
@@ -111,7 +122,11 @@ webhook() {
     payload=${payload},'"text":'$(webhook_json "${text}")
     payload=${payload},'"runId":null,"about":"master"'
     payload=${payload},'"eventType":'$(webhook_json "${2:-}")
-    payload=${payload},'"at":"'$(date -u +%Y-%m-%dT%H:%M:%SZ)'"}'
+    payload=${payload},'"at":"'$(date -u +%Y-%m-%dT%H:%M:%SZ)'"'
+    if [ -n "${link}" ]; then
+      payload=${payload},'"url":'$(webhook_json "${link}")
+    fi
+    payload=${payload}'}'
   fi
   printf '%s' "${payload}" |
     curl -q -fsS --max-time 10 -K "${file}" -o /dev/null --data-binary @- >/dev/null 2>&1

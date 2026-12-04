@@ -247,6 +247,43 @@ export interface Notice {
   about: 'run' | 'issues' | 'master';
 }
 
+/**
+ * The dashboard's page a notification leads to, as its hash route: the Run it is about, the
+ * iteration's page for an event of an iteration that names it, the Issues page, or Home. A click
+ * on the browser's notification opens it, and the webhook's notifications link to it
+ * (`dashboardLink`). The routes are the dashboard's (web/src/lib/router.ts).
+ */
+export function noticePath(
+  event: Pick<EventRow, 'type' | 'data'>,
+  notice: Pick<Notice, 'runId' | 'about'>,
+): string {
+  if (notice.runId) return `#/runs/${encodeURIComponent(notice.runId)}`;
+  const iterationId = event.data.iterationId;
+  if (event.type.startsWith('iteration.') && typeof iterationId === 'string' && iterationId) {
+    return `#/iterations/${encodeURIComponent(iterationId)}`;
+  }
+  return notice.about === 'issues' ? '#/issues' : '#/';
+}
+
+/**
+ * The link to a page of the dashboard (`path`, a hash route as noticePath gives; default Home)
+ * under the address people open it at (`master.dashboard_url`). The address keeps its path, as a
+ * reverse proxy serving the dashboard under /ares1 has it, with a slash at its end (so no `//#/`);
+ * a hash of its own (one copied from the browser's address bar) gives way to the page's.
+ */
+export function dashboardLink(dashboardUrl: string, path = '#/'): string {
+  let url: URL;
+  try {
+    url = new URL(dashboardUrl);
+  } catch {
+    // The schema lets only valid addresses through.
+    return `${dashboardUrl.replace(/\/+$/, '')}/${path}`;
+  }
+  url.hash = '';
+  url.pathname = url.pathname.replace(/\/*$/, '/');
+  return `${url.href}${path}`;
+}
+
 /** A label, then the detail if any. */
 const withDetail = (label: string, detail?: string) =>
   detail ? `${label}${t({ zh: '：', en: ': ' })}${detail}` : label;

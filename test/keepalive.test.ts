@@ -15,9 +15,20 @@ import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { WebhookSchema } from '../src/config/schema.js';
 import { redactForGitHub } from '../src/github/redact.js';
+import { type Lang, setLang } from '../src/i18n.js';
 import { runningFile } from '../src/master.js';
-import { writeWebhookCurlFile } from '../src/notify/webhook.js';
+import { webhookLinkLine, writeWebhookCurlFile } from '../src/notify/webhook.js';
 import { type Harness, harness, tmpDir } from './helpers.js';
+
+/** The line the Master's notifications end with to link to `link`, in `lang`. */
+function linkLine(lang: Lang, link: string): string {
+  setLang(lang);
+  try {
+    return webhookLinkLine(link);
+  } finally {
+    setLang('zh');
+  }
+}
 
 // scripts/keepalive.sh against a stand-in Master: an install directory whose dist/cli.js is a
 // small HTTP server answering /api/health on config.yaml's port, run by the real node. Each start
@@ -516,6 +527,53 @@ describe('keepalive script and the webhook', () => {
     expect(hook.received).toHaveLength(1);
     expect(hook.received[0]?.headers['content-type']).toBe('text/plain; charset=utf-8');
     expect(hook.received[0]?.body).toBe(`Ares.1\n${missingDirMessage(s)}`);
+  });
+
+  it("links to the dashboard's Home when the Master left its address, in either format", async () => {
+    const link = 'https://ares.example.com/ares1/#/';
+    const s = await setup();
+    const hook = await hookServer();
+    // The home directory in the link stays: ~ only takes its place in the texts.
+    writeWebhookCurlFile(
+      s.home,
+      WebhookSchema.parse({ url: `${hook.url}/hook` }),
+      `https://ares.example.com/ares1?from=${s.home}`,
+    );
+    s.installDir = join(s.installDir, 'missing');
+    const args = ['', process.execPath, 'Ares.1'];
+    expect(await keepalive(s, args, { HOME: s.home })).toEqual({ code: 1, stderr: '' });
+    expect(hook.received).toHaveLength(1);
+    const body = missingDirMessage(s);
+    const homeLink = `https://ares.example.com/ares1/?from=${s.home}#/`;
+    expect(JSON.parse(hook.received[0]?.body ?? '')).toEqual({
+      kind: 'master_down',
+      title: 'Ares.1',
+      body,
+      // The line the Master's own notifications end with (webhookLinkLine).
+      text: `Ares.1\n${body}\n${linkLine('zh', homeLink)}`,
+      runId: null,
+      about: 'master',
+      eventType: 'keepalive.alert',
+      at: expect.stringMatching(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/),
+      url: homeLink,
+    });
+
+    const t = await setup({ language: 'en' });
+    const textHook = await hookServer();
+    writeWebhookCurlFile(
+      t.home,
+      WebhookSchema.parse({ url: `${textHook.url}/hook`, format: 'text' }),
+      'https://ares.example.com/ares1',
+    );
+    t.installDir = join(t.installDir, 'missing');
+    expect(await keepalive(t, args, { HOME: t.home })).toEqual({ code: 1, stderr: '' });
+    expect(textHook.received).toHaveLength(1);
+    const text = textHook.received[0]?.body ?? '';
+    expect(text).toBe(
+      `Ares.1\nThe Master is down and the keepalive script could not start it: Install directory ${t.installDir} not found (log: ~/keepalive.log)\n${linkLine('en', link)}`,
+    );
+    expect(text.endsWith('\nDashboard: https://ares.example.com/ares1/#/')).toBe(true);
+    expect(text).not.toMatch(chinese);
   });
 
   it('sends nothing when no Master left webhook settings, and goes on as before', async () => {

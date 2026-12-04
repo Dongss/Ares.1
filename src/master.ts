@@ -359,7 +359,7 @@ export class Master {
     const readOnlyClis = opts.adapters ? readOnlyClisOf(opts.adapters) : BUILTIN_READ_ONLY_CLIS;
     const initial = loadConfig(paths, knownClis, readOnlyClis);
     // For the scripts that notify when this Master is down (keepalive.sh, self-upgrade.sh).
-    saveWebhookCurlFile(paths.home, initial.master.notify.webhook);
+    saveWebhookCurlFile(paths.home, initial.master);
     const adapters = new Map(
       (opts.adapters ?? builtinAdapters(initial.master.bins)).map((a) => [a.cli, a]),
     );
@@ -372,7 +372,7 @@ export class Master {
       (change) => {
         if (change.type === 'reloaded') {
           // A reload that failed keeps the configuration in use, and so the file.
-          saveWebhookCurlFile(paths.home, change.config.master.notify.webhook);
+          saveWebhookCurlFile(paths.home, change.config.master);
           store.event(null, 'config.reloaded', {
             errors: Object.keys(change.config.errors).length,
           });
