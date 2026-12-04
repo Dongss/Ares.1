@@ -4,6 +4,7 @@ import { type Context, Hono, type MiddlewareHandler } from 'hono';
 import { getCookie, setCookie } from 'hono/cookie';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
+import type { CliChecks } from '../adapters/detect.js';
 import type { LocalBacklog } from '../backlog/local.js';
 import { RepoSourceInputSchema, SourceEditConflict, SourceEditInvalid } from '../config/edit.js';
 import {
@@ -202,8 +203,11 @@ export interface ApiDeps {
    * repos keep again (`RepoWorkflows.refresh`; never rejects). Answered once it is done.
    */
   reposChanged?: () => Promise<void>;
-  /** The CLIs the Master has an adapter for; omitted = none told. */
-  clis?: readonly CliInfo[];
+  /**
+   * The CLIs the Master has an adapter for, with what the checks on this machine found of them
+   * (`CliChecks`): `list` them, `refresh` to check again; omitted = none told.
+   */
+  clis?: Pick<CliChecks, 'list' | 'refresh'>;
   /** Whether the Master keeps the machine from sleeping now, and why not (`KeepAwake.state`). */
   keepAwake: () => KeepAwakeView;
   /**
@@ -1086,7 +1090,7 @@ export function createApi(deps: ApiDeps): Hono {
       configFile: cfg.configFile,
       agentsFile: cfg.agentsFile,
       agentEntries: cfg.agentEntries,
-      clis: [...(deps.clis ?? [])],
+      clis: deps.clis?.list() ?? [],
       templateFiles: cfg.templateFiles,
       repoTemplates: [...cfg.repoTemplates.values()]
         .sort((a, b) => (a.repo < b.repo ? -1 : a.repo > b.repo ? 1 : 0))
@@ -1103,6 +1107,13 @@ export function createApi(deps: ApiDeps): Hono {
   };
 
   app.get('/api/config', (c) => c.json(configView()));
+
+  // Looks again whether each CLI is on this machine (after installing one, say), joining the check
+  // going on; answers once it has ended. Never calls an agent's API.
+  app.post('/api/clis/refresh', async (c) => {
+    await deps.clis?.refresh();
+    return c.json((deps.clis?.list() ?? []) satisfies CliInfo[]);
+  });
 
   // Agents with what they did: executions, outcomes, cost, latest error.
   app.get('/api/agents', (c) => c.json(agentSummaries(store, config()) satisfies AgentSummary[]));

@@ -669,7 +669,10 @@ export interface ConfigView {
   agentsFile: SourceFile;
   /** Every entry of agents.yaml, including disabled and invalid ones. */
   agentEntries: AgentEntry[];
-  /** The CLIs the Master has an adapter for, which agents.yaml's `cli` may name. */
+  /**
+   * The CLIs the Master has an adapter for, which agents.yaml's `cli` may name, each with whether
+   * it is on this machine (also the answer of POST /api/clis/refresh).
+   */
   clis: CliInfo[];
   /** Every file in workflows/ with its source, including invalid ones. */
   templateFiles: TemplateFile[];
@@ -817,7 +820,15 @@ export interface RepoSourceRejected {
   problems: string[];
 }
 
-/** A CLI the Master has an adapter for. */
+/**
+ * Why a CLI's executable cannot be used, as the check on this machine found (`CliInfo.problem`):
+ * - `not_found`: no such file, at the absolute path or in any directory of the Master's PATH;
+ * - `not_executable`: there is such a file, but it cannot be executed;
+ * - `version_failed`: it is there, but `<bin> --version` failed or took too long.
+ */
+export type CliProblem = 'not_found' | 'not_executable' | 'version_failed';
+
+/** A CLI the Master has an adapter for, with what the check on this machine found of it. */
 export interface CliInfo {
   /** As agents.yaml's `cli` names it, e.g. "codex". */
   cli: string;
@@ -826,6 +837,33 @@ export interface CliInfo {
    * scouts need.
    */
   readOnly: boolean;
+  /**
+   * The executable its adapter starts: config.yaml's `bins`, else the default, as the Master
+   * started with (a change of `bins` needs a restart). null = its adapter starts none (tests'),
+   * so nothing is checked.
+   */
+  bin: string | null;
+  /**
+   * Whether the executable is on this machine and can be executed (its `--version` may still
+   * have failed); null until the first check has ended, or with no `bin`.
+   */
+  found: boolean | null;
+  /**
+   * The file found, the user's home directory as `~`: the one used, or with `not_executable` the
+   * one that cannot be executed; null when there is none.
+   */
+  path: string | null;
+  /** The first line `<bin> --version` printed, the home directory as `~`; null without it. */
+  version: string | null;
+  /** Why it cannot be used, or its version is unknown; null when nothing is wrong, or unchecked. */
+  problem: CliProblem | null;
+  /** When the check the fields above come from ended; null before the first one has. */
+  checkedAt: string | null;
+  /**
+   * A check is going on now: at start, after the configuration reloads, or asked for (POST
+   * /api/clis/refresh). The fields above are the last one's meanwhile.
+   */
+  checking: boolean;
 }
 
 /**

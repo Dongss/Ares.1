@@ -2,7 +2,7 @@
 
 ## 安装和启动
 
-需要 Node.js >= 24 和 git。要用的 Agent CLI（Claude Code 的 `claude`、`cursor-agent`、Codex CLI 的 `codex`）需要先装好并登录，各自的用法见下面的「Agent 用的 CLI」。
+需要 Node.js >= 24 和 git。要用的 Agent CLI（Claude Code 的 `claude`、`cursor-agent`、Codex CLI 的 `codex`）需要先装好并登录，各自的用法见下面的「Agent 用的 CLI」。Master 启动后，看板「Agent」页顶部的「本机的 CLI」一节显示它找没找到每个 CLI（见「本机装没装这些 CLI」）。
 
 ```bash
 npm install
@@ -1596,7 +1596,7 @@ API 是 `GET /api/backlog` 里每个仓库的 `push`、`remote` 和 `remoteSync`
 
 ## Agent 用的 CLI
 
-`agents.yaml` 里每个 Agent 的 `cli` 决定用哪个 CLI 运行它。可执行文件默认从 PATH 里找，不在 PATH 上时在 `config.yaml` 的 `bins` 里写路径（键就是 `cli` 的值，改了要重启 Master）。看板「配置」页的 Agent 一节列出了 Master 支持的 CLI 和其中能以只读方式运行的（API `GET /api/config` 的 `clis`：每项是 `{ cli, readOnly }`）；某个 Agent 的设置它的 CLI 做不到时（比如下面 Codex 的 `permission: safe`），「配置」页和「Agent」页在这个 Agent 的状态下面写明，API 里是 `agentEntries` 各项的 `warnings`，键为 `agents.yaml#<id>` 的 `warnings` 里也有一份。
+`agents.yaml` 里每个 Agent 的 `cli` 决定用哪个 CLI 运行它。可执行文件默认从 PATH 里找，不在 PATH 上时在 `config.yaml` 的 `bins` 里写路径（键就是 `cli` 的值，改了要重启 Master）。看板「配置」页的 Agent 一节列出了 Master 支持的 CLI 和其中能以只读方式运行的；某个 Agent 的设置它的 CLI 做不到时（比如下面 Codex 的 `permission: safe`），「配置」页和「Agent」页在这个 Agent 的状态下面写明，API 里是 `agentEntries` 各项的 `warnings`，键为 `agents.yaml#<id>` 的 `warnings` 里也有一份。
 
 | `cli` | 默认的可执行文件 | 能以只读方式运行 | `effort` | 花费 |
 |---|---|---|---|---|
@@ -1605,6 +1605,23 @@ API 是 `GET /api/backlog` 里每个仓库的 `push`、`remote` 和 `remoteSync`
 | `codex` | `codex` | 能 | 传给 `-c model_reasoning_effort=…` | 不报，配了 `price` 由 Master 估算 |
 
 需求评估、拆分任务（`planning: auto` / `llm`）和侦察都以只读方式运行，只能用能以只读方式运行的 CLI 的 Agent，否则加载模板时报错、侦察不启动；出错换 Agent 时，这几步也只换到这些 CLI 的 Agent。同时配上 claude-code 和 codex 的 Agent，一家的额度用完时，这几步还能换另一家接着做。
+
+### 本机装没装这些 CLI
+
+Master 自己检查本机有没有每个 CLI，不用等第一个 Run 出错才知道：
+
+- **什么时候查**：启动时、配置重新加载时各查一次，都在后台进行，不耽误启动和监听；看板「Agent」页顶部「本机的 CLI」一节的「重新检查」按钮（API `POST /api/clis/refresh`）也会再查一次，装好 CLI 之后点它就行。同一时间只查一次，正在查的时候再要求查，就等这一次查完。结果只放在内存里，不写数据库，也不记事件。
+- **找哪个文件**：适配器实际启动的那个，也就是 Master 启动时 `bins` 里写的（没写就用上表的默认名字）。改了 `bins` 要重启 Master 才换文件，所以配置重新加载时只重新看「在不在」，不换路径。`bins` 写的是绝对路径，就看这个文件在不在、能不能执行；不是绝对路径，就按 Master 进程的 PATH 逐个目录找，第一个能执行的就是要用的（同名的目录、PATH 里的空项都跳过）。Master 自己找，不调用 `which`，也不经过 shell。
+- **版本**：找到后不经过 shell 运行 `<可执行文件> --version`（标准输入为空，环境和 Agent 一样去掉了 GitHub 和 GitLab 凭据），取标准输出第一个非空行，标准输出是空的就取标准错误的；去掉颜色等控制字符，超过 120 个字截断，用户目录换成 `~`。它在自己的进程组里运行，10 秒还没结束就连同它启动的进程一起结束，算作读不到版本。除此以外什么都不运行，不调用任何 Agent 的 API，也不花钱。
+- **结果**：`GET /api/config` 的 `clis` 每项是 `{ cli, readOnly, bin, found, path, version, problem, checkedAt, checking }`：
+  - `bin`：要找的可执行文件，就是 `bins` 里写的或默认名字；`null` 表示这个适配器不启动可执行文件（测试用的假适配器），不检查。
+  - `found`：在不在、能不能执行（`--version` 失败也算在）；第一次检查完成前是 `null`。
+  - `path`：找到的文件，用户目录写成 `~`；`not_executable` 时是那个不能执行的文件；没有就是 `null`。
+  - `version`：`--version` 输出的第一行，读不到就是 `null`。
+  - `problem`：`not_found`（没找到）、`not_executable`（文件在，但不能执行）、`version_failed`（找到了，但 `--version` 出错或超时）三者之一，没问题是 `null`。看板按自己的语言显示对应的说明。
+  - `checkedAt`：这一项上次检查完的时间；`checking`：现在正在检查，这时其余字段还是上一次的结果。
+  - `POST /api/clis/refresh` 等这次检查做完，返回同样格式的 `clis` 列表。它是写请求，和别的写请求一样要通过 Origin 检查，本机以外的请求要先登录（见「HTTP API 挡住网页发来的请求」和「人不在机器前：远程打开看板」）。
+- **看板**：「Agent」页顶部「本机的 CLI」一节列出每个 CLI 找没找到、路径（`~` 形式）、版本、能不能以只读方式运行；没找到时写明「安装它，或在 config.yaml 的 bins 里写路径，改了 bins 要重启 Master」，不能执行时提示加上执行权限。正在检查时页面每秒刷新一次，直到查完。下面的 Agent 列表里，CLI 没找到的 Agent 在状态下面标「CLI 没装」（文件在但不能执行的标「CLI 不能执行」），这样的 Agent 一运行就会出错。
 
 ### Codex CLI
 

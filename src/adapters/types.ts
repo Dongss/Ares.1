@@ -90,6 +90,11 @@ export interface AgentExecution {
 
 export interface AgentAdapter {
   readonly cli: string;
+  /**
+   * The executable it starts (config.yaml's `bins`, else the default), which the Master looks for
+   * on this machine (`src/adapters/detect.ts`); omitted = it starts none (tests' fake).
+   */
+  readonly bin?: string;
   /** Whether `StartInput.readOnly` is enforced by the CLI. */
   readonly supportsReadOnly?: boolean;
   start(input: StartInput): AgentExecution;

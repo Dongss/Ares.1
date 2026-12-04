@@ -5,6 +5,7 @@ import type {
   AgentSummary,
   AvailabilityView,
   BacklogStatus,
+  CliInfo,
   ConfigView,
   DiffView,
   GitHubStatus,
@@ -198,6 +199,8 @@ export const api = {
   /** Sends a test notification through each channel the Master notifies by. */
   notifyTest: () => request<NotifyTestResult>('POST', '/api/notify/test'),
   config: () => request<ConfigView>('GET', '/api/config'),
+  /** Looks again whether each CLI is on this machine; answers once the check has ended. */
+  refreshClis: () => request<CliInfo[]>('POST', '/api/clis/refresh'),
   agents: () => request<AgentSummary[]>('GET', '/api/agents'),
   /** The agents' outages going on: they could not reach their API. */
   outages: () => request<AgentOutageView[]>('GET', '/api/outages'),
