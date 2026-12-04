@@ -356,7 +356,7 @@ interface RemoteRound {
  *   attempts, pushed in the round after it merged; or left to a human when no Run can take it. The
  *   same pair of commits is not tried again. A fetch or a push that fails is recorded
  *   (`github.error`, `repeated` from the second failure in a row of the repo) and tried again next
- *   round. The events carry `platform: 'git'` and the remote's name (`remoteName`). The dashboard
+ *   round; a round whose fetch failed does not push. The events carry `platform: 'git'` and the remote's name (`remoteName`). The dashboard
  *   shows the last pull and push, a divergence not merged yet and the latest failure (`status`,
  *   its `remoteSync`).
  * Polls on its own timer (`backlog.poll_minutes`), whether or not GitHub is configured. Accepting
@@ -558,6 +558,9 @@ export class LocalBacklog {
       // Runs merged since the last round.
       for (const setup of this.pushingRepos()) {
         if (this.stopping) return;
+        // Its fetch failed this round: the push would most likely fail the same way, one more
+        // error in the events and nothing gained. The next round tries both again.
+        if (round.failed.has(setup.repo.id)) continue;
         if (!(await this.pushRemote(setup.repo, setup.cfg, round))) failed = true;
       }
       // A failure in a row no more once a round reached the remote with no failure.

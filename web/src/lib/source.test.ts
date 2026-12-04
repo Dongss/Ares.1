@@ -16,6 +16,7 @@ import {
   sourceFormProblems,
   sourcePlatformHint,
   sourcePlatformLabel,
+  sourceReadsRemotes,
   sourceRemote,
   sourceRemoteProblem,
   sourceRemotesNote,
@@ -498,6 +499,16 @@ describe("the clone's remotes in the source form", () => {
     expect(sourceFormProblems(form({ push: true, remote: '-x' }), agents, remotes)).toEqual([
       '远端名 "-x" 不合法：不能以 - 或 . 开头',
     ]);
+  });
+
+  it('reads the remotes only for a local backlog repo that pushes', () => {
+    expect(sourceReadsRemotes(form({ push: true }))).toBe(true);
+    expect(sourceReadsRemotes(form({ push: false }))).toBe(false);
+    // The Master would run git for remotes nothing asks for.
+    for (const platform of ['github', 'gitlab', 'none'] as const) {
+      expect(sourceReadsRemotes(form({ platform, push: true }))).toBe(false);
+      expect(sourceReadsRemotes(form({ platform, push: false }))).toBe(false);
+    }
   });
 
   it('lists the remotes to choose from, or says they could not be read', () => {

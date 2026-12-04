@@ -3745,10 +3745,10 @@ backlog:
     const status = (await call('GET', '/api/backlog')).json as BacklogStatus;
     expect(status.repos[0]).toMatchObject({ push: true, remote: 'upstream' });
     const error = status.repos[0]?.remoteSync?.error;
-    // The fetch failed, then the push: the latest is the push's.
+    // The fetch failed, and the round did not push after it.
     expect(error).toEqual({
-      op: 'push',
-      message: expect.stringMatching(/^Pushing main to the remote upstream failed: /),
+      op: 'pull',
+      message: expect.stringMatching(/^Fetching main from the remote upstream failed: /),
       at: expect.any(String),
     });
     // git's own output follows the colon, in whatever language git speaks here.

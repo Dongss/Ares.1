@@ -310,6 +310,8 @@ export function backlogPushText(repo: Pick<BacklogRepoStatus, 'push' | 'remote'>
 
 /** A line of what was seen of a local backlog repo's git remote, and its tone. */
 export interface RemoteSyncLine {
+  /** What the line tells, one line of each kind at most: a key for it, whatever its text. */
+  kind: 'pull' | 'push' | 'diverged' | 'error';
   text: string;
   tone: Extract<Tone, 'muted' | 'attention' | 'danger'>;
   /** The Run the line is about, to link to: the one merging a divergence. */
@@ -332,6 +334,7 @@ export function remoteSyncLines(
   const lines: RemoteSyncLine[] = [];
   const { lastPull, lastPush, diverged, error } = sync;
   lines.push({
+    kind: 'pull',
     tone: 'muted',
     text: !lastPull
       ? t({
@@ -349,6 +352,7 @@ export function remoteSyncLines(
           }),
   });
   lines.push({
+    kind: 'push',
     tone: 'muted',
     text: lastPush
       ? t({
@@ -384,6 +388,7 @@ export function remoteSyncLines(
               en: 'The Master merges them and pushes once the checks pass; until then nothing is pushed',
             });
     lines.push({
+      kind: 'diverged',
       tone: diverged.mergedBy === 'human' ? 'danger' : 'attention',
       text: t({ zh: `${head}。${who}`, en: `${head}. ${who}` }),
       ...(runId ? { runId } : {}),
@@ -391,6 +396,7 @@ export function remoteSyncLines(
   }
   if (error) {
     lines.push({
+      kind: 'error',
       tone: 'danger',
       text:
         error.op === 'pull'

@@ -352,17 +352,26 @@ export function sourceRemote(form: Pick<SourceForm, 'remote'>): string {
 }
 
 /**
+ * Whether the form reads the clone's remotes (GET /api/repos/:id/remotes): only while it asks for
+ * `remote`, for a local backlog repo that pushes. For a GitHub or GitLab repo, or one that does
+ * not push, the Master would run git for nothing, and answer 409 when it cannot.
+ */
+export function sourceReadsRemotes(form: Pick<SourceForm, 'platform' | 'push'>): boolean {
+  return form.platform === 'backlog' && form.push;
+}
+
+/**
  * Why a local backlog repo cannot push to the remote the form names: its clone has no remote of
  * that name, among `remotes` (GET /api/repos/:id/remotes). null when it has, when push is off or
- * the platform is another, when the name is not valid (`sourceFormProblems` tells that), and
- * while the remotes are not known (`remotes` undefined: loading, or they could not be read), the
- * Master checking it on saving then.
+ * the platform is another (`sourceReadsRemotes`), when the name is not valid
+ * (`sourceFormProblems` tells that), and while the remotes are not known (`remotes` undefined:
+ * loading, or they could not be read), the Master checking it on saving then.
  */
 export function sourceRemoteProblem(
   form: Pick<SourceForm, 'platform' | 'push' | 'remote'>,
   remotes: readonly RepoGitRemote[] | undefined,
 ): string | null {
-  if (form.platform !== 'backlog' || !form.push || remotes === undefined) return null;
+  if (!sourceReadsRemotes(form) || remotes === undefined) return null;
   const remote = sourceRemote(form);
   if (gitRemoteNameProblem(remote) !== null) return null;
   if (remotes.some((r) => r.name === remote)) return null;

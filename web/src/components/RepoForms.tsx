@@ -6,6 +6,7 @@ import type {
   DetectedImage,
   RepoDetection,
   RepoFile,
+  RepoGitRemote,
   RepoTrial,
   RepoTrialInput,
   RepoView,
@@ -137,6 +138,7 @@ import {
   sourceFormProblems,
   sourcePlatformHint,
   sourcePlatformLabel,
+  sourceReadsRemotes,
   sourceRemotesNote,
   sourceRequest,
   sourceSaveFailure,
@@ -712,9 +714,14 @@ export function SourceSettings(props: {
   const remoteList = useId();
   const set = <K extends keyof SourceForm>(key: K, value: SourceForm[K]) =>
     setForm((f) => ({ ...f, [key]: value }));
-  // The clone's remotes, which a local backlog repo's push may go to. Not read, nothing is
-  // checked against them: the Master checks the remote on saving.
-  const remotes = useResource(() => api.repoRemotes(repo.id), `remotes:${repo.id}`);
+  // The clone's remotes, which a local backlog repo's push may go to: read only while the form
+  // asks for that remote (`sourceReadsRemotes`), again each time it comes to. Not read, nothing
+  // is checked against them: the Master checks the remote on saving.
+  const readsRemotes = sourceReadsRemotes(form);
+  const remotes = useResource<RepoGitRemote[] | undefined>(
+    () => (readsRemotes ? api.repoRemotes(repo.id) : Promise.resolve(undefined)),
+    `remotes:${repo.id}:${readsRemotes}`,
+  );
   const knownRemotes = remotes.error ? undefined : remotes.data;
   const remotesNote = sourceRemotesNote(knownRemotes, remotes.error !== undefined);
 

@@ -1,4 +1,4 @@
-import { join, t } from '../../../src/i18n.js';
+import { join, t, zhAfter } from '../../../src/i18n.js';
 import {
   divergedCause,
   enRemote,
@@ -67,14 +67,14 @@ function gitRemoteOf(event: GlobalEvent): { remoteName: string | null } | null {
 }
 
 /**
- * The host of a `github.*` event right after a Chinese word, followed by `after`: 「 GitHub 上的」,
- * spaced off the word; a git remote run on, 「远端仓库 origin 上的」 (`zhRemote`).
+ * The host of a `github.*` event right after a Chinese word, followed by `after` (`zhAfter`):
+ * 「 GitHub 上的」, spaced off the word; a git remote run on, 「远端仓库 origin 上的」 (`zhRemote`).
  */
 function zhOnHost(event: GlobalEvent, after = ''): string {
   const git = gitRemoteOf(event);
-  if (git) return zhRemote(git.remoteName, after);
+  if (git) return zhAfter(zhRemote(git.remoteName, after));
   const host = hostOf(event);
-  return after === '' ? ` ${host}` : ` ${host} ${after}`;
+  return zhAfter(after === '' ? host : `${host} ${after}`);
 }
 
 /**

@@ -331,7 +331,8 @@ describe('local backlog: pushing to and pulling from a git remote', () => {
     const merged = await mergeARun(t);
 
     await t.master.backlog.poll();
-    // The fetch failed, then the push of what the Run merged: one streak.
+    // The fetch failed, and the push of what the Run merged was not tried after it: it would
+    // have failed the same way, one more error of the same streak.
     let errors = eventData(t, 'github.error');
     expect(errors).toEqual([
       {
@@ -340,22 +341,21 @@ describe('local backlog: pushing to and pulling from a git remote', () => {
         platform: 'git',
         remoteName: 'origin',
       },
-      {
-        repo: 'demo',
-        message: expect.stringContaining('推送 main 到远端 origin 失败'),
-        platform: 'git',
-        remoteName: 'origin',
-        repeated: true,
-      },
     ]);
     const status = t.master.backlog.status();
-    expect(status.lastError?.message).toContain('推送 main 到远端 origin 失败');
+    expect(status.lastError?.message).toContain('从远端 origin 拉取 main 失败');
+    expect(status.repos[0]?.remoteSync?.error?.op).toBe('pull');
     // The work goes on: the poll recorded itself.
     expect(status.lastPollAt).not.toBeNull();
 
     await t.master.backlog.poll();
     errors = eventData(t, 'github.error');
-    expect(errors.slice(2).map((d) => d.repeated)).toEqual([true, true]);
+    expect(errors.slice(1)).toEqual([
+      expect.objectContaining({
+        message: expect.stringContaining('从远端 origin 拉取 main 失败'),
+        repeated: true,
+      }),
+    ]);
     // Only the first notifies, naming the repo.
     const notices = eventsOf(t, 'github.error').map(noticeOf);
     expect(notices.filter((n) => n !== null)).toEqual([
@@ -370,18 +370,52 @@ describe('local backlog: pushing to and pulling from a git remote', () => {
     expect(remoteMain(remote)).toBe(merged);
     expect(eventData(t, 'github.pushed').at(-1)).toMatchObject({ head: merged });
     expect(t.master.backlog.status().lastError).toBeNull();
-    expect(eventsOf(t, 'github.error')).toHaveLength(4);
+    expect(eventsOf(t, 'github.error')).toHaveLength(2);
 
     // Failing again later: a new streak, told again.
     git(t.repoDir, 'remote', 'set-url', 'origin', missing);
     await t.master.backlog.poll();
-    expect(eventData(t, 'github.error').slice(4)).toEqual([
+    expect(eventData(t, 'github.error').slice(2)).toEqual([
       expect.not.objectContaining({ repeated: true }),
     ]);
   });
 
+  it('records a push the remote refuses while the fetch works, and pushes once it can', async () => {
+    const { t, remote } = await start();
+    await t.master.backlog.poll();
+    git(t.repoDir, 'remote', 'set-url', '--push', 'origin', join(tmpDir('ares1-gone-'), 'nope'));
+    const merged = await mergeARun(t);
+
+    await t.master.backlog.poll();
+    expect(eventData(t, 'github.error')).toEqual([
+      {
+        repo: 'demo',
+        message: expect.stringContaining('推送 main 到远端 origin 失败'),
+        platform: 'git',
+        remoteName: 'origin',
+      },
+    ]);
+    const status = t.master.backlog.status();
+    expect(status.lastError?.message).toContain('推送 main 到远端 origin 失败');
+    expect(status.repos[0]?.remoteSync?.error?.op).toBe('push');
+    expect(status.repos[0]?.remoteSync?.lastPull).not.toBeNull();
+    expect(remoteMain(remote)).not.toBe(merged);
+
+    // The fetch still reaches the remote, yet the streak goes on: the push failed again.
+    await t.master.backlog.poll();
+    expect(eventData(t, 'github.error').slice(1)).toEqual([
+      expect.objectContaining({ repeated: true }),
+    ]);
+
+    git(t.repoDir, 'remote', 'set-url', '--delete', '--push', 'origin', '.*');
+    await t.master.backlog.poll();
+    expect(remoteMain(remote)).toBe(merged);
+    expect(t.master.backlog.status().lastError).toBeNull();
+    expect(eventsOf(t, 'github.error')).toHaveLength(2);
+  });
+
   it('forgets what it kept of a repo set to push: false, which neither pulls nor pushes', async () => {
-    const { t } = await start();
+    const { t, remote } = await start();
     await t.master.backlog.poll();
     const missing = join(tmpDir('ares1-gone-'), 'nothing-here');
     git(t.repoDir, 'remote', 'set-url', 'origin', missing);
@@ -393,19 +427,22 @@ describe('local backlog: pushing to and pulling from a git remote', () => {
     await t.master.backlog.poll();
     expect(eventsOf(t, 'github.error')).toHaveLength(1);
 
-    // Pushing again starts over: the fetch's failure starts a streak of its own, told again, and
-    // the commit pushed before is forgotten, so the push is tried too.
+    // Pushing again starts over: the fetch's failure starts a streak of its own, told again.
     writeFile(join(t.home, 'config.yaml'), config());
     expect(t.master.configWatcher.reload()).toBe(true);
     await t.master.backlog.poll();
     expect(eventData(t, 'github.error').slice(1)).toEqual([
       expect.objectContaining({ message: expect.stringContaining('从远端 origin 拉取 main 失败') }),
-      expect.objectContaining({
-        message: expect.stringContaining('推送 main 到远端 origin 失败'),
-        repeated: true,
-      }),
     ]);
     expect(eventData(t, 'github.error')[1]).not.toHaveProperty('repeated');
+
+    // And the commit pushed before is forgotten: once the remote is back, it is pushed again,
+    // though the target branch has not moved.
+    const pushes = eventsOf(t, 'github.pushed').length;
+    git(t.repoDir, 'remote', 'set-url', 'origin', remote);
+    await t.master.backlog.poll();
+    expect(eventsOf(t, 'github.pushed')).toHaveLength(pushes + 1);
+    expect(eventsOf(t, 'github.error')).toHaveLength(2);
   });
 
   it('neither pulls nor pushes a repo without push', async () => {

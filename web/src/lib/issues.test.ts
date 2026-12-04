@@ -466,13 +466,15 @@ describe("a local backlog repo's git remote", () => {
 
   it('tells the last pull and push, a divergence and the latest failure', () => {
     expect(remoteSyncLines(seen, now)).toEqual([
-      { tone: 'muted', text: '上次拉取：17:55:00，origin 上的目标分支在 cccc3333' },
-      { tone: 'muted', text: '上次推送：17:50:00（abcdef12）' },
+      { kind: 'pull', tone: 'muted', text: '上次拉取：17:55:00，origin 上的目标分支在 cccc3333' },
+      { kind: 'push', tone: 'muted', text: '上次推送：17:50:00（abcdef12）' },
       {
+        kind: 'diverged',
         tone: 'danger',
         text: '已分叉（17:40:00 起）：目标分支和远端仓库 origin 上的各有对方没有的提交（本地 aaaa1111，origin cccc3333）。Master 自己合并时冲突或检查没过，要你手动合并后推送；在此之前不推送',
       },
       {
+        kind: 'error',
         tone: 'danger',
         text: '推送到远端仓库 origin 失败（17:55:00），下一轮检查重试：Permission denied',
       },
@@ -481,17 +483,34 @@ describe("a local backlog repo's git remote", () => {
       ...seen,
       remoteSync: { ...seen.remoteSync, error: { ...seen.remoteSync.error, op: 'pull' as const } },
     };
-    expect(remoteSyncLines(pullFailed, now).at(-1)?.text).toBe(
-      '从远端仓库 origin 拉取失败（17:55:00），下一轮检查重试：Permission denied',
-    );
+    expect(remoteSyncLines(pullFailed, now).at(-1)).toMatchObject({
+      kind: 'error',
+      text: '从远端仓库 origin 拉取失败（17:55:00），下一轮检查重试：Permission denied',
+    });
+  });
+
+  it('gives each line a kind of its own, the key the card lists them by whatever the texts say', () => {
+    expect(remoteSyncLines(seen, now).map((l) => l.kind)).toEqual([
+      'pull',
+      'push',
+      'diverged',
+      'error',
+    ]);
+    const failed = {
+      remote: 'origin',
+      remoteSync: { ...nothing, error: { op: 'pull' as const, message: 'x', at: at(17, 55) } },
+    };
+    expect(remoteSyncLines(failed, now).map((l) => l.kind)).toEqual(['pull', 'push', 'error']);
   });
 
   it('tells who merges a divergence: the Master, a Run, linked to, or a human', () => {
     expect(remoteSyncLines(mergedBy('master'), now).at(-1)).toEqual({
+      kind: 'diverged',
       tone: 'attention',
       text: '已分叉（17:40:00 起）：目标分支和远端仓库 origin 上的各有对方没有的提交（本地 aaaa1111，origin cccc3333）。Master 自己合并，检查通过后推送；在此之前不推送',
     });
     expect(remoteSyncLines(mergedBy('run', 'run-7'), now).at(-1)).toEqual({
+      kind: 'diverged',
       tone: 'attention',
       text: '已分叉（17:40:00 起）：目标分支和远端仓库 origin 上的各有对方没有的提交（本地 aaaa1111，origin cccc3333）。Master 自己合并时冲突或检查没过，交给了一个 Run 合并；它合并后推送',
       runId: 'run-7',
@@ -505,12 +524,16 @@ describe("a local backlog repo's git remote", () => {
       remoteSync: { ...nothing, lastPull: { at: at(17, 55), commit: null } },
     };
     expect(remoteSyncLines(empty, now)).toEqual([
-      { tone: 'muted', text: '上次拉取：17:55:00，origin 上还没有目标分支，推送时建上' },
-      { tone: 'muted', text: '上次推送：Master 启动以来还没有' },
+      {
+        kind: 'pull',
+        tone: 'muted',
+        text: '上次拉取：17:55:00，origin 上还没有目标分支，推送时建上',
+      },
+      { kind: 'push', tone: 'muted', text: '上次推送：Master 启动以来还没有' },
     ]);
     expect(remoteSyncLines({ remote: 'origin', remoteSync: nothing }, now)).toEqual([
-      { tone: 'muted', text: '上次拉取：Master 启动以来还没有' },
-      { tone: 'muted', text: '上次推送：Master 启动以来还没有' },
+      { kind: 'pull', tone: 'muted', text: '上次拉取：Master 启动以来还没有' },
+      { kind: 'push', tone: 'muted', text: '上次推送：Master 启动以来还没有' },
     ]);
     // Without push, nothing.
     expect(remoteSyncLines({ remote: 'origin', remoteSync: null }, now)).toEqual([]);

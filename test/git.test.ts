@@ -948,10 +948,11 @@ function commitFile(clone: string, file: string): string {
 /**
  * Makes git's ssh one that records its arguments and the variables that keep git from asking
  * anything, then fails as ssh does when no key is accepted; `GIT_SSH_COMMAND` is set to it until
- * `restore` unless `viaConfig` is a repo, whose core.sshCommand it becomes instead (with no
- * GIT_SSH_COMMAND), with an option of its own.
+ * `restore`, unless `via.config` is a repo, whose core.sshCommand it becomes instead (with no
+ * GIT_SSH_COMMAND), with an option of its own, or `via.gitSsh` is set, and it becomes `GIT_SSH`
+ * (with no GIT_SSH_COMMAND).
  */
-function recordingSsh(viaConfig?: string) {
+function recordingSsh(via: { config?: string; gitSsh?: boolean } = {}) {
   const dir = tmpDir('ares1-ssh-');
   const ssh = join(dir, 'ssh');
   writeFile(
@@ -967,10 +968,13 @@ function recordingSsh(viaConfig?: string) {
     ].join('\n'),
   );
   chmodSync(ssh, 0o755);
-  const saved = process.env.GIT_SSH_COMMAND;
-  if (viaConfig) {
+  const saved = { command: process.env.GIT_SSH_COMMAND, program: process.env.GIT_SSH };
+  if (via.config) {
     delete process.env.GIT_SSH_COMMAND;
-    git(viaConfig, 'config', 'core.sshCommand', `${ssh} -o Marker=yes`);
+    git(via.config, 'config', 'core.sshCommand', `${ssh} -o Marker=yes`);
+  } else if (via.gitSsh) {
+    delete process.env.GIT_SSH_COMMAND;
+    process.env.GIT_SSH = ssh;
   } else {
     process.env.GIT_SSH_COMMAND = ssh;
   }
@@ -978,8 +982,10 @@ function recordingSsh(viaConfig?: string) {
     args: () => readFileSync(join(dir, 'args'), 'utf8').trimEnd().split('\n'),
     env: () => readFileSync(join(dir, 'env'), 'utf8').trim(),
     restore() {
-      if (saved === undefined) delete process.env.GIT_SSH_COMMAND;
-      else process.env.GIT_SSH_COMMAND = saved;
+      if (saved.command === undefined) delete process.env.GIT_SSH_COMMAND;
+      else process.env.GIT_SSH_COMMAND = saved.command;
+      if (saved.program === undefined) delete process.env.GIT_SSH;
+      else process.env.GIT_SSH = saved.program;
     },
   };
 }
@@ -1108,7 +1114,7 @@ describe('fetching from and pushing to a git remote', () => {
       }
 
       // The repo's own ssh command keeps its options, batch mode after them.
-      const configured = recordingSsh(clone);
+      const configured = recordingSsh({ config: clone });
       try {
         await expect(pushRemoteBranch(clone, 'origin', 'main')).rejects.toThrow(GitError);
         const args = configured.args();
@@ -1117,6 +1123,32 @@ describe('fetching from and pushing to a git remote', () => {
         expect(configured.env()).toBe('GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never');
       } finally {
         configured.restore();
+      }
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    "runs a GIT_SSH program as it is, without ssh's batch mode option it may not take",
+    async () => {
+      const { clone } = cloneWithRemote();
+      git(clone, 'remote', 'set-url', 'origin', 'ssh://git@example.invalid/repo.git');
+      // A blank GIT_SSH_COMMAND must not win over GIT_SSH either.
+      const ssh = recordingSsh({ gitSsh: true });
+      process.env.GIT_SSH_COMMAND = ' ';
+      try {
+        const err = await fetchRemoteBranch(clone, 'origin', 'main').catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(GitError);
+        expect((err as GitError).message).toContain('Permission denied');
+        const args = ssh.args();
+        expect(args).toContain('git@example.invalid');
+        expect(args).not.toContain('BatchMode=yes');
+        // Nothing prompts on the terminal or in a window all the same.
+        expect(ssh.env()).toBe('GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never');
+
+        await expect(pushRemoteBranch(clone, 'origin', 'main')).rejects.toThrow(GitError);
+        expect(ssh.args()).not.toContain('BatchMode=yes');
+      } finally {
+        ssh.restore();
       }
     },
   );

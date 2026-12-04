@@ -14,7 +14,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
-import { killProcessGroup, shellQuote } from '../adapters/process.js';
+import { killProcessGroup } from '../adapters/process.js';
 import { gitRemoteNameProblem, repoFilePathProblem } from '../config/flow.js';
 import { t } from '../i18n.js';
 import { errorMessage } from '../util.js';
@@ -447,20 +447,24 @@ export interface RemoteGitOptions {
  * environment), and nothing that waits for a person: no prompt on the terminal for a user name
  * or password (GIT_TERMINAL_PROMPT=0), none from Git Credential Manager (GCM_INTERACTIVE=never),
  * and ssh in batch mode, which fails rather than asks for a password or a key's passphrase. The
- * ssh command git would use anyway (GIT_SSH_COMMAND, else the repo's core.sshCommand, else
- * GIT_SSH, else ssh) keeps its own options; batch mode comes after them.
+ * ssh command git would use anyway (GIT_SSH_COMMAND, else the repo's core.sshCommand, else ssh)
+ * keeps its own options; batch mode comes after them. A GIT_SSH program, which git uses when
+ * neither command is set, is left as it is, without batch mode: it may be no OpenSSH (plink, a
+ * wrapper script) and fail on ssh's `-o`; whoever needs batch mode with it sets GIT_SSH_COMMAND.
  */
 async function remoteGitEnv(cwd: string): Promise<NodeJS.ProcessEnv> {
-  const env = process.env;
   const configured = (await gitOutput(cwd, ['config', '--get', 'core.sshCommand'])).trim();
-  const ssh =
-    env.GIT_SSH_COMMAND?.trim() || configured || (env.GIT_SSH ? shellQuote(env.GIT_SSH) : 'ssh');
-  return {
-    ...env,
+  const command = process.env.GIT_SSH_COMMAND?.trim() || configured;
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
     GIT_TERMINAL_PROMPT: '0',
     GCM_INTERACTIVE: 'never',
-    GIT_SSH_COMMAND: `${ssh} -o BatchMode=yes`,
   };
+  if (command) env.GIT_SSH_COMMAND = `${command} -o BatchMode=yes`;
+  // A blank GIT_SSH_COMMAND would still win over GIT_SSH in git.
+  else if (env.GIT_SSH) delete env.GIT_SSH_COMMAND;
+  else env.GIT_SSH_COMMAND = 'ssh -o BatchMode=yes';
+  return env;
 }
 
 /**

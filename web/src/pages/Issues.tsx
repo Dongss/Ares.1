@@ -853,7 +853,7 @@ function RemoteSync({ repo }: { repo: BacklogRepoStatus }) {
       <dd>
         {backlogPushText(repo)}
         {remoteSyncLines(repo).map((line) => (
-          <div key={line.text} className={REMOTE_SYNC_CLASS[line.tone]}>
+          <div key={line.kind} className={REMOTE_SYNC_CLASS[line.tone]}>
             {line.text}
             {line.runId && (
               <>
