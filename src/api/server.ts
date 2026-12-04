@@ -96,6 +96,7 @@ import {
 import { acceptanceResults } from './acceptance.js';
 import { agentSummaries } from './agents.js';
 import {
+  ApiTokenCache,
   apiTokenFile,
   clientAddress,
   hasForwardingHeaders,
@@ -105,8 +106,6 @@ import {
   isLoopbackListen,
   type LoginLimiter,
   type RequestOrigin,
-  readApiToken,
-  rotateApiToken,
   SESSION_COOKIE,
   SESSION_TTL_MS,
   type Sessions,
@@ -820,7 +819,8 @@ function sourceRejected(problems: readonly string[]): RepoSourceRejected {
  * without either it gets a 401 with `login: true` and why (`reason`). Wrong tokens count against
  * the source address (`LoginLimiter`), which is locked out for longer after each (429). Open to
  * all are GET /api/health (only `{ ok }` without a login), the login and logout, and replacing the
- * token (POST /api/session/rotate), which answers this machine only. GET /api/access tells where
+ * token (POST /api/session/rotate), which answers this machine only; a wrong bearer token is no
+ * login there rather than a failure, never a 401 or 429. GET /api/access tells where
  * the Master listens and where the token is kept, never the token. A live stream ends with the
  * login it was opened with (a logout, a new token, the session's end). The dashboard's files need
  * no login: it shows its login page when the API answers 401.
@@ -864,15 +864,18 @@ export function createApi(deps: ApiDeps): Hono {
     headers: c.req.raw.headers,
   });
 
+  /** The access token in the data directory, read again once its file changes. */
+  const apiToken = new ApiTokenCache(deps.paths);
+
   /** Whether `given` is the access token in the data directory; never when there is none. */
   const tokenAccepted = (given: string): boolean => {
-    const token = readApiToken(deps.paths);
+    const token = apiToken.current();
     return token !== null && tokensMatch(given, token);
   };
 
   /** The 401 of a request with no login (`login`), or a wrong token (`wrong_token`). */
   const loginRequired = (c: Context, given: 'login' | 'wrong_token') => {
-    const reason: LoginReason = readApiToken(deps.paths) === null ? 'no_token' : given;
+    const reason: LoginReason = apiToken.current() === null ? 'no_token' : given;
     const error =
       reason === 'no_token' ? noTokenYet() : reason === 'login' ? loginNeeded() : tokenWrong();
     return c.json({ error, login: true, reason } satisfies LoginRequired, 401);
@@ -893,12 +896,15 @@ export function createApi(deps: ApiDeps): Hono {
 
   /**
    * A wrong token from `address`, at login or as a bearer token: counted against the address, and
-   * recorded with the address and the count only, never what was given.
+   * recorded when it begins a streak or is the one a human is told of (`recordable`), with the
+   * address and the count only, never what was given.
    */
   const loginFailed = (c: Context, address: string) => {
     store.tx(() => {
       const failures = loginLimiter.fail(address);
-      store.event(null, 'api.login_failed', { address, failures });
+      if (loginLimiter.recordable(failures)) {
+        store.event(null, 'api.login_failed', { address, failures });
+      }
     });
     return loginRequired(c, 'wrong_token');
   };
@@ -943,9 +949,17 @@ export function createApi(deps: ApiDeps): Hono {
     if (!isApiPath(c.req.path)) return next();
     const from = origin(c);
     const local = isLocalRequest(from);
+    const open = openToAll(c.req.method, c.req.path);
     let by: Identity['by'] = sessions.valid(getCookie(c, SESSION_COOKIE)) ? 'session' : null;
     const bearer = local || by ? null : bearerToken(c.req.header('authorization'));
-    if (bearer !== null) {
+    if (bearer !== null && open) {
+      // What is open to all answers whatever token comes with it: a wrong one is no login there
+      // rather than a failure, never locked out, counted or recorded. So the health check always
+      // answers, and a script still sending an old token to it gets no 401 or 429 and locks out
+      // no one sharing its address. A guesser gains nothing by it: like a session id, which is
+      // never counted either, a token of 43 base64url characters or more is not found by guessing.
+      if (tokenAccepted(bearer)) by = 'bearer';
+    } else if (bearer !== null) {
       const address = clientAddress(from);
       const locked = lockedOut(c, address);
       if (locked) return locked;
@@ -954,7 +968,7 @@ export function createApi(deps: ApiDeps): Hono {
       by = 'bearer';
     }
     identities.set(c.req.raw, { local, by });
-    if (local || by !== null || openToAll(c.req.method, c.req.path)) return next();
+    if (local || by !== null || open) return next();
     return loginRequired(c, 'login');
   });
 
@@ -992,7 +1006,7 @@ export function createApi(deps: ApiDeps): Hono {
   // A new access token, from this machine only: the old one and every session end with it.
   app.post('/api/session/rotate', (c) => {
     if (!identityOf(c).local) return c.json({ error: rotateLocalOnly() }, 403);
-    const { file } = rotateApiToken(deps.paths);
+    const { file } = apiToken.rotate();
     sessions.clear();
     loginsMayHaveEnded();
     return c.json({ ok: true, file } satisfies TokenRotated);
@@ -1010,7 +1024,7 @@ export function createApi(deps: ApiDeps): Hono {
       remote: listening?.remote ?? !isLoopbackListen(listen),
       tokenRequired: true,
       tokenFile: apiTokenFile(deps.paths),
-      tokenExists: readApiToken(deps.paths) !== null,
+      tokenExists: apiToken.current() !== null,
       local: identityOf(c).local,
     } satisfies AccessView);
   });

@@ -58,12 +58,12 @@ Agent CLI 的原始输出（stream-json）带着工具调用的完整结果：�
 
 ### 全局事件
 
-Master 把不属于任何 Run 的事记成全局事件（事件的 Run 为空）：上一个 Master 异常退出（`master.restarted`）、清理原始日志（`logs.pruned`）、结束上一个 Master 留下的服务进程组而它的 Run 已经不在（`service.leftover_killed`，Run 还在时记在 Run 上，见「起服务再跑命令（`serve: true`）」）、恢复数据库备份（`store.backup_restored`）、node 不见了（`master.node_missing`）、这台机器上没法阻止睡眠（`master.keep_awake_unavailable`，见「防止机器睡眠」）、机器睡眠了一段时间（`master.slept`，见「记录机器睡眠」）、打开或关闭工作开关（`master.working`）、配置重新加载（`config.reloaded`、`config.reload_failed`）、访问 GitHub 出错（`github.error`，同一串连续失败里同一个错误只记一次，见「通知」）、webhook 通知发送失败（`notify.webhook_failed`）、系统通知发送失败（`notify.system_failed`）、推送目标分支（`github.pushed`）、从 GitHub 拉取目标分支（`github.pulled`、`github.merged_remote`、`github.diverged`、`github.diverged_run`、`github.pull_blocked`，见「拉取 GitHub 上的新提交」；GitLab 的和本地提案池仓库的 git 远端的也记这些类型，数据里分别带 `platform: 'gitlab'` 和 `platform: 'git'`，见「推送到 git 远端」）、自动采纳提案（`issue.auto_accepted`）、人写需求、人修改本地提案、本地提案的采纳、拒绝、失败后的重做和重新开始（`proposal.created`、`proposal.edited`、`proposal.auto_accepted`、`proposal.accepted`、`proposal.rejected`、`proposal.redo_scheduled`、`proposal.redone`、`proposal.failed`、`proposal.restarted`，见「不用 GitHub 时」）、迭代（`iteration.auto_accepted`、`iteration.accepted`、`iteration.child_status`、`iteration.blocked`、`iteration.unblocked`、`iteration.adjusted`、`iteration.completed`、`iteration.cancelled`，见「迭代」）、侦察（`scout.started`、`scout.completed`、`scout.failed`、`scout.rate_limited`、`scout.unreachable`、`scout.update_dropped`）、Agent 连不上 API 超过 30 分钟和恢复（`agent.unreachable`、`agent.reachable`，见「Agent 出错时」）、本机以外的登录或 Bearer 令牌输错了访问令牌（`api.login_failed`，数据是 `{ address, failures }`：来源地址和它连续第几次输错，不带输入的令牌；见「人不在机器前：远程打开看板」）和升级（`upgrade.started`、`upgrade.done`、`upgrade.failed`）。这篇文档里说「事件列表里记一条」这些事件的地方，都指这里。
+Master 把不属于任何 Run 的事记成全局事件（事件的 Run 为空）：上一个 Master 异常退出（`master.restarted`）、清理原始日志（`logs.pruned`）、结束上一个 Master 留下的服务进程组而它的 Run 已经不在（`service.leftover_killed`，Run 还在时记在 Run 上，见「起服务再跑命令（`serve: true`）」）、恢复数据库备份（`store.backup_restored`）、node 不见了（`master.node_missing`）、这台机器上没法阻止睡眠（`master.keep_awake_unavailable`，见「防止机器睡眠」）、机器睡眠了一段时间（`master.slept`，见「记录机器睡眠」）、打开或关闭工作开关（`master.working`）、配置重新加载（`config.reloaded`、`config.reload_failed`）、访问 GitHub 出错（`github.error`，同一串连续失败里同一个错误只记一次，见「通知」）、webhook 通知发送失败（`notify.webhook_failed`）、系统通知发送失败（`notify.system_failed`）、推送目标分支（`github.pushed`）、从 GitHub 拉取目标分支（`github.pulled`、`github.merged_remote`、`github.diverged`、`github.diverged_run`、`github.pull_blocked`，见「拉取 GitHub 上的新提交」；GitLab 的和本地提案池仓库的 git 远端的也记这些类型，数据里分别带 `platform: 'gitlab'` 和 `platform: 'git'`，见「推送到 git 远端」）、自动采纳提案（`issue.auto_accepted`）、人写需求、人修改本地提案、本地提案的采纳、拒绝、失败后的重做和重新开始（`proposal.created`、`proposal.edited`、`proposal.auto_accepted`、`proposal.accepted`、`proposal.rejected`、`proposal.redo_scheduled`、`proposal.redone`、`proposal.failed`、`proposal.restarted`，见「不用 GitHub 时」）、迭代（`iteration.auto_accepted`、`iteration.accepted`、`iteration.child_status`、`iteration.blocked`、`iteration.unblocked`、`iteration.adjusted`、`iteration.completed`、`iteration.cancelled`，见「迭代」）、侦察（`scout.started`、`scout.completed`、`scout.failed`、`scout.rate_limited`、`scout.unreachable`、`scout.update_dropped`）、Agent 连不上 API 超过 30 分钟和恢复（`agent.unreachable`、`agent.reachable`，见「Agent 出错时」）、本机以外的登录或 Bearer 令牌输错了访问令牌（`api.login_failed`，数据是 `{ address, failures }`：来源地址和它连续第几次输错，不带输入的令牌；每串连续输错只记第 1 次和第 5 次，见「人不在机器前：远程打开看板」）和升级（`upgrade.started`、`upgrade.done`、`upgrade.failed`）。这篇文档里说「事件列表里记一条」这些事件的地方，都指这里。
 
 Master 大部分时间没人看着，人回来时在看板的「事件」页查这段时间发生过什么：
 
 - 最新的在前，每页 200 条，底部「加载更早的」往前翻；有新的全局事件时自动刷新。
-- 每条有时间、类型和一句说明：比如删了几个原始日志、多大，上一个 Master 的 pid 和启动时间，恢复了哪个备份、较新的库移到了哪里，机器从几点睡到几点。出错的（`github.error`、`notify.webhook_failed`、`notify.system_failed`、`config.reload_failed`、`upgrade.failed`、`scout.failed`，以及多次失败后放弃的本地提案 `proposal.failed`）标成红色，值得留意的（`master.restarted`、`master.node_missing`、`master.keep_awake_unavailable`、`store.backup_restored`、`github.diverged`、`github.pull_blocked`、`iteration.blocked`、`scout.update_dropped`、`agent.unreachable`，有无效配置项的 `config.reloaded`）标成橙色；`api.login_failed` 前 4 次标成橙色，同一个地址连续第 5 次起标成红色（和发通知的次数一样）；其余的（包括建了合并 Run 的 `github.diverged_run`：要留意的分叉由同时记的 `github.diverged` 标出）不标颜色。分叉交给 Run 处理时，`github.diverged` 的说明写「已交给 Run <id> 处理」，不再要你手动合并。升级失败带着脚本输出末尾时可以展开看。鼠标悬停在说明上能看到原始数据。
+- 每条有时间、类型和一句说明：比如删了几个原始日志、多大，上一个 Master 的 pid 和启动时间，恢复了哪个备份、较新的库移到了哪里，机器从几点睡到几点。出错的（`github.error`、`notify.webhook_failed`、`notify.system_failed`、`config.reload_failed`、`upgrade.failed`、`scout.failed`，以及多次失败后放弃的本地提案 `proposal.failed`）标成红色，值得留意的（`master.restarted`、`master.node_missing`、`master.keep_awake_unavailable`、`store.backup_restored`、`github.diverged`、`github.pull_blocked`、`iteration.blocked`、`scout.update_dropped`、`agent.unreachable`，有无效配置项的 `config.reloaded`）标成橙色；`api.login_failed` 连续第 1 次的标成橙色，第 5 次的标成红色（和发通知的次数一样）；其余的（包括建了合并 Run 的 `github.diverged_run`：要留意的分叉由同时记的 `github.diverged` 标出）不标颜色。分叉交给 Run 处理时，`github.diverged` 的说明写「已交给 Run <id> 处理」，不再要你手动合并。升级失败带着脚本输出末尾时可以展开看。鼠标悬停在说明上能看到原始数据。
 - 迭代的事件带着去这个迭代的页面（`#/iterations/<id>`）的链接；侦察、自动采纳和拒绝本地提案的事件带着去「需求」页的链接；交给 Run 的 `github.diverged` 和 `github.diverged_run`，以及采纳本地提案建出了 Run 的 `proposal.accepted`、`proposal.auto_accepted`，重做本地提案建出了新 Run 的 `proposal.redone` 和重新开始本地提案建出了新 Run 的 `proposal.restarted` 带着去这个 Run 的链接；`agent.unreachable`、`agent.reachable` 带着去「Agent」页的链接。
 - 看板还不认识的事件类型（以后新加的）照样列出，显示类型名和原始数据。
 - 每个 Run 自己的事件不在这里，在 Run 详情页。
@@ -2126,7 +2126,7 @@ GitLab 仓库也一样：访问 GitLab 失败记的也是 `github.error`，数�
 
 目标分支和 GitHub 上的分叉了、Master 没能自动合并（`github.diverged`），或者因为检出的工作目录有未提交的改动没能快进（`github.pull_blocked`）时，通知「没能拉取 GitHub 上的新提交：<仓库名>」，正文说明原因和要你做什么：自动合并有冲突（列出冲突的文件）或者合并后哪条命令没通过，已交给 Run <id> 处理（编码 Agent 合并两边，评审并合并后自动推送），点开是这个 Run；建不了 Run，或者这个 Run 被终止、失败了，要你手动合并；检查要用的程序找不到，装好后会自动再合并；或者要处理那些改动。除了交给 Run 的，点开都是「需求」页。同一次分叉里，交给同一个 Run、要你手动合并、同一种原因都只通知一次，细节见「拉取 GitHub 上的新提交」和「交给 Run 合并」。快进成功（`github.pulled`）、分叉后自动合并成功（`github.merged_remote`）、建了合并 Run（`github.diverged_run`，由同时记的 `github.diverged` 通知）和合并 Run 因为目标分支已经有那个提交而直接完成（`run.merge_remote_obsolete`）不通知。
 
-`listen` 不是回环地址、或者经过反向代理从别的机器访问看板时（见「人不在机器前：远程打开看板」），本机以外的登录和带 Bearer 令牌的请求每输错一次访问令牌，事件列表里记一条 `api.login_failed`，数据是 `{ address, failures }`：来源地址（经过本机的反向代理时是代理转发来的客户端地址）和它连续第几次输错，不带输入的令牌。单独一次输错多半是手误，不通知；同一个地址连续第 5 次输错时通知一次「看板登录连续输错：<地址>」，正文说之后每输错一次要等的时间翻倍，不是你自己的话在 Master 所在的机器上调用 `POST /api/session/rotate` 换令牌，旧令牌和所有登录随之失效。同一串连续输错只通知这一次，之后再输错不再通知；这个地址登录成功后（或者最后一次输错 24 小时后、Master 重启后）重新计数，再连续输错 5 次会再通知。
+`listen` 不是回环地址、或者经过反向代理从别的机器访问看板时（见「人不在机器前：远程打开看板」），本机以外的登录和带 Bearer 令牌的请求输错访问令牌时，事件列表里记 `api.login_failed`：每串连续输错只记第 1 次和第 5 次，数据是 `{ address, failures }`：来源地址（经过本机的反向代理时是代理转发来的客户端地址）和它连续第几次输错，不带输入的令牌。单独一次输错多半是手误，不通知；同一个地址连续第 5 次输错时通知一次「看板登录连续输错：<地址>」，正文说之后每输错一次要等的时间翻倍，不是你自己的话在 Master 所在的机器上调用 `POST /api/session/rotate` 换令牌，旧令牌和所有登录随之失效。同一串连续输错只通知这一次，之后再输错不再通知；这个地址登录成功后（或者最后一次输错 24 小时后、Master 重启后）重新计数，再连续输错 5 次会再通知。所有地址合起来每小时最多记 60 条第 5 次的事件，超出的不记也不通知（见「人不在机器前：远程打开看板」的「输错令牌：限速、事件和通知」）。
 
 通知有三条通道，用同一套规则（`src/notify/notice.ts`）：
 
@@ -2250,7 +2250,7 @@ Master 默认只监听 127.0.0.1，看板只能在它所在的机器上打开。
 
   然后打开 <http://127.0.0.1:4870>。请求在 Master 那边是 sshd 从回环地址连过来的，浏览器里打开的又是 `127.0.0.1`，算本机请求（见下面的「什么算本机请求」），不用登录：能用 SSH 登录这台机器的人本来就能做任何事。本地端口换成别的（比如 `-L 8080:127.0.0.1:4870`，打开 `http://127.0.0.1:8080`）也一样。
 - **带 TLS 的反向代理**：代理对外提供 https，转发到 `http://127.0.0.1:4870`，`listen` 保持默认。这时启动不会生成令牌，先在本机调用一次 `curl -X POST http://127.0.0.1:4870/api/session/rotate` 生成（见下面的「换令牌」；还没有令牌时看板的登录页也会这样提示）。代理要做到三件事：
-  - **加转发头**（至少追加 `X-Forwarded-For`），**并把对外的 `Host` 原样传过来**。不加转发头的话，代理从回环地址转发的请求在 Master 看来是从本机直接来的：`Host` 是对外的名字时一律返回 403（见「HTTP API 挡住网页发来的请求」），改成 `127.0.0.1` 时又和本机请求分不出来，谁都不用登录。`Host` 不原样传过来的话，看板写请求的 `Origin`（对外的地址）和 `Host` 对不上，按跨站请求返回 403。限速也靠 `X-Forwarded-For` 分出各个客户端。
+  - **加转发头**（至少追加 `X-Forwarded-For`），**并把对外的 `Host` 原样传过来**。不加转发头的话，代理从回环地址转发的请求在 Master 看来是从本机直接来的：`Host` 是对外的名字时一律返回 403（见「HTTP API 挡住网页发来的请求」），改成 `127.0.0.1` 时又和本机请求分不出来，谁都不用登录。`Host` 不原样传过来的话，看板写请求的 `Origin`（对外的地址）和 `Host` 对不上，按跨站请求返回 403。限速也靠 `X-Forwarded-For` 分出各个客户端：代理只加了 `X-Forwarded-Proto` 或 `X-Forwarded-Host`，没加 `X-Forwarded-For`（或 `Forwarded`、`X-Real-IP`）时，所有从代理来的客户端都算成同一个来源地址 `127.0.0.1`，一个人连续输错令牌，所有人都会被锁在外面（429），通知里的地址也只是 `127.0.0.1`。
   - **加 `X-Forwarded-Proto: https`**，会话 cookie 才带 `Secure`，浏览器不会把它发到 http 上。
   - **不缓冲实时推送**：`/api/stream` 是 Server-Sent Events，每 15 秒发一次心跳，代理不能攒着不发，读超时也要比 15 秒长。
 
@@ -2304,7 +2304,7 @@ listen: 100.64.0.1     # 这台机器的 Tailscale IP；也可以是某个网卡
 - 存在数据目录的 `secrets/api-token`（默认是 `~/.ares1/secrets/api-token`），一行，是 32 个随机字节的 base64url（43 个字符）。文件权限 0600，`secrets/` 目录 0700，只有运行 Master 的用户能读。它不在 `config.yaml` 里，也不在数据库里；看板「配置」页的「远程访问」只显示令牌文件在哪、里面有没有令牌，不显示令牌本身（见下面的「在看板上看远程访问」）。
 - 什么时候生成：`listen` 不是回环地址时，Master 开始监听之前看这个文件，没有、读不了或者里面不像令牌（不是至少 43 个字符的 base64url）时生成一个新的；已经有的照旧用，权限比 0600 宽时（比如手写的文件）改回 0600。`listen` 是回环地址时启动不生成，要的话在本机「换令牌」一次（见下面）。
 - 怎么拿到：在 Master 所在的机器上 `cat ~/.ares1/secrets/api-token`，复制到要登录的设备上（比如存进密码管理器）。令牌不会出现在 Master 的输出、日志、事件、通知和 API 的返回里，看板上也看不到。
-- Master 每次验证都读这个文件，所以手动换掉它（写一个自己生成的、至少 43 个字符的 base64url）马上生效，但已经登录的会话不会因此结束；要让它们都结束，用下面的「换令牌」。
+- Master 把读到的令牌留在内存里，每次验证先看一眼这个文件（大小、修改时间等），变了才重新读，所以手动换掉它（写一个自己生成的、至少 43 个字符的 base64url）马上生效，但已经登录的会话不会因此结束；要让它们都结束，用下面的「换令牌」。
 
 ### 登录和登出
 
@@ -2320,7 +2320,7 @@ listen: 100.64.0.1     # 这台机器的 Tailscale IP；也可以是某个网卡
   curl -H "Authorization: Bearer $TOKEN" http://100.64.0.1:4870/api/runs
   ```
 
-  请求带着有效的会话 cookie 时按 cookie 算，不再看 `Authorization`。Bearer 令牌不对和登录时输错一样计入限速、记事件（见下面）。
+  请求带着有效的会话 cookie 时按 cookie 算，不再看 `Authorization`。Bearer 令牌不对和登录时输错一样计入限速、记事件（见下面）。只有不用登录也能请求的 `GET /api/health`、`GET /api/session`、`POST /api/session` 和 `DELETE /api/session` 例外：Bearer 令牌不对时按没带令牌回答（`/api/health` 返回 `{ "ok": true }`，`GET /api/session` 的 `loggedIn` 是 `false`），不返回 401 或 429，不计入限速，也不记事件，所以健康检查总能回答，带着旧令牌查健康的脚本也不会把同一个地址的人锁在外面。
 
 ### 什么算本机请求
 
@@ -2338,10 +2338,11 @@ listen: 100.64.0.1     # 这台机器的 Tailscale IP；也可以是某个网卡
 
 ### 输错令牌：限速、事件和通知
 
-- 按来源地址算连续输错，登录和 Bearer 令牌都算。第 1 次输错后，这个地址 1 秒内不能再试，之后每输错一次等的时间翻倍（2 秒、4 秒、8 秒……），最多 15 分钟。等的时候它的登录和带 Bearer 令牌的请求都直接返回 429（带 `Retry-After` 头，返回体里的 `retryAfterMs` 是还要等多少毫秒），不看令牌，也不计数：令牌对了也要等到时间。看板的登录页显示倒计时，到时间才能再点「登录」。
+- 按来源地址算连续输错，登录和 Bearer 令牌都算。第 1 次输错后，这个地址 1 秒内不能再试，之后每输错一次等的时间翻倍（2 秒、4 秒、8 秒……），最多 15 分钟。等的时候它的登录和带 Bearer 令牌的请求都直接返回 429（带 `Retry-After` 头，返回体里的 `retryAfterMs` 是还要等多少毫秒），不看令牌，也不计数：令牌对了也要等到时间。不用登录也能请求的那几个（`/api/health` 等，见上面）不受影响，照常回答。看板的登录页显示倒计时，到时间才能再点「登录」。
 - 这个地址登录成功（或者带对了 Bearer 令牌）后从头计数；最后一次输错 24 小时后也忘掉。计数只存在内存里，Master 重启后清零。
-- 来源地址：直接连过来的，是连接的对方地址。经过本机的反向代理（对方是回环地址，又带着转发头）时，是代理转发来的客户端地址：取 `X-Forwarded-For` 的最后一个，那是代理自己加上的，前面的可能是客户端随便写的；没有时依次看 `Forwarded` 的 `for=` 和 `X-Real-IP`。直接连过来的请求自己写转发头，换不了来源地址。代理在别的机器上时，Master 只看得到代理的地址，经过它的人共用一个计数。
-- 每次输错都在事件列表里记一条全局事件 `api.login_failed`，数据是 `{ address, failures }`：来源地址，和这是它连续第几次输错；不带输入的令牌。看板「事件」页写成「来自 <地址> 的登录输错了访问令牌」并写明连续第几次，前 4 次标成橙色，第 5 次起标成红色。
+- 来源地址：直接连过来的，是连接的对方地址。经过本机的反向代理（对方是回环地址，又带着转发头）时，是代理转发来的客户端地址：取 `X-Forwarded-For` 的最后一个，那是代理自己加上的，前面的可能是客户端随便写的；没有时依次看 `Forwarded` 的 `for=` 和 `X-Real-IP`。直接连过来的请求自己写转发头，换不了来源地址。代理在别的机器上时，Master 只看得到代理的地址，经过它的人共用一个计数。本机的代理也一样：它只加了 `X-Forwarded-Proto` 之类、没加 `X-Forwarded-For`、`Forwarded` 或 `X-Real-IP` 时，所有客户端都算成 `127.0.0.1`，一个人输错就把所有人锁在外面，所以代理一定要加 `X-Forwarded-For`（见上面「带 TLS 的反向代理」）。
+- 每串连续输错在事件列表里记两条全局事件 `api.login_failed`：第 1 次（开始有人输错）和第 5 次（发通知的那次），中间和之后的只计入限速，不记事件。数据是 `{ address, failures }`：来源地址，和这是它连续第几次输错；不带输入的令牌。看板「事件」页写成「来自 <地址> 的登录输错了访问令牌」并写明连续第几次，第 1 次的标成橙色，第 5 次的标成红色。
+- 所有地址合起来，每小时最多记 60 条第 1 次的、60 条第 5 次的，超出的不记（第 5 次的也就不通知；照常计入限速）：能换很多来源地址的人（比如手里有一大段 IPv6 地址）每换一个地址就是新的一串，不这样限制的话能不停地写事件，把数据库撑大。限额只存在内存里，Master 重启后重新算。
 - 同一个地址连续第 5 次输错时通知一次「看板登录连续输错：<地址>」（通知的种类是 `login`），正文提醒：不是你自己的话就换令牌。同一串连续输错只通知这一次，后面再输错不再通知；这个地址登录成功后重新计数。
 
 ### 换令牌
@@ -2366,12 +2367,12 @@ curl -X POST http://127.0.0.1:4870/api/session/rotate
 
 ### `/api/health` 和 API
 
-`/api/health` 不用登录，好让保活脚本、自动升级脚本和外面的监控看 Master 还在不在：本机请求和登录了的请求照旧拿到完整内容（版本、正在执行的 Run 等）；没登录的远程请求只拿到 `{ "ok": true }`，不带版本等信息。
+`/api/health` 不用登录，好让保活脚本、自动升级脚本和外面的监控看 Master 还在不在：本机请求和登录了的请求照旧拿到完整内容（版本、正在执行的 Run 等）；没登录的远程请求只拿到 `{ "ok": true }`，不带版本等信息。带了不对的 Bearer 令牌也一样拿到 `{ "ok": true }`，不返回 401，被限速的地址也不返回 429，不计入限速（见「登录和登出」）。
 
 登录相关的 API，它们本身都不用登录：
 
-- `GET /api/session`：返回 `{ "local": <bool>, "loggedIn": <bool> }`。`local` 说明这个请求算不算本机请求，`loggedIn` 说明它带没带有效的会话 cookie 或 Bearer 令牌。看板据此决定显示登录页还是「登出」。
-- `POST /api/session`：登录。请求体是 `{ "token": "<令牌>" }`（只能有这一个字段，令牌最长 1024 个字符），令牌用常量时间比较（两边先各算 sha256，再比较这两个摘要）。对了返回 `{ "ok": true }` 并设会话 cookie；不对返回 401，计入限速、记 `api.login_failed`；被限速时返回 429；请求体不对返回 400，错误信息里不带发来的内容。
+- `GET /api/session`：返回 `{ "local": <bool>, "loggedIn": <bool> }`。`local` 说明这个请求算不算本机请求，`loggedIn` 说明它带没带有效的会话 cookie 或 Bearer 令牌（Bearer 令牌不对时是 `false`，不计入限速）。看板据此决定显示登录页还是「登出」。
+- `POST /api/session`：登录。请求体是 `{ "token": "<令牌>" }`（只能有这一个字段，令牌最长 1024 个字符），令牌用常量时间比较（两边先各算 sha256，再比较这两个摘要）。对了返回 `{ "ok": true }` 并设会话 cookie；不对返回 401，计入限速、记 `api.login_failed`（每串连续输错只记第 1 次和第 5 次）；被限速时返回 429；请求体不对返回 400，错误信息里不带发来的内容。
 - `DELETE /api/session`：登出。结束请求带着的会话，让浏览器删掉 cookie，返回 `{ "ok": true }`；没有会话时也一样返回。
 - `POST /api/session/rotate`：换令牌，见上面的「换令牌」。不是本机请求时返回 403。
 

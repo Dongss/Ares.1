@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import {
   API_TOKEN_FILE,
+  ApiTokenCache,
   answersAtLocalhost,
   apiTokenFile,
   clientAddress,
@@ -18,6 +19,7 @@ import {
   LOGIN_FAILURES_FORGET_MS,
   LoginLimiter,
   loginBackoffMs,
+  MAX_LOGIN_FAILED_EVENTS_PER_HOUR,
   readApiToken,
   rotateApiToken,
   SESSION_COOKIE,
@@ -27,6 +29,7 @@ import {
 } from '../src/api/auth.js';
 import { homePaths } from '../src/config/load.js';
 import { readRepoEnv, repoEnvFile, writeRepoEnv } from '../src/config/repo-env.js';
+import { LOGIN_FAILURE_NOTIFY_AFTER } from '../src/notify/notice.js';
 import { tmpDir, writeFile } from './helpers.js';
 
 const homes: string[] = [];
@@ -140,6 +143,50 @@ describe('access token file', () => {
       expect(readApiToken(p)).toBe(next.token);
       expect(mode(next.file)).toBe(0o600);
     }
+  });
+
+  it('keeps the token it read until the file changes, by hand or by a rotation', () => {
+    const p = paths();
+    const cache = new ApiTokenCache(p);
+    expect(cache.current()).toBeNull();
+    const made = ensureApiToken(p).token;
+    expect(cache.current()).toBe(made);
+    expect(cache.current()).toBe(made);
+
+    // Written over in place by hand, the same size: the new token at once.
+    const byHand = 'H'.repeat(43);
+    writeFile(apiTokenFile(p), `${byHand}\n`);
+    expect(cache.current()).toBe(byHand);
+    writeFile(apiTokenFile(p), 'short\n');
+    expect(cache.current()).toBeNull();
+    writeFile(apiTokenFile(p), `${made}\n`);
+    expect(cache.current()).toBe(made);
+
+    // Its own rotation is kept without reading it back; another's is read.
+    const rotated = cache.rotate();
+    expect(rotated.created).toBe(true);
+    expect(cache.current()).toBe(rotated.token);
+    expect(readApiToken(p)).toBe(rotated.token);
+    const elsewhere = rotateApiToken(p).token;
+    expect(cache.current()).toBe(elsewhere);
+
+    rmSync(apiTokenFile(p));
+    expect(cache.current()).toBeNull();
+  });
+
+  it('tells a changed token file by its stat once its last change is long past', () => {
+    const p = paths();
+    // A clock far ahead: no change of the file is recent, so only its stat tells it changed.
+    const cache = new ApiTokenCache(p, () => Date.now() + 60_000);
+    const made = ensureApiToken(p).token;
+    expect(cache.current()).toBe(made);
+    expect(cache.current()).toBe(made);
+    // Another size in place, then a new file renamed over it (another inode).
+    const longer = 'L'.repeat(44);
+    writeFile(apiTokenFile(p), `${longer}\n`);
+    expect(cache.current()).toBe(longer);
+    const rotated = rotateApiToken(p).token;
+    expect(cache.current()).toBe(rotated);
   });
 
   it('leaves the repos’ variable files as they were', () => {
@@ -328,6 +375,40 @@ describe('login rate limit', () => {
     expect(limiter.retryAfterMs('10.0.0.1')).toBeGreaterThan(0);
     for (let i = 5; i < 1000; i++) limiter.fail(`10.0.${Math.floor(i / 256)}.${i % 256}`);
     expect(limiter.size).toBe(3);
+  });
+
+  it('records the first failure of a streak and the one a human is told of, no others', () => {
+    const c = clock();
+    const limiter = new LoginLimiter(c.now);
+    const recorded: number[] = [];
+    for (let i = 0; i < 12; i++) {
+      const failures = limiter.fail('203.0.113.7');
+      if (limiter.recordable(failures)) recorded.push(failures);
+      c.advance(limiter.retryAfterMs('203.0.113.7'));
+    }
+    expect(recorded).toEqual([1, LOGIN_FAILURE_NOTIFY_AFTER]);
+    // A new streak after a login that succeeded is recorded again.
+    limiter.succeed('203.0.113.7');
+    expect(limiter.recordable(limiter.fail('203.0.113.7'))).toBe(true);
+  });
+
+  it('records no more than its hourly budget of each kind from all addresses together', () => {
+    const c = clock();
+    const limiter = new LoginLimiter(c.now);
+    // Many addresses, each starting a streak: a range of IPv6 ones.
+    let recorded = 0;
+    for (let i = 0; i < MAX_LOGIN_FAILED_EVENTS_PER_HOUR * 3; i++) {
+      if (limiter.recordable(limiter.fail(`2001:db8::${i.toString(16)}`))) recorded++;
+      c.advance(10);
+    }
+    expect(recorded).toBe(MAX_LOGIN_FAILED_EVENTS_PER_HOUR);
+    // The first failures used up their budget, not the told ones'.
+    expect(limiter.recordable(LOGIN_FAILURE_NOTIFY_AFTER)).toBe(true);
+    expect(limiter.recordable(1)).toBe(false);
+    // An hour after the first recorded ones, there is room again.
+    c.advance(60 * 60_000 - MAX_LOGIN_FAILED_EVENTS_PER_HOUR * 3 * 10 + 10);
+    expect(limiter.recordable(1)).toBe(true);
+    expect(limiter.recordable(2)).toBe(false);
   });
 });
 

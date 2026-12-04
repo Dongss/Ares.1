@@ -2907,7 +2907,10 @@ button.flow-stage-body:hover:not(:disabled) {
   }
 
   /* A Run: what waits for a human (approving, replying to the assessment, retrying, pausing,
-     resuming, cancelling) comes right under the header, before the flow and the assessment. */
+     resuming, cancelling) comes right under the header, before the flow and the assessment.
+     `order` moves only what is seen: the keyboard's Tab and screen readers still go in the
+     order of the DOM, reaching the actions after the flow and the assessment. A known trade-off:
+     rendering the actions earlier in RunDetail.tsx would change the desktop layout too. */
   .run-detail {
     display: flex;
     flex-direction: column;
@@ -2968,5 +2971,23 @@ button.flow-stage-body:hover:not(:disabled) {
   }
   .run-detail .events td:first-child {
     margin-right: 8px;
+  }
+}
+
+/*
+ * A small phone (375px wide and the like): the switches beside the name and the logout take less
+ * room, so that in English too they stay on the name's row rather than wrapping onto a third
+ * one, which the scroll-margin-top above does not allow for. They stay 40px high.
+ */
+@media (max-width: 420px) {
+  .topbar {
+    column-gap: 4px;
+  }
+  .work-toggle,
+  .notify-toggle,
+  .lang-toggle,
+  .logout button {
+    padding-left: 6px;
+    padding-right: 6px;
   }
 }

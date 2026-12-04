@@ -2,16 +2,18 @@
 // (`isLocalRequest`) goes in as it always did; any other needs the access token: scripts give it
 // as a bearer token, a browser gives it once at login in exchange for a session cookie.
 //
-// The token is kept in `<home>/secrets/api-token`, readable by the owner only, and never logged.
+// The token is kept in `<home>/secrets/api-token`, readable by the owner only, and never logged;
+// the API keeps what it read of it until the file changes (`ApiTokenCache`).
 // Sessions and the login rate limit live in memory only: a restart logs everybody out and forgets
 // the failed logins. Only the Master uses this file.
 
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { chmodSync, readFileSync } from 'node:fs';
+import { chmodSync, readFileSync, statSync } from 'node:fs';
 import { isIPv4, isIPv6 } from 'node:net';
 import { join } from 'node:path';
 import type { HomePaths } from '../config/load.js';
 import { writeSecretFile } from '../config/repo-env.js';
+import { LOGIN_FAILURE_NOTIFY_AFTER } from '../notify/notice.js';
 
 /** The name of the session cookie a login sets. */
 export const SESSION_COOKIE = 'ares1_session';
@@ -96,6 +98,65 @@ function saveNewToken(paths: HomePaths): ApiToken {
   const token = newSecret();
   writeSecretFile(paths, file, `${token}\n`);
   return { token, created: true, file };
+}
+
+/**
+ * How recently the token file may have changed for the cache not to trust its stat: file systems
+ * keep times coarsely (to a second on some), so that a second write of the same size soon after
+ * the first may leave the stat as it was. A file changed within this is read at each look.
+ */
+const TOKEN_FILE_RACY_MS = 2000;
+
+/**
+ * The access token in its file, read again only once the file changed: each look stats the file,
+ * and reads it only when its inode, size, modification or change time moved since the last read.
+ * A token written into the file by hand works at once, and a new one made here (`rotate`) is
+ * kept without reading it back.
+ */
+export class ApiTokenCache {
+  private cached: { stamp: string; token: string | null } | null = null;
+
+  constructor(
+    private readonly paths: HomePaths,
+    /** The clock the file's times are compared with. */
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  /** The token in the file now; null when there is none (`readApiToken`). */
+  current(): string | null {
+    const stat = this.stat();
+    if (stat === null) {
+      this.cached = null;
+      return null;
+    }
+    if (!stat.recent && this.cached?.stamp === stat.stamp) return this.cached.token;
+    // Read after the stat: a change between the two moves the stat again for the next look.
+    const token = readApiToken(this.paths);
+    this.cached = { stamp: stat.stamp, token };
+    return token;
+  }
+
+  /** Replaces the token with a new one (`rotateApiToken`), kept from now on. */
+  rotate(): ApiToken {
+    const made = rotateApiToken(this.paths);
+    const stat = this.stat();
+    this.cached = stat === null ? null : { stamp: stat.stamp, token: made.token };
+    return made;
+  }
+
+  /** What tells the file's versions apart; null when there is no file to stat. */
+  private stat(): { stamp: string; recent: boolean } | null {
+    try {
+      const s = statSync(apiTokenFile(this.paths), { bigint: true });
+      const changedAt = Math.max(Number(s.ctimeMs), Number(s.mtimeMs));
+      return {
+        stamp: `${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`,
+        recent: this.now() - changedAt < TOKEN_FILE_RACY_MS,
+      };
+    } catch {
+      return null;
+    }
+  }
 }
 
 /**
@@ -197,6 +258,14 @@ export const LOGIN_FAILURES_FORGET_MS = 24 * 60 * 60_000;
 export const MAX_LOGIN_LIMIT_ENTRIES = 10_000;
 
 /**
+ * The most `api.login_failed` events recorded in an hour, from all addresses together, of each
+ * kind: the first failure of a streak, and the one a human is told of.
+ */
+export const MAX_LOGIN_FAILED_EVENTS_PER_HOUR = 60;
+
+const HOUR_MS = 60 * 60_000;
+
+/**
  * How long an address is locked after its `failures`-th failed login in a row: one second, doubled
  * at each failure, 15 minutes at most. 0 before any failure.
  */
@@ -225,6 +294,9 @@ interface LoginFailures {
 export class LoginLimiter {
   /** Address → its failures. In order of their last failure: each one moves it to the end. */
   private readonly entries = new Map<string, LoginFailures>();
+
+  /** When the events of the last hour were recorded, by the failures in a row they were of. */
+  private readonly recordedAt = new Map<number, number[]>();
 
   constructor(
     private readonly now: () => number = Date.now,
@@ -255,6 +327,26 @@ export class LoginLimiter {
   /** A login of `address` succeeded: its failures are forgotten. */
   succeed(address: string): void {
     this.entries.delete(address);
+  }
+
+  /**
+   * Whether the `failures`-th failed login in a row of an address (what `fail` returned) is
+   * recorded as an `api.login_failed` event; when it is, it is counted against the hour's
+   * budget. Recorded are only the first of a streak, which tells one began, and the one a human
+   * is told of (`LOGIN_FAILURE_NOTIFY_AFTER`), the rest only counted here, so that one address
+   * adds two events to a streak at most. And no more than `MAX_LOGIN_FAILED_EVENTS_PER_HOUR` of
+   * each of the two from all addresses together: whoever holds many addresses (a range of IPv6
+   * ones) starts a streak with each, and would otherwise fill the event table. One told past the
+   * budget is not notified either: whoever is told of the hour's earlier ones knows by then.
+   */
+  recordable(failures: number): boolean {
+    if (failures !== 1 && failures !== LOGIN_FAILURE_NOTIFY_AFTER) return false;
+    const now = this.now();
+    const recent = (this.recordedAt.get(failures) ?? []).filter((at) => at > now - HOUR_MS);
+    const within = recent.length < MAX_LOGIN_FAILED_EVENTS_PER_HOUR;
+    if (within) recent.push(now);
+    this.recordedAt.set(failures, recent);
+    return within;
   }
 
   /** How many addresses are kept. */
@@ -381,6 +473,9 @@ export function isLocalRequest(origin: RequestOrigin): boolean {
  * the client the proxy forwards for. A remote client that connects directly cannot pick its own
  * address with such headers. Of a list, the last entry is taken, the one the proxy itself added:
  * the earlier ones are whatever the client claimed, and would let it change address at will.
+ * A proxy that names no client (only X-Forwarded-Proto or X-Forwarded-Host, say) leaves every
+ * client it forwards for as its own loopback address: one of them giving wrong tokens locks them
+ * all out. So a proxy must add X-Forwarded-For (or Forwarded, or X-Real-IP).
  */
 export function clientAddress(origin: Pick<RequestOrigin, 'remoteAddress' | 'headers'>): string {
   const peer = origin.remoteAddress ? normalizeAddress(origin.remoteAddress) : 'unknown';

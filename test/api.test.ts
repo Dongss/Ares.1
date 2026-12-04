@@ -8313,11 +8313,8 @@ describe('logging in to the API from elsewhere than this machine', () => {
     expect(longer.status).toBe(429);
     expect(longer.json).toMatchObject({ retryAfterMs: 4000 });
     expect(longer.headers.get('retry-after')).toBe('4');
-    expect(loginEvents().map((e) => e.data)).toEqual([
-      { address: REMOTE, failures: 1 },
-      { address: REMOTE, failures: 2 },
-      { address: REMOTE, failures: 3 },
-    ]);
+    // Counted each time, recorded at the first of the streak only so far.
+    expect(loginEvents().map((e) => e.data)).toEqual([{ address: REMOTE, failures: 1 }]);
     expect(loginEvents().every((e) => e.runId === null)).toBe(true);
 
     // Through a proxy on this machine, by the address it forwards for.
@@ -8366,8 +8363,87 @@ describe('logging in to the API from elsewhere than this machine', () => {
     const { cookie } = await login(value);
     expect((await send('/api/health', { headers: cookieOf(cookie) })).json).toEqual(local);
     expect((await send('/api/health', { headers: bearer(value) })).json).toEqual(local);
-    // A wrong bearer token gets no answer of whether the Master runs: it is a guess.
-    expect((await send('/api/health', { headers: bearer('wrong') })).status).toBe(401);
+    // A wrong bearer token is no login here rather than a failure: the brief answer, nothing
+    // counted or recorded, and no lockout after.
+    for (let i = 0; i < 3; i++) {
+      const brief = await send('/api/health', { headers: bearer('wrong') });
+      expect(brief.status).toBe(200);
+      expect(brief.json).toEqual({ ok: true });
+    }
+    expect(await send('/api/session', { headers: bearer('wrong') })).toMatchObject({
+      status: 200,
+      json: { local: false, loggedIn: false } satisfies SessionView,
+    });
+    const out = await send('/api/session', { method: 'DELETE', headers: bearer('wrong') });
+    expect(out).toMatchObject({ status: 200, json: { ok: true } });
+    expect(loginEvents()).toEqual([]);
+    expect((await send('/api/runs', { headers: bearer(value) })).status).toBe(200);
+  });
+
+  it('answers the health check of an address locked out after wrong tokens', async () => {
+    // A clock that stands still: the lockout's wait comes out whole.
+    const clock = Date.parse('2026-12-01T00:00:00Z');
+    h = await harness({ master: { now: () => clock } });
+    const value = token();
+    expect((await send('/api/runs', { headers: bearer('wrong') })).status).toBe(401);
+    expect((await send('/api/runs', { headers: bearer(value) })).status).toBe(429);
+    expect(loginEvents()).toHaveLength(1);
+    // Locked out, yet the health check and the session answer, whatever token comes with them.
+    for (const headers of [{}, bearer('wrong'), bearer(value)]) {
+      const health = await send('/api/health', { headers });
+      expect(health.status).toBe(200);
+      expect(health.json).toMatchObject({ ok: true });
+      expect((await send('/api/session', { headers })).status).toBe(200);
+    }
+    // A wrong one there added nothing to the lockout: still the 1 s of the first failure.
+    expect((await send('/api/runs', { headers: bearer(value) })).json).toMatchObject({
+      retryAfterMs: 1000,
+    });
+    expect(loginEvents()).toHaveLength(1);
+  });
+
+  it('records the first wrong token of a streak and the one a human is told of', async () => {
+    let clock = Date.parse('2026-12-01T00:00:00Z');
+    h = await harness({ master: { now: () => clock } });
+    const value = token();
+    const other = '198.51.100.9';
+    for (let i = 0; i < 8; i++) {
+      // Each one waited out, then wrong again: at login, or as a bearer token.
+      const wrong =
+        i % 2 === 0 ? await login('wrong') : await send('/api/runs', { headers: bearer('wrong') });
+      expect(wrong.status).toBe(401);
+      clock += 15 * 60_000;
+    }
+    expect((await login('wrong', { from: other })).status).toBe(401);
+    expect(loginEvents().map((e) => e.data)).toEqual([
+      { address: REMOTE, failures: 1 },
+      { address: REMOTE, failures: 5 },
+      { address: other, failures: 1 },
+    ]);
+    // A login that succeeds starts a new streak, recorded from its first again.
+    expect((await login(value)).status).toBe(200);
+    expect((await login('wrong')).status).toBe(401);
+    expect(loginEvents().at(-1)?.data).toEqual({ address: REMOTE, failures: 1 });
+    expect(loginEvents()).toHaveLength(4);
+  });
+
+  it('takes a token written into its file by hand at once, and the old one no more', async () => {
+    h = await harness();
+    const paths = homePaths(h.home);
+    const old = token();
+    expect((await send('/api/runs', { headers: bearer(old) })).status).toBe(200);
+    const fresh = 'F'.repeat(43);
+    writeFile(apiTokenFile(paths), `${fresh}\n`);
+    expect((await send('/api/runs', { headers: bearer(fresh) })).status).toBe(200);
+    expect((await login(fresh, { from: '198.51.100.9' })).status).toBe(200);
+    const stale = await send('/api/runs', { headers: bearer(old), from: '198.51.100.10' });
+    expect(stale.status).toBe(401);
+    expect(stale.json).toMatchObject({ reason: 'wrong_token' });
+    // Emptied by hand: no token at all.
+    writeFile(apiTokenFile(paths), '');
+    expect((await send('/api/runs', { from: '198.51.100.11' })).json).toMatchObject({
+      reason: 'no_token',
+    });
   });
 
   it('tells where the Master listens and where the token is kept, never the token', async () => {
