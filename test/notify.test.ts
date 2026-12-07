@@ -497,6 +497,25 @@ describe('system notifications that fail', () => {
     expect(noticeFor(event, undefined)).toBeNull();
   });
 
+  it('never notifies of an agent trial: whoever asked for it sees how it went', () => {
+    for (const ok of [true, false]) {
+      const event: EventRow = {
+        id: 1,
+        runId: null,
+        ts: '2026-12-07T00:00:00.000Z',
+        type: 'agent.trialed',
+        data: {
+          agent: 'coder',
+          ok,
+          kind: ok ? null : 'auth',
+          costUsd: ok ? 0.01 : null,
+          durationMs: 1500,
+        },
+      };
+      expect(noticeFor(event, undefined)).toBeNull();
+    }
+  });
+
   it('records nothing where the platform has no system notifications', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const { calls, execFile } = fakeExecFile(() => enoent('notify-send'));

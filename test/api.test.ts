@@ -11,12 +11,13 @@ import {
 } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { connect } from 'node:net';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parse as parseYaml } from 'yaml';
 import { ClaudeCodeAdapter } from '../src/adapters/claude-code.js';
 import { CodexAdapter } from '../src/adapters/codex.js';
-import { FakeAdapter, type FakeContext } from '../src/adapters/fake.js';
+import { FakeAdapter, type FakeContext, type FakeOutcome } from '../src/adapters/fake.js';
 import { AGENT_GH_TOKEN, AGENT_GITLAB_TOKEN } from '../src/adapters/process.js';
 import { apiTokenFile, ensureApiToken, readApiToken } from '../src/api/auth.js';
 import { isLoopbackHostHeader, isLoopbackOrigin, isSameOrigin } from '../src/api/server.js';
@@ -31,6 +32,8 @@ import type {
   AgentRejected,
   AgentSaved,
   AgentSummary,
+  AgentTrialKind,
+  AgentTrialResult,
   AvailabilityView,
   BacklogRepoStatus,
   BacklogStatus,
@@ -63,6 +66,7 @@ import type {
   TokenRotated,
 } from '../src/api/types.js';
 import {
+  AGENT_TRIAL_TIMEOUT_MS,
   MAX_CONTAINER_IMAGE_LENGTH,
   repoEnvNameProblem,
   repoEnvValueProblem,
@@ -7714,6 +7718,254 @@ agents:
       'Agent coder is in use and cannot be deleted: stage implement of template dev (workflows/dev.yaml). Have these use another agent first, or only disable it (enabled: false)',
     );
     expect((refused.json as AgentInUse).error).not.toMatch(/[一-鿿]/);
+  });
+});
+
+describe('POST /api/agents/:id/trial', () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  const AGENTS = `${TEST_AGENTS_YAML}
+  off:
+    cli: fake
+    model: off
+    enabled: false
+`;
+  const trial = (agentId: string) => call('POST', `/api/agents/${agentId}/trial`);
+  const trialed = () =>
+    (h as Harness).master.store.listGlobalEventsOfType('agent.trialed').map((e) => e.data);
+  const lastCall = () => {
+    const input = (h as Harness).fake.calls.at(-1);
+    if (!input) throw new Error('the fake agent was never started');
+    return input;
+  };
+
+  /** A manual release for a fake script that waits. */
+  function gate() {
+    let open!: () => void;
+    const opened = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    return { open, opened };
+  }
+
+  it('runs a tiny task in an empty temporary directory, deleted after, and answers how it went', async () => {
+    h = await harness({ agents: AGENTS });
+    const seen: string[][] = [];
+    h.scripts.coder = (ctx) => {
+      seen.push(readdirSync(ctx.input.workdir));
+      ctx.input.onEvent?.({ type: 'model', model: 'coder-full-id' });
+      return { finalMessage: '{"ok": true}', structured: { ok: true }, costUsd: 0.02 };
+    };
+    const res = await trial('coder');
+    expect(res.status).toBe(200);
+    expect(res.json).toEqual({
+      ok: true,
+      durationMs: expect.any(Number),
+      costUsd: 0.02,
+      model: 'coder-full-id',
+    } satisfies AgentTrialResult);
+
+    const input = lastCall();
+    expect(input.permission).toBe('safe');
+    expect(input.readOnly).toBe(true);
+    expect(input.timeoutMs).toBe(AGENT_TRIAL_TIMEOUT_MS);
+    expect(input.prompt).toContain('{"ok": true}');
+    expect(seen).toEqual([[]]);
+    const dir = dirname(input.workdir);
+    expect(dirname(dir)).toBe(tmpdir());
+    expect(existsSync(dir)).toBe(false);
+
+    const recorded = { agent: 'coder', ok: true, kind: null, costUsd: 0.02 };
+    expect(trialed()).toEqual([{ ...recorded, durationMs: res.json.durationMs }]);
+    // A global event, on the Events page.
+    const events = (await call('GET', '/api/events')).json as EventRow[];
+    expect(events.find((e) => e.type === 'agent.trialed')).toMatchObject({
+      runId: null,
+      data: recorded,
+    });
+  });
+
+  it('tells why a trial failed, its message without the home directory or secret values', async () => {
+    h = await harness({ agents: AGENTS });
+    const secret = 'demo-secret-value-1234';
+    writeRepoEnv(h.master.paths, h.repo.id, { DEMO_SECRET: secret });
+    const cases: [FakeOutcome, AgentTrialKind, string][] = [
+      [
+        {
+          status: 'failed',
+          error: `Invalid API key in ${homedir()}/.claude (${secret}) · Please run /login`,
+        },
+        'auth',
+        'Invalid API key in ~/.claude',
+      ],
+      [
+        { status: 'failed', error: 'You have hit your limit', errorKind: 'rate_limited' },
+        'rate_limited',
+        'You have hit your limit',
+      ],
+      [
+        { status: 'failed', error: 'Unable to connect to API', errorKind: 'unreachable' },
+        'unreachable',
+        'Unable to connect to API',
+      ],
+      [{ status: 'timeout' }, 'timeout', '3 分钟内没有答完'],
+      [
+        { status: 'failed', error: 'spawn claude ENOENT', notInstalled: true },
+        'not_installed',
+        'spawn claude ENOENT',
+      ],
+      [{ status: 'failed', error: 'something else broke' }, 'failed', 'something else broke'],
+    ];
+    for (const [outcome, kind, said] of cases) {
+      h.scripts.coder = () => outcome;
+      const res = await trial('coder');
+      expect(res.status).toBe(200);
+      const result = res.json as AgentTrialResult;
+      expect(result).toMatchObject({ ok: false, kind, model: 'coder' });
+      expect(result.message).toContain(said);
+      expect(result.message).not.toContain(secret);
+      expect(result.message).not.toContain(homedir());
+    }
+    expect(trialed().map((e) => [e.agent, e.ok, e.kind])).toEqual(
+      cases.map(([, kind]) => ['coder', false, kind]),
+    );
+  });
+
+  it('tells an agent whose CLI the check found missing as not installed, starting nothing', async () => {
+    const missing = join(tmpDir('ares1-bins-'), 'claude');
+    const fake = new FakeAdapter(() => done());
+    h = await harness({
+      agents: `${AGENTS}
+  claude:
+    cli: claude-code
+    model: sonnet
+`,
+      master: { adapters: [new ClaudeCodeAdapter(missing), fake] },
+    });
+    await waitFor(() => !(h as Harness).master.cliChecks.checking, 'the first check');
+    const res = await trial('claude');
+    expect(res.status).toBe(200);
+    expect(res.json).toMatchObject({ ok: false, kind: 'not_installed', costUsd: 0 });
+    expect((res.json as AgentTrialResult).message).toContain('在本机找不到 CLI claude-code');
+    expect(fake.calls).toEqual([]);
+    expect(trialed()).toEqual([
+      {
+        agent: 'claude',
+        ok: false,
+        kind: 'not_installed',
+        costUsd: 0,
+        durationMs: expect.any(Number),
+      },
+    ]);
+  });
+
+  it('refuses a second trial of an agent while one goes on (409), not one of another agent', async () => {
+    h = await harness({ agents: AGENTS });
+    const { open, opened } = gate();
+    h.scripts.coder = async () => {
+      await opened;
+      return { structured: { ok: true } };
+    };
+    const first = trial('coder');
+    await waitFor(() => (h as Harness).fake.calls.length === 1, 'the first trial to start');
+
+    const second = await trial('coder');
+    expect(second.status).toBe(409);
+    expect(second.json).toEqual({ error: 'Agent coder 正在试跑，等这次跑完再试' });
+    // Another agent is tried meanwhile.
+    h.scripts.coder2 = () => ({ structured: { ok: true } });
+    expect((await trial('coder2')).json).toMatchObject({ ok: true });
+
+    open();
+    expect(await first).toMatchObject({ status: 200, json: { ok: true } });
+    // Over: it can be tried again.
+    expect((await trial('coder')).json).toMatchObject({ ok: true });
+    expect(trialed().map((e) => e.agent)).toEqual(['coder2', 'coder', 'coder']);
+    expect(h.fake.calls).toHaveLength(3);
+  });
+
+  it('answers 404 for an agent not in agents.yaml and 409 for a disabled one, starting nothing', async () => {
+    h = await harness({ agents: AGENTS });
+    const missing = await trial('ghost');
+    expect(missing.status).toBe(404);
+    expect(missing.json).toEqual({ error: 'agents.yaml 里没有 Agent ghost' });
+    const off = await trial('off');
+    expect(off.status).toBe(409);
+    expect(off.json).toEqual({ error: 'Agent off 已停用，启用后才能试跑' });
+    expect(h.fake.calls).toEqual([]);
+    expect(trialed()).toEqual([]);
+  });
+
+  it('refuses in English when the Master is in English', async () => {
+    h = await harness({ agents: AGENTS, config: 'language: en\n' });
+    expect(await trial('ghost')).toMatchObject({
+      status: 404,
+      json: { error: 'agents.yaml has no agent ghost' },
+    });
+    const off = await trial('off');
+    expect(off).toMatchObject({
+      status: 409,
+      json: { error: 'Agent off is disabled; enable it to try it' },
+    });
+    h.scripts.coder = () => ({ status: 'timeout' });
+    const timedOut = (await trial('coder')).json as AgentTrialResult;
+    expect(timedOut).toMatchObject({ ok: false, kind: 'timeout' });
+    expect(timedOut.message).toBe('No answer within 3 minutes');
+  });
+
+  it('gives the agent no code host credentials and none of the repos’ variables', async () => {
+    h = await harness({ agents: AGENTS });
+    const secret = 'demo-secret-value-1234';
+    writeRepoEnv(h.master.paths, h.repo.id, { DEMO_SECRET: secret });
+    vi.stubEnv('GH_TOKEN', 'gho_master');
+    vi.stubEnv('GITHUB_TOKEN', 'ghp_master');
+    vi.stubEnv('GITLAB_TOKEN', 'glpat-master');
+    vi.stubEnv('GLAB_TOKEN', 'glpat-glab');
+    h.scripts.coder = () => ({ structured: { ok: true } });
+    expect((await trial('coder')).json).toMatchObject({ ok: true });
+    const env = lastCall().env ?? {};
+    expect(env.GH_TOKEN).toBe(AGENT_GH_TOKEN);
+    expect(env.GITHUB_TOKEN).toBeUndefined();
+    expect(env.GH_CONFIG_DIR).toBe(h.master.paths.agentGhConfigDir);
+    expect(env.GITLAB_TOKEN).toBe(AGENT_GITLAB_TOKEN);
+    expect(env.GLAB_TOKEN).toBeUndefined();
+    expect(env.DEMO_SECRET).toBeUndefined();
+    expect(Object.values(env)).not.toContain(secret);
+    // No bin directory of ares1-run in front.
+    expect(env.PATH).toBe(process.env.PATH);
+    // The Master keeps its own.
+    expect(process.env.GH_TOKEN).toBe('gho_master');
+  });
+
+  it('is stopped when the Master closes, recorded, and its directory deleted', async () => {
+    h = await harness({ agents: AGENTS });
+    const master = h.master;
+    // Never answers on its own: only stopping ends it.
+    h.scripts.coder = () => new Promise<FakeOutcome>(() => {});
+    const recorded: EventRow[] = [];
+    master.store.bus.on('event', (e) => {
+      if (e.type === 'agent.trialed') recorded.push(e);
+    });
+    const pending = trial('coder');
+    await waitFor(() => (h as Harness).fake.calls.length === 1, 'the trial to start');
+    const dir = dirname(lastCall().workdir);
+    expect(existsSync(dir)).toBe(true);
+
+    const started = Date.now();
+    await h.close();
+    h = undefined;
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(existsSync(dir)).toBe(false);
+    const res = await pending;
+    expect(res.status).toBe(200);
+    expect(res.json).toMatchObject({
+      ok: false,
+      kind: 'failed',
+      message: 'Master 停止了，试跑被中止',
+    });
+    expect(recorded.map((e) => e.data)).toMatchObject([
+      { agent: 'coder', ok: false, kind: 'failed' },
+    ]);
   });
 });
 

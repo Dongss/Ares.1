@@ -10,6 +10,7 @@ import { CodexAdapter } from './adapters/codex.js';
 import { CursorAgentAdapter } from './adapters/cursor-agent.js';
 import { CliChecks } from './adapters/detect.js';
 import { agentEnv } from './adapters/process.js';
+import { AgentTrials } from './adapters/trial.js';
 import { type AgentAdapter, readOnlyClis as readOnlyClisOf } from './adapters/types.js';
 import {
   answersAtLocalhost,
@@ -326,6 +327,8 @@ export class Master {
     readonly sleepWatch: SleepWatch,
     /** Whether the adapters' CLIs are on this machine, checked in the background. */
     readonly cliChecks: CliChecks,
+    /** Trial runs of the agents from the dashboard, each a tiny task in an empty directory. */
+    readonly agentTrials: AgentTrials,
     readonly app: Hono,
   ) {}
 
@@ -502,6 +505,16 @@ export class Master {
     });
     const version = installDir ? await revParse(installDir, 'HEAD').catch(() => null) : null;
     const trials = new RepoTrials({ store, paths, config });
+    // The engine's adapters, and what the checks found of their CLIs: a CLI known missing is not
+    // started.
+    const agentTrials = new AgentTrials({
+      store,
+      paths,
+      config,
+      adapters,
+      clis: () => cliChecks.list(),
+      now: opts.now,
+    });
     const newRepos = new StoppableWork();
     const keepAwake = new KeepAwake({
       enabled: () => watcher.current.master.keep_awake,
@@ -536,6 +549,7 @@ export class Master {
       },
       saveAgent: (change) => saveAgent(agentEditDeps(watcher, paths.agentsFile), change),
       clis: cliChecks,
+      agentTrials,
       keepAwake: () => keepAwake.state(),
       sessions: new Sessions(opts.now),
       loginLimiter: new LoginLimiter(opts.now),
@@ -602,6 +616,7 @@ export class Master {
       keepAwake,
       sleepWatch,
       cliChecks,
+      agentTrials,
       app,
     );
     // In the background, neither opening nor listening waits for it: GET /api/config tells the
@@ -724,8 +739,9 @@ export class Master {
     const drained = this.webhook.drain();
     // Together: the scouts record that they were cut short and delete their temporary worktrees
     // while the bridges and the local backlog finish their rounds; the trials' commands are
-    // killed and their worktrees deleted; the clones of repos being registered are stopped, with
-    // the programs git started, and what they cloned removed; the docker call of a sweep of
+    // killed and their worktrees deleted; the agents' trials have their CLIs stopped, are recorded
+    // and their temporary directories deleted; the clones of repos being registered are stopped,
+    // with the programs git started, and what they cloned removed; the docker call of a sweep of
     // leftover service containers is killed, the rest left to the next Master's.
     await Promise.all([
       this.issues.stop(),
@@ -733,6 +749,7 @@ export class Master {
       this.backlog.stop(),
       this.scouting.stop(),
       this.trials.stop(),
+      this.agentTrials.stop(),
       this.newRepos.stop(),
       this.containerSweeps.stop(),
       this.cliChecks.stop(),

@@ -5,6 +5,7 @@ import { getCookie, setCookie } from 'hono/cookie';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
 import type { CliChecks } from '../adapters/detect.js';
+import type { AgentTrials } from '../adapters/trial.js';
 import type { LocalBacklog } from '../backlog/local.js';
 import { RepoSourceInputSchema, SourceEditConflict, SourceEditInvalid } from '../config/edit.js';
 import {
@@ -136,6 +137,7 @@ import type {
   AgentRejected,
   AgentSaved,
   AgentSummary,
+  AgentTrialResult,
   AvailabilityView,
   BacklogStatus,
   CliInfo,
@@ -221,6 +223,8 @@ export interface ApiDeps {
    * (`CliChecks`): `list` them, `refresh` to check again; omitted = none told.
    */
   clis?: Pick<CliChecks, 'list' | 'refresh'>;
+  /** Trial runs of the agents in agents.yaml, each a tiny task in an empty directory. */
+  agentTrials: Pick<AgentTrials, 'run'>;
   /** Whether the Master keeps the machine from sleeping now, and why not (`KeepAwake.state`). */
   keepAwake: () => KeepAwakeView;
   /**
@@ -1191,6 +1195,18 @@ export function createApi(deps: ApiDeps): Hono {
 
   app.delete('/api/agents/:id', (c) =>
     changeAgent(c, { action: 'deleted', id: c.req.param('id') }, 200),
+  );
+
+  /**
+   * Tries the agent once (`AgentTrials.run`): its CLI answers a tiny task in an empty temporary
+   * directory, and the request is answered once it is over and the directory deleted, at most the
+   * trial's timeout later. 200 with how it went, a failed trial too (`ok: false` and its `kind`);
+   * 404 for an agent not in agents.yaml, 409 when it is disabled or invalid, being tried already,
+   * or the Master is stopping. A human asks for it, as for a Run started by hand: no repo's
+   * `daily_budget_usd` holds it back. What it cost is recorded in its `agent.trialed` event.
+   */
+  app.post('/api/agents/:id/trial', async (c) =>
+    c.json((await deps.agentTrials.run(c.req.param('id'))) satisfies AgentTrialResult),
   );
 
   // The outages going on of the agents in agents.yaml (they could not reach their API), the
