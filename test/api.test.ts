@@ -3461,7 +3461,13 @@ backlog:
         issuesRepo: 'me/hub',
         settings: {
           template: 'dev',
-          scout: { agent: 'reviewer', auto: false, interval_minutes: 0, max_proposals: 5 },
+          scout: {
+            agent: 'reviewer',
+            fallback_agents: [],
+            auto: false,
+            interval_minutes: 0,
+            max_proposals: 5,
+          },
           auto_accept: { max_risk: 'low', max_size: 'L', max_per_day: 2 },
           auto_merge: true,
           max_run_attempts: 1,
@@ -3480,7 +3486,13 @@ backlog:
         source: 'backlog',
         settings: {
           ...defaults,
-          scout: { agent: 'reviewer', auto: true, interval_minutes: 0, max_proposals: 3 },
+          scout: {
+            agent: 'reviewer',
+            fallback_agents: [],
+            auto: true,
+            interval_minutes: 0,
+            max_proposals: 3,
+          },
           push: false,
           remote: 'origin',
         },
@@ -3596,6 +3608,8 @@ backlog:
           problems: [],
           scout: {
             agent: 'scout',
+            fallbackAgents: [],
+            fallback: null,
             auto: false,
             intervalMinutes: 0,
             maxProposals: 3,
@@ -5378,6 +5392,7 @@ backlog:
         repo: 'demo',
         trigger: 'manual',
         goal,
+        agent: 'scout',
       });
       const listed = (await call('GET', '/api/scouts?repo=demo')).json as Scout[];
       expect(listed.find((s) => s.id === res.json.id)?.goal).toBe(goal);
@@ -5458,6 +5473,7 @@ backlog:
       repo: 'demo',
       trigger: 'manual',
       goal: null,
+      agent: 'scout',
     });
   });
 
@@ -8348,7 +8364,13 @@ describe('PUT /api/repos/:id/source', () => {
         source: 'backlog',
         settings: {
           ...defaults,
-          scout: { agent: 'scout', auto: false, interval_minutes: 0, max_proposals: 5 },
+          scout: {
+            agent: 'scout',
+            fallback_agents: [],
+            auto: false,
+            interval_minutes: 0,
+            max_proposals: 5,
+          },
           push: false,
           remote: 'origin',
         },

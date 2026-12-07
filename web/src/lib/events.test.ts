@@ -871,6 +871,33 @@ describe('globalEventText', () => {
     expect(text('scout.started', { ...manual, goal: null })).toBe('Started scouting demo by hand');
   });
 
+  it('says which fallback agent a scout started with, and which agents were out of quota', () => {
+    const auto = { scoutId: 's-2', repo: 'demo', trigger: 'auto' };
+    expect(text('scout.started', { ...auto, agent: 'codex', fallbackFrom: ['claude'] })).toBe(
+      '自动开始侦察 demo，用的是后备 Agent codex（claude 额度用尽）',
+    );
+    expect(
+      text('scout.started', {
+        ...auto,
+        trigger: 'manual',
+        goal: null,
+        agent: 'grok',
+        fallbackFrom: ['claude', 'codex'],
+      }),
+    ).toBe('手动开始侦察 demo，用的是后备 Agent grok（claude、codex 额度用尽）');
+    // The scout's own agent, or no record of the agents before it: nothing to add.
+    expect(text('scout.started', { ...auto, agent: 'claude' })).toBe('自动开始侦察 demo');
+    expect(text('scout.started', { ...auto, agent: 'claude', fallbackFrom: [] })).toBe(
+      '自动开始侦察 demo',
+    );
+    setLang('en');
+    const en = text('scout.started', { ...auto, agent: 'grok', fallbackFrom: ['claude', 'codex'] });
+    expect(en).toBe(
+      'Started scouting demo by itself, with the fallback agent grok (claude, codex out of quota)',
+    );
+    expect(en).not.toMatch(/[一-鿿]/);
+  });
+
   it('counts what a scout proposed, with English plurals', () => {
     const data = { repo: 'demo', created: 3, auto: 1, pending: 2 };
     expect(text('scout.completed', data)).toBe(

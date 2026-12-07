@@ -66,6 +66,8 @@ const config = {
 
 const scout: NonNullable<GitHubRepoStatus['scout']> = {
   agent: 'claude-reviewer',
+  fallbackAgents: [],
+  fallback: null,
   auto: true,
   intervalMinutes: 0,
   maxProposals: 5,

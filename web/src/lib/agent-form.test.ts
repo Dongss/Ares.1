@@ -444,8 +444,8 @@ const USES: AgentUses = {
     { repo: 'demo', file: 'dev.yaml', template: null, stages: ['assess'] },
   ],
   scouts: [
-    { repo: 'demo', source: 'backlog' },
-    { repo: 'ares', source: 'github' },
+    { repo: 'demo', source: 'backlog', fallback: false },
+    { repo: 'ares', source: 'github', fallback: true },
   ],
 };
 
@@ -496,7 +496,7 @@ describe('what the page shows of the answer', () => {
       '模板 self-dev（workflows/self-dev.yaml）的阶段 implement、review',
       '模板 dev.yaml（demo:.ares1/workflows/dev.yaml）的阶段 assess',
       '仓库 demo 的侦察（本地提案池）',
-      '仓库 ares 的侦察（GitHub）',
+      '仓库 ares 的侦察的后备 Agent（GitHub）',
     ]);
     expect(agentUsesLines({ templates: [], scouts: [] })).toEqual([]);
   });
@@ -567,7 +567,7 @@ describe('in English', () => {
       'Template self-dev (workflows/self-dev.yaml): stages implement, review',
       'Template dev.yaml (demo:.ares1/workflows/dev.yaml): stage assess',
       'The scout of repo demo (local backlog)',
-      'The scout of repo ares (GitHub)',
+      'A fallback agent of the scout of repo ares (GitHub)',
     ]);
     expect(cliOptions(CLIS)[1]?.label).toBe('cursor-agent — Found, cannot run read-only');
   });

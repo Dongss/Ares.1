@@ -9,6 +9,8 @@ import { AgentSchema, TemplateSchema } from '../../../src/config/schema.js';
 import { setLang } from '../../../src/i18n.js';
 import { ApiError } from './api.js';
 import {
+  fallbackAgentChoices,
+  fallbackAgentRaised,
   MAX_RISKS,
   maxRiskLabel,
   noScoutAgentNote,
@@ -29,6 +31,7 @@ import {
   sourceSaveFailure,
   sourceTemplateOptions,
   templateOptionLabel,
+  withScoutAgent,
 } from './source.js';
 
 afterEach(() => setLang('zh'));
@@ -79,7 +82,13 @@ function view(extra: Partial<View> = {}): View {
 
 const settings: RepoSourceSettings = {
   template: 'e2e',
-  scout: { agent: 'codexer', auto: false, interval_minutes: 30, max_proposals: 2 },
+  scout: {
+    agent: 'codexer',
+    fallback_agents: ['coder'],
+    auto: false,
+    interval_minutes: 30,
+    max_proposals: 2,
+  },
   auto_accept: { max_risk: 'low', max_size: 'M', max_per_day: 4 },
   auto_merge: true,
   max_run_attempts: 1,
@@ -138,6 +147,35 @@ describe('what the source form offers', () => {
     ]);
   });
 
+  it('offers as fallback agents those that can scout, neither the scout agent nor chosen', () => {
+    const options = scoutAgentOptions(view(), ['cursor', 'gone']);
+    expect(options.slice(2)).toEqual([
+      { id: 'cursor', cli: 'cursor-agent', usable: false },
+      { id: 'gone', cli: '', usable: false },
+    ]);
+    const ids = (f: Pick<SourceForm, 'scoutAgent' | 'scoutFallbackAgents'>) =>
+      fallbackAgentChoices(options, f).map((o) => o.id);
+    expect(ids({ scoutAgent: 'coder', scoutFallbackAgents: [] })).toEqual(['codexer']);
+    expect(ids({ scoutAgent: 'coder', scoutFallbackAgents: ['codexer'] })).toEqual([]);
+    expect(ids({ scoutAgent: '', scoutFallbackAgents: ['cursor'] })).toEqual(['coder', 'codexer']);
+  });
+
+  it('keeps the fallback agents in order, without the scout agent', () => {
+    expect(fallbackAgentRaised(['a', 'b', 'c'], 2)).toEqual(['a', 'c', 'b']);
+    expect(fallbackAgentRaised(['a', 'b', 'c'], 1)).toEqual(['b', 'a', 'c']);
+    expect(fallbackAgentRaised(['a', 'b'], 0)).toEqual(['a', 'b']);
+    expect(fallbackAgentRaised(['a', 'b'], 5)).toEqual(['a', 'b']);
+    const chosen = form({ scoutAgent: 'coder', scoutFallbackAgents: ['codexer', 'x'] });
+    expect(withScoutAgent(chosen, 'codexer')).toMatchObject({
+      scoutAgent: 'codexer',
+      scoutFallbackAgents: ['x'],
+    });
+    expect(withScoutAgent(chosen, '')).toMatchObject({
+      scoutAgent: '',
+      scoutFallbackAgents: ['codexer', 'x'],
+    });
+  });
+
   it('tells why no agent can scout', () => {
     const noAgent = view({ agents: [agent('cursor', 'cursor-agent')] });
     expect(scoutAgentOptions(noAgent)).toEqual([]);
@@ -158,6 +196,7 @@ describe('what the source form starts from', () => {
       issuesRepo: '',
       template: 'dev',
       scoutAgent: '',
+      scoutFallbackAgents: [],
       scoutAuto: true,
       scoutIntervalMinutes: '0',
       scoutMaxProposals: '5',
@@ -189,6 +228,7 @@ describe('what the source form starts from', () => {
       issuesRepo: 'me/app',
       template: 'e2e',
       scoutAgent: 'codexer',
+      scoutFallbackAgents: ['coder'],
       scoutAuto: false,
       scoutIntervalMinutes: '30',
       scoutMaxProposals: '2',
@@ -264,6 +304,19 @@ describe('the request the source form sends', () => {
       platform: 'backlog',
       template: 'dev',
       scout: { agent: 'coder' },
+    });
+    // Its fallback agents in the order chosen; without a scout, none.
+    expect(
+      sourceRequest(form({ scoutAgent: 'coder', scoutFallbackAgents: ['codexer', 'x'] })),
+    ).toEqual({
+      platform: 'backlog',
+      template: 'dev',
+      scout: { agent: 'coder', fallback_agents: ['codexer', 'x'] },
+    });
+    expect(sourceRequest(form({ scoutFallbackAgents: ['codexer'] }))).toEqual({
+      platform: 'backlog',
+      template: 'dev',
+      scout: null,
     });
     // The default remote, or none typed, is left out too.
     expect(sourceRequest(form({ push: true, remote: ' origin ' }))).toEqual({
@@ -369,7 +422,13 @@ describe('the request the source form sends', () => {
     expect(sourceRequest(sourceFormInit(github, 'app'))).toEqual({
       platform: 'github',
       template: 'e2e',
-      scout: { agent: 'codexer', auto: false, interval_minutes: 30, max_proposals: 2 },
+      scout: {
+        agent: 'codexer',
+        fallback_agents: ['coder'],
+        auto: false,
+        interval_minutes: 30,
+        max_proposals: 2,
+      },
       auto_accept: { max_risk: 'low', max_size: 'M', max_per_day: 4 },
       auto_merge: true,
       max_run_attempts: 1,
@@ -386,7 +445,13 @@ describe('the request the source form sends', () => {
       });
     const entry = {
       template: 'e2e',
-      scout: { agent: 'codexer', auto: false, interval_minutes: 30, max_proposals: 2 },
+      scout: {
+        agent: 'codexer',
+        fallback_agents: ['coder'],
+        auto: false,
+        interval_minutes: 30,
+        max_proposals: 2,
+      },
       auto_accept: { max_risk: 'low', max_size: 'M', max_per_day: 4 },
       auto_merge: true,
       max_run_attempts: 1,
@@ -471,6 +536,20 @@ describe('what the source form tells before sending', () => {
     expect(
       sourceFormProblems(form({ platform: 'github', byRequest: true, push: true }), agents),
     ).toEqual([]);
+  });
+
+  it('tells a fallback agent that cannot scout, or that is the scout agent itself', () => {
+    const options = scoutAgentOptions(view(), ['coder', 'cursor', 'gone']);
+    const told = (scoutFallbackAgents: string[], scoutAgent = 'coder') =>
+      sourceFormProblems(form({ scoutAgent, scoutFallbackAgents }), options);
+    expect(told(['codexer'])).toEqual([]);
+    expect(told(['cursor', 'gone', 'coder'])).toEqual([
+      '后备 Agent cursor 用不了：侦察要用启用的、能以只读方式运行的 Agent',
+      '后备 Agent gone 用不了：侦察要用启用的、能以只读方式运行的 Agent',
+      '后备 Agent coder 就是侦察 Agent 本身，从后备里移除它',
+    ]);
+    // Without a scout the fallback agents are not sent, so nothing to tell.
+    expect(told(['cursor'], '')).toEqual([]);
   });
 });
 
@@ -579,6 +658,10 @@ describe('the source form in English', () => {
       ...sourceFormProblems(
         form({ platform: 'gitlab', template: '', scoutAgent: 'cursor', byRequest: true }),
         scoutAgentOptions(view(), 'cursor'),
+      ),
+      ...sourceFormProblems(
+        form({ scoutAgent: 'coder', scoutFallbackAgents: ['cursor', 'coder'] }),
+        scoutAgentOptions(view(), ['coder', 'cursor']),
       ),
       ...sourceFormProblems(form({ platform: 'github', byRequest: true }), []),
       ...sourceFormProblems(form({ push: true, remote: '../x' }), []),

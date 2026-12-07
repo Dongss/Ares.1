@@ -211,7 +211,9 @@ test/
     whose agent could not reach its API (`UNREACHABLE_WAIT`), what a queued Run's wait for its
     agent is and how it is read back after a restart (`recordedLimitWait`, by `outcomesInARow`),
     which scouts wait for their agent instead of failing and how long the automatic scout waits
-    after them (`scoutWaitKind` / `limitedScout` / `scoutLimitWait`), the scouts the back-off and
+    after them (`scoutWaitKind` / `limitedScout` / `scoutLimitWait`), which agent a repo's scout
+    runs with when its agent is out of quota and how long it waits once all its agents are
+    (`scoutAgentChoice` / `scoutStartAgent` / `scoutAgentsWait`), the scouts the back-off and
     the failures in a row count (`scoutBackoff` / `scoutFailureStreak`), an agent's outage across
     its Runs and scouts, when it begins and ends (`agentOutage`, by what an attempt or a scout says
     of the API: `attemptApiContact` / `scoutApiContact`), and which of its events is due

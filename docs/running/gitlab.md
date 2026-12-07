@@ -48,7 +48,7 @@
   - `push`：默认 `false`。`true` 时合并后把目标分支推送到 GitLab（`deliver: mr` 时改为推送 Run 分支、开 MR），每轮检查时先从 GitLab 拉取目标分支，规则和「拉取 GitHub 上的新提交」一样（包括分叉时自动合并、交给 Run 合并）。`false` 时只合并到本地目标分支，也不拉取，issue 照样关闭并注明。
   - `deliver`：Run 的代码怎么交到 GitLab 上，对应 GitHub 的 `deliver`。`push`（默认）：合并阶段把 Run 合并进本地目标分支，`push: true` 时之后推送目标分支。`mr`：给目标分支受保护、只能走 MR、要过流水线或审批的项目用，不动本地目标分支，推送 Run 分支、开 MR，MR 在 GitLab 上合并后 Run 才完成，见下面的「通过 MR 交付」；要求 `push: true`。GitLab 这里写 `mr`，不写 GitHub 的 `pr`；写 `pr` 或别的值时 `config.yaml` 校验不通过。
 
-`config.yaml` 校验不通过时，整个文件不生效：Master 运行中改坏的，继续用上一份有效的配置，事件列表里记一条 `config.reload_failed`，看板「配置」页写明原因；启动时就不通过的，Master 打印原因后退出。某个仓库配置有误（比如模板不存在、侦察用的 Agent 不存在或没启用）时只停用这个仓库，看板「配置」页在 `config.yaml#gitlab.repos.<仓库名>` 下写明原因，别的仓库照常工作。
+`config.yaml` 校验不通过时，整个文件不生效：Master 运行中改坏的，继续用上一份有效的配置，事件列表里记一条 `config.reload_failed`，看板「配置」页写明原因；启动时就不通过的，Master 打印原因后退出。某个仓库配置有误（比如模板不存在、侦察用的 Agent 或后备 Agent 不存在、没启用或 CLI 不能只读运行）时只停用这个仓库，看板「配置」页在 `config.yaml#gitlab.repos.<仓库名>` 下写明原因，别的仓库照常工作。
 
 ### 一个仓库只能有一种需求来源
 
@@ -98,6 +98,6 @@
 
 - `GET /api/gitlab`：GitLab 一侧的状态，格式和 `GET /api/github` 相同：`platform` 是 `gitlab`，`host` 是 `gitlab.host`（GitHub 的 `platform` 是 `github`，`host` 为 `null`），`enabled` 表示 `config.yaml` 有 `gitlab` 一节，`account` 是 `gitlab.account`，`pollMinutes` 是 `gitlab.poll_minutes`，`lastPollAt`、`lastError` 是这一侧上一轮检查的时间和最近一次失败，`repos` 按 `gitlab.repos` 的顺序列出每个仓库（`issuesRepo` 是 `issues_repo`，`deliver` 是 `push` 或 `mr`，其余字段和 `GET /api/github` 的一样）。
 - `POST /api/gitlab/poll`：马上检查一轮 GitLab，不等下一轮；返回检查后的状态，格式同上。
-- `GET /api/config` 的 `repoSources` 按仓库名给出需求来源：`{ source: 'github', issuesRepo, settings }`（`issuesRepo` 没写时为 `null`）、`{ source: 'gitlab', host, issuesRepo, settings }` 或 `{ source: 'backlog', settings }`；同一个仓库名出现在多个来源时取第一个（github → gitlab → backlog），不在其中的仓库没有需求来源。`settings` 是这个仓库在生效来源里的条目，按加载后的值给出（没写的项已经补上默认值），字段名和 `config.yaml` 一样：`template`、`scout`（`{ agent, auto, interval_minutes, max_proposals }`，不侦察时为 `null`）、`auto_accept`（`{ max_risk, max_size, max_per_day }`，`max_per_day` 没写时为 `null`）、`auto_merge`、`max_run_attempts`、`daily_budget_usd`（没写时为 `null`）；github 和 gitlab 的还有 `push`、`deliver`，backlog 的还有 `push`、`remote`。看板「仓库」页的设置表单从它预填。条目有错误（比如模板不存在）时也照样给出，错误在 `errors` 里。
+- `GET /api/config` 的 `repoSources` 按仓库名给出需求来源：`{ source: 'github', issuesRepo, settings }`（`issuesRepo` 没写时为 `null`）、`{ source: 'gitlab', host, issuesRepo, settings }` 或 `{ source: 'backlog', settings }`；同一个仓库名出现在多个来源时取第一个（github → gitlab → backlog），不在其中的仓库没有需求来源。`settings` 是这个仓库在生效来源里的条目，按加载后的值给出（没写的项已经补上默认值），字段名和 `config.yaml` 一样：`template`、`scout`（`{ agent, fallback_agents, auto, interval_minutes, max_proposals }`，`fallback_agents` 没写时为空数组，不侦察时为 `null`）、`auto_accept`（`{ max_risk, max_size, max_per_day }`，`max_per_day` 没写时为 `null`）、`auto_merge`、`max_run_attempts`、`daily_budget_usd`（没写时为 `null`）；github 和 gitlab 的还有 `push`、`deliver`，backlog 的还有 `push`、`remote`。看板「仓库」页的设置表单从它预填。条目有错误（比如模板不存在）时也照样给出，错误在 `errors` 里。
 - `POST /api/scouts`：手动侦察，`gitlab.repos` 里的仓库在 GitLab 上建 issue（见「本地提案池的 API」）。
 - 从 GitLab issue 建的 Run，`issue` 里多一个 `platform: 'gitlab'`，`repo` 是项目路径；`deliver: mr` 的 Run，`pr` 是它的 MR（`{ number, url }`，`number` 是 MR 在项目里的编号，也就是 `!N` 里的 N）。GitLab 的迭代 `source` 是 `gitlab`（GitHub 的是 `github`，本地提案池的是 `local`）。

@@ -6,7 +6,8 @@
 // automatically, how long the automatic scout backs off and which Runs it waits for, after how
 // many failed scouts in a row a human is notified, how long a failed Run of an issue or a local
 // proposal waits before it is redone (and whether a step of an iteration still is), how long a
-// Run or a scout waits for an agent that is out of quota or rate-limited, and how long a Run
+// Run or a scout waits for an agent that is out of quota or rate-limited, which agent a repo's
+// scout runs with when one is (its fallback agents), and how long a Run
 // waits for an agent that could not reach its API, when a human is told of an agent's outage (it
 // could not reach its API) and of its end, whether an agent is out of quota across its Runs and
 // scouts and when the quota is expected back, how often the Master looks at the clock to tell that
@@ -55,6 +56,7 @@ import type {
   GitLabConfig,
   GitLabRepoConfig,
   RunOverrides,
+  ScoutConfig,
   StageDef,
   WorkflowTemplate,
 } from './schema.js';
@@ -81,7 +83,7 @@ export const REPO_SOURCE_DEFAULTS = {
   auto_accept: { max_risk: 'none', max_size: 'L' },
   auto_merge: false,
   max_run_attempts: 3,
-  scout: { auto: true, interval_minutes: 0, max_proposals: 5 },
+  scout: { auto: true, interval_minutes: 0, max_proposals: 5, fallback_agents: [] },
   push: false,
   deliver: 'push',
   remote: 'origin',
@@ -89,7 +91,12 @@ export const REPO_SOURCE_DEFAULTS = {
   auto_accept: { max_risk: 'none' | Risk; max_size: ProposalSize };
   auto_merge: boolean;
   max_run_attempts: number;
-  scout: { auto: boolean; interval_minutes: number; max_proposals: number };
+  scout: {
+    auto: boolean;
+    interval_minutes: number;
+    max_proposals: number;
+    fallback_agents: readonly string[];
+  };
   push: boolean;
   deliver: 'push';
   remote: string;
@@ -1746,6 +1753,128 @@ export function scoutLimitWait(
       ? rateLimitDelayMs(wait, from, resetAt, count)
       : backoffMs(unreachableWait, count);
   return { kind, count, until: new Date(from + delay).toISOString() };
+}
+
+/**
+ * The agents a repo's scout may run with, in the order it takes them: `scout.agent`, then its
+ * `fallback_agents` in their order, each once.
+ */
+export function scoutAgentOrder(scout: Pick<ScoutConfig, 'agent' | 'fallback_agents'>): string[] {
+  return [...new Set([scout.agent, ...scout.fallback_agents])];
+}
+
+/** What the choice of a scout's agent (`scoutAgentChoice`) goes by, of one agent. */
+export interface ScoutAgentState {
+  /** Enabled, and of a CLI that can run read-only, as the scout runs. */
+  usable: boolean;
+  /**
+   * When its quota is expected back (epoch ms) while it is out of quota or rate-limited across its
+   * Runs and scouts (`agentQuotaLimit`); null while it is not.
+   */
+  quotaUntil: number | null;
+}
+
+/** Which agent a scout takes among the repo's scout agents (`scoutAgentChoice`). */
+export interface ScoutAgentChoice {
+  /** The agent to scout with; null when every usable one is out of quota. */
+  agentId: string | null;
+  /**
+   * The usable agents before it in the order (all of them, with none), passed over because they
+   * are out of quota, in that order: those `tried` included.
+   */
+  outOfQuota: string[];
+  /**
+   * With no agent: when the first of them is expected back (epoch ms), so that the automatic scout
+   * waits until then; null when an agent was chosen, or none says when.
+   */
+  until: number | null;
+}
+
+/**
+ * Which of the repo's scout agents a scout runs with, so that one agent out of quota does not stop
+ * the repo's new requirements: in the order of `scoutAgentOrder` (`scout.agent`, then
+ * `fallback_agents`), the first usable one (`state`: enabled, of a CLI that runs read-only) that is
+ * not out of quota. `tried`: the agents this scout already ran with and that hit a limit, which
+ * count as out of quota whatever `state` says. Agents that are not usable are passed over and not
+ * told: loading the configuration reports them. Used when a scout starts (`scoutStartAgent`), when
+ * it hit a limit and goes on with the next agent, and for the automatic scout's wait
+ * (`scoutAgentsWait`).
+ */
+export function scoutAgentChoice(
+  scout: Pick<ScoutConfig, 'agent' | 'fallback_agents'>,
+  state: (agentId: string) => ScoutAgentState,
+  tried: readonly string[] = [],
+): ScoutAgentChoice {
+  const outOfQuota: string[] = [];
+  let until: number | null = null;
+  for (const id of scoutAgentOrder(scout)) {
+    const s = state(id);
+    const wasTried = tried.includes(id);
+    if (!wasTried && !s.usable) continue;
+    if (!wasTried && s.quotaUntil === null) return { agentId: id, outOfQuota, until: null };
+    outOfQuota.push(id);
+    if (s.quotaUntil !== null && (until === null || s.quotaUntil < until)) until = s.quotaUntil;
+  }
+  return { agentId: null, outOfQuota, until };
+}
+
+/**
+ * The agent a scout starts with, and the agents it was switched from (`fallbackFrom`: empty when
+ * it is `scout.agent`). Without `fallback_agents` it is always `scout.agent`, whatever its quota,
+ * as it always was: the automatic scout waits for its quota apart (`scoutAgentsWait`). With them,
+ * the first agent of `scoutAgentChoice`; when every one is out of quota, `scout.agent` all the
+ * same: a scout started by hand tries, and the automatic one does not start meanwhile.
+ */
+export function scoutStartAgent(
+  scout: Pick<ScoutConfig, 'agent' | 'fallback_agents'>,
+  state: (agentId: string) => ScoutAgentState,
+): { agentId: string; fallbackFrom: string[] } {
+  if (scout.fallback_agents.length === 0) return { agentId: scout.agent, fallbackFrom: [] };
+  const choice = scoutAgentChoice(scout, state);
+  if (choice.agentId === null || choice.agentId === scout.agent) {
+    return { agentId: scout.agent, fallbackFrom: [] };
+  }
+  return { agentId: choice.agentId, fallbackFrom: choice.outOfQuota };
+}
+
+/** The automatic scout's wait for its agents (`scoutAgentsWait`). */
+export interface ScoutAgentsWait extends ScoutLimitWait {
+  /**
+   * With fallback agents, after a limit: the repo's scout agents, every one out of quota, that it
+   * waits for the first of; absent otherwise.
+   */
+  agents?: string[];
+}
+
+/**
+ * How long the automatic scout waits for its agents after the newest scout (`limitedScout`) hit a
+ * limit or could not reach its API, with the repo's fallback agents (`fallback_agents`) taken into
+ * account. `scouts`: the repo's, of every agent, newest first.
+ * - Without fallback agents, or when the newest could not reach its API (a fallback agent is for a
+ *   quota, not for the network): `scoutLimitWait` over the repo's scouts, `resetAt` that of the
+ *   newest, as it has always been.
+ * - With them, after a limit: none while one of the repo's scout agents is usable and not out of
+ *   quota (`scoutAgentChoice`): the next scout runs with it. Once every one is, until the first of
+ *   them is expected back, which may be before the newest scout's own agent: the scout switched
+ *   agents, so the newest scout's limit alone does not tell. When none says when (null), the
+ *   newest scout's `scoutLimitWait` all the same.
+ * The back-off and the failures in a row count none of these scouts either way (`scoutBackoff`,
+ * `scoutFailureStreak`). null: no wait.
+ */
+export function scoutAgentsWait(
+  scouts: Pick<Scout, 'status' | 'startedAt' | 'endedAt'>[],
+  scout: Pick<ScoutConfig, 'agent' | 'fallback_agents'>,
+  state: (agentId: string) => ScoutAgentState,
+  resetAt?: number,
+  wait: RateLimitWait = RATE_LIMIT_WAIT,
+  unreachableWait: Backoff = UNREACHABLE_WAIT,
+): ScoutAgentsWait | null {
+  const limit = scoutLimitWait(scouts, resetAt, wait, unreachableWait);
+  if (limit?.kind !== 'rate_limited' || scout.fallback_agents.length === 0) return limit;
+  const choice = scoutAgentChoice(scout, state);
+  if (choice.agentId !== null) return null;
+  if (choice.until === null) return limit;
+  return { ...limit, until: new Date(choice.until).toISOString(), agents: choice.outOfQuota };
 }
 
 /**

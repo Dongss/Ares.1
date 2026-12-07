@@ -19,6 +19,7 @@ import {
   shortSha,
   type Tone,
 } from './format.js';
+import { fallbackAgentText } from './issues.js';
 import { href } from './router.js';
 import { leftoverServiceKilledText } from './runs.js';
 
@@ -897,11 +898,23 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
             en: `${rejected}; later scouts are shown it with the reason`,
           });
     }
-    case 'scout.started':
+    case 'scout.started': {
+      // A fallback agent took over from the agents before it, out of quota.
+      const agent = str(d.agent);
+      const from = Array.isArray(d.fallbackFrom)
+        ? d.fallbackFrom.map(str).filter((a): a is string => a !== null)
+        : [];
+      const fallback =
+        agent && from.length > 0
+          ? t({
+              zh: `，用的是${fallbackAgentText(agent, from)}`,
+              en: `, with ${fallbackAgentText(agent, from)}`,
+            })
+          : '';
       if (d.trigger === 'auto') {
         return t({
-          zh: `自动开始侦察 ${repoOf(event)}`,
-          en: `Started scouting ${repoOf(event)} by itself`,
+          zh: `自动开始侦察 ${repoOf(event)}${fallback}`,
+          en: `Started scouting ${repoOf(event)} by itself${fallback}`,
         });
       }
       if (d.trigger === 'manual') {
@@ -909,15 +922,19 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
         const goal = str(d.goal);
         return goal
           ? t({
-              zh: `手动开始侦察 ${repoOf(event)}，方向：${goal}`,
-              en: `Started scouting ${repoOf(event)} by hand, with the direction: ${goal}`,
+              zh: `手动开始侦察 ${repoOf(event)}${fallback}，方向：${goal}`,
+              en: `Started scouting ${repoOf(event)} by hand${fallback}, with the direction: ${goal}`,
             })
           : t({
-              zh: `手动开始侦察 ${repoOf(event)}`,
-              en: `Started scouting ${repoOf(event)} by hand`,
+              zh: `手动开始侦察 ${repoOf(event)}${fallback}`,
+              en: `Started scouting ${repoOf(event)} by hand${fallback}`,
             });
       }
-      return t({ zh: `开始侦察 ${repoOf(event)}`, en: `Started scouting ${repoOf(event)}` });
+      return t({
+        zh: `开始侦察 ${repoOf(event)}${fallback}`,
+        en: `Started scouting ${repoOf(event)}${fallback}`,
+      });
+    }
     case 'scout.completed': {
       const created = num(d.created);
       if (created === null) {

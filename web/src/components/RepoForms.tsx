@@ -123,6 +123,8 @@ import {
   verifyLabel,
 } from '../lib/repos.js';
 import {
+  fallbackAgentChoices,
+  fallbackAgentRaised,
   MAX_RISKS,
   MAX_SIZES,
   type MaxRisk,
@@ -144,6 +146,7 @@ import {
   sourceSaveFailure,
   sourceTemplateOptions,
   templateOptionLabel,
+  withScoutAgent,
 } from '../lib/source.js';
 import { Badge, Collapsible, ConfirmButton, ErrorBox, Pre } from './ui.js';
 
@@ -728,8 +731,15 @@ export function SourceSettings(props: {
   // What is set now stays offered even when it is no longer valid, so the form shows it.
   const templates = sourceTemplateOptions(config, repo.name, initial.template);
   const scoutAgents = scoutAgentOptions(config, initial.scoutAgent || undefined);
+  // Those the entry names stay offered too, so that the form shows what is set.
+  const fallbackOptions = scoutAgentOptions(config, initial.scoutFallbackAgents);
+  const fallbackChoices = fallbackAgentChoices(fallbackOptions, form);
   const noScoutAgent = noScoutAgentNote(config);
-  const problems = sourceFormProblems(form, scoutAgents, knownRemotes);
+  const problems = sourceFormProblems(
+    form,
+    scoutAgentOptions(config, [initial.scoutAgent, ...initial.scoutFallbackAgents]),
+    knownRemotes,
+  );
   const host = form.platform === 'github' || form.platform === 'gitlab' ? form.platform : null;
   const terms = changeRequestTerms(host ?? undefined);
 
@@ -845,7 +855,10 @@ export function SourceSettings(props: {
                   })}
                 </span>
               </span>
-              <select value={form.scoutAgent} onChange={(e) => set('scoutAgent', e.target.value)}>
+              <select
+                value={form.scoutAgent}
+                onChange={(e) => setForm((f) => withScoutAgent(f, e.target.value))}
+              >
                 <option value="">{t({ zh: '不侦察', en: 'No scouting' })}</option>
                 {scoutAgents.map((o) => (
                   <option key={o.id} value={o.id}>
@@ -855,6 +868,85 @@ export function SourceSettings(props: {
               </select>
             </label>
             {noScoutAgent && <p className="hint text-attention">{noScoutAgent}</p>}
+            {form.scoutAgent && (
+              <div className="field fallback-agents">
+                <span>
+                  <code>fallback_agents</code>
+                  <span className="hint">
+                    {' '}
+                    {t({
+                      zh: '后备 Agent：侦察的 Agent 额度用尽时，按这个顺序换下一个接着侦察',
+                      en: "Fallback agents: when the scout's agent is out of quota, the next one in this order scouts instead",
+                    })}
+                  </span>
+                </span>
+                {form.scoutFallbackAgents.length > 0 && (
+                  <ol>
+                    {form.scoutFallbackAgents.map((id, index) => {
+                      const option = fallbackOptions.find((o) => o.id === id);
+                      return (
+                        <li key={id}>
+                          <span>{option ? scoutAgentLabel(option) : id}</span>
+                          <button
+                            type="button"
+                            className="link"
+                            disabled={index === 0}
+                            onClick={() =>
+                              set(
+                                'scoutFallbackAgents',
+                                fallbackAgentRaised(form.scoutFallbackAgents, index),
+                              )
+                            }
+                          >
+                            {t({ zh: '上移', en: 'Move up' })}
+                          </button>
+                          <button
+                            type="button"
+                            className="link"
+                            onClick={() =>
+                              set(
+                                'scoutFallbackAgents',
+                                form.scoutFallbackAgents.filter((a) => a !== id),
+                              )
+                            }
+                          >
+                            {t({ zh: '移除', en: 'Remove' })}
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ol>
+                )}
+                {fallbackChoices.length > 0 ? (
+                  <select
+                    value=""
+                    aria-label={t({ zh: '添加后备 Agent', en: 'Add a fallback agent' })}
+                    onChange={(e) => {
+                      const id = e.target.value;
+                      if (id) set('scoutFallbackAgents', [...form.scoutFallbackAgents, id]);
+                    }}
+                  >
+                    <option value="">
+                      {t({ zh: '添加后备 Agent…', en: 'Add a fallback agent…' })}
+                    </option>
+                    {fallbackChoices.map((o) => (
+                      <option key={o.id} value={o.id}>
+                        {scoutAgentLabel(o)}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  form.scoutFallbackAgents.length === 0 && (
+                    <p className="hint">
+                      {t({
+                        zh: '没有别的能以只读方式运行、已启用的 Agent 可以当后备',
+                        en: 'No other enabled agent that can run read-only to fall back to',
+                      })}
+                    </p>
+                  )
+                )}
+              </div>
+            )}
             {form.scoutAgent && (
               <div className="source-row">
                 <label className="choice">

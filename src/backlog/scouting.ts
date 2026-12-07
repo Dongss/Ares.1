@@ -18,15 +18,18 @@ import {
   autoAcceptsL,
   ITERATION_OPEN_STATUSES,
   limitedScout,
+  type ScoutAgentState,
+  scoutAgentChoice,
+  scoutAgentsWait,
   scoutBackoff,
   scoutFailureStreak,
-  scoutLimitWait,
+  scoutStartAgent,
   scoutWaitKind,
   splitUnfinishedRuns,
   templateSplits,
 } from '../config/flow.js';
 import { findTemplate, type HomePaths, type LoadedConfig } from '../config/load.js';
-import type { ProposalSourceConfig } from '../config/schema.js';
+import type { AgentConfig, ProposalSourceConfig, ScoutConfig } from '../config/schema.js';
 import { type Engine, estimateCost, InvalidStateError } from '../engine/engine.js';
 import {
   type IterationUpdate,
@@ -286,8 +289,9 @@ export interface ScoutingDeps {
 
 /**
  * The scouts of every repo: at most one per repo at a time, each reading the repo's target
- * branch in a temporary worktree with its agent read-only. The automatic scout waits while the
- * repo has work that goes on by itself, while the Master waits to upgrade, past the day's
+ * branch in a temporary worktree with its agent read-only; an agent out of quota gives way to the
+ * repo's next scout agent (`fallback_agents`, see scoutAgentChoice). The automatic scout waits
+ * while the repo has work that goes on by itself, while the Master waits to upgrade, past the day's
  * budget, within the set interval, while it backs off after scouts that found nothing or failed,
  * while its agent's quota is out or its agent cannot reach its API, and while enough proposals and
  * stuck Runs wait for a human.
@@ -407,6 +411,8 @@ export class Scouting {
       scout: cfg.scout
         ? {
             agent: cfg.scout.agent,
+            fallbackAgents: cfg.scout.fallback_agents,
+            fallback: last ? this.scoutFallback(last) : null,
             auto: cfg.scout.auto,
             intervalMinutes: cfg.scout.interval_minutes,
             maxProposals: cfg.scout.max_proposals,
@@ -443,7 +449,8 @@ export class Scouting {
    * passed, it is not backing off after scouts that found nothing or failed (see scoutBackoff:
    * the wait doubles with each such scout in a row, and ends once a scout files a proposal or the
    * target branch gets a new commit), and it is not waiting for the quota of an agent that ran
-   * out of it, nor for the API of an agent that could not reach it (see scoutLimitWait).
+   * out of it (with fallback agents, of all of them), nor for the API of an agent that could not
+   * reach it (see scoutAgentsWait).
    */
   async autoScoutWaiting<C extends ProposalSourceConfig>(
     source: ProposalSource<C>,
@@ -496,7 +503,7 @@ export class Scouting {
       }
     }
     wait = laterWait(wait, await this.scoutBackoffWait(repo, scouts, source.pollMinutes()));
-    wait = laterWait(wait, this.scoutAgentWait(scouts));
+    wait = laterWait(wait, this.scoutAgentWait(scouts, scout));
     if (wait) return wait;
     // Do not pile up work nobody has looked at: proposals and Runs stuck waiting for a human.
     const pending = await source.holdingProposals(repo, cfg, scouts);
@@ -508,16 +515,21 @@ export class Scouting {
   }
 
   /**
-   * The wait for the quota after the scout's agent ran out of it or was rate-limited, or for its
-   * API after it could not reach it, if it holds the scout now (see scoutLimitWait). `scouts`:
-   * the repo's, newest first.
+   * The wait for the quota after the scout's agent ran out of it or was rate-limited (with fallback
+   * agents, until the first of them is back once every one is out), or for its API after it could
+   * not reach it, if it holds the scout now (see scoutAgentsWait). `scouts`: the repo's, newest
+   * first.
    */
-  private scoutAgentWait(scouts: Scout[]): (ScoutWait & { until: string }) | null {
+  private scoutAgentWait(
+    scouts: Scout[],
+    scoutCfg: ScoutConfig,
+  ): (ScoutWait & { until: string }) | null {
     const limited = limitedScout(scouts);
     if (!limited) return null;
     const resetAt = limited.status === 'rate_limited' ? this.scoutResetAt(limited) : undefined;
-    const limit = scoutLimitWait(scouts, resetAt);
+    const limit = scoutAgentsWait(scouts, scoutCfg, (id) => this.agentState(id), resetAt);
     if (!limit || Date.parse(limit.until) <= Date.now()) return null;
+    const agents = limit.agents;
     return {
       reason:
         limit.kind === 'unreachable'
@@ -525,12 +537,48 @@ export class Scouting {
               zh: '侦察的 Agent 连不上 API，等它恢复',
               en: "The scout's agent could not reach its API; waiting for it to come back",
             })
-          : t({
-              zh: '侦察遇到额度用尽或限流，等额度恢复',
-              en: 'The scout ran out of quota or was rate-limited; waiting for the quota to come back',
-            }),
+          : agents
+            ? t({
+                zh: `侦察的 Agent（${joinList(agents)}）额度都用尽了，等最早恢复的那个`,
+                en: `The scout's agents (${joinList(agents)}) are all out of quota; waiting for the first to come back`,
+              })
+            : t({
+                zh: '侦察遇到额度用尽或限流，等额度恢复',
+                en: 'The scout ran out of quota or was rate-limited; waiting for the quota to come back',
+              }),
       until: limit.until,
     };
+  }
+
+  /**
+   * What the choice of a scout's agent goes by (`scoutAgentChoice`): whether the agent can scout
+   * (enabled, of a CLI that runs read-only), and when its quota is expected back while it is out
+   * of it, across its Runs and scouts (the engine's `quotas`).
+   */
+  private agentState(agentId: string): ScoutAgentState {
+    const usable = this.scoutRunner(agentId) !== null;
+    const limit = usable ? this.deps.engine.quotas.limit(agentId) : null;
+    return { usable, quotaUntil: limit ? Date.parse(limit.until) : null };
+  }
+
+  /** The agent and its adapter when it can scout: enabled, of a CLI that runs read-only. */
+  private scoutRunner(agentId: string): { agent: AgentConfig; adapter: AgentAdapter } | null {
+    const agent = this.cfg.agents.get(agentId);
+    const adapter = agent ? this.deps.adapters.get(agent.cli) : undefined;
+    return agent && adapter?.supportsReadOnly ? { agent, adapter } : null;
+  }
+
+  /**
+   * The fallback agent the scout ran with, and the agents it switched from, as its `scout.started`
+   * event records them; null when it ran with the repo's `scout.agent`.
+   */
+  private scoutFallback(scout: Scout): { agent: string; from: string[] } | null {
+    const event = this.deps.store
+      .listEventsOfType('scout.started', scout.startedAt)
+      .find((e) => e.data.scoutId === scout.id);
+    const from = event?.data.fallbackFrom;
+    if (!Array.isArray(from) || from.length === 0) return null;
+    return { agent: scout.agentId, from: from.filter((a): a is string => typeof a === 'string') };
   }
 
   /**
@@ -639,37 +687,100 @@ export class Scouting {
         }),
       );
     }
+    // With fallback agents, an agent known to be out of quota gives way to the next one.
+    const start = scoutStartAgent(scoutCfg, (id) => this.agentState(id));
+    const runner = this.scoutRunner(start.agentId) ?? { agent, adapter };
     this.scouting.set(repo.id, { scoutId: '' });
     try {
       const issuesRepo = await source.prepareScout(repo, cfg);
-      const scout = this.deps.store.tx(() => {
-        const s = this.deps.store.createScout({
-          repoId: repo.id,
-          issuesRepo,
-          trigger,
-          goal: goal ?? null,
-          agentId: agent.id,
-          model: agent.model,
-          logPath: '',
-        });
-        const logPath = join(this.deps.paths.logsDir, 'scouts', `${s.id}.jsonl`);
-        this.deps.store.event(null, 'scout.started', {
-          scoutId: s.id,
-          repo: name,
-          trigger,
-          goal: s.goal,
-        });
-        return this.deps.store.updateScout(s.id, { logPath });
+      const fallbackFrom = runner.agent.id === agent.id ? [] : start.fallbackFrom;
+      const scout = this.createScout(repo, issuesRepo, trigger, goal ?? null, runner.agent, {
+        fallbackFrom,
       });
       const entry: ScoutEntry = { scoutId: scout.id };
       this.scouting.set(repo.id, entry);
-      entry.done = this.runScout(source, scout, repo, cfg, adapter, entry).finally(() => {
-        this.scouting.delete(repo.id);
-      });
+      entry.done = this.scoutWithFallbacks(source, scout, repo, cfg, runner.adapter, entry).finally(
+        () => {
+          this.scouting.delete(repo.id);
+        },
+      );
       return scout;
     } catch (err) {
       this.scouting.delete(repo.id);
       throw err;
+    }
+  }
+
+  /**
+   * Record a scout of the repo with `agent`, and its `scout.started` event, which names the agent
+   * and, for a fallback agent, the agents the scout switched from, out of quota (`fallbackFrom`).
+   */
+  private createScout(
+    repo: Repo,
+    issuesRepo: string,
+    trigger: Scout['trigger'],
+    goal: string | null,
+    agent: AgentConfig,
+    { fallbackFrom }: { fallbackFrom: string[] },
+  ): Scout {
+    const store = this.deps.store;
+    return store.tx(() => {
+      const s = store.createScout({
+        repoId: repo.id,
+        issuesRepo,
+        trigger,
+        goal,
+        agentId: agent.id,
+        model: agent.model,
+        logPath: '',
+      });
+      const logPath = join(this.deps.paths.logsDir, 'scouts', `${s.id}.jsonl`);
+      store.event(null, 'scout.started', {
+        scoutId: s.id,
+        repo: repo.name,
+        trigger,
+        goal: s.goal,
+        agent: agent.id,
+        ...(fallbackFrom.length > 0 ? { fallbackFrom } : {}),
+      });
+      return store.updateScout(s.id, { logPath });
+    });
+  }
+
+  /**
+   * Run the scout; while its agent hits a limit, go on at once with the next of the repo's scout
+   * agents that is usable and not out of quota (`scoutAgentChoice`), as a new scout with the same
+   * trigger and direction, until one ends otherwise or none is left. Each scout keeps its own
+   * record, so that each agent's quota is told by its own (`agentQuotaLimit`); the one that hit
+   * the limit ends `rate_limited` as ever. The repo stays being scouted throughout (`entry`), so no
+   * other scout of it starts in between. Without fallback agents, a limit ends it.
+   */
+  private async scoutWithFallbacks<C extends ProposalSourceConfig>(
+    source: ProposalSource<C>,
+    first: Scout,
+    repo: Repo,
+    cfg: C,
+    adapter: AgentAdapter,
+    entry: ScoutEntry,
+  ): Promise<void> {
+    let scout = first;
+    let runWith = adapter;
+    const tried: string[] = [];
+    while ((await this.runScout(source, scout, repo, cfg, runWith, entry)) === 'rate_limited') {
+      tried.push(scout.agentId);
+      // The order is the settings' the scout started with; whether each agent can take over is
+      // told by the agents and quotas of now.
+      const scoutCfg = cfg.scout;
+      if (this.stopping || !scoutCfg) return;
+      const next = scoutAgentChoice(scoutCfg, (id) => this.agentState(id), tried);
+      const runner = next.agentId === null ? null : this.scoutRunner(next.agentId);
+      if (!runner) return;
+      scout = this.createScout(repo, scout.issuesRepo, scout.trigger, scout.goal, runner.agent, {
+        fallbackFrom: next.outOfQuota,
+      });
+      runWith = runner.adapter;
+      entry.scoutId = scout.id;
+      entry.exec = undefined;
     }
   }
 
@@ -718,6 +829,10 @@ export class Scouting {
     return isMasterSource(origin, { path: repo.path, github }) ? failure : null;
   }
 
+  /**
+   * Run one scout with its agent (`scout.agentId`) and record how it ended; `rate_limited` when
+   * its agent hit a limit (`scoutRateLimited`), so that the next agent may take over.
+   */
   private async runScout<C extends ProposalSourceConfig>(
     source: ProposalSource<C>,
     scout: Scout,
@@ -725,10 +840,10 @@ export class Scouting {
     cfg: C,
     adapter: AgentAdapter,
     entry: ScoutEntry,
-  ): Promise<void> {
+  ): Promise<'rate_limited' | 'ended'> {
     const store = this.deps.store;
     const scoutCfg = cfg.scout;
-    const agent = scoutCfg ? this.cfg.agents.get(scoutCfg.agent) : undefined;
+    const agent = scoutCfg ? this.cfg.agents.get(scout.agentId) : undefined;
     let cost: number | null = null;
     let workdir: string | undefined;
     try {
@@ -793,11 +908,11 @@ export class Scouting {
       if (this.stopping) throw new Interrupted();
       if (result.status !== 'completed' && result.errorKind === 'rate_limited') {
         this.scoutRateLimited(scout, repo, result, cost);
-        return;
+        return 'rate_limited';
       }
       if (result.status !== 'completed' && result.errorKind === 'unreachable') {
         this.scoutUnreachable(scout, repo, result, cost);
-        return;
+        return 'ended';
       }
       if (result.status !== 'completed') {
         throw new Error(
@@ -891,15 +1006,17 @@ export class Scouting {
     } finally {
       if (workdir) await dropWorktree(repo.path, workdir);
     }
+    return 'ended';
   }
 
   /**
    * The scout's agent ran out of quota or was rate-limited. That passes on its own and says
    * nothing about the repo, so the scout has not failed and does not count toward the back-off;
-   * the automatic scout waits for the quota instead (see scoutLimitWait). The CLI's reset time is
-   * in the `scout.rate_limited` event, which the wait reads it from (`scoutResetAt`). A time out of
-   * quota that lasts with work waiting for it, across the agent's scouts and Runs, is told to a
-   * human once, and once more when it is over (the engine's `checkQuotas`).
+   * the next of the repo's scout agents takes over if one can (`scoutWithFallbacks`), else the
+   * automatic scout waits for the quota (see scoutAgentsWait). The CLI's reset time is in the
+   * `scout.rate_limited` event, which the wait reads it from (`scoutResetAt`). A time out of quota
+   * that lasts with work waiting for it, across the agent's scouts and Runs, is told to a human
+   * once, and once more when it is over (the engine's `checkQuotas`).
    */
   private scoutRateLimited(
     scout: Scout,

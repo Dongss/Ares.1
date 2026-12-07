@@ -15,7 +15,7 @@
 import { type Document, isMap } from 'yaml';
 import { z } from 'zod';
 import type { RepoSourceInput } from '../api/types.js';
-import { join as joinList, t } from '../i18n.js';
+import { t } from '../i18n.js';
 import { errorMessage } from '../util.js';
 import {
   backlogConfigKey,
@@ -25,7 +25,6 @@ import {
   type LoadedConfig,
 } from './load.js';
 import {
-  type AgentConfig,
   AutoAcceptSchema,
   BacklogRepoSchema,
   GitHubRepoSchema,
@@ -57,6 +56,7 @@ import {
 const scout = ScoutConfigSchema.shape;
 const ScoutInputSchema = z.strictObject({
   agent: scout.agent,
+  fallback_agents: scout.fallback_agents.unwrap().optional(),
   auto: scout.auto.unwrap().optional(),
   interval_minutes: scout.interval_minutes.unwrap().optional(),
   max_proposals: scout.max_proposals.unwrap().optional(),
@@ -140,7 +140,7 @@ const ENTRY_FIELDS = [
 
 /** The fields of the entry's mappings, in the order they are written. */
 const NESTED_FIELDS: Record<string, readonly string[]> = {
-  scout: ['agent', 'auto', 'interval_minutes', 'max_proposals'],
+  scout: ['agent', 'fallback_agents', 'auto', 'interval_minutes', 'max_proposals'],
   auto_accept: ['max_risk', 'max_size', 'max_per_day'],
 };
 
@@ -210,8 +210,6 @@ export interface SourceEditDeps {
   configFile: string;
   /** Why the configuration failed to load the last time it was loaded again; null if it loaded. */
   reloadError: string | null;
-  /** CLIs that can run an agent read-only, as the scout does. */
-  readOnlyClis: readonly string[];
   /**
    * The configuration as it would load with `configFile` as config.yaml, put to no use; it
    * applies that file's `language` to the whole Master all the same (see `saveRepoSource`).
@@ -226,7 +224,6 @@ export function watcherDeps(watcher: ConfigWatcher, configFile: string): SourceE
   return {
     configFile,
     reloadError: watcher.status().reloadError?.message ?? null,
-    readOnlyClis: watcher.readOnlyClis,
     loadCandidate: (file) => watcher.loadCandidate({ configFile: file }),
     reload: () => watcher.reload(),
   };
@@ -253,9 +250,9 @@ export class SourceEditInvalid extends Error {
  * nothing, when the configuration does not load as it is (the last reload failed, or config.yaml
  * cannot be read or loaded now); a missing config.yaml counts as an empty one. The edited text is
  * loaded first as the Master would load it, from a file beside config.yaml; a SourceEditInvalid
- * lists what is wrong with it, with config.yaml left as it was: an invalid config.yaml, the
- * repo's problems as the loading rules find them (a missing template, a scout agent that is
- * missing or disabled, deliver without push, ...), and a scout agent that cannot run read-only.
+ * lists what is wrong with it, with config.yaml left as it was: an invalid config.yaml, and the
+ * repo's problems as the loading rules find them (a missing template, a scout agent or fallback
+ * agent that is missing, disabled or of a CLI that cannot run read-only, deliver without push, ...).
  * Problems elsewhere, there before, do not stop it. Otherwise the file takes config.yaml's place
  * in one rename (`replaceChecked`), so nothing ever reads it half written. Returns whether the
  * reload put the new configuration in use.
@@ -285,49 +282,23 @@ export function saveRepoSource(
     throw new SourceEditConflict(unloadable(errorMessage(err)));
   }
   replaceChecked(deps.configFile, edited, (temp) => {
-    const problems = candidateProblems(deps, temp, repo, input);
+    const problems = candidateProblems(deps, temp, repo);
     if (problems.length > 0) throw new SourceEditInvalid(problems);
   });
   return deps.reload();
 }
 
 /** What is wrong with `repo`'s settings once `file` is loaded as config.yaml. */
-function candidateProblems(
-  deps: SourceEditDeps,
-  file: string,
-  repo: string,
-  input: RepoSourceInput,
-): string[] {
+function candidateProblems(deps: SourceEditDeps, file: string, repo: string): string[] {
   let candidate: LoadedConfig;
   try {
     candidate = deps.loadCandidate(file);
   } catch (err) {
     return err instanceof ConfigError ? [...err.problems] : [errorMessage(err)];
   }
+  // The loading rules check the scout's agents too: enabled, and of a CLI that runs read-only.
   const keys = [githubConfigKey(repo), gitlabConfigKey(repo), backlogConfigKey(repo)];
-  const problems = keys.flatMap((key) => candidate.errors[key] ?? []);
-  if (input.platform === 'none') return problems;
-  // The loading rules only ask that the scout's agent be enabled; scouting refuses it later if
-  // its CLI cannot run read-only, and the dashboard tells that now.
-  const scout = candidate.master[input.platform]?.repos[repo]?.scout;
-  const agent = scout ? candidate.agents.get(scout.agent) : undefined;
-  if (agent && !deps.readOnlyClis.includes(agent.cli)) {
-    problems.push(scoutNotReadOnly(agent, deps.readOnlyClis));
-  }
-  return problems;
-}
-
-function scoutNotReadOnly(agent: AgentConfig, readOnlyClis: readonly string[]): string {
-  const readOnly = joinList(readOnlyClis);
-  return readOnly
-    ? t({
-        zh: `侦察要以只读方式运行，Agent ${agent.id} 的 CLI ${agent.cli} 不支持，请换用 ${readOnly} 的 Agent`,
-        en: `The scout runs read-only, which the CLI ${agent.cli} of agent ${agent.id} does not support; use an agent of ${readOnly}`,
-      })
-    : t({
-        zh: `侦察要以只读方式运行，Agent ${agent.id} 的 CLI ${agent.cli} 不支持，请换用支持只读的 CLI 的 Agent`,
-        en: `The scout runs read-only, which the CLI ${agent.cli} of agent ${agent.id} does not support; use an agent of a CLI that supports read-only`,
-      });
+  return keys.flatMap((key) => candidate.errors[key] ?? []);
 }
 
 function unloadable(reason: string): string {

@@ -510,10 +510,15 @@ export function agentUsesLines(uses: AgentUses): string[] {
     });
   });
   const scouts = uses.scouts.map((u) =>
-    t({
-      zh: `仓库 ${u.repo} 的侦察（${sourceName(u.source)}）`,
-      en: `The scout of repo ${u.repo} (${sourceName(u.source)})`,
-    }),
+    u.fallback
+      ? t({
+          zh: `仓库 ${u.repo} 的侦察的后备 Agent（${sourceName(u.source)}）`,
+          en: `A fallback agent of the scout of repo ${u.repo} (${sourceName(u.source)})`,
+        })
+      : t({
+          zh: `仓库 ${u.repo} 的侦察（${sourceName(u.source)}）`,
+          en: `The scout of repo ${u.repo} (${sourceName(u.source)})`,
+        }),
   );
   return [...templates, ...scouts];
 }

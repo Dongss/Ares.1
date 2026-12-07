@@ -84,11 +84,16 @@ import {
   roomUnderMaxRuns,
   runsAgent,
   runsNoCommands,
+  type ScoutAgentState,
   SERVICE_CONTAINER_PREFIX,
+  scoutAgentChoice,
+  scoutAgentOrder,
+  scoutAgentsWait,
   scoutApiContact,
   scoutBackoff,
   scoutFailureStreak,
   scoutLimitWait,
+  scoutStartAgent,
   scoutWaitKind,
   serviceContainerName,
   sourceConfigKey,
@@ -1101,7 +1106,13 @@ stages:
           },
           busy: {
             template: 'self-dev',
-            scout: { agent: 'claude-reviewer', auto: true, interval_minutes: 0, max_proposals: 5 },
+            scout: {
+              agent: 'claude-reviewer',
+              fallback_agents: [],
+              auto: true,
+              interval_minutes: 0,
+              max_proposals: 5,
+            },
             auto_accept: { max_risk: 'low', max_size: 'M', max_per_day: 2 },
             auto_merge: true,
             daily_budget_usd: 7.5,
@@ -1200,6 +1211,86 @@ backlog:
       });
       expect(cfg.warnings).toEqual({});
       expect(Object.keys(cfg.master.backlog?.repos ?? {})).toEqual(['app', 'scouted', 'local']);
+    });
+
+    describe("the scout's agents", () => {
+      /** The default agents, and others of every CLI; claude-code and codex run read-only. */
+      function loadScouts(repos: string, lang = '') {
+        const paths = home();
+        const agents = readFileSync(paths.agentsFile, 'utf8');
+        writeFile(
+          paths.agentsFile,
+          `${agents}
+  codex-reviewer: { cli: codex, model: gpt-5 }
+  grok: { cli: cursor-agent, model: grok }
+  off: { cli: claude-code, model: haiku, enabled: false }
+`,
+        );
+        writeFile(paths.configFile, `${lang}backlog:\n  repos:\n${repos}`);
+        return loadConfig(
+          paths,
+          ['claude-code', 'codex', 'cursor-agent'],
+          ['claude-code', 'codex'],
+        );
+      }
+
+      it('takes fallback agents in order, none by default', () => {
+        const cfg = loadScouts(`    a: { template: self-dev, scout: { agent: claude-reviewer } }
+    b:
+      template: self-dev
+      scout: { agent: claude-reviewer, fallback_agents: [codex-reviewer, claude-coder] }
+`);
+        expect(cfg.errors).toEqual({});
+        const repos = cfg.master.backlog?.repos ?? {};
+        expect(repos.a?.scout?.fallback_agents).toEqual([]);
+        expect(repos.b?.scout?.fallback_agents).toEqual(['codex-reviewer', 'claude-coder']);
+      });
+
+      it('disables the repo whose scout or fallback agent is missing, disabled or not read-only', () => {
+        const cfg = loadScouts(`    writer: { template: self-dev, scout: { agent: grok } }
+    fallbacks:
+      template: self-dev
+      scout:
+        agent: claude-reviewer
+        fallback_agents: [nobody, off, grok, claude-reviewer, codex-reviewer, codex-reviewer]
+    fine: { template: self-dev, scout: { agent: codex-reviewer, fallback_agents: [claude-coder] } }
+`);
+        expect(cfg.errors).toEqual({
+          [backlogConfigKey('writer')]: [
+            '侦察要以只读方式运行，Agent grok 的 CLI cursor-agent 不支持，请换用 claude-code、codex 的 Agent',
+          ],
+          [backlogConfigKey('fallbacks')]: [
+            '侦察的后备 Agent nobody 不存在或未启用',
+            '侦察的后备 Agent off 不存在或未启用',
+            '侦察要以只读方式运行，后备 Agent grok 的 CLI cursor-agent 不支持，请换用 claude-code、codex 的 Agent',
+            '侦察的后备 Agent claude-reviewer 就是 scout.agent 本身，换不了：从 fallback_agents 里删掉它',
+            '侦察的后备 Agent codex-reviewer 在 fallback_agents 里写了两次',
+          ],
+        });
+        expect(cfg.warnings).toEqual({});
+        // What the schema refuses stops config.yaml as a whole, as with any other field.
+        expect(() =>
+          loadScouts('    x: { template: self-dev, scout: { agent: a, fallback_agents: [""] } }\n'),
+        ).toThrow(/fallback_agents/);
+        expect(() =>
+          loadScouts('    x: { template: self-dev, scout: { agent: a, fallback_agents: b } }\n'),
+        ).toThrow(/fallback_agents/);
+      });
+
+      it('says so in English', () => {
+        const cfg = loadScouts(
+          '    x: { template: self-dev, scout: { agent: grok, fallback_agents: [grok, off, codex-reviewer, codex-reviewer] } }\n',
+          'language: en\n',
+        );
+        const problems = cfg.errors[backlogConfigKey('x')] ?? [];
+        expect(problems).toEqual([
+          'The scout runs read-only, which the CLI cursor-agent of agent grok does not support; use an agent of claude-code, codex',
+          "The scout's fallback agent grok is scout.agent itself, so nothing to switch to: remove it from fallback_agents",
+          "The scout's fallback agent off does not exist or is disabled",
+          "The scout's fallback agent codex-reviewer is in fallback_agents twice",
+        ]);
+        for (const problem of problems) expect(problem).not.toMatch(/[一-鿿]/);
+      });
     });
 
     it('reads push and the remote it goes by, and refuses a remote name git may not take', () => {
@@ -1445,7 +1536,13 @@ backlog:
           deep: {
             issues_repo: 'acme/platform/tools/deep',
             template: 'self-dev',
-            scout: { agent: 'claude-reviewer', auto: false, interval_minutes: 0, max_proposals: 5 },
+            scout: {
+              agent: 'claude-reviewer',
+              fallback_agents: [],
+              auto: false,
+              interval_minutes: 0,
+              max_proposals: 5,
+            },
             auto_accept: { max_risk: 'low', max_size: 'M', max_per_day: 2 },
             auto_merge: true,
             daily_budget_usd: 4,
@@ -5034,6 +5131,154 @@ describe('scoutLimitWait', () => {
   });
 });
 
+describe("the scout's fallback agents", () => {
+  const at = (min: number) => Date.UTC(2026, 10, 20, 0, min);
+  const iso = (min: number) => new Date(at(min)).toISOString();
+  /** Every agent usable and with its quota, but those of `limits` (agent → quota back at minute). */
+  const states =
+    (limits: Record<string, number> = {}, unusable: string[] = []) =>
+    (id: string): ScoutAgentState => ({
+      usable: !unusable.includes(id),
+      quotaUntil: limits[id] === undefined ? null : at(limits[id]),
+    });
+  const scout = { agent: 'a', fallback_agents: ['b', 'c'] };
+
+  it('takes the agent, then the fallback agents in order, each once', () => {
+    expect(scoutAgentOrder(scout)).toEqual(['a', 'b', 'c']);
+    expect(scoutAgentOrder({ agent: 'a', fallback_agents: [] })).toEqual(['a']);
+    expect(scoutAgentOrder({ agent: 'a', fallback_agents: ['b', 'a', 'b'] })).toEqual(['a', 'b']);
+  });
+
+  it('chooses the first usable agent with its quota, telling those passed over for theirs', () => {
+    expect(scoutAgentChoice(scout, states())).toEqual({
+      agentId: 'a',
+      outOfQuota: [],
+      until: null,
+    });
+    expect(scoutAgentChoice(scout, states({ a: 300 }))).toEqual({
+      agentId: 'b',
+      outOfQuota: ['a'],
+      until: null,
+    });
+    // An agent that cannot scout is passed over without being told.
+    expect(scoutAgentChoice(scout, states({ a: 300 }, ['b']))).toEqual({
+      agentId: 'c',
+      outOfQuota: ['a'],
+      until: null,
+    });
+    // The agents a scout already ran with that hit a limit count as out of quota.
+    expect(scoutAgentChoice(scout, states(), ['a'])).toEqual({
+      agentId: 'b',
+      outOfQuota: ['a'],
+      until: null,
+    });
+    expect(scoutAgentChoice(scout, states({ b: 90 }), ['a'])).toEqual({
+      agentId: 'c',
+      outOfQuota: ['a', 'b'],
+      until: null,
+    });
+  });
+
+  it('chooses none once every one is out of quota, telling when the first is back', () => {
+    expect(scoutAgentChoice(scout, states({ a: 300, b: 120, c: 200 }))).toEqual({
+      agentId: null,
+      outOfQuota: ['a', 'b', 'c'],
+      until: at(120),
+    });
+    // A tried agent whose limit says no time counts all the same, with no time of its own.
+    expect(scoutAgentChoice(scout, states({ b: 120, c: 200 }), ['a'])).toEqual({
+      agentId: null,
+      outOfQuota: ['a', 'b', 'c'],
+      until: at(120),
+    });
+    expect(scoutAgentChoice(scout, states({}, ['a', 'b', 'c']))).toEqual({
+      agentId: null,
+      outOfQuota: [],
+      until: null,
+    });
+    // Without fallback agents, once its agent hit a limit there is nothing to switch to.
+    expect(scoutAgentChoice({ agent: 'a', fallback_agents: [] }, states(), ['a'])).toEqual({
+      agentId: null,
+      outOfQuota: ['a'],
+      until: null,
+    });
+  });
+
+  it('starts a scout with its agent unless a fallback agent takes over from it', () => {
+    // Without fallback agents: its agent, out of quota or not, as ever.
+    expect(scoutStartAgent({ agent: 'a', fallback_agents: [] }, states({ a: 300 }))).toEqual({
+      agentId: 'a',
+      fallbackFrom: [],
+    });
+    expect(scoutStartAgent(scout, states())).toEqual({ agentId: 'a', fallbackFrom: [] });
+    expect(scoutStartAgent(scout, states({ a: 300, b: 100 }))).toEqual({
+      agentId: 'c',
+      fallbackFrom: ['a', 'b'],
+    });
+    // Every one out of quota: its agent all the same.
+    expect(scoutStartAgent(scout, states({ a: 300, b: 100, c: 200 }))).toEqual({
+      agentId: 'a',
+      fallbackFrom: [],
+    });
+  });
+
+  describe('scoutAgentsWait', () => {
+    /** A scout that started at minute `min` and ran a minute. */
+    const record = (min: number, status: Scout['status']) => ({
+      status,
+      startedAt: iso(min),
+      endedAt: iso(min + 1),
+    });
+    // a hit its limit first, then b took over and hit its own: b's is the newest.
+    const chain = [record(11, 'rate_limited'), record(10, 'rate_limited')];
+
+    it('waits as before without fallback agents', () => {
+      const alone = { agent: 'a', fallback_agents: [] };
+      expect(scoutAgentsWait(chain, alone, states({ a: 30 }), at(200))).toEqual(
+        scoutLimitWait(chain, at(200)),
+      );
+      expect(scoutAgentsWait(chain, alone, states({ a: 30 }))).toEqual({
+        kind: 'rate_limited',
+        count: 2,
+        until: iso(12 + 10),
+      });
+      expect(scoutAgentsWait([record(10, 'completed')], alone, states({ a: 30 }))).toBeNull();
+    });
+
+    it('waits for the first of the agents to come back, not for the newest scout', () => {
+      // a's quota is back at minute 60, b's (the newest scout's) at 180.
+      expect(scoutAgentsWait(chain, scout, states({ a: 60, b: 180, c: 120 }), at(180))).toEqual({
+        kind: 'rate_limited',
+        count: 2,
+        until: iso(60),
+        agents: ['a', 'b', 'c'],
+      });
+    });
+
+    it('does not wait while one of them has its quota', () => {
+      expect(scoutAgentsWait(chain, scout, states({ a: 60, b: 180 }), at(180))).toBeNull();
+      expect(scoutAgentsWait(chain, scout, states({ a: 60, b: 180 }, ['c']), at(180))).toEqual({
+        kind: 'rate_limited',
+        count: 2,
+        until: iso(60),
+        agents: ['a', 'b'],
+      });
+    });
+
+    it('waits for an unreachable API as before: a fallback agent is for a quota', () => {
+      const outage = [record(12, 'unreachable'), ...chain];
+      expect(scoutAgentsWait(outage, scout, states())).toEqual(scoutLimitWait(outage));
+      expect(scoutAgentsWait(outage, scout, states())).toMatchObject({ kind: 'unreachable' });
+    });
+
+    it("waits for the newest scout's own limit when no agent tells when it is back", () => {
+      expect(scoutAgentsWait(chain, scout, states({}, ['a', 'b', 'c']), at(180))).toEqual(
+        scoutLimitWait(chain, at(180)),
+      );
+    });
+  });
+});
+
 describe('UNREACHABLE_WAIT', () => {
   it('waits 1, 2, 4, 8 minutes, then every 15, without end', () => {
     expect([1, 2, 3, 4, 5, 6, 100].map((n) => backoffMs(UNREACHABLE_WAIT, n))).toEqual([
@@ -6222,7 +6467,10 @@ describe('agentUses', () => {
       ],
       scouts: [],
     });
-    expect(agentUses(cfg, 'codex-reviewer').scouts).toEqual([{ repo: 'my-api', source: 'github' }]);
+    expect(agentUses(cfg, 'codex-reviewer').scouts).toEqual([
+      { repo: 'my-web', source: 'github', fallback: true },
+      { repo: 'my-api', source: 'github', fallback: false },
+    ]);
     expect(agentUses(cfg, 'claude-max')).toEqual({ templates: [], scouts: [] });
   });
 });

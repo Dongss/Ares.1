@@ -198,6 +198,48 @@ export function scoutPlan(scout: NonNullable<GitHubRepoStatus['scout']>): string
 }
 
 /**
+ * The scout's agents as the 「侦察」 row of the requirements page names them: its agent, then its
+ * fallback agents (`fallback_agents`) in the order it switches to them.
+ */
+export function scoutAgentsText(
+  scout: Pick<NonNullable<GitHubRepoStatus['scout']>, 'agent' | 'fallbackAgents'>,
+): string {
+  if (scout.fallbackAgents.length === 0) return scout.agent;
+  const fallbacks = join(scout.fallbackAgents);
+  return t({
+    zh: `${scout.agent}（额度用尽时依次换用 ${fallbacks}）`,
+    en: `${scout.agent} (then ${fallbacks} when out of quota)`,
+  });
+}
+
+/**
+ * A fallback agent a scout ran with, and the agents it switched from (`from`: out of quota, in the
+ * order it took them): 「后备 Agent b（a 额度用尽）」.
+ */
+export function fallbackAgentText(agent: string, from: readonly string[]): string {
+  if (from.length === 0) return t({ zh: `后备 Agent ${agent}`, en: `the fallback agent ${agent}` });
+  return t({
+    zh: `后备 Agent ${agent}（${join(from)} 额度用尽）`,
+    en: `the fallback agent ${agent} (${join(from)} out of quota)`,
+  });
+}
+
+/**
+ * What the 「侦察」 row says of the latest scout when it ran with a fallback agent: that it is
+ * scouting with it, or that the last scout did; null when it ran with the scout's own agent.
+ */
+export function scoutFallbackText(
+  scout: Pick<NonNullable<GitHubRepoStatus['scout']>, 'fallback' | 'running'>,
+): string | null {
+  const fallback = scout.fallback;
+  if (!fallback) return null;
+  const which = fallbackAgentText(fallback.agent, fallback.from);
+  return scout.running
+    ? t({ zh: `正在用${which}侦察`, en: `Scouting with ${which}` })
+    : t({ zh: `上次侦察用的是${which}`, en: `The last scout ran with ${which}` });
+}
+
+/**
  * Why a scout by hand takes no direction now: the repo's iteration under way, until which a scout
  * plans no other iteration (POST /api/scouts refuses a goal); null when it takes one.
  */

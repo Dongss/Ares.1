@@ -28,6 +28,7 @@ import {
   type MasterConfig,
   MasterConfigSchema,
   type ProposalSourceConfig,
+  type ScoutConfig,
   type SourceFile,
   type TemplateFile,
   TemplateSchema,
@@ -328,7 +329,13 @@ export function loadConfig(
   // warnings.
   const repoWarnings: string[] = [];
   const checkSource = (name: string, repo: ProposalSourceConfig): string[] => {
-    const checked = proposalSourceProblems(name, repo, { templates, repoTemplates }, agents);
+    const checked = proposalSourceProblems(
+      name,
+      repo,
+      { templates, repoTemplates },
+      agents,
+      readOnlyClis,
+    );
     repoWarnings.push(...checked.warnings);
     return checked.problems;
   };
@@ -576,12 +583,14 @@ function loadTemplateSource(
 /**
  * What GitHub, GitLab and local backlog repos share, checked against the templates and agents:
  * problems disable the repo; warnings are about settings that work, but likely not as meant.
+ * `readOnlyClis`: the CLIs that can run an agent read-only, as the scout's agents must.
  */
 function proposalSourceProblems(
   name: string,
   repo: ProposalSourceConfig,
   cfg: Pick<LoadedConfig, 'templates' | 'repoTemplates'>,
   agents: Map<string, AgentConfig>,
+  readOnlyClis: readonly string[],
 ): { problems: string[]; warnings: string[] } {
   const problems: string[] = [];
   const warnings: string[] = [];
@@ -601,15 +610,82 @@ function proposalSourceProblems(
       }),
     );
   }
-  if (repo.scout && !agents.has(repo.scout.agent)) {
+  if (repo.scout) problems.push(...scoutAgentProblems(repo.scout, agents, readOnlyClis));
+  return { problems, warnings };
+}
+
+/**
+ * What is wrong with the agents a repo's scout runs with: `agent` and each of `fallback_agents`
+ * must be an enabled agent of a CLI that can run read-only (`readOnlyClis`), and a fallback agent
+ * must be neither `agent` nor given twice.
+ */
+function scoutAgentProblems(
+  scout: ScoutConfig,
+  agents: Map<string, AgentConfig>,
+  readOnlyClis: readonly string[],
+): string[] {
+  const problems: string[] = [];
+  const agent = agents.get(scout.agent);
+  if (!agent) {
     problems.push(
       t({
-        zh: `侦察用的 Agent ${repo.scout.agent} 不存在或未启用`,
-        en: `Scout agent ${repo.scout.agent} does not exist or is disabled`,
+        zh: `侦察用的 Agent ${scout.agent} 不存在或未启用`,
+        en: `Scout agent ${scout.agent} does not exist or is disabled`,
       }),
     );
+  } else if (!readOnlyClis.includes(agent.cli)) {
+    problems.push(scoutNotReadOnly(agent, false, readOnlyClis));
   }
-  return { problems, warnings };
+  const seen = new Set([scout.agent]);
+  for (const id of scout.fallback_agents) {
+    if (seen.has(id)) {
+      problems.push(
+        id === scout.agent
+          ? t({
+              zh: `侦察的后备 Agent ${id} 就是 scout.agent 本身，换不了：从 fallback_agents 里删掉它`,
+              en: `The scout's fallback agent ${id} is scout.agent itself, so nothing to switch to: remove it from fallback_agents`,
+            })
+          : t({
+              zh: `侦察的后备 Agent ${id} 在 fallback_agents 里写了两次`,
+              en: `The scout's fallback agent ${id} is in fallback_agents twice`,
+            }),
+      );
+      continue;
+    }
+    seen.add(id);
+    const fallback = agents.get(id);
+    if (!fallback) {
+      problems.push(
+        t({
+          zh: `侦察的后备 Agent ${id} 不存在或未启用`,
+          en: `The scout's fallback agent ${id} does not exist or is disabled`,
+        }),
+      );
+    } else if (!readOnlyClis.includes(fallback.cli)) {
+      problems.push(scoutNotReadOnly(fallback, true, readOnlyClis));
+    }
+  }
+  return problems;
+}
+
+/** The scout runs read-only, which `agent`'s CLI cannot; `fallback`: one of `fallback_agents`. */
+function scoutNotReadOnly(
+  agent: AgentConfig,
+  fallback: boolean,
+  readOnlyClis: readonly string[],
+): string {
+  const readOnly = joinList(readOnlyClis);
+  const zhAgent = fallback ? `后备 Agent ${agent.id}` : `Agent ${agent.id}`;
+  const enAgent = fallback ? `the fallback agent ${agent.id}` : `agent ${agent.id}`;
+  return readOnly
+    ? t({
+        zh: `侦察要以只读方式运行，${zhAgent} 的 CLI ${agent.cli} 不支持，请换用 ${readOnly} 的 Agent`,
+        en: `The scout runs read-only, which the CLI ${agent.cli} of ${enAgent} does not support; use an agent of ${readOnly}`,
+      })
+    : t({
+        zh: `侦察要以只读方式运行，${zhAgent} 的 CLI ${agent.cli} 不支持，请换用支持只读的 CLI 的 Agent`,
+        en: `The scout runs read-only, which the CLI ${agent.cli} of ${enAgent} does not support; use an agent of a CLI that supports read-only`,
+      });
 }
 
 /**

@@ -31,6 +31,13 @@ export const Level = z.enum(AGENT_LEVELS);
 export const ScoutConfigSchema = z.strictObject({
   /** An agent of a CLI that can run read-only (claude-code, codex); it runs read-only. */
   agent: z.string().min(1),
+  /**
+   * Agents the scout switches to, in this order, while the one before is out of quota or
+   * rate-limited (`scoutAgentChoice`); each, like `agent`, of a CLI that can run read-only.
+   */
+  fallback_agents: z
+    .array(z.string().min(1))
+    .default(() => [...REPO_SOURCE_DEFAULTS.scout.fallback_agents]),
   /** Scout on its own whenever the repo is idle; false = only from the dashboard. */
   auto: z.boolean().default(REPO_SOURCE_DEFAULTS.scout.auto),
   /** At least this many minutes between automatic scouts; 0 = no minimum. */

@@ -758,6 +758,8 @@ export interface RepoBacklogSettings extends RepoSourceSettings {
  */
 export interface RepoScoutInput {
   agent: string;
+  /** In the order the scout switches to them; left out (or empty) = none. */
+  fallback_agents?: string[];
   auto?: boolean;
   interval_minutes?: number;
   max_proposals?: number;
@@ -952,10 +954,14 @@ export interface AgentTemplateUse {
   stages: string[];
 }
 
-/** A repo whose AI scout is an agent: `scout.agent` of its requirements source in config.yaml. */
+/**
+ * A repo whose AI scout is an agent: `scout.agent` of its requirements source in config.yaml, or
+ * one of its `scout.fallback_agents` (`fallback`).
+ */
 export interface AgentScoutUse {
   repo: string;
   source: 'github' | 'gitlab' | 'backlog';
+  fallback: boolean;
 }
 
 /**
@@ -1268,6 +1274,17 @@ export interface ProposalSourceStatus {
   problems: string[];
   scout: {
     agent: string;
+    /**
+     * `fallback_agents`: the agents the scout switches to, in this order, while the one before is
+     * out of quota; empty when none.
+     */
+    fallbackAgents: string[];
+    /**
+     * The latest scout (the one running, if any) ran with a fallback agent: `agent`, switched to
+     * from `from`, the agents before it that were out of quota, in their order (from its
+     * `scout.started` event). null when it ran with `scout.agent`, or there is none.
+     */
+    fallback: { agent: string; from: string[] } | null;
     /** Scouts on its own when the repo is idle. */
     auto: boolean;
     /** At least this many minutes between automatic scouts; 0 = no minimum. */

@@ -91,6 +91,7 @@ import {
   RunOverridesSchema,
   replyTimeoutHours,
   rollbackTarget,
+  type ScoutConfig,
   type StageDef,
   stageVerifyCommands,
   type TemplateFile,
@@ -1275,18 +1276,26 @@ export class Engine {
         if (!(err instanceof NotFoundError)) throw err;
       }
     }
-    const scouts = this.quotas.waitingScouts(agentId, (repo) => this.scoutsByItself(repo));
+    const scouts = this.quotas.waitingScouts(
+      agentId,
+      (repo) => this.autoScoutOf(repo),
+      (id) => {
+        const cli = this.cfg.agents.get(id)?.cli;
+        return cli !== undefined && this.deps.adapters.get(cli)?.supportsReadOnly === true;
+      },
+    );
     return { runs, scouts };
   }
 
   /**
-   * Whether the repo's scout starts by itself: `scout.auto` of its entry under the source its
-   * requirements come from (`requirementSource`).
+   * The repo's scout settings when its scout starts by itself (`scout.auto` of its entry under the
+   * source its requirements come from, `requirementSource`); null when it does not.
    */
-  private scoutsByItself(repo: Pick<Repo, 'name'>): boolean {
+  private autoScoutOf(repo: Pick<Repo, 'name'>): ScoutConfig | null {
     const source = requirementSource(this.cfg.master, repo.name);
-    if (!source) return false;
-    return this.cfg.master[source]?.repos[repo.name]?.scout?.auto === true;
+    if (!source) return null;
+    const scout = this.cfg.master[source]?.repos[repo.name]?.scout;
+    return scout?.auto === true ? scout : null;
   }
 
   /**

@@ -20,8 +20,11 @@ import {
   quotaNotifyAt,
   quotaRestoredAt,
   quotaTold,
-  scoutLimitWait,
+  type ScoutAgentState,
+  scoutAgentOrder,
+  scoutAgentsWait,
 } from '../config/flow.js';
+import type { ScoutConfig } from '../config/schema.js';
 import type { Store } from '../store/store.js';
 import type { EventRow, Repo } from '../store/types.js';
 
@@ -77,25 +80,46 @@ export class AgentQuotas {
 
   /**
    * How many registered repos' automatic scouts wait for the quota of `agentId` now: the repo
-   * scouts by itself (`autoScout`), its newest scout that counts (`limitedScout`) hit a limit of
-   * that agent, and the wait after it (`scoutLimitWait`, with the reset time its
-   * `scout.rate_limited` gives) has not ended.
+   * scouts by itself (`scoutOf` gives its scout settings, null when it does not), its newest scout
+   * that counts (`limitedScout`) hit a limit, and the wait after it (`scoutAgentsWait`, with the
+   * reset time its `scout.rate_limited` gives) has not ended and is for that agent: the newest
+   * scout's, or with fallback agents, any of the repo's scout agents, all out of quota, it waits
+   * for the first of. A repo whose scout can go on with a fallback agent waits for none.
+   * `usable`: whether an agent can scout (enabled, of a CLI that runs read-only).
    */
-  waitingScouts(agentId: string, autoScout: (repo: Repo) => boolean): number {
+  waitingScouts(
+    agentId: string,
+    scoutOf: (repo: Repo) => Pick<ScoutConfig, 'agent' | 'fallback_agents'> | null,
+    usable: (agentId: string) => boolean,
+  ): number {
     const now = this.now();
+    // What the scout itself chooses its agent by (the Scouting's `agentState`).
+    const state = (id: string): ScoutAgentState => {
+      if (!usable(id)) return { usable: false, quotaUntil: null };
+      const limit = this.limit(id);
+      return { usable: true, quotaUntil: limit ? Date.parse(limit.until) : null };
+    };
     let count = 0;
     for (const repo of this.store.listRepos()) {
-      if (!autoScout(repo)) continue;
+      const scoutCfg = scoutOf(repo);
+      if (!scoutCfg) continue;
       const scouts = this.store.listScouts({ repoId: repo.id, limit: 200 });
       const limited = limitedScout(scouts);
-      if (limited?.status !== 'rate_limited' || limited.agentId !== agentId) continue;
+      if (limited?.status !== 'rate_limited') continue;
+      if (limited.agentId !== agentId && !scoutAgentOrder(scoutCfg).includes(agentId)) continue;
       const event = this.store
         .listEventsOfType('scout.rate_limited', limited.startedAt)
         .find((e) => e.data.scoutId === limited.id);
       const retryAt = event?.data.retryAt;
       const reset = typeof retryAt === 'string' ? Date.parse(retryAt) : Number.NaN;
-      const wait = scoutLimitWait(scouts, Number.isNaN(reset) ? undefined : reset);
-      if (wait && Date.parse(wait.until) > now) count++;
+      const wait = scoutAgentsWait(
+        scouts,
+        scoutCfg,
+        state,
+        Number.isNaN(reset) ? undefined : reset,
+      );
+      if (!wait || Date.parse(wait.until) <= now) continue;
+      if ((wait.agents ?? [limited.agentId]).includes(agentId)) count++;
     }
     return count;
   }

@@ -150,6 +150,8 @@ interface ConfigOptions {
   maxAttempts?: number;
   /** poll_minutes; omitted = the default (5). */
   pollMinutes?: number;
+  /** scout.fallback_agents; omitted = none. */
+  fallbackAgents?: string[];
 }
 
 const config = (opts: ConfigOptions = {}) => {
@@ -162,6 +164,7 @@ ${opts.pollMinutes === undefined ? '' : `  poll_minutes: ${opts.pollMinutes}`}
       template: ${opts.template ?? 'dev'}
       scout:
         agent: scout
+${opts.fallbackAgents === undefined ? '' : `        fallback_agents: [${opts.fallbackAgents.join(', ')}]`}
         auto: ${opts.auto ?? false}
         interval_minutes: ${opts.intervalMinutes ?? 0}
         max_proposals: 3
@@ -1508,6 +1511,249 @@ describe('issues: scout', () => {
       expect(manual.status).toBe('rate_limited');
       elapse(t, 31 * MIN);
       // Out of quota all the same.
+      expect(t.master.engine.quotas.limit('scout')).not.toBeNull();
+      t.master.engine.checkQuotas();
+      expect(events(t, 'agent.quota_exhausted')).toEqual([]);
+    });
+  });
+
+  describe("switching to a fallback agent when the scout's agent is out of quota", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+      setLang('zh');
+    });
+    const MIN = 60_000;
+    const FALLBACK_AGENTS = `${AGENTS}
+  scout2:
+    cli: fake
+    model: scout2
+  scout3:
+    cli: fake
+    model: scout3
+`;
+    const waiting = (t: Harness) => t.master.issues.status().repos[0]?.scout?.waiting;
+    const limited =
+      (retryAt?: string): Script =>
+      () => ({
+        status: 'failed',
+        error: 'You have hit your limit',
+        errorKind: 'rate_limited',
+        ...(retryAt ? { retryAt } : {}),
+        costUsd: 0.05,
+      });
+    const work: Script = () => ({
+      structured: { gaps: [], proposals: [proposal('后备 Agent 找到的需求', 'high')] },
+    });
+    const nothing: Script = () => ({ structured: { gaps: [], proposals: [] } });
+    const inMinutes = (min: number) => new Date(Date.now() + min * MIN).toISOString();
+    const events = (t: Harness, type: string) =>
+      t.master.store.listEventsOfType(type, '1970-01-01T00:00:00.000Z').map((e) => e.data);
+
+    async function startWith(opts: ConfigOptions = {}): Promise<Harness> {
+      gh = new FakeGitHub();
+      h = await harness({ agents: FALLBACK_AGENTS, config: config(opts), github: gh });
+      oldTargetBranch(h);
+      return h;
+    }
+    /** The models the fake agents ran, in order. */
+    function calls(t: Harness, scripts: Record<string, Script>): string[] {
+      const ran: string[] = [];
+      for (const [model, script] of Object.entries(scripts)) {
+        t.scripts[model] = (ctx) => {
+          ran.push(model);
+          return script(ctx);
+        };
+      }
+      return ran;
+    }
+
+    it('goes on with the next agent at once, which files its proposals as usual', async () => {
+      const t = await startWith({ fallbackAgents: ['scout2', 'scout3'] });
+      const ran = calls(t, { scout: limited(inMinutes(30)), scout2: work, scout3: nothing });
+      const first = await t.master.issues.startScout('demo', 'manual');
+      expect(first.agentId).toBe('scout');
+      await scoutDone(t, first.id);
+
+      expect(ran).toEqual(['scout', 'scout2']);
+      const [fallback, limitedScout, ...rest] = t.master.store.listScouts();
+      expect(rest).toEqual([]);
+      expect(limitedScout).toMatchObject({
+        id: first.id,
+        status: 'rate_limited',
+        agentId: 'scout',
+      });
+      expect(fallback).toMatchObject({
+        status: 'completed',
+        agentId: 'scout2',
+        model: 'scout2',
+        trigger: 'manual',
+      });
+      // Its proposal is filed as an issue, as any scout's.
+      const issue = gh.get(fallback?.proposals[0]?.issue?.number ?? 0);
+      expect(issue.title).toBe('后备 Agent 找到的需求');
+      expect(issue.labels).toContain(LABELS.proposal);
+
+      // The events tell which agent took over from which; no failure.
+      expect(events(t, 'scout.started')).toEqual([
+        { scoutId: first.id, repo: 'demo', trigger: 'manual', goal: null, agent: 'scout' },
+        {
+          scoutId: fallback?.id,
+          repo: 'demo',
+          trigger: 'manual',
+          goal: null,
+          agent: 'scout2',
+          fallbackFrom: ['scout'],
+        },
+      ]);
+      expect(events(t, 'scout.rate_limited')).toHaveLength(1);
+      expect(events(t, 'scout.failed')).toEqual([]);
+      expect(events(t, 'scout.completed')).toHaveLength(1);
+      // The requirements page says the last scout ran with the fallback agent.
+      expect(t.master.issues.status().repos[0]?.scout).toMatchObject({
+        agent: 'scout',
+        fallbackAgents: ['scout2', 'scout3'],
+        fallback: { agent: 'scout2', from: ['scout'] },
+        running: false,
+      });
+      // It found work: no back-off, and the next scout starts with the fallback agent at once,
+      // the scout's own still out of quota.
+      expect(scoutBackoff(t.master.store.listScouts(), 5)).toBeNull();
+      const next = await t.master.issues.startScout('demo', 'manual');
+      expect(next.agentId).toBe('scout2');
+      await scoutDone(t, next.id);
+      expect(ran).toEqual(['scout', 'scout2', 'scout2']);
+      expect(events(t, 'scout.started').at(-1)).toMatchObject({
+        agent: 'scout2',
+        fallbackFrom: ['scout'],
+      });
+    });
+
+    it('takes the agents in order, passing over those out of quota, until one ends otherwise', async () => {
+      const t = await startWith({ fallbackAgents: ['scout2', 'scout3'] });
+      const ran = calls(t, { scout: limited(), scout2: limited(), scout3: nothing });
+      const first = await t.master.issues.startScout('demo', 'manual');
+      await scoutDone(t, first.id);
+      expect(ran).toEqual(['scout', 'scout2', 'scout3']);
+      expect(t.master.store.listScouts().map((s) => [s.agentId, s.status])).toEqual([
+        ['scout3', 'completed'],
+        ['scout2', 'rate_limited'],
+        ['scout', 'rate_limited'],
+      ]);
+      expect(events(t, 'scout.started').map((e) => e.fallbackFrom)).toEqual([
+        undefined,
+        ['scout'],
+        ['scout', 'scout2'],
+      ]);
+      expect(t.master.issues.status().repos[0]?.scout?.fallback).toEqual({
+        agent: 'scout3',
+        from: ['scout', 'scout2'],
+      });
+    });
+
+    it('without fallback agents ends at the limit, as it always did', async () => {
+      const t = await startWith({ auto: true });
+      const ran = calls(t, { scout: limited(), scout2: work });
+      await t.master.issues.poll();
+      const first = await scoutDone(t, t.master.store.listScouts()[0]?.id ?? '');
+      expect(ran).toEqual(['scout']);
+      expect(t.master.store.listScouts().map((s) => s.status)).toEqual(['rate_limited']);
+      expect(events(t, 'scout.started')).toEqual([
+        { scoutId: first.id, repo: 'demo', trigger: 'auto', goal: null, agent: 'scout' },
+      ]);
+      await t.master.issues.poll();
+      expect(t.master.store.listScouts()).toHaveLength(1);
+      expect(waiting(t)).toEqual({
+        reason: '侦察遇到额度用尽或限流，等额度恢复',
+        until: new Date(Date.parse(first.endedAt ?? '') + 5 * MIN).toISOString(),
+      });
+      expect(t.master.issues.status().repos[0]?.scout?.fallback).toBeNull();
+    });
+
+    it('waits for the first agent to come back once every one is out, not for the newest', async () => {
+      // scout's quota is back in 30 minutes; scout2's, the newest scout's, in 90.
+      const resetFirst = Date.now() + 30 * MIN;
+      const t = await startWith({ auto: true, fallbackAgents: ['scout2'] });
+      const ran = calls(t, {
+        scout: limited(new Date(resetFirst).toISOString()),
+        scout2: limited(inMinutes(90)),
+      });
+      await t.master.issues.poll();
+      await scoutDone(t, t.master.store.listScouts()[0]?.id ?? '');
+      expect(ran).toEqual(['scout', 'scout2']);
+      expect(t.master.store.listScouts().map((s) => s.status)).toEqual([
+        'rate_limited',
+        'rate_limited',
+      ]);
+      // Rate limits are no failure and no back-off, whichever agent hit them.
+      expect(events(t, 'scout.failed')).toEqual([]);
+      expect(scoutBackoff(t.master.store.listScouts(), 5)).toBeNull();
+
+      await t.master.issues.poll();
+      expect(t.master.store.listScouts()).toHaveLength(2);
+      const until = new Date(resetFirst + MIN).toISOString();
+      expect(waiting(t)).toEqual({
+        reason: '侦察的 Agent（scout、scout2）额度都用尽了，等最早恢复的那个',
+        until,
+      });
+
+      // Once scout's quota is back, the next poll scouts with it.
+      t.scripts.scout = nothing;
+      vi.useFakeTimers({ toFake: ['Date'], shouldAdvanceTime: true });
+      vi.setSystemTime(resetFirst + MIN - 1000);
+      await t.master.issues.poll();
+      expect(t.master.store.listScouts()).toHaveLength(2);
+      vi.setSystemTime(resetFirst + MIN + 1000);
+      await t.master.issues.poll();
+      const scouts = t.master.store.listScouts();
+      expect(scouts).toHaveLength(3);
+      const done = await scoutDone(t, scouts[0]?.id ?? '');
+      expect(done).toMatchObject({ agentId: 'scout', status: 'completed', trigger: 'auto' });
+    });
+
+    it('says in English which agents it waits for, and which took over', async () => {
+      const t = await startWith({ auto: true, fallbackAgents: ['scout2'] });
+      calls(t, { scout: limited(inMinutes(30)), scout2: limited(inMinutes(60)) });
+      setLang('en'); // after the Master started: it applies config.yaml's language
+      await t.master.issues.poll();
+      await scoutDone(t, t.master.store.listScouts()[0]?.id ?? '');
+      await t.master.issues.poll();
+      const reason = waiting(t)?.reason ?? '';
+      expect(reason).toBe(
+        "The scout's agents (scout, scout2) are all out of quota; waiting for the first to come back",
+      );
+      expect(reason).not.toMatch(/[一-鿿]/);
+    });
+
+    it('tells a human of every scout agent out of quota once all of them hold the automatic scout up', async () => {
+      const reset = inMinutes(120);
+      const t = await startWith({ auto: true, fallbackAgents: ['scout2'] });
+      calls(t, { scout: limited(reset), scout2: limited(reset) });
+      await t.master.issues.poll();
+      await scoutDone(t, t.master.store.listScouts()[0]?.id ?? '');
+      expect(t.master.store.listScouts().map((s) => [s.agentId, s.status])).toEqual([
+        ['scout2', 'rate_limited'],
+        ['scout', 'rate_limited'],
+      ]);
+      elapse(t, 31 * MIN);
+      t.master.engine.checkQuotas();
+      // The automatic scout waits for both, not only for the newest scout's agent: whichever
+      // comes back first, it scouts with.
+      const told = events(t, 'agent.quota_exhausted')
+        .map((e) => [e.agentId, e.waitingRuns, e.waitingScouts])
+        .sort();
+      expect(told).toEqual([
+        ['scout', 0, 1],
+        ['scout2', 0, 1],
+      ]);
+    });
+
+    it('tells nothing of the agent a fallback agent took over from: no scout waits for it', async () => {
+      const t = await startWith({ auto: true, fallbackAgents: ['scout2'] });
+      calls(t, { scout: limited(inMinutes(120)), scout2: nothing });
+      await t.master.issues.poll();
+      await scoutDone(t, t.master.store.listScouts()[0]?.id ?? '');
+      elapse(t, 31 * MIN);
+      // Out of quota all the same, but the repo scouts with scout2 meanwhile.
       expect(t.master.engine.quotas.limit('scout')).not.toBeNull();
       t.master.engine.checkQuotas();
       expect(events(t, 'agent.quota_exhausted')).toEqual([]);

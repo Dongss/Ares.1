@@ -47,6 +47,8 @@ import {
   RISK,
   remoteSyncLines,
   SCOUT_STATUS,
+  scoutAgentsText,
+  scoutFallbackText,
   scoutGoalBlocker,
   scoutGoalText,
   scoutPlan,
@@ -507,6 +509,7 @@ function SourceSettings(props: {
 }) {
   const { repo, config, extra } = props;
   const scout = repo.scout;
+  const fallback = scout ? scoutFallbackText(scout) : null;
   const template = config ? repoTemplateChoice(config, repo.name, repo.template) : null;
   const templateProblems = config ? repoTemplateProblems(config, repo.name) : [];
   return (
@@ -531,7 +534,7 @@ function SourceSettings(props: {
         <dd>
           {scout ? (
             <>
-              {scout.agent}
+              {scoutAgentsText(scout)}
               {t({ zh: '，', en: ', ' })}
               {scoutPlan(scout)}
               {scout.lastAt
@@ -540,6 +543,7 @@ function SourceSettings(props: {
                     en: `; last ${formatTime(scout.lastAt)}`,
                   })
                 : ''}
+              {fallback && <div className="muted">{fallback}</div>}
               {scout.auto && !scout.running && scout.waiting && (
                 <div className="muted">
                   {t({ zh: '现在没有自动侦察：', en: 'Not scouting by itself now: ' })}

@@ -87,8 +87,10 @@ describe('changing agents', () => {
         { repo: 'demo', file: 7, template: null, stages: [] },
       ],
       scouts: [
-        { repo: 'demo', source: 'backlog' },
-        { repo: 'x', source: 'svn' },
+        { repo: 'demo', source: 'backlog', fallback: false },
+        { repo: 'x', source: 'svn', fallback: false },
+        { repo: 'y', source: 'github' },
+        { repo: 'z', source: 'gitlab', fallback: true },
       ],
     };
     answer(409, { error: '还在用', uses });
@@ -96,7 +98,10 @@ describe('changing agents', () => {
     expect(err).toMatchObject({ message: '还在用', status: 409, problems: [] });
     expect(err.uses).toEqual({
       templates: [{ repo: null, file: 'dev.yaml', template: 'dev', stages: ['implement'] }],
-      scouts: [{ repo: 'demo', source: 'backlog' }],
+      scouts: [
+        { repo: 'demo', source: 'backlog', fallback: false },
+        { repo: 'z', source: 'gitlab', fallback: true },
+      ],
     });
   });
 
