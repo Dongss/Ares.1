@@ -1555,8 +1555,9 @@ export interface StatsBlocks {
 /**
  * GET /api/stats?range=today|7d|30d|all&repo=<id or name>: totals summed by the Master for
  * the Stats page. Each record counts by when it happened: Runs and Tasks by creation, executions and
- * scouts by start, approvals by request, blocks by when the Run got blocked. Per-Run figures
- * (rounds, durations, average cost) cover the whole life of the Runs created in the range.
+ * scouts by start, agents' trials by end, approvals by request, blocks by when the Run got
+ * blocked. Per-Run figures (rounds, durations, average cost) cover the whole life of the Runs
+ * created in the range.
  */
 export interface StatsView {
   range: StatsRange;
@@ -1602,9 +1603,22 @@ export interface StatsView {
     unknownAttempts: number;
     /** Completed scouts without a known cost. */
     unknownScouts: number;
-    /** Local days ("YYYY-MM-DD") that had any execution or scout, oldest first. */
-    byDay: { day: string; runsUsd: number; scoutsUsd: number }[];
-    /** Repos with any execution or scout, by name. */
+    /**
+     * Known cost of the agents' trial runs from the dashboard (`agent.trialed` events, by when
+     * they ended). A trial is no repo's: it is left out of `byRepo`, and 0 when a repo is chosen.
+     */
+    trialsUsd: number;
+    /**
+     * Trials that started their CLI without a known cost (neither reported nor estimated from a
+     * price); one whose CLI is not installed cost nothing. 0 when a repo is chosen.
+     */
+    unknownTrials: number;
+    /**
+     * Local days ("YYYY-MM-DD") that had any execution, scout or trial, oldest first. `trialsUsd`
+     * is 0 when a repo is chosen.
+     */
+    byDay: { day: string; runsUsd: number; scoutsUsd: number; trialsUsd: number }[];
+    /** Repos with any execution or scout, by name; trials are no repo's and left out. */
     byRepo: { repoId: string; repo: string; runsUsd: number; scoutsUsd: number }[];
   };
   /** Per agent and model, most expensive first. */

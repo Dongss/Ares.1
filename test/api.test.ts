@@ -5641,7 +5641,9 @@ github:
         scoutsUsd: 0.3,
         unknownAttempts: 2,
         unknownScouts: 0,
-        byDay: [{ day: localDay(new Date()), runsUsd: 3.5, scoutsUsd: 0.3 }],
+        trialsUsd: 0,
+        unknownTrials: 0,
+        byDay: [{ day: localDay(new Date()), runsUsd: 3.5, scoutsUsd: 0.3, trialsUsd: 0 }],
         byRepo: [{ repoId: hh.repo.id, repo: 'demo', runsUsd: 3.5, scoutsUsd: 0.3 }],
       },
       tokens: { input: 900, output: 90, cached: 7000 },
@@ -5759,6 +5761,84 @@ github:
         ],
       },
     });
+  });
+
+  it("sums the agents' trials apart, by the day they ended, and none of them for a repo", async () => {
+    const hh = await harness();
+    h = hh;
+    const store = hh.master.store;
+    const DAY = 86_400_000;
+    /** An `agent.trialed` event that ended `daysAgo` days back. */
+    const trialed = (daysAgo: number, data: Record<string, unknown>) => {
+      const e = store.event(null, 'agent.trialed', {
+        agent: 'coder',
+        ok: true,
+        kind: null,
+        costUsd: null,
+        durationMs: 1000,
+        ...data,
+      });
+      store.db
+        .prepare('UPDATE events SET ts = ? WHERE id = ?')
+        .run(new Date(Date.now() - daysAgo * DAY).toISOString(), e.id);
+    };
+    trialed(0, { costUsd: 0.02 });
+    // The CLI ran but reported no cost, and the agent has no price: unknown.
+    trialed(0, { ok: false, kind: 'auth' });
+    // Not installed, whether the check of the CLIs or the spawn told it: nothing ran or cost.
+    trialed(0, { ok: false, kind: 'not_installed', costUsd: 0 });
+    trialed(0, { ok: false, kind: 'not_installed' });
+    // A day with nothing but a trial.
+    trialed(3, { costUsd: 0.05 });
+    // Out of the last 7 days, within 30.
+    trialed(10, { ok: false, kind: 'rate_limited', costUsd: 1 });
+    const today = localDay(new Date());
+    const threeDaysAgo = localDay(new Date(Date.now() - 3 * DAY));
+    const tenDaysAgo = localDay(new Date(Date.now() - 10 * DAY));
+    const stats = async (query: string) =>
+      (await call('GET', `/api/stats?${query}`)).json as StatsView;
+
+    expect((await stats('range=7d')).cost).toEqual({
+      runsUsd: 0,
+      scoutsUsd: 0,
+      unknownAttempts: 0,
+      unknownScouts: 0,
+      trialsUsd: 0.07,
+      unknownTrials: 1,
+      byDay: [
+        { day: threeDaysAgo, runsUsd: 0, scoutsUsd: 0, trialsUsd: 0.05 },
+        { day: today, runsUsd: 0, scoutsUsd: 0, trialsUsd: 0.02 },
+      ],
+      // A trial is no repo's.
+      byRepo: [],
+    } satisfies StatsView['cost']);
+    expect((await stats('range=today')).cost).toMatchObject({
+      trialsUsd: 0.02,
+      unknownTrials: 1,
+      byDay: [{ day: today, trialsUsd: 0.02 }],
+    });
+    for (const range of ['30d', 'all']) {
+      expect((await stats(`range=${range}`)).cost).toMatchObject({
+        trialsUsd: 1.07,
+        unknownTrials: 1,
+        byDay: [
+          { day: tenDaysAgo, trialsUsd: 1 },
+          { day: threeDaysAgo, trialsUsd: 0.05 },
+          { day: today, trialsUsd: 0.02 },
+        ],
+      });
+    }
+    // Nothing of them once a repo is chosen.
+    expect((await stats('range=all&repo=demo')).cost).toEqual({
+      runsUsd: 0,
+      scoutsUsd: 0,
+      unknownAttempts: 0,
+      unknownScouts: 0,
+      trialsUsd: 0,
+      unknownTrials: 0,
+      byDay: [],
+      byRepo: [],
+    } satisfies StatsView['cost']);
   });
 });
 
@@ -7783,6 +7863,9 @@ describe('POST /api/agents/:id/trial', () => {
       runId: null,
       data: recorded,
     });
+    // Its cost is on the statistics page, apart from Runs and scouts.
+    const stats = (await call('GET', '/api/stats?range=today')).json as StatsView;
+    expect(stats.cost).toMatchObject({ runsUsd: 0, scoutsUsd: 0, trialsUsd: 0.02 });
   });
 
   it('tells why a trial failed, its message without the home directory or secret values', async () => {

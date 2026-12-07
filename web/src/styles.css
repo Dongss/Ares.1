@@ -2329,6 +2329,10 @@ button.flow-stage-body:hover:not(:disabled) {
 .seg-scouts {
   background: var(--series-2);
 }
+.key-trials,
+.seg-trials {
+  background: var(--series-3);
+}
 
 /* Time able to work: a thin bar split into its parts, the table below giving the figures. */
 .availability > :last-child {

@@ -112,6 +112,8 @@ export interface CostBar {
   label: string;
   runsUsd: number;
   scoutsUsd: number;
+  /** Agents' trial runs from the dashboard; no repo's, so 0 when a repo is chosen. */
+  trialsUsd: number;
   totalUsd: number;
 }
 
@@ -142,9 +144,11 @@ export function costBars(stats: StatsView, maxBars = 62): CostBar[] {
     const to = chunk.at(-1) as string;
     let runsUsd = 0;
     let scoutsUsd = 0;
+    let trialsUsd = 0;
     for (const day of chunk) {
       runsUsd += byDay.get(day)?.runsUsd ?? 0;
       scoutsUsd += byDay.get(day)?.scoutsUsd ?? 0;
+      trialsUsd += byDay.get(day)?.trialsUsd ?? 0;
     }
     bars.unshift({
       from,
@@ -152,7 +156,8 @@ export function costBars(stats: StatsView, maxBars = 62): CostBar[] {
       label: from === to ? shortDay(from) : `${shortDay(from)} – ${shortDay(to)}`,
       runsUsd,
       scoutsUsd,
-      totalUsd: runsUsd + scoutsUsd,
+      trialsUsd,
+      totalUsd: runsUsd + scoutsUsd + trialsUsd,
     });
   }
   return bars;
@@ -204,9 +209,12 @@ export function formatPerRun(total: number, runs: number): string {
   return Number.isInteger(avg) ? String(avg) : avg.toFixed(1);
 }
 
-/** "另有 N 次执行费用未知" (N more executions of unknown cost), or null when every cost is known. */
+/**
+ * "另有 N 次执行费用未知" (N more executions of unknown cost: in Runs, scouts and agents' trials),
+ * or null when every cost is known.
+ */
 export function unknownCostText(cost: StatsView['cost']): string | null {
-  const n = cost.unknownAttempts + cost.unknownScouts;
+  const n = cost.unknownAttempts + cost.unknownScouts + cost.unknownTrials;
   if (n === 0) return null;
   return t({
     zh: `另有 ${n} 次执行费用未知，未计入合计`,
