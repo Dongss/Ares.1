@@ -4,7 +4,9 @@ import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 import { join as joinList, type Lang, setLang, t } from '../i18n.js';
 import { defaultAgentsYaml, defaultConfigYaml, defaultSelfDevYaml } from './defaults.js';
+import { effortFieldProblem } from './effort.js';
 import {
+  agentSettingWarnings,
   autoAcceptsL,
   conflictTarget,
   failTarget,
@@ -204,31 +206,7 @@ export interface LoadOptions {
 /**
  * Load all configuration. An invalid config.yaml throws (the Master refuses to start);
  * an invalid agent or template is only disabled and reported in `errors`.
- */
-/** CLIs whose effort is part of the model name, so an `effort` field would be ignored. */
-function effortInModelName(cli: string): string | undefined {
-  if (cli !== 'cursor-agent') return undefined;
-  return t({
-    zh: 'cursor-agent 的 effort 包含在模型名里（如 grok-4.7-high），请写进 model，不要配置 effort 字段',
-    en: "cursor-agent's effort is part of the model name (e.g. grok-4.7-high): put it in model and do not set the effort field",
-  });
-}
-
-/**
- * Settings of a valid agent its CLI cannot honor exactly. Codex has no "edits only" mode: its
- * adapter runs "safe" in the same sandbox as "full", without network access.
- */
-function agentWarnings(agent: { cli: string; permission: string }): string[] {
-  if (agent.cli !== 'codex' || agent.permission !== 'safe') return [];
-  return [
-    t({
-      zh: 'Codex 没有「只改文件、不执行命令」的模式：permission: safe 时它在工作目录可写的沙箱里运行（不能联网），仍然能执行命令。只用它做需求评估、拆分任务和侦察（都以只读方式运行）时不受影响，可以去掉 permission: safe 消除这条警告',
-      en: 'Codex has no "edits only, no commands" mode: with permission: safe it runs in the workspace-write sandbox (no network access) and can still run commands. Agents used only to assess, plan and scout (which run read-only) are not affected; remove permission: safe to get rid of this warning',
-    }),
-  ];
-}
-
-/**
+ *
  * @param knownClis CLIs with an adapter; agents of other CLIs are invalid.
  * @param readOnlyClis CLIs whose adapter can run an agent read-only, as assess stages need.
  * @param options the repos' own template files, and the configuration loaded before them.
@@ -279,12 +257,12 @@ export function loadConfig(
         ];
         continue;
       }
-      const effortProblem = parsed.data.effort ? effortInModelName(parsed.data.cli) : undefined;
+      const effortProblem = parsed.data.effort ? effortFieldProblem(parsed.data.cli) : undefined;
       if (effortProblem) {
         entry.errors = errors[key] = [effortProblem];
         continue;
       }
-      entry.warnings = agentWarnings(parsed.data);
+      entry.warnings = agentSettingWarnings(parsed.data);
       if (entry.warnings.length > 0) warnings[key] = entry.warnings;
       entry.state = parsed.data.enabled ? 'enabled' : 'disabled';
       if (parsed.data.enabled) agents.set(id, entry.config);

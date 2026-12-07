@@ -198,9 +198,13 @@ describe('sleepTipNotes', () => {
   });
 
   it('points to the lid, the battery and the docs', () => {
-    expect(sleepAdvice()).toMatch(/合上盖子.*用电池.*插上电.*常开的机器.*docs\/running\.md/);
+    expect(sleepAdvice()).toMatch(
+      /合上盖子.*用电池.*插上电.*常开的机器.*docs\/running\/upgrade\.md 的「防止机器睡眠」/,
+    );
     setLang('en');
-    expect(sleepAdvice()).toMatch(/lid closed.*battery.*plugged in.*always on.*docs\/running\.md/);
+    expect(sleepAdvice()).toMatch(
+      /lid closed.*battery.*plugged in.*always on.*keeping the machine awake in docs\/running\/upgrade\.md/,
+    );
   });
 });
 

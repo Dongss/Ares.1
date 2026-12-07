@@ -1,7 +1,28 @@
-import { useEffect } from 'react';
-import type { CliInfo } from '../../../src/api/types.js';
+import { type FormEvent, type ReactNode, useEffect, useRef, useState } from 'react';
+import type { AgentSaved, AgentSummary, CliInfo } from '../../../src/api/types.js';
+import { EFFORTS } from '../../../src/config/effort.js';
+import { AGENT_LEVELS, AGENT_PERMISSIONS } from '../../../src/config/flow.js';
+import type { AgentEntry } from '../../../src/config/schema.js';
 import { t } from '../../../src/i18n.js';
-import { Badge, Empty, ErrorBox } from '../components/ui.js';
+import { Badge, ConfirmButton, Empty, ErrorBox } from '../components/ui.js';
+import {
+  type AgentAction,
+  type AgentForm,
+  type AgentSavedNote,
+  type AgentSaveFailure,
+  agentFormFields,
+  agentFormOf,
+  agentFormProblems,
+  agentRequest,
+  agentRowActions,
+  agentSavedNote,
+  agentSaveFailure,
+  agentToggleRequest,
+  cliChoiceNote,
+  cliOptions,
+  newAgentForm,
+  newAgentRequest,
+} from '../lib/agent-form.js';
 import {
   type AgentPageRow,
   agentCliMissing,
@@ -21,6 +42,14 @@ import { href } from '../lib/router.js';
 /** How often the page asks again while the Master checks the CLIs. */
 const CLI_CHECK_POLL_MS = 1000;
 
+/** The form open on the page: a new agent's, or an agent's in agents.yaml by id. */
+type Editing = { kind: 'new' } | { kind: 'edit'; id: string };
+
+/** What the last change did: saved (with what to know), or why it was refused. */
+type Outcome =
+  | ({ kind: 'saved' } & AgentSavedNote)
+  | { kind: 'failed'; title: string; failure: AgentSaveFailure };
+
 /** Every agent with its executions, outcomes, cost and latest error. */
 export function AgentsPage() {
   const agents = useResource(() => api.agents(), 'agents');
@@ -29,6 +58,9 @@ export function AgentsPage() {
   useReloadOn(config.reload, (e) => e.type === 'config.reloaded', 500);
   const clis = config.data?.clis;
   const rows = agents.data?.map(agentPageRow) ?? [];
+  const [editing, setEditing] = useState<Editing | null>(null);
+  const [outcome, setOutcome] = useState<Outcome | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
 
   // The Master checks in the background (at start, after a reload): ask again until it is done.
   const reloadConfig = config.reload;
@@ -37,6 +69,87 @@ export function AgentsPage() {
     const timer = setTimeout(reloadConfig, CLI_CHECK_POLL_MS);
     return () => clearTimeout(timer);
   }, [clis, reloadConfig]);
+
+  const entries = (agents.data ?? []).flatMap((a) => (a.entry ? [a.entry] : []));
+  const editedEntry =
+    editing?.kind === 'edit' ? entries.find((e) => e.id === editing.id) : undefined;
+  // An agent deleted meanwhile (here or in agents.yaml) has no form left to edit.
+  const formOpen = editing?.kind === 'new' || editedEntry !== undefined;
+
+  const saved = (action: AgentAction, id: string, answer: AgentSaved) => {
+    setOutcome({ kind: 'saved', ...agentSavedNote(action, id, answer) });
+    agents.reload();
+  };
+
+  /** Disables, enables or deletes an agent by its row's button. */
+  const act = async (action: AgentAction, id: string, call: () => Promise<AgentSaved>) => {
+    setBusyId(id);
+    setOutcome(null);
+    try {
+      saved(action, id, await call());
+    } catch (err) {
+      setOutcome({
+        kind: 'failed',
+        title: actionTitle(action, id),
+        failure: agentSaveFailure(err, id),
+      });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const rowButtons = (agent: AgentSummary) => {
+    const actions = agentRowActions(agent);
+    const entry = agent.entry;
+    if (!entry || (!actions.edit && !actions.toggle && !actions.delete)) return null;
+    const busy = busyId !== null;
+    const toggle = actions.toggle;
+    const body = toggle ? agentToggleRequest(entry, toggle === 'enable') : null;
+    return (
+      <div className="agent-actions">
+        {actions.edit && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              setOutcome(null);
+              setEditing({ kind: 'edit', id: agent.id });
+            }}
+          >
+            {t({ zh: '修改', en: 'Edit' })}
+          </button>
+        )}
+        {toggle && body && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() =>
+              act(toggle === 'enable' ? 'enabled' : 'disabled', agent.id, () =>
+                api.updateAgent(agent.id, body),
+              )
+            }
+          >
+            {busyId === agent.id
+              ? t({ zh: '保存中…', en: 'Saving…' })
+              : toggle === 'enable'
+                ? t({ zh: '启用', en: 'Enable' })
+                : t({ zh: '停用', en: 'Disable' })}
+          </button>
+        )}
+        {actions.delete && (
+          <ConfirmButton
+            label={t({ zh: '删除', en: 'Delete' })}
+            confirmLabel={t({ zh: `确认删除 ${agent.id}`, en: `Delete ${agent.id}` })}
+            disabled={busy}
+            onConfirm={() => {
+              if (editing?.kind === 'edit' && editing.id === agent.id) setEditing(null);
+              act('deleted', agent.id, () => api.deleteAgent(agent.id));
+            }}
+          />
+        )}
+      </div>
+    );
+  };
 
   return (
     <div className="agents-page">
@@ -62,6 +175,34 @@ export function AgentsPage() {
           ),
         })}
       </p>
+      <div className="agents-toolbar">
+        <button
+          type="button"
+          className="btn-primary"
+          disabled={editing?.kind === 'new' || !agents.data}
+          onClick={() => {
+            setOutcome(null);
+            setEditing({ kind: 'new' });
+          }}
+        >
+          {t({ zh: '新增 Agent', en: 'Add an agent' })}
+        </button>
+      </div>
+      {formOpen && editing && (
+        <AgentFormPanel
+          // A fresh form for each agent: its values start from the entry it edits.
+          key={editing.kind === 'new' ? '+new' : editing.id}
+          entry={editedEntry}
+          ids={entries.map((e) => e.id)}
+          clis={clis}
+          onSaved={(action, id, answer) => {
+            setEditing(null);
+            saved(action, id, answer);
+          }}
+          onCancel={() => setEditing(null)}
+        />
+      )}
+      {outcome && <OutcomeBox outcome={outcome} onClose={() => setOutcome(null)} />}
       <ErrorBox>{agents.error}</ErrorBox>
       {!agents.data ? (
         !agents.error && <Empty>{t({ zh: '加载中…', en: 'Loading…' })}</Empty>
@@ -83,7 +224,13 @@ export function AgentsPage() {
         </Empty>
       ) : (
         <div className={agents.loading ? 'card table-wrap reloading' : 'card table-wrap'}>
-          <AgentTable rows={rows} totals={agentTotals(agents.data)} clis={clis ?? []} />
+          <AgentTable
+            agents={agents.data}
+            rows={rows}
+            totals={agentTotals(agents.data)}
+            clis={clis ?? []}
+            buttons={rowButtons}
+          />
         </div>
       )}
       <div className="hint agents-notes">
@@ -213,11 +360,14 @@ function CliSection(props: {
 }
 
 function AgentTable(props: {
+  agents: AgentSummary[];
   rows: AgentPageRow[];
   totals: ReturnType<typeof agentTotals>;
   clis: readonly CliInfo[];
+  /** The buttons under an agent's id: edit, disable or enable, delete. */
+  buttons: (agent: AgentSummary) => ReactNode;
 }) {
-  const { rows, totals, clis } = props;
+  const { agents, rows, totals, clis } = props;
   const dash = <span className="muted">—</span>;
   return (
     <table className="table agents-table">
@@ -237,13 +387,15 @@ function AgentTable(props: {
         </tr>
       </thead>
       <tbody>
-        {rows.map((row) => {
+        {rows.map((row, i) => {
           const status = agentStatus(row.state);
           const cliMissing = agentCliMissing(row.cli, clis);
+          const agent = agents[i];
           return (
             <tr key={row.id} className={row.state === 'enabled' ? undefined : 'row-off'}>
               <td>
                 <code>{row.id}</code>
+                {agent && props.buttons(agent)}
               </td>
               <td>{row.cli ?? dash}</td>
               <td>{row.model ?? dash}</td>
@@ -331,4 +483,426 @@ function AgentTable(props: {
 /** The number of scouts, e.g. "3 scouts". */
 function scoutCount(n: number): string {
   return t({ zh: `${n} 次侦察`, en: n === 1 ? '1 scout' : `${n} scouts` });
+}
+
+/** The heading of a change that failed, e.g. "Disabling coder failed". */
+function actionTitle(action: AgentAction, id: string): string {
+  switch (action) {
+    case 'created':
+      return t({ zh: `新增 ${id} 没有成功`, en: `Adding ${id} failed` });
+    case 'updated':
+      return t({ zh: `保存 ${id} 没有成功`, en: `Saving ${id} failed` });
+    case 'disabled':
+      return t({ zh: `停用 ${id} 没有成功`, en: `Disabling ${id} failed` });
+    case 'enabled':
+      return t({ zh: `启用 ${id} 没有成功`, en: `Enabling ${id} failed` });
+    case 'deleted':
+      return t({ zh: `删除 ${id} 没有成功`, en: `Deleting ${id} failed` });
+  }
+}
+
+/** Why saving or deleting failed: its sentence, then the problems or the uses one by one. */
+function FailureText({ failure }: { failure: AgentSaveFailure }) {
+  return (
+    <>
+      {failure.error}
+      {failure.problems.length > 0 && (
+        <ul>
+          {failure.problems.map((p) => (
+            <li key={p}>{p}</li>
+          ))}
+        </ul>
+      )}
+    </>
+  );
+}
+
+/**
+ * What the last change did, above the table: saved, with the templates and requirements sources
+ * disabled with the agent and the warnings; or why a button's change was refused.
+ */
+function OutcomeBox({ outcome, onClose }: { outcome: Outcome; onClose: () => void }) {
+  const close = (
+    <button type="button" className="link agent-outcome-close" onClick={onClose}>
+      {t({ zh: '知道了', en: 'Dismiss' })}
+    </button>
+  );
+  if (outcome.kind === 'failed') {
+    return (
+      <div className="error-box agent-outcome" role="alert">
+        <strong>{outcome.title}</strong>
+        <div>
+          <FailureText failure={outcome.failure} />
+        </div>
+        {close}
+      </div>
+    );
+  }
+  return (
+    <div className="agent-outcome agent-outcome-saved" role="status">
+      <div>{outcome.message}</div>
+      {outcome.notice && <p className="text-attention">{outcome.notice}</p>}
+      {outcome.warnings.length > 0 && (
+        <ul className="text-attention">
+          {outcome.warnings.map((w) => (
+            <li key={w}>{w}</li>
+          ))}
+        </ul>
+      )}
+      {close}
+    </div>
+  );
+}
+
+/** A box's label: the field's key in agents.yaml, and what it is for. */
+function FieldLabel({ name, hint }: { name: string; hint?: ReactNode }) {
+  return (
+    <span>
+      <code>{name}</code>
+      {hint && <span className="hint"> {hint}</span>}
+    </span>
+  );
+}
+
+/**
+ * The form that adds an agent to agents.yaml (`entry` undefined) or rewrites one: each box is
+ * named after its key there, and the boxes are those of the CLI chosen. The Master saves the
+ * entry once it loads, and puts it in use at once; what it refuses shows in the form.
+ */
+function AgentFormPanel(props: {
+  entry: AgentEntry | undefined;
+  /** The agents in agents.yaml, which a new one's id may not be. */
+  ids: readonly string[];
+  /** The CLIs the Master has an adapter for; undefined while they load. */
+  clis: CliInfo[] | undefined;
+  onSaved: (action: AgentAction, id: string, answer: AgentSaved) => void;
+  onCancel: () => void;
+}) {
+  const { entry, clis } = props;
+  const isNew = entry === undefined;
+  const [initial] = useState<AgentForm>(() =>
+    entry ? agentFormOf(entry) : newAgentForm(clis ?? []),
+  );
+  const [form, setForm] = useState(initial);
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState<AgentSaveFailure>();
+  const box = useRef<HTMLFormElement>(null);
+  const set = <K extends keyof AgentForm>(key: K, value: AgentForm[K]) =>
+    setForm((f) => ({ ...f, [key]: value }));
+
+  // Opened from a row far down the table, the form is above it: bring it into view.
+  useEffect(() => {
+    box.current?.scrollIntoView({ block: 'nearest' });
+  }, []);
+
+  // A new agent's form opened before the CLIs loaded: choose one once they have.
+  useEffect(() => {
+    if (!isNew || !clis) return;
+    setForm((f) => (f.cli ? f : { ...f, cli: newAgentForm(clis).cli }));
+  }, [isNew, clis]);
+
+  const options = cliOptions(clis ?? [], initial.cli || undefined);
+  const choice = cliChoiceNote(form.cli, clis ?? []);
+  const fields = agentFormFields(form);
+  const problems = agentFormProblems(form, { isNew, ids: props.ids, clis });
+  const id = isNew ? form.id.trim() : initial.id;
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (problems.length > 0) return;
+    setBusy(true);
+    setFailure(undefined);
+    let answer: AgentSaved | undefined;
+    let failed: AgentSaveFailure | undefined;
+    try {
+      // `enabled` is not a box: as the entry has it now, should its row's switch have changed it
+      // since the form opened.
+      const enabled = entry?.config?.enabled ?? form.enabled;
+      answer = isNew
+        ? await api.createAgent(newAgentRequest(form))
+        : await api.updateAgent(id, agentRequest({ ...form, enabled }));
+    } catch (err) {
+      failed = agentSaveFailure(err, id);
+    }
+    setBusy(false);
+    if (failed) setFailure(failed);
+    else if (answer) props.onSaved(isNew ? 'created' : 'updated', id, answer);
+  };
+
+  return (
+    <form className="agent-form" onSubmit={submit} ref={box}>
+      <h3>
+        {isNew ? (
+          t({ zh: '新增 Agent', en: 'Add an agent' })
+        ) : (
+          <>
+            {t({ zh: '修改 Agent ', en: 'Edit agent ' })}
+            <code>{initial.id}</code>
+          </>
+        )}
+      </h3>
+      {!isNew && entry && !entry.config && (
+        <p className="hint text-attention">
+          {t({
+            zh: '这一项现在加载不了，表单只认得出它的 cli 和 model，其余各项从默认值开始；保存会按表单整项改写它。',
+            en: 'This entry does not load now: the form can only tell its cli and model, and the rest starts from the defaults. Saving rewrites the whole entry as the form has it.',
+          })}
+        </p>
+      )}
+      <fieldset className="agent-fields" disabled={busy}>
+        {isNew && (
+          <label className="field">
+            <FieldLabel
+              name="id"
+              hint={t({
+                zh: '以小写字母开头，只能有小写字母、数字、- 和 _；保存后不能改',
+                en: 'Starts with a lowercase letter; lowercase letters, digits, - and _ only. It cannot be changed once saved',
+              })}
+            />
+            <input
+              value={form.id}
+              onChange={(e) => set('id', e.target.value)}
+              placeholder="codex-coder"
+              autoComplete="off"
+              spellCheck={false}
+              required
+            />
+          </label>
+        )}
+        <div className="source-row">
+          <label className="field">
+            <FieldLabel
+              name="cli"
+              hint={t({ zh: '用哪个 CLI 运行它', en: 'The CLI that runs it' })}
+            />
+            <select value={form.cli} onChange={(e) => set('cli', e.target.value)} required>
+              {options.length === 0 && (
+                <option value="">
+                  {clis
+                    ? t({ zh: 'Master 没有说有哪些 CLI', en: 'The Master told no CLIs' })
+                    : t({ zh: '加载中…', en: 'Loading…' })}
+                </option>
+              )}
+              {options.map((o) => (
+                <option key={o.cli} value={o.cli}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="field">
+            <FieldLabel
+              name="model"
+              hint={
+                fields.effort
+                  ? t({ zh: '这个 CLI 认得的模型名', en: 'A model name the CLI knows' })
+                  : t({
+                      zh: '这个 CLI 认得的模型名，effort 也写在里面',
+                      en: 'A model name the CLI knows, with the effort in it',
+                    })
+              }
+            />
+            <input
+              value={form.model}
+              onChange={(e) => set('model', e.target.value)}
+              autoComplete="off"
+              spellCheck={false}
+              required
+            />
+          </label>
+        </div>
+        {choice && (
+          <div className="agent-cli-note">
+            <Badge tone={choice.status.tone}>{choice.status.label}</Badge>{' '}
+            <span className="hint">{choice.readOnly}</span>
+            {choice.note && (
+              <div
+                className={
+                  choice.status.tone === 'danger' ? 'text-danger hint' : 'text-attention hint'
+                }
+              >
+                {choice.note}
+              </div>
+            )}
+          </div>
+        )}
+        <div className="source-row">
+          {fields.effort ? (
+            <label className="field">
+              <FieldLabel name="effort" hint={t({ zh: '推理强度', en: 'Reasoning effort' })} />
+              <select
+                value={form.effort}
+                onChange={(e) => set('effort', e.target.value as AgentForm['effort'])}
+              >
+                <option value="">{t({ zh: 'CLI 的默认值', en: "The CLI's default" })}</option>
+                {EFFORTS.map((v) => (
+                  <option key={v} value={v}>
+                    {v}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : (
+            <div className="field">
+              <FieldLabel name="effort" />
+              <p className="hint agent-field-note">{fields.effortNote}</p>
+            </div>
+          )}
+          <label className="field">
+            <FieldLabel
+              name="tier"
+              hint={t({
+                zh: '能力档次，按难度挑 Agent 时用',
+                en: 'Capability, by which stages pick an agent for a difficulty',
+              })}
+            />
+            <select
+              value={form.tier}
+              onChange={(e) => set('tier', e.target.value as AgentForm['tier'])}
+            >
+              {AGENT_LEVELS.map((v) => (
+                <option key={v} value={v}>
+                  {v}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="field">
+            <FieldLabel name="cost" hint={t({ zh: '费用档次', en: 'How much it costs' })} />
+            <select
+              value={form.cost}
+              onChange={(e) => set('cost', e.target.value as AgentForm['cost'])}
+            >
+              {AGENT_LEVELS.map((v) => (
+                <option key={v} value={v}>
+                  {v}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+        <div className="source-row">
+          <label className="field">
+            <FieldLabel name="permission" />
+            <select
+              value={form.permission}
+              onChange={(e) => set('permission', e.target.value as AgentForm['permission'])}
+            >
+              {AGENT_PERMISSIONS.map((v) => (
+                <option key={v} value={v}>
+                  {v === 'full'
+                    ? t({ zh: 'full：可以执行命令', en: 'full: may run commands' })
+                    : t({
+                        zh: 'safe：只改文件，不执行命令',
+                        en: 'safe: edits files only, no commands',
+                      })}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="field">
+            <FieldLabel name="tags" hint={t({ zh: '用逗号分隔', en: 'Separated by commas' })} />
+            <input
+              value={form.tags}
+              onChange={(e) => set('tags', e.target.value)}
+              placeholder="coding, review"
+              autoComplete="off"
+            />
+          </label>
+          <label className="field">
+            <FieldLabel
+              name="timeout_minutes"
+              hint={t({
+                zh: '一次执行最多几分钟，阶段写了的优先',
+                en: "Minutes an execution may take; a stage's own wins",
+              })}
+            />
+            <input
+              type="number"
+              value={form.timeoutMinutes}
+              onChange={(e) => set('timeoutMinutes', e.target.value)}
+              min={0}
+              step="any"
+              placeholder={t({ zh: '不写', en: 'Not set' })}
+            />
+          </label>
+        </div>
+        {fields.permissionNotes.map((n) => (
+          <p key={n} className="hint text-attention agent-field-note">
+            {n}
+          </p>
+        ))}
+        <fieldset className="source-group">
+          <legend>
+            <code>price</code>{' '}
+            <span className="hint">
+              {t({
+                zh: '每百万 token 多少美元，CLI 不报费用时用它算；两项都填或都不填',
+                en: 'USD per million tokens, used when the CLI does not report the cost; both or neither',
+              })}
+            </span>
+          </legend>
+          <div className="source-row">
+            <label className="field">
+              <FieldLabel name="input" />
+              <input
+                type="number"
+                value={form.priceInput}
+                onChange={(e) => set('priceInput', e.target.value)}
+                min={0}
+                step="any"
+              />
+            </label>
+            <label className="field">
+              <FieldLabel name="output" />
+              <input
+                type="number"
+                value={form.priceOutput}
+                onChange={(e) => set('priceOutput', e.target.value)}
+                min={0}
+                step="any"
+              />
+            </label>
+          </div>
+        </fieldset>
+        <label className="field">
+          <FieldLabel
+            name="args"
+            hint={t({
+              zh: '加在 CLI 命令后面的参数，每行一个，原样传过去',
+              en: "Arguments added to the CLI's command as they are, one a line",
+            })}
+          />
+          <textarea
+            value={form.args}
+            onChange={(e) => set('args', e.target.value)}
+            rows={3}
+            spellCheck={false}
+          />
+        </label>
+      </fieldset>
+      <p className="hint">
+        {t({
+          zh: '保存后 Master 改写 agents.yaml 里这一项并马上生效，别的 Agent 和文件里的注释原样保留，和手改 agents.yaml 效果相同。和默认值一样的项不写进文件；这一项原来有、表单里空着的字段会删掉。',
+          en: 'Saving has the Master rewrite this entry in agents.yaml and put it in use at once; the other agents and the comments in the file stay as they are, the same as editing agents.yaml by hand. Settings equal to the defaults are left out of the file, and fields the entry had that the form leaves empty are removed.',
+        })}
+      </p>
+      {problems.length > 0 && (
+        <ul className="source-problems">
+          {problems.map((p) => (
+            <li key={p}>{p}</li>
+          ))}
+        </ul>
+      )}
+      <ErrorBox>{failure && <FailureText failure={failure} />}</ErrorBox>
+      <div className="form-actions">
+        <button type="submit" className="btn-primary" disabled={busy || problems.length > 0}>
+          {busy ? t({ zh: '保存中…', en: 'Saving…' }) : t({ zh: '保存', en: 'Save' })}
+        </button>
+        <button type="button" onClick={props.onCancel} disabled={busy}>
+          {t({ zh: '取消', en: 'Cancel' })}
+        </button>
+      </div>
+    </form>
+  );
 }

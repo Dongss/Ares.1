@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Keeps the Master running (see docs/running.md). A timer calls it every minute (launchd, a systemd
-# timer or cron); each call looks once whether the Master answers, starts it if it is not running,
-# and exits.
+# Keeps the Master running (see docs/running/upgrade.md). A timer calls it every minute (launchd,
+# a systemd timer or cron); each call looks once whether the Master answers, starts it if it is
+# not running, and exits.
 #
 #   keepalive.sh <install dir> <home> [<port>] [<node>] [<name>]
 #

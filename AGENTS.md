@@ -8,7 +8,7 @@ Ares.1 (Chinese name 战神一号, slogan "self-bootstrapping perpetual motion m
 
 - **[`README.md`](README.md) holds every requirement of the project and is the basis for every decision.** Its goals are perpetual motion, self-bootstrapping, and being usable to build any project; any change or self-evolution that serves them is allowed. Judge proposals, assessments and reviews against it.
 - This repository is only one of the projects Ares.1 builds. The Master must not assume the language, package manager, commands or layout of the repository it works on; those come from the repo's registration and the workflow templates.
-- How to run, configure and upgrade it: [`docs/running.md`](docs/running.md).
+- How to run, configure and upgrade it: [`docs/running.md`](docs/running.md), the table of contents of the topic files in `docs/running/`.
 
 The display name and slogan come from `src/brand.ts` in the language in use. The technical identifier is `ares1`: the `package.json` name and command, the data directory `~/.ares1`, the stable copy directory, issue labels `ares1:*`, hidden comment markers, branch names, worktree names, log file names and so on. Do not change these: existing data directories, issues, branches and a self-hosting Master that is already running all depend on them.
 
@@ -165,6 +165,8 @@ web/                  dashboard (React + Vite)
                       choice, formatting, each page's pure logic
   src/styles.css      all styles
 docs/                 documents for people besides the README (in Chinese)
+  running.md          table of contents of running/: a line and a link for each topic
+  running/            running, configuring and upgrading, one file per topic
   examples/           configuration examples laid out like a data directory
 test/
   global-setup.ts     vitest's global setup: the test run's own temporary directory, TMPDIR of the
@@ -225,7 +227,10 @@ test/
     requirements come from, GitHub, GitLab or the local backlog (`requirementSource`: a name in
     more than one of `github.repos`, `gitlab.repos`, `backlog.repos` is the first's), and how
     often that source is polled (`sourcePollMinutes`), the defaults of a repo's entry there, which
-    the schema fills in and the dashboard's form starts from (`REPO_SOURCE_DEFAULTS`), which git
+    the schema fills in and the dashboard's form starts from (`REPO_SOURCE_DEFAULTS`), the
+    defaults of an agent's entry in agents.yaml, likewise (`AGENT_DEFAULTS`), which ids a new
+    agent may have (`agentIdProblem`), which of an agent's settings its CLI cannot honor exactly,
+    which loading warns of and the dashboard's form says (`agentSettingWarnings`), which git
     remote names a local backlog repo's `remote` may have, which the schema and the dashboard's
     form both go by (`gitRemoteNameProblem` / `MAX_GIT_REMOTE_NAME_LENGTH`), the
     defaults and limits of a repo's service settings, which the API and the dashboard's form both
@@ -258,6 +263,9 @@ test/
     (`parseIssueCommand` / `commandsAfterMaster`), which commands a Run takes in what it is at
     (`commandState` / `commandsFor`), and what the Master answers to them (`commandReply`):
     `src/github/issues.ts`
+  - which CLIs take their effort in the model name, so that their agents have no `effort` field
+    (`effortInModelName` / `effortFieldProblem`), and the efforts there are (`EFFORTS`):
+    `src/config/effort.ts`
   - notification rules: `src/notify/notice.ts`
   - assessment conclusion rules: `src/engine/discussion.ts`
   - how a Run's time is split, and the names and groups of the parts: `src/engine/times.ts`
@@ -292,8 +300,8 @@ test/
 
 - `README.md` (Chinese) holds the requirements and goals. Do not change the goals.
 - This file is for agents: layout, commands and conventions. Keep it in English, and update it when the layout, commands or conventions change.
-- A Layout entry says only what a file or directory is for, in one or two lines. Behavior and configuration details go in `docs/running.md` and in source comments (file headers, doc comments), not in the Layout: a new feature leaves the Layout alone unless it adds, removes or renames a file or changes what a file is responsible for.
-- Other documents go in `docs/`, written in Chinese only; no English copies. `docs/running.md` covers running, configuring and upgrading; update it when behavior, configuration or the API changes.
+- A Layout entry says only what a file or directory is for, in one or two lines. Behavior and configuration details go in the topic files of `docs/running/` and in source comments (file headers, doc comments), not in the Layout: a new feature leaves the Layout alone unless it adds, removes or renames a file or changes what a file is responsible for.
+- Other documents go in `docs/`, written in Chinese only; no English copies. `docs/running/` covers running, configuring and upgrading, one file per topic (installing and the data directory, repos, each source of requirements, agents, stages, notifications, remote access, upgrading), and `docs/running.md` is their table of contents. When behavior, configuration or the API changes, update the topic file it belongs to, so that Runs in parallel seldom touch the same file; a new topic gets a file of its own and a line in `docs/running.md`. Relative links between documents must lead to files and headings that exist: `test/docs.test.ts` checks every link in `docs/`.
 - `docs/examples/` holds configuration examples people copy into their data directory, commented in Chinese only. Keep them in sync with the schema (`src/config/schema.ts`) and the loading rules (`src/config/load.ts`): `test/examples.test.ts` loads the directory as a Master home and fails on any error or warning, so a schema change that breaks an example also updates the example. When a new setting is worth showing, add it there too.
 
 ## Notes

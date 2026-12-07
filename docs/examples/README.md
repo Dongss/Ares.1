@@ -24,9 +24,9 @@ cp docs/examples/workflows/*.yaml ~/.ares1/workflows/
 
 - Master 发现配置文件变了会自动重新加载，不用重启（改 `port`、`bins` 除外）。加载的结果在看板的「配置」页：哪个 Agent、模板或仓库有问题，就只停用它自己，并写明原因。
 - `config.yaml` 里的 `my-web`、`my-api`、`my-docs`、`my-tool`、`my-gitlab-service`、`my-intranet-tool` 是占位名：改成你在看板「仓库」页登记的仓库名，用不到的整段删掉（不用 GitLab 就删掉整个 `gitlab` 段）。GitHub 仓库的 `issues_repo` 也要改成你自己的 GitHub 仓库，或者删掉，让 gh 按本地仓库的 remote 推断；GitLab 仓库的 `issues_repo` 必填，改成你的项目在 GitLab 上的路径，`gitlab.host` 改成你的 GitLab 的主机名（用 gitlab.com 就删掉这一行）。
-- 用 GitLab 要先装好 glab 并登录（`glab auth login`，自建的 GitLab 加 `--hostname <主机名>`），用 GitHub 要先装好 gh 并登录。登记方式和权限要求见 [`docs/running.md`](../running.md#接入-gitlab) 的「接入 GitLab」。
+- 用 GitLab 要先装好 glab 并登录（`glab auth login`，自建的 GitLab 加 `--hostname <主机名>`），用 GitHub 要先装好 gh 并登录。登记方式和权限要求见 [`docs/running/gitlab.md`](../running/gitlab.md#接入-gitlab) 的「接入 GitLab」。
 - 只想要其中一部分也行：模板可以只挑需要的复制，但 `config.yaml` 里仓库用的模板（`template`）、模板和侦察用的 Agent 都得存在，否则对应的仓库或模板会被停用。
-- 模板也可以不复制到数据目录，而是提交到仓库目标分支的 `.ares1/workflows/` 里，格式一样，跟着代码一起评审、一起演进，只给这个仓库用；数据目录里有同 id 的模板时用数据目录那份。详见 [`docs/running.md`](../running.md#仓库自带的流程模板) 的「仓库自带的流程模板」。
+- 模板也可以不复制到数据目录，而是提交到仓库目标分支的 `.ares1/workflows/` 里，格式一样，跟着代码一起评审、一起演进，只给这个仓库用；数据目录里有同 id 的模板时用数据目录那份。详见 [`docs/running/repo-setup.md`](../running/repo-setup.md#仓库自带的流程模板) 的「仓库自带的流程模板」。
 - 数据目录里原来的 `workflows/self-dev.yaml` 用的是 `claude-coder` 和 `claude-reviewer`，示例的 `agents.yaml` 保留了这两个名字，换上示例后它照样能用。
 - 示例的 `language` 是 `zh`；想让 issue 评论和给 Agent 的提示词用英文，就改成 `en`。
 
@@ -47,17 +47,17 @@ cp docs/examples/workflows/*.yaml ~/.ares1/workflows/
 
 ## 在看板上登记仓库
 
-第一次在看板上接入一个项目，可以用「仓库」页顶部的「接入新项目」向导：按顺序登记仓库、按项目文件探测命令、填环境变量和私密文件、选运行环境（容器镜像）、试运行、设置需求来源，最后告诉你怎么开始第一个需求，每一步做什么、对应哪个 API 见 [`docs/running.md`](../running.md#接入新项目) 的「接入新项目」。下面是登记时各项怎么填，向导和「仓库」页底部的登记表单都一样，只是向导把准备命令、检查命令和服务启动命令放到第 2 步，先探测再填，第 4 步按项目文件建议镜像，第 5 步试运行时连服务一起、在登记的镜像里试。
+第一次在看板上接入一个项目，可以用「仓库」页顶部的「接入新项目」向导：按顺序登记仓库、按项目文件探测命令、填环境变量和私密文件、选运行环境（容器镜像）、试运行、设置需求来源，最后告诉你怎么开始第一个需求，每一步做什么、对应哪个 API 见 [`docs/running/repos.md`](../running/repos.md#接入新项目) 的「接入新项目」。下面是登记时各项怎么填，向导和「仓库」页底部的登记表单都一样，只是向导把准备命令、检查命令和服务启动命令放到第 2 步，先探测再填，第 4 步按项目文件建议镜像，第 5 步试运行时连服务一起、在登记的镜像里试。
 
 在看板的「仓库」页填：
 
 - **名称**：只能包含字母、数字、`.`、`_`、`-`。`config.yaml` 的 `github.repos`、`gitlab.repos` 和 `backlog.repos` 按这个名字找仓库。
-- **路径**：本地仓库的绝对路径。每个 Run 都会从这里建一个独立的 git worktree，在里面干活。本机还没有这个仓库时，可以选「从远端克隆」（多填一个远端地址）或「新建空项目」，路径填一个不存在的路径或空目录，Master 克隆或新建好再登记，见 [`docs/running.md`](../running.md#登记仓库)。
+- **路径**：本地仓库的绝对路径。每个 Run 都会从这里建一个独立的 git worktree，在里面干活。本机还没有这个仓库时，可以选「从远端克隆」（多填一个远端地址）或「新建空项目」，路径填一个不存在的路径或空目录，Master 克隆或新建好再登记，见 [`docs/running/repos.md`](../running/repos.md#登记仓库)。
 - **目标分支**：合并进哪个分支；不填就用仓库当前检出的分支（克隆时是远端的默认分支，新建空项目时是 `main`）。
 - **准备命令**：每个 Run 建好工作目录后运行一次，通常是安装依赖。每个 Run 的工作目录都是新的，所以每次都要装。有一条失败，Run 就结束、标为失败，从 issue 来的会自动重做。
 - **检查命令**：每次编码完成后运行，全部通过才算验收通过；没通过就带着输出返工。合并前同步了目标分支的新提交后也会再跑一遍；命令阶段没写 `verify.commands` 时也运行它们。
-- **服务启动命令**（登记后在「修改」的「服务」一栏填，用向导时在第 2 步填，可空）：命令阶段或验收阶段写了 `serve: true` 时（默认的 `self-dev` 模板的验收阶段和 `with-e2e.yaml` 的两个阶段都写了），Master 先在 Run 的工作目录里运行它起服务，服务要监听环境变量 `PORT` 给的端口，比如 `npm start`、`node dist/server.js`。不登记时这些阶段照常跑：命令阶段的命令照常运行，验收 Agent 用项目自己的命令核对。另有就绪路径（默认 `/`）和就绪超时（默认 120 秒），见 [`docs/running.md`](../running.md#服务启动命令)。常见项目的启动命令见下表最后一列；「按项目文件探测」也按这张表建议启动命令和就绪路径，列在「服务」一栏顶上，点「采用建议」才填进去，规则见下面的「按项目文件探测」。保存前可以点「试运行表单里的命令和服务」确认服务起得来，看板会写明是否就绪、地址和用时，没就绪时分开写超时还是进程提前退出，并能展开看服务输出的末尾。
-- **运行环境（容器镜像）**（登记后在仓库卡片的「运行环境」一行点「设置」填，用向导时在第 4 步填，可空；也可以用 API 登记）：本机没装项目要的工具链时，登记一个镜像（比如 `golang:1.23`），准备命令、检查命令、命令阶段、`serve: true` 起的服务和试运行就经 docker 在它的容器里运行，Agent 仍在本机（服务的端口映射到本机，验收 Agent 照样访问得到）。表单按 devcontainer.json 或 `.nvmrc` 这类版本文件给出建议的镜像，点「采用建议」填进去；点「保存并试运行」可以保存后马上确认镜像能用，镜像没改时这个按钮是「试运行」，直接用已登记的镜像再试一次。服务在容器里要监听 `0.0.0.0`，下表和「按项目文件探测」建议的启动命令里的 `127.0.0.1` 要改掉（比如 Django 用 `runserver 0.0.0.0:$PORT`）。本机要装好 docker；规则和限制（比如容器里的 git 命令会失败）见 [`docs/running.md`](../running.md#运行环境容器镜像)。
+- **服务启动命令**（登记后在「修改」的「服务」一栏填，用向导时在第 2 步填，可空）：命令阶段或验收阶段写了 `serve: true` 时（默认的 `self-dev` 模板的验收阶段和 `with-e2e.yaml` 的两个阶段都写了），Master 先在 Run 的工作目录里运行它起服务，服务要监听环境变量 `PORT` 给的端口，比如 `npm start`、`node dist/server.js`。不登记时这些阶段照常跑：命令阶段的命令照常运行，验收 Agent 用项目自己的命令核对。另有就绪路径（默认 `/`）和就绪超时（默认 120 秒），见 [`docs/running/repos.md`](../running/repos.md#服务启动命令)。常见项目的启动命令见下表最后一列；「按项目文件探测」也按这张表建议启动命令和就绪路径，列在「服务」一栏顶上，点「采用建议」才填进去，规则见下面的「按项目文件探测」。保存前可以点「试运行表单里的命令和服务」确认服务起得来，看板会写明是否就绪、地址和用时，没就绪时分开写超时还是进程提前退出，并能展开看服务输出的末尾。
+- **运行环境（容器镜像）**（登记后在仓库卡片的「运行环境」一行点「设置」填，用向导时在第 4 步填，可空；也可以用 API 登记）：本机没装项目要的工具链时，登记一个镜像（比如 `golang:1.23`），准备命令、检查命令、命令阶段、`serve: true` 起的服务和试运行就经 docker 在它的容器里运行，Agent 仍在本机（服务的端口映射到本机，验收 Agent 照样访问得到）。表单按 devcontainer.json 或 `.nvmrc` 这类版本文件给出建议的镜像，点「采用建议」填进去；点「保存并试运行」可以保存后马上确认镜像能用，镜像没改时这个按钮是「试运行」，直接用已登记的镜像再试一次。服务在容器里要监听 `0.0.0.0`，下表和「按项目文件探测」建议的启动命令里的 `127.0.0.1` 要改掉（比如 Django 用 `runserver 0.0.0.0:$PORT`）。本机要装好 docker；规则和限制（比如容器里的 git 命令会失败）见 [`docs/running/repos.md`](../running/repos.md#运行环境容器镜像)。
 
 每行一条命令，在 Run 的工作目录里用 `/bin/sh -c` 依次运行，有一条失败就不再往下跑。常见项目可以这样填：
 
@@ -78,7 +78,7 @@ cp docs/examples/workflows/*.yaml ~/.ares1/workflows/
 
 `npm run build` 这类脚本名按项目 `package.json` 里实际有的写，Node 各行的启动命令假设 `scripts` 里有 `dev`；pip 的 `'.[dev]'` 假设开发依赖（pytest、ruff）写在 `pyproject.toml` 的 `dev` 可选依赖里，按项目实际情况改。Django 那一行假设依赖写在 `requirements.txt` 里，准备命令和检查命令同「只有 requirements.txt」那一行；用 uv 管理时准备命令和检查命令按 uv 那一行，启动命令是 `uv run python manage.py runserver 127.0.0.1:$PORT`。启动命令的就绪路径都是 `/`，就绪超时用默认的 120 秒。
 
-Ares.1 自己的仓库登记时，启动命令先构建、再用临时的数据目录和 Master 分配的端口启动一个 Master：`npm run build && node dist/cli.js --home "$(mktemp -d "${TMPDIR:-/tmp}/ares1-accept.XXXXXX")" --port "$PORT"`，就绪路径 `/api/health`，就绪超时用默认的 120 秒（构建也算在里面，机器慢时再调大）。这样验收 Agent 能对着跑起来的看板和 API 核对改动，为什么这样写见 [`docs/running.md`](../running.md#给-ares1-自己登记启动命令) 的「给 Ares.1 自己登记启动命令」。
+Ares.1 自己的仓库登记时，启动命令先构建、再用临时的数据目录和 Master 分配的端口启动一个 Master：`npm run build && node dist/cli.js --home "$(mktemp -d "${TMPDIR:-/tmp}/ares1-accept.XXXXXX")" --port "$PORT"`，就绪路径 `/api/health`，就绪超时用默认的 120 秒（构建也算在里面，机器慢时再调大）。这样验收 Agent 能对着跑起来的看板和 API 核对改动，为什么这样写见 [`docs/running/stages.md`](../running/stages.md#给-ares1-自己登记启动命令) 的「给 Ares.1 自己登记启动命令」。
 
 ### 按项目文件探测
 
@@ -118,9 +118,9 @@ Ares.1 自己的仓库登记时，启动命令先构建、再用临时的数据�
 注意：
 
 - **装出来的目录要被 git 忽略**。Master 提交时会把工作目录里所有没被忽略的改动都提交上去（`git add -A`），所以 `node_modules`、`.venv`、`target` 这类目录要写在仓库的 `.gitignore` 里。
-- **命令要在 Master 的 PATH 上**。`pnpm`、`uv`、`go`、`cargo` 都要能从启动 Master 的环境里找到；用保活脚本的定时任务启动时 PATH 很短，见 `docs/running.md` 的「保活」。
-- **没有 GitHub 和 GitLab 凭据**。准备命令和检查命令在去掉了 GitHub 和 GitLab 凭据的环境里运行（见 `docs/running.md` 的「Agent 拿不到 GitHub 和 GitLab 凭据」），通过 https 装 GitHub、GitLab 上的私有依赖会失败。
-- **环境变量**：命令运行时设了 `CI=1`、`NO_COLOR=1`，测试框架会按 CI 环境运行（比如不进入 watch 模式）；`TMPDIR` 是这个 Run 自己的临时目录（见 `docs/running.md` 的「Run 的临时目录」）。每条命令的超时是 `config.yaml` 的 `defaults.command_timeout_minutes`。
+- **命令要在 Master 的 PATH 上**。`pnpm`、`uv`、`go`、`cargo` 都要能从启动 Master 的环境里找到；用保活脚本的定时任务启动时 PATH 很短，见 `docs/running/upgrade.md` 的「保活」。
+- **没有 GitHub 和 GitLab 凭据**。准备命令和检查命令在去掉了 GitHub 和 GitLab 凭据的环境里运行（见 `docs/running/github.md` 的「Agent 拿不到 GitHub 和 GitLab 凭据」），通过 https 装 GitHub、GitLab 上的私有依赖会失败。
+- **环境变量**：命令运行时设了 `CI=1`、`NO_COLOR=1`，测试框架会按 CI 环境运行（比如不进入 watch 模式）；`TMPDIR` 是这个 Run 自己的临时目录（见 `docs/running/install.md` 的「Run 的临时目录」）。每条命令的超时是 `config.yaml` 的 `defaults.command_timeout_minutes`。
 - **E2E 要的东西也在准备命令里装**。用 `workflows/with-e2e.yaml` 跑 playwright 时，在准备命令里加上 `npx playwright install chromium`；Linux 上浏览器需要的系统库要先在机器上用 `npx playwright install-deps` 装一次（需要 root）。
 
 ## 示例要和代码保持同步

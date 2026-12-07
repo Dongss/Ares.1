@@ -146,7 +146,7 @@ export function agentTotals(agents: AgentSummary[]): {
 /**
  * Events after which the page reloads: an execution finished or got its outcome (outcomes are
  * recorded after the checks, with task / stage / block events), a scout ended, or agents.yaml
- * was reloaded.
+ * was reloaded or changed through the API (here or elsewhere).
  */
 export function isAgentPageEvent(e: Pick<EventRow, 'type'>): boolean {
   return (
@@ -159,6 +159,7 @@ export function isAgentPageEvent(e: Pick<EventRow, 'type'>): boolean {
       'scout.rate_limited',
       'scout.unreachable',
       'config.reloaded',
+      'agents.changed',
     ].includes(e.type)
   );
 }

@@ -415,8 +415,8 @@ function OnboardSection() {
       </p>
       <p className="muted">
         {t({
-          zh: `登记好的仓库在中途关掉向导后照样留着，之后在仓库卡片上接着设置：「修改」里探测和改命令、服务，环境变量和私密文件，「运行环境」，「试运行」，需求来源后面的「设置」。要对跑起来的服务做检查（验收、冒烟测试、E2E）的，在向导第 ${commandsStep} 步或者「修改」里登记服务启动命令，试运行时会起一次服务确认它能就绪。默认的 self-dev 模板在合并前有一个写了 serve: true 的验收阶段：登记了启动命令，Master 就为每个 Run 起服务、分配端口，验收 Agent 对着它逐条核对验收标准，用完停掉；没登记时 Agent 用项目自己的命令核对，照常能合并。想用项目自己的端到端测试，把这一阶段改成写了 serve: true 的命令阶段。每一步对应的 API 见 docs/running.md 的「接入新项目」，默认模板的验收见那里的「验收阶段」。`,
-          en: `A registered repo stays when the wizard is closed halfway; the rest can be set on its card later: Edit to detect and change the commands and the service, its environment variables and secret files, its Runtime environment, Try the commands, and Set by its requirements. To check a running service (acceptance, smoke tests, E2E), register its start command at step ${commandsStep} of the wizard or under Edit, and the trial starts the service once to make sure it becomes ready. The default self-dev template has an acceptance stage with serve: true before the merge: with a start command registered, the Master starts the service for each Run on a port of its own, the acceptance agent checks the acceptance criteria against it one by one, and the service is stopped afterwards; without one, the agent checks with the project's own commands and the Run still merges. To use the project's own end-to-end tests instead, make that stage a command stage with serve: true. The API behind each step is in the section on bringing in a new project of docs/running.md, and the default template's acceptance in its section on acceptance stages.`,
+          zh: `登记好的仓库在中途关掉向导后照样留着，之后在仓库卡片上接着设置：「修改」里探测和改命令、服务，环境变量和私密文件，「运行环境」，「试运行」，需求来源后面的「设置」。要对跑起来的服务做检查（验收、冒烟测试、E2E）的，在向导第 ${commandsStep} 步或者「修改」里登记服务启动命令，试运行时会起一次服务确认它能就绪。默认的 self-dev 模板在合并前有一个写了 serve: true 的验收阶段：登记了启动命令，Master 就为每个 Run 起服务、分配端口，验收 Agent 对着它逐条核对验收标准，用完停掉；没登记时 Agent 用项目自己的命令核对，照常能合并。想用项目自己的端到端测试，把这一阶段改成写了 serve: true 的命令阶段。每一步对应的 API 见 docs/running/repos.md 的「接入新项目」，默认模板的验收见 docs/running/stages.md 的「验收阶段」。`,
+          en: `A registered repo stays when the wizard is closed halfway; the rest can be set on its card later: Edit to detect and change the commands and the service, its environment variables and secret files, its Runtime environment, Try the commands, and Set by its requirements. To check a running service (acceptance, smoke tests, E2E), register its start command at step ${commandsStep} of the wizard or under Edit, and the trial starts the service once to make sure it becomes ready. The default self-dev template has an acceptance stage with serve: true before the merge: with a start command registered, the Master starts the service for each Run on a port of its own, the acceptance agent checks the acceptance criteria against it one by one, and the service is stopped afterwards; without one, the agent checks with the project's own commands and the Run still merges. To use the project's own end-to-end tests instead, make that stage a command stage with serve: true. The API behind each step is in the section on bringing in a new project of docs/running/repos.md, and the default template's acceptance in the section on acceptance stages of docs/running/stages.md.`,
         })}
       </p>
     </>
@@ -777,6 +777,37 @@ function YouSection(props: { input: GuideInput; home: string; working: boolean }
           })}
         </p>
       </div>
+      <div>
+        <h3>{t({ zh: '增减、换用 Agent', en: 'Add, change or swap agents' })}</h3>
+        <p>
+          {t({
+            zh: (
+              <>
+                在<a href={href.agents}>「Agent」页</a>点「新增 Agent」，或者在某个 Agent
+                下面点「修改」「停用」「删除」：Master 改写 <code>agents.yaml</code> 里这一项，别的
+                Agent 和注释原样保留，校验通过才保存，马上生效，和手改效果相同。选 CLI
+                时看得到本机找没找到它、能不能以只读方式运行；表单只显示这个 CLI
+                用得上的项。停用一个模板或侦察还用着的 Agent
+                时，页面写明哪些模板和需求来源跟着停用；还有地方用着的 Agent
+                删不掉，先让它们换用别的 Agent，或者只停用它。
+              </>
+            ),
+            en: (
+              <>
+                On the <a href={href.agents}>Agents page</a>, click "Add an agent", or "Edit",
+                "Disable" or "Delete" under an agent: the Master rewrites that entry in{' '}
+                <code>agents.yaml</code>, leaving the other agents and the comments as they are,
+                saves it only once it loads and puts it in use at once, the same as editing the file
+                by hand. Choosing a CLI shows whether it was found on this machine and whether it
+                can run read-only, and the form has only the fields that CLI takes. Disabling an
+                agent that templates or scouts use says which templates and requirements sources are
+                disabled with it; an agent still in use cannot be deleted: have them use another
+                agent first, or only disable it.
+              </>
+            ),
+          })}
+        </p>
+      </div>
     </div>
   );
 }
@@ -1002,8 +1033,8 @@ function RemoteSection() {
       </ul>
       <p className="muted">
         {t({
-          zh: '各种连法的细节（反向代理的配置例子、什么算本机请求、限速）见 docs/running.md 的「人不在机器前：远程打开看板」。',
-          en: 'The details of each way (a reverse proxy configuration, what counts as a request from this machine, the rate limit) are in the section on opening the dashboard remotely of docs/running.md.',
+          zh: '各种连法的细节（反向代理的配置例子、什么算本机请求、限速）见 docs/running/remote.md 的「人不在机器前：远程打开看板」。',
+          en: 'The details of each way (a reverse proxy configuration, what counts as a request from this machine, the rate limit) are in the section on opening the dashboard remotely of docs/running/remote.md.',
         })}
       </p>
     </>
