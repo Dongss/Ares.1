@@ -33,6 +33,8 @@ const setup = (
     network?: string;
     worktreeName?: string;
     base?: NodeJS.ProcessEnv;
+    /** The Run's temporary directory (`RunScriptOptions.tmpDir`), the agent's TMPDIR too. */
+    tmp?: string;
   } = {},
 ) => {
   const docker = fakeDocker();
@@ -48,10 +50,14 @@ const setup = (
     names: Object.keys(vars),
     service: opts.service ?? false,
     ...(opts.network ? { network: opts.network } : {}),
+    ...(opts.tmp !== undefined ? { tmpDir: opts.tmp } : {}),
     env: process.env,
   });
   const ghDir = join(tmpDir('ares1-gh-'), 'gh');
-  const env = agentEnv(opts.base ?? process.env, ghDir, vars, { binDir: script.binDir });
+  const env = agentEnv(opts.base ?? process.env, ghDir, vars, {
+    binDir: script.binDir,
+    ...(opts.tmp !== undefined ? { tmpDir: opts.tmp } : {}),
+  });
   const run = (args: string, cwd = worktree, extra: NodeJS.ProcessEnv = {}) =>
     spawnSync('/bin/sh', ['-c', `ares1-run ${args}`], {
       cwd,
@@ -226,6 +232,41 @@ describe('ares1-run', () => {
       expect(call.network).toBe(`container:${name}`);
       expect(call.publish).toBeNull();
     }
+  });
+
+  it("mounts the Run's temporary directory at its own path as the container's TMPDIR when given one", () => {
+    /** What a `docker run` mounted (`-v`). */
+    const mounts = (args: string[]) =>
+      args.flatMap((arg, i) => (args[i - 1] === '-v' ? [arg] : []));
+    const tmp = tmpDir('ares1-run-tmp-');
+    const { docker, worktree, script, run } = setup({ tmp });
+    // The Master's path, written with its value as HOME is: no secret.
+    expect(readFileSync(script.envFile, 'utf8')).toBe(`TOKEN\n${CONSTANTS}TMPDIR=${tmp}\n`);
+    expect(readFileSync(script.path, 'utf8')).toContain(
+      ` -v ${worktree}:${worktree} -v ${tmp}:${tmp} -w "$workdir" `,
+    );
+    // The agent's own TMPDIR is the same directory; the container gets it from the env-file.
+    expect(run(`'printf %s "$TMPDIR" > tmpdir.txt; touch "$TMPDIR/left"'`).status).toBe(0);
+    expect(readFileSync(join(worktree, 'tmpdir.txt'), 'utf8')).toBe(tmp);
+    expect(existsSync(join(tmp, 'left'))).toBe(true);
+    const [call] = docker.runs();
+    expect(mounts(call?.args ?? [])).toEqual([`${worktree}:${worktree}`, `${tmp}:${tmp}`]);
+    expect(call?.byName).toEqual({ TOKEN: SECRET });
+
+    // Without it, the worktree alone and no TMPDIR: the image's own, whatever the agent's is.
+    const alone = setup({ base: { ...process.env, TMPDIR: tmp } });
+    expect(readFileSync(alone.script.envFile, 'utf8')).toBe(`TOKEN\n${CONSTANTS}`);
+    expect(readFileSync(alone.script.path, 'utf8')).not.toContain(tmp);
+    expect(alone.run(`'printf %s "$TMPDIR" > tmpdir.txt'`).status).toBe(0);
+    expect(readFileSync(join(alone.worktree, 'tmpdir.txt'), 'utf8')).toBe('');
+    expect(mounts(alone.docker.runs()[0]?.args ?? [])).toEqual([
+      `${alone.worktree}:${alone.worktree}`,
+    ]);
+
+    // A path no line of the env-file can hold is left out, mount and all.
+    const broken = setup({ tmp: `${tmp}/a\nb` });
+    expect(readFileSync(broken.script.envFile, 'utf8')).toBe(`TOKEN\n${CONSTANTS}`);
+    expect(readFileSync(broken.script.path, 'utf8')).not.toContain(tmp);
   });
 
   it("runs on docker's own network without a service's container", () => {

@@ -11,7 +11,9 @@
  * together with every container the script started (`removeContainersNamed`), so that none is left
  * writing in the worktree. Neither file holds a value of the repo's variables, nor any credential:
  * the env-file only names the variables, and docker takes their values from the environment the
- * script runs in, the agent's, which has them (`prepareAgentEnv`).
+ * script runs in, the agent's, which has them (`prepareAgentEnv`). The values it holds are the
+ * Master's: the switches every command in a container gets, its HOME, and its TMPDIR, the Run's
+ * temporary directory, which the containers mount at its own path as the Master's commands do.
  *
  * The script leaves a mark beside them (`RunScript.marker`) before it starts any container, so that
  * docker is asked for the Run's containers only after the agents that ran it, not after every one:
@@ -20,7 +22,7 @@
 import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { isEnvName, isReservedEnvName } from '../config/flow.js';
-import { COMMAND_ENV, CONTAINER_HOME, dockerRunArgs, findInPath } from './commands.js';
+import { containerCommandEnv, dockerRunArgs, findInPath } from './commands.js';
 
 /** The command an agent runs the project's commands with. */
 export const RUN_SCRIPT_NAME = 'ares1-run';
@@ -53,6 +55,12 @@ export interface RunScriptOptions {
    * script's `docker run` then exits 125, there being no network left to join.
    */
   network?: string;
+  /**
+   * The Run's temporary directory (`runTmpDir`): the script's containers mount it at its own path
+   * and get it as TMPDIR, as the Master's commands of the Run do (`CommandContainer.tmpDir`).
+   * Unset, they mount the worktree alone and keep the image's temporary directory.
+   */
+  tmpDir?: string;
   /** Where a docker executable given by name is looked up: the Master's environment. */
   env: NodeJS.ProcessEnv;
 }
@@ -128,16 +136,22 @@ export function isDockerCliVar(name: string): boolean {
  * environment it runs in (a variable not there is left out), reserved names and docker's own
  * (`isDockerCliVar`) left out; a service's `PORT` and `ARES1_SERVICE_URL` by name as well when
  * there is one; and with their values, the variables every command gets in a container, which
- * are the Master's and no secret: `CI`, the color switches, `HOME`.
+ * are the Master's and no secret (`containerCommandEnv`): `CI`, the color switches, `HOME`, and
+ * `TMPDIR` with the Run's temporary directory `tmpDir`, a path without line breaks
+ * (`writeRunScript` leaves out one that has any).
  */
-export function runEnvFileText(names: readonly string[], service: boolean): string {
+export function runEnvFileText(
+  names: readonly string[],
+  service: boolean,
+  tmpDir?: string,
+): string {
   const repo = [...new Set(names)]
     .filter((name) => isEnvName(name) && !isReservedEnvName(name) && !isDockerCliVar(name))
     .sort();
   const lines = [
     ...repo,
     ...(service ? SERVICE_NAMES : []),
-    ...Object.entries({ ...COMMAND_ENV, HOME: CONTAINER_HOME }).map(([k, v]) => `${k}=${v}`),
+    ...Object.entries(containerCommandEnv(tmpDir)).map(([k, v]) => `${k}=${v}`),
   ];
   return `${lines.join('\n')}\n`;
 }
@@ -156,7 +170,8 @@ const WORKDIR_ARG = '\0workdir';
  * The text of `ares1-run`. Given one argument it runs it as a command line, with `/bin/sh -c` in
  * the container as the Master's commands run; given more, it runs them as a program and its
  * arguments. The container is started as the Master's are (`dockerRunArgs`), the worktree
- * (`workdir`) mounted at its own path, in the directory the script is called from when that is in
+ * (`workdir`) mounted at its own path, the Run's temporary directory `tmpDir` too when it is given
+ * (the env-file names it TMPDIR), in the directory the script is called from when that is in
  * the worktree (`realWorkdir` is its path with links resolved, which the shell's `pwd -P` gives),
  * else in the worktree's root, and named `prefix`, the script's pid and the time, on the network
  * of the service's container `network` when it is given (`RunScriptOptions.network`). docker runs
@@ -176,6 +191,7 @@ export function runScriptText(opts: {
   marker: string;
   unset: readonly string[];
   network?: string;
+  tmpDir?: string;
 }): string {
   const docker = dockerRunArgs({
     name: NAME_ARG,
@@ -183,6 +199,7 @@ export function runScriptText(opts: {
     workdir: WORKDIR_ARG,
     envArgs: ['--env-file', opts.envFile],
     image: opts.image,
+    tmpDir: opts.tmpDir,
     network: opts.network,
   }).map((arg) =>
     arg === NAME_ARG ? '"$name"' : arg === WORKDIR_ARG ? '"$workdir"' : shellWord(arg),
@@ -192,8 +209,9 @@ export function runScriptText(opts: {
     '#!/bin/sh',
     `# ${RUN_SCRIPT_NAME}: written by Ares.1 for the agents of Run ${opts.runId.replace(/\s/g, ' ')}, removed once each ends.`,
     "# Runs a command of the project in a container of the repo's image, as the Master runs its",
-    "# checks: the worktree mounted at its own path, as this machine's user, with the variables the",
-    '# env-file names, whose values docker takes from this environment: none is written here.',
+    "# checks: the worktree (and the Run's temporary directory, its TMPDIR) mounted at its own path,",
+    "# as this machine's user, with the variables the env-file names, whose values docker takes from",
+    '# this environment: none is written here.',
     `#   ${RUN_SCRIPT_NAME} '<command line>'            runs it with /bin/sh -c`,
     `#   ${RUN_SCRIPT_NAME} <program> [<argument>...]   runs the program with the arguments`,
     'if [ "$#" -eq 0 ]; then',
@@ -239,7 +257,9 @@ export function runScriptText(opts: {
  * Writes `ares1-run` for an agent of the Run into its directory (`opts.dir`), made anew and
  * readable by this machine's user alone: the script in `bin/` (0700), its env-file beside it
  * (0600; `runEnvFileText`). A docker executable given by name is written as the path PATH of
- * `opts.env` finds, or as the name when it finds none, for the agent's PATH to find.
+ * `opts.env` finds, or as the name when it finds none, for the agent's PATH to find. The Run's
+ * temporary directory (`opts.tmpDir`) is made absolute; one with a line break, which no line of
+ * the env-file could hold, is left out: the containers then keep the image's.
  */
 export function writeRunScript(opts: RunScriptOptions): RunScript {
   const { dir } = opts;
@@ -255,8 +275,9 @@ export function writeRunScript(opts: RunScriptOptions): RunScript {
   }
   const bin = opts.bin.includes('/') ? opts.bin : (findInPath(opts.bin, opts.env) ?? opts.bin);
   const prefix = runContainerPrefix(opts.runId);
+  const tmpDir = opts.tmpDir && !/[\r\n]/.test(opts.tmpDir) ? resolve(opts.tmpDir) : undefined;
   const envFile = join(dir, 'env');
-  writeFileSync(envFile, runEnvFileText(opts.names, opts.service), { mode: 0o600 });
+  writeFileSync(envFile, runEnvFileText(opts.names, opts.service, tmpDir), { mode: 0o600 });
   const path = join(binDir, RUN_SCRIPT_NAME);
   const marker = join(dir, MARKER_NAME);
   const text = runScriptText({
@@ -270,6 +291,7 @@ export function writeRunScript(opts: RunScriptOptions): RunScript {
     marker,
     unset: [...new Set(opts.names)].filter(isDockerCliVar).sort(),
     network: opts.network,
+    tmpDir,
   });
   writeFileSync(path, text, { mode: 0o700 });
   return { dir, binDir, path, envFile, bin, prefix, marker };

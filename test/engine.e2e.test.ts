@@ -4249,6 +4249,9 @@ describe("engine: commands in a container of the repo's image", () => {
     return fake;
   };
 
+  /** What a `docker run` mounted (`-v`), in order. */
+  const mounts = (args: string[]) => args.flatMap((arg, i) => (args[i - 1] === '-v' ? [arg] : []));
+
   /** Where bins.docker points before docker is installed there (`installDocker`). */
   const notYet = () => join(tmpDir('ares1-no-docker-'), 'docker');
   const installDocker = (fake: FakeDocker, at: string) => symlinkSync(fake.bin, at);
@@ -4306,6 +4309,55 @@ describe("engine: commands in a container of the repo's image", () => {
     );
     expect(setupLog).toContain('$ test -n "$TOKEN"');
     expect(setupLog).not.toContain('--env-file');
+  });
+
+  it("mounts the Run's temporary directory in its commands' containers at its own path, as their TMPDIR, and removes it with the worktree", async () => {
+    const out = tmpDir('ares1-tmp-seen-');
+    // What each command saw as TMPDIR in its container, and a file it left there.
+    const record = (name: string) =>
+      `printf %s "$TMPDIR" > ${out}/${name}.tmpdir && echo x > "$TMPDIR/${name}.left"`;
+    const docker = await inContainer({
+      setupCommands: [record('setup')],
+      verifyCommands: [record('verify'), 'grep -q ok feature.txt'],
+    });
+    let coderTmp: string | undefined;
+    (h as Harness).scripts.coder = (ctx) => {
+      coderTmp = ctx.input.env?.TMPDIR;
+      writeFile(join(ctx.input.workdir, 'feature.txt'), 'ok\n');
+      return done();
+    };
+    const run = (h as Harness).run();
+    const waiting = await (h as Harness).waitStatus(run.id, 'waiting_approval');
+    const worktree = waiting.worktreePath as string;
+    const runTmp = join((h as Harness).master.paths.tmpDir, run.id);
+
+    for (const name of ['setup', 'verify']) {
+      expect(readFileSync(join(out, `${name}.tmpdir`), 'utf8'), name).toBe(runTmp);
+    }
+    // The agent, on this machine, has the same directory.
+    expect(coderTmp).toBe(runTmp);
+    expect(readdirSync(runTmp).sort()).toEqual(['setup.left', 'verify.left']);
+    const runs = docker.runs();
+    expect(runs.map((r) => r.script)).toEqual([
+      record('setup'),
+      record('verify'),
+      'grep -q ok feature.txt',
+    ]);
+    for (const call of runs) {
+      expect(mounts(call.args), call.script).toEqual([
+        `${worktree}:${worktree}`,
+        `${runTmp}:${runTmp}`,
+      ]);
+      expect(call.envFile?.content, call.script).toContain(`\nTMPDIR=${runTmp}\n`);
+    }
+    // Nothing of it went into the work.
+    expect(readdirSync(worktree)).not.toContain('setup.left');
+
+    // Merged, its worktree went, and the temporary directory with it.
+    (h as Harness).master.engine.approve(run.id);
+    await (h as Harness).waitStatus(run.id, 'completed');
+    expect(existsSync(worktree)).toBe(false);
+    expect(existsSync(runTmp)).toBe(false);
   });
 
   describe('with serve: true', () => {
@@ -4382,6 +4434,14 @@ describe("engine: commands in a container of the repo's image", () => {
       expect(serving?.envFile?.content).toContain(`ARES1_SERVICE_URL=${url}\n`);
       expect(serving?.envFile?.content).toContain(`TOKEN=${SECRET}\n`);
       expect(JSON.stringify(serving?.args)).not.toContain(SECRET);
+      // The Run's temporary directory, mounted at its own path, is its TMPDIR as the commands'.
+      const runTmp = join((h as Harness).master.paths.tmpDir, run.id);
+      const worktree = store().getRun(run.id).worktreePath as string;
+      expect(mounts(serving?.args ?? [])).toEqual([
+        `${worktree}:${worktree}`,
+        `${runTmp}:${runTmp}`,
+      ]);
+      expect(serving?.envFile?.content).toContain(`\nTMPDIR=${runTmp}\n`);
       expect(service.url).toBe(url);
 
       // The command, in a container of its own that joins the service's, reached it at that address.
@@ -4389,6 +4449,11 @@ describe("engine: commands in a container of the repo's image", () => {
       expect(client).toMatchObject({ image: IMAGE, network: `container:${name}`, publish: null });
       expect(client?.envFile?.content).toContain(`ARES1_SERVICE_URL=${url}\n`);
       expect(client?.envFile?.content).toContain(`PORT=${port}\n`);
+      expect(mounts(client?.args ?? [])).toEqual([
+        `${worktree}:${worktree}`,
+        `${runTmp}:${runTmp}`,
+      ]);
+      expect(client?.envFile?.content).toContain(`\nTMPDIR=${runTmp}\n`);
       expect(s.answers()).toEqual([
         { port: String(port), status: 200, body: `hello from ${port}/hello` },
       ]);
@@ -5345,7 +5410,7 @@ describe("engine: commands in a container of the repo's image", () => {
     };
     /** Where the coder's container writes what it got: outside the worktree, which is committed. */
     const out = tmpDir('ares1-run-out-');
-    const CODER = `printf %s "$TOKEN|$HOME|$CI" > ${join(out, 'seen.txt')} && echo ok > feature.txt`;
+    const CODER = `printf %s "$TOKEN|$HOME|$CI|$TMPDIR" > ${join(out, 'seen.txt')} && echo ok > feature.txt`;
     const REVIEWER = 'grep -q ok feature.txt';
     const ACCEPTOR = 'test -n "$ARES1_SERVICE_URL" && test -n "$PORT" && grep -q ok feature.txt';
 
@@ -5418,6 +5483,7 @@ describe("engine: commands in a container of the repo's image", () => {
 
       // Each ran through docker run in the image, as the Master's own commands do.
       const worktree = (seen.get('coder') as RunSeen).workdir;
+      const runTmp = join((h as Harness).master.paths.tmpDir, run.id);
       const prefix = `ares1-${run.id}-`;
       const agentRuns = docker.runs().filter((r) => r.name.startsWith(prefix));
       expect(agentRuns.map((r) => r.script)).toEqual([CODER, REVIEWER, ACCEPTOR]);
@@ -5425,7 +5491,10 @@ describe("engine: commands in a container of the repo's image", () => {
         const { args } = call;
         expect(call.image).toBe(IMAGE);
         expect(args.slice(0, 3)).toEqual(['run', '--rm', '--init']);
-        expect(args[args.indexOf('-v') + 1]).toBe(`${worktree}:${worktree}`);
+        // The worktree, and the Run's temporary directory as the container's TMPDIR, as the
+        // Master's commands of the Run have them.
+        expect(mounts(args)).toEqual([`${worktree}:${worktree}`, `${runTmp}:${runTmp}`]);
+        expect(call.envFile?.content).toContain(`\nTMPDIR=${runTmp}\n`);
         expect(args[args.indexOf('-w') + 1]).toBe(worktree);
         expect(args[args.indexOf('--user') + 1]).toBe(
           `${process.getuid?.()}:${process.getgid?.()}`,
@@ -5436,7 +5505,7 @@ describe("engine: commands in a container of the repo's image", () => {
         expect(JSON.stringify(args)).not.toContain(SECRET);
         expect(call.cliDocker.DOCKER_HOST).toBeUndefined();
       }
-      expect(readFileSync(join(out, 'seen.txt'), 'utf8')).toBe(`${SECRET}|/tmp|1`);
+      expect(readFileSync(join(out, 'seen.txt'), 'utf8')).toBe(`${SECRET}|/tmp|1|${runTmp}`);
       expect(agentRuns[2]?.byName.ARES1_SERVICE_URL).toBe(service.services()[0]?.url);
       // The Master's checks ran in containers of their own.
       expect(docker.runs().some((r) => r.script === 'grep -q ok feature.txt')).toBe(true);

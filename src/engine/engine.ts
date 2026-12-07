@@ -521,8 +521,9 @@ interface RunEnv {
   /**
    * The container the Run's commands (setup, verify, a command stage's, a merge's checks) and a
    * stage's service run in when its repo registered an image (`Repo.container`), with the repo's
-   * variables (`commandContainer`); undefined for this machine's /bin/sh with `env`. The agents
-   * run on this machine either way, with `env`.
+   * variables and the Run's temporary directory, mounted and its TMPDIR there too
+   * (`commandContainer`); undefined for this machine's /bin/sh with `env`. The agents run on this
+   * machine either way, with `env`.
    */
   container?: CommandContainer;
 }
@@ -4008,8 +4009,9 @@ export class Engine {
    * registered an image (`writeRunScript`), in the Run's directory under the data directory, with
    * the image and the docker executable config.yaml names now, the names of the repo's variables
    * and, with a service (`service`), its `PORT` and `ARES1_SERVICE_URL`; with the service in a
-   * container (`serviceContainer`), on that container's network. null for a repo without an
-   * image, whose agents get nothing of it.
+   * container (`serviceContainer`), on that container's network. Its containers mount the Run's
+   * temporary directory (`runTmpDir`, made here) and get it as TMPDIR, as the agent and the Run's
+   * commands do. null for a repo without an image, whose agents get nothing of it.
    */
   private writeAgentRunScript(
     run: Run,
@@ -4028,6 +4030,7 @@ export class Engine {
       names: Object.keys(readRepoEnv(this.deps.paths, run.repoId, () => {})),
       service,
       ...(serviceContainer ? { network: serviceContainer } : {}),
+      tmpDir: this.runTmpDir(run),
       env: process.env,
     });
   }
@@ -4772,6 +4775,7 @@ export class Engine {
                 image: container.image,
                 bin: container.bin,
                 env: container.env,
+                tmpDir: container.tmpDir,
                 name: serviceContainerName(run.id, sr.id),
                 labels: serviceContainerLabels(this.deps.paths.home),
               },
@@ -6360,17 +6364,18 @@ export class Engine {
    * repo's secret files hold (`readRepoSecrets`), which a command or service given `env` may
    * print, masked in its log and in what is stored of its output. When the repo registered an
    * image, `container`: its commands, and a stage's service, run in a container of it with those
-   * variables (TMPDIR not among them, being reserved), through the docker executable config.yaml
-   * names now (`commandContainer`); run the commands with `commandEnv`, the service with
-   * `withStageService`.
+   * variables, through the docker executable config.yaml names now (`commandContainer`), the
+   * Run's temporary directory mounted at its own path and their TMPDIR there as here (a variable
+   * of the repo cannot be it, being reserved); run the commands with `commandEnv`, the service
+   * with `withStageService`.
    */
   private runEnv(run: Pick<Run, 'id' | 'repoId'>): RunEnv {
     const { vars, secrets } = readRepoSecrets(this.deps.paths, run.repoId);
-    const env = prepareAgentEnv(this.deps.paths.agentGhConfigDir, vars, {
-      tmpDir: this.runTmpDir(run),
-    });
+    // Made before any command or container may use it: docker would make a missing one itself.
+    const tmpDir = this.runTmpDir(run);
+    const env = prepareAgentEnv(this.deps.paths.agentGhConfigDir, vars, { tmpDir });
     const repo = this.store.getRepo(run.repoId);
-    const container = commandContainer(repo.container, this.cfg.master.bins, vars);
+    const container = commandContainer(repo.container, this.cfg.master.bins, vars, tmpDir);
     return { env, secrets, ...(container ? { container } : {}) };
   }
 
