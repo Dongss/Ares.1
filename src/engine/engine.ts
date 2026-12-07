@@ -1,5 +1,13 @@
 import { EventEmitter } from 'node:events';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
@@ -36,6 +44,7 @@ import {
   discussionReplyWait,
   LEFTOVER_WORKSPACE_EVENTS,
   type LeftoverWorkspaceReason,
+  leftoverRunTmpDirs,
   leftoverWorkspaces,
   levelRank,
   outcomesInARow,
@@ -778,6 +787,8 @@ export class Engine {
   private sweeping: Promise<void> | undefined;
   /** The `sweepLeftoverServiceGroups` in progress; a second call joins it, `stop` waits for it. */
   private sweepingGroups: Promise<ServiceGroupRecord[]> | undefined;
+  /** The `sweepLeftoverRunTmpDirs` in progress; a second call joins it, `stop` waits for it. */
+  private sweepingTmpDirs: Promise<void> | undefined;
   /** Wakes `checkReplyTimeouts` at the next discussion's deadline. */
   private replyTimer: ReturnType<typeof setTimeout> | undefined;
   /** Wakes `checkDirtyTargets` while Runs wait for their target branch's changes to clear. */
@@ -981,6 +992,7 @@ export class Engine {
       this.stopActive(),
       this.sweeping?.catch(() => {}),
       this.sweepingGroups?.catch(() => {}),
+      this.sweepingTmpDirs?.catch(() => {}),
     ]);
   }
 
@@ -2194,6 +2206,57 @@ export class Engine {
   }
 
   /**
+   * Removes the temporary directories under tmp/ of the Runs not executing now
+   * (`leftoverRunTmpDirs`): those a Master stopped before it removed them with their worktrees
+   * (crashed, restarted), or could not remove then, and those of the Runs that ended or stopped
+   * keeping their worktrees (failed, cancelled, paused, waiting), which would otherwise keep them
+   * for good. A Run makes its directory again before it next runs anything in it. The trials'
+   * there are theirs to remove. Called with the leftover worktrees: once the Runs are recovered
+   * at start, and then daily. Ends early when the engine stops. A directory that cannot be removed
+   * does not stop the others: once each has been tried, the call rejects naming those left, which
+   * the next sweep tries again. A call while one is in progress joins it.
+   */
+  sweepLeftoverRunTmpDirs(): Promise<void> {
+    this.sweepingTmpDirs ??= this.sweepLeftoverRunTmpDirsNow().finally(() => {
+      this.sweepingTmpDirs = undefined;
+    });
+    return this.sweepingTmpDirs;
+  }
+
+  private async sweepLeftoverRunTmpDirsNow(): Promise<void> {
+    const root = this.deps.paths.tmpDir;
+    let names: string[];
+    try {
+      names = readdirSync(root);
+    } catch {
+      return; // no Run has made one yet
+    }
+    const failed: string[] = [];
+    for (const name of leftoverRunTmpDirs(names, new Set(this.active.keys()))) {
+      // One at a time, so that the Master goes on meanwhile and a stop ends the sweep early.
+      await new Promise((resolve) => setImmediate(resolve));
+      if (this.stopping) return;
+      // Looked at again right before, with nothing in between: a Run that started executing
+      // since may be using its directory.
+      if (this.active.has(name)) continue;
+      const dir = join(root, name);
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch (err) {
+        failed.push(`${dir}: ${errorMessage(err)}`);
+      }
+    }
+    if (failed.length > 0) {
+      throw new Error(
+        t({
+          zh: `${failed.length} 个目录没删掉，下次再试：\n${failed.join('\n')}`,
+          en: `${failed.length === 1 ? '1 directory was' : `${failed.length} directories were`} not removed and will be tried again next time:\n${failed.join('\n')}`,
+        }),
+      );
+    }
+  }
+
+  /**
    * Ends the process groups of the services (`serve: true` stages) a Master left running on this
    * machine, having stopped without stopping them (crashed, killed, the machine losing power), by
    * their records in the Runs' directories (`sweepLeftoverServiceGroups`): those of the Runs not
@@ -2281,6 +2344,9 @@ export class Engine {
     }
     // A Run that has just failed (budget abort) may still be leaving its drive loop.
     await this.activeOf(runId)?.done;
+    // Of no use without the worktree, and there to remove also when the worktree is gone already;
+    // not a Run a human started again meanwhile, now using it.
+    if (!this.active.has(runId)) this.removeRunTmpDir(runId);
     const before = await this.inspectWorkspace(run);
     if (!before.worktreeExists && !before.branchExists) return run;
     const { path, branch } = before.workspace;
@@ -5480,7 +5546,10 @@ export class Engine {
     }
   }
 
-  /** Remove the Run's worktree and branch once nothing on them is missing from the target. */
+  /**
+   * Remove the Run's worktree and branch once nothing on them is missing from the target, and its
+   * temporary directory with them (`removeRunTmpDir`).
+   */
   private async removeMergedWorkspace(run: Run): Promise<void> {
     const repo = this.store.getRepo(run.repoId);
     if (run.worktreePath && run.branch) {
@@ -5496,6 +5565,7 @@ export class Engine {
         (typeof mergeCommit === 'string' && (await isAncestor(repo.path, mergeCommit, target)))
       ) {
         await removeWorktree(repo.path, run.worktreePath, run.branch);
+        this.removeRunTmpDir(run.id);
         this.store.event(run.id, 'workspace.removed', {});
       }
     }
@@ -5622,9 +5692,11 @@ export class Engine {
 
   /**
    * Remove the worktree and branch of a Run `completeMergedRemote` completed, also when its
-   * worktree is not recorded yet (an interrupted setup left it). Called holding the merge lock.
+   * worktree is not recorded yet (an interrupted setup left it), and its temporary directory
+   * (`removeRunTmpDir`), also when there is neither. Called holding the merge lock.
    */
   private async removeObsoleteWorkspace(run: Run): Promise<void> {
+    this.removeRunTmpDir(run.id);
     const state = await this.inspectWorkspace(run);
     if (!state.worktreeExists && !state.branchExists) return;
     const { path, branch } = state.workspace;
@@ -6257,6 +6329,26 @@ export class Engine {
     const dir = runTmpDir(this.deps.paths, run.id);
     mkdirSync(dir, { recursive: true });
     return dir;
+  }
+
+  /**
+   * Removes the Run's temporary directory (`runTmpDir`), with its worktree: nothing its commands,
+   * service and agents left there is of use any more. Nothing there is fine. Never throws: what
+   * cannot be removed is warned about in the Master's log, and left to the sweep
+   * (`sweepLeftoverRunTmpDirs`), so that it fails no Run and no removal of a worktree.
+   */
+  private removeRunTmpDir(runId: string): void {
+    const dir = runTmpDir(this.deps.paths, runId);
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch (err) {
+      console.warn(
+        t({
+          zh: `[临时目录] 没能删除 Run ${runId} 的临时目录 ${dir}，之后的清理会再试：${errorMessage(err)}`,
+          en: `[temporary directories] Could not remove the temporary directory ${dir} of Run ${runId}; the next sweep will try again: ${errorMessage(err)}`,
+        }),
+      );
+    }
   }
 
   /**

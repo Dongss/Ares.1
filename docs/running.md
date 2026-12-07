@@ -68,6 +68,8 @@ Run 里运行代码的命令和工具（测试、构建、包管理器、Agent C
 - 登记了容器镜像的仓库：在容器里运行的命令和服务（包括 Agent 通过 `ares1-run` 运行的）现在不设这个 `TMPDIR`，容器里用镜像自己的临时目录；Agent 本身照样设。
 - `TMPDIR` 是保留名，仓库登记的环境变量改不了它（见「仓库的环境变量」）。
 - 只认 `TMPDIR` 的程序才会用它。macOS 自带的 `mktemp` 不带模板时（`mktemp`、`mktemp -d`）不看 `TMPDIR`，仍然建在系统的临时目录里；要建在 Run 的临时目录里，写成 `mktemp -d "${TMPDIR:-/tmp}/xxx.XXXXXX"`。
+- 什么时候删：随 Run 的工作目录一起删，不管里面有什么。Run 完成后删掉工作目录时删；失败或已终止的 Run 的工作目录被清理时也删（看板上手动清理、被后来完成的尝试取代、用完尝试次数、需求改了重做，以及补删留下的工作目录时，见「补删遗留的工作目录」），这时工作目录和分支已经不在了也照样删它。
+- 补删：Master 启动时（Run 恢复之后）和之后每天，和补删工作目录一起，把 `tmp/` 下不属于正在执行的 Run 的目录都删掉。这包括异常退出的 Master 没来得及删的、当时没删掉的，也包括保留着工作目录的失败、已终止的 Run 的，和没在执行、正在等待（等审批、等回复、暂停、排队）的 Run 的：不执行的 Run 不会用它，下次执行前目录不在就重新建，所以等待中的 Run 只是丢了上次留下的临时文件，接着做不受影响。正在执行的 Run 的目录不动（删每个目录之前都再确认一次它的 Run 没有开始执行），`trial-` 开头的目录也不动。删不掉的跳过，不影响其他目录，下一轮再试，在 Master 的输出（`master.out`）里打一行警告；不记事件。
 
 ### 全局事件
 
@@ -1145,6 +1147,7 @@ github:
 - 不碰：人在看板上终止的 Run、关闭 issue 或终止迭代时随之终止的 Run、还没结束的 Run（排队、执行中、等审批、卡住、暂停）、失败后还要重做的 Run、每个 issue 或每条提案最后一次失败的 Run，以及既不是从 issue 也不是从本地提案来的 Run。
 - 记录：删掉时照旧在那个 Run 上记一条 `workspace.removed`（数据和当时那次一样：路径、分支、`reason` 和对应的 Run id）。已经记过 `workspace.cleanup_failed` 的 Run 照样再试，还是删不掉就再记一条 `workspace.cleanup_failed`，接着删下一个，不影响 Master。已经删掉或者本来就不在的不再处理，所以重复补删不会重复记事件。补删整体出错（比如读数据库失败）只在 Master 的输出里打一行警告，下一轮再试。
 - 试运行的临时工作目录（见「试运行准备命令和检查命令」）：同样的时机，`worktrees/` 下以 `trial-` 开头、对应的仓库当前没有在试运行的目录都删掉（试运行自己总是先删掉目录才算结束，所以这些只会是 Master 在试运行中途崩溃留下的），再让对应仓库的 git 忘掉它们（`git worktree prune`）；目录名里看不出仓库、或者仓库已经移除的，删掉后对所有登记的仓库都 prune 一遍。某个目录删不掉时接着删下一个，这一轮做完后在 Master 的输出里写一条警告，列出没删掉的目录，下一轮再试。不记事件。
+- Run 的临时目录：同样的时机，`tmp/` 下不属于正在执行的 Run 的目录都删掉（`trial-` 开头的除外），规则见「数据目录」的「Run 的临时目录」。
 - 服务容器：登记了容器镜像的仓库，Master 异常退出时留下的服务容器（`ares1-serve-…`、`ares1-trial-…`）也在同样的时机删掉，仓库之后去掉了镜像或者被移除也一样，规则见「运行环境（容器镜像）」的「异常退出时留下的容器」。
 - 服务进程组：没登记镜像的仓库，Master 异常退出时留下的服务进程组也在同样的时机结束（启动时另外在恢复 Run 之前先扫一次），规则见「起服务再跑命令（`serve: true`）」里 Master 崩溃时留下的服务。
 
@@ -2073,7 +2076,7 @@ Agent 最后回复的 JSON（字段名和枚举值在各种语言下都一样）
 
 Ares.1 用自己仓库的 `self-dev` 模板开发自己时，登记了启动命令，看板和 API 的改动就会被验收 Agent 实际跑一遍。在看板「仓库」页点 Ares.1 仓库的「修改」，在「服务」一栏填：
 
-- 启动命令：`npm run build && node dist/cli.js --home "$(mktemp -d)" --port "$PORT"`
+- 启动命令：`npm run build && node dist/cli.js --home "$(mktemp -d "${TMPDIR:-/tmp}/ares1-accept.XXXXXX")" --port "$PORT"`
 - 就绪路径：`/api/health`
 - 就绪超时：留空用默认的 120 秒，构建也算在里面，机器慢时调大。
 
@@ -2082,16 +2085,16 @@ Ares.1 用自己仓库的 `self-dev` 模板开发自己时，登记了启动命�
 ```bash
 curl -X PATCH http://127.0.0.1:4870/api/repos/<仓库名> \
   -H 'Content-Type: application/json' \
-  -d '{"serve": {"command": "npm run build && node dist/cli.js --home \"$(mktemp -d)\" --port \"$PORT\"", "readyPath": "/api/health"}}'
+  -d '{"serve": {"command": "npm run build && node dist/cli.js --home \"$(mktemp -d \"${TMPDIR:-/tmp}/ares1-accept.XXXXXX\")\" --port \"$PORT\"", "readyPath": "/api/health"}}'
 ```
 
 为什么这样写：
 
 - 先构建：`npm run build` 编译 Master 到 `dist/`、构建看板到 `dist/web/`，验收的是这个 Run 的代码，不是正在运行的 Master。
-- `--home "$(mktemp -d)"`：每次用一个新建的空数据目录（在系统临时目录里），不碰 `~/.ares1` 里的数据，也不和正在运行的 Master 抢同一个数据库。空数据目录里没有登记的仓库，这个 Master 不会去读 GitHub、GitLab 或调度 Agent；`upgrade.auto` 默认关着，也不会自己升级。
+- `--home "$(mktemp -d "${TMPDIR:-/tmp}/ares1-accept.XXXXXX")"`：每次用一个新建的空数据目录，不碰 `~/.ares1` 里的数据，也不和正在运行的 Master 抢同一个数据库。它建在 `$TMPDIR` 下，也就是这个 Run 自己的临时目录里（见「数据目录」的「Run 的临时目录」）；写明模板，是因为 macOS 自带的 `mktemp` 不带模板时不看 `TMPDIR`，`mktemp -d` 会建到系统临时目录里。空数据目录里没有登记的仓库，这个 Master 不会去读 GitHub、GitLab 或调度 Agent；`upgrade.auto` 默认关着，也不会自己升级。
 - `--port "$PORT"`：监听 Master 为这个 Run 分配的端口，不用 `config.yaml` 里的 4870（正在运行的 Master 占着它），几个 Run 同时验收时也各用各的端口。`--home`、`--port` 是 `ares1` 命令的参数，以 `src/cli.ts` 为准。
 - 就绪路径 `/api/health`：Master 启动完成、开始监听后它就返回 200。验收 Agent 环境里的 `$ARES1_SERVICE_URL` 就是这个 Master 的看板地址，API 在它下面的 `/api/`。
-- 验收结束后 Master 停掉整个进程组，临时 Master 收到 SIGTERM 正常退出；临时数据目录留在系统临时目录里，由系统清理，Master 不删它（它不知道启动命令建了哪些目录）。每个目录不大（一个几乎空的数据库和日志），但每次起服务都新建一个，系统多久清理一次临时目录又各不相同（有的定期清理，有的只在重启时清空）：Run 多、机器又很少重启时，它们会越积越多，可以隔一阵手动删掉。想让它们好认，可以把启动命令里的 `mktemp -d` 换成 `mktemp -d "${TMPDIR:-/tmp}/ares1-accept.XXXXXX"`，清理时只删 `ares1-accept.` 开头的目录，不会误删别的程序的临时文件。
+- 验收结束后 Master 停掉整个进程组，临时 Master 收到 SIGTERM 正常退出；临时数据目录留在这个 Run 的临时目录里，随它一起删（Run 完成删掉工作目录时，或者启动时和每天的补删），不用手动清理。每次起服务都新建一个，同一个 Run 验收几轮就有几个，到 Run 结束时一起删掉。以前按 `--home "$(mktemp -d)"` 登记的，在 Linux 上（GNU 的 `mktemp` 看 `TMPDIR`）同样落在 Run 的临时目录里；在 macOS 上仍然建在系统临时目录里、Master 不删（它不知道启动命令在别处建了哪些目录），把启动命令改成上面的写法就行。
 
 保存前可以点「试运行表单里的命令和服务」，确认服务能就绪（见「试运行准备命令和检查命令」）。
 

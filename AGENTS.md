@@ -217,7 +217,8 @@ test/
     human's own drafts, never auto-accepted nor holding the scout back (`authorDecides`), raw log
     retention (`runRawLogsExpired` /
     `scoutRawLogExpired`), leftover worktrees (`leftoverWorkspaces`), how trial worktrees are named
-    and which are left over (`trialWorktreeName` / `leftoverTrialWorktrees`), which template a repo's
+    and which are left over (`trialWorktreeName` / `leftoverTrialWorktrees`), which Runs'
+    temporary directories under the home's tmp/ are left over (`leftoverRunTmpDirs`), which template a repo's
     Runs get by id, the home directory's or the repo's own (`resolveTemplate`), where a repo's
     requirements come from, GitHub, GitLab or the local backlog (`requirementSource`: a name in
     more than one of `github.repos`, `gitlab.repos`, `backlog.repos` is the first's), and how

@@ -836,6 +836,93 @@ agents:
       'README.md',
       'feature.txt',
     ]);
+    // Merged, its worktree went, and the temporary directory with it.
+    const worktree = seen[1]?.workdir;
+    expect(worktree).toBeTruthy();
+    expect(existsSync(worktree as string)).toBe(false);
+    expect(existsSync(runTmp)).toBe(false);
+  });
+});
+
+describe("engine: removing the Runs' temporary directories", () => {
+  /** The coder hangs until released, so that its Run stays executing. */
+  const hanging = () => {
+    let release = () => {};
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const coder = async (ctx: FakeContext) => {
+      await released;
+      writeFile(join(ctx.input.workdir, 'feature.txt'), 'ok\n');
+      return done();
+    };
+    return { coder, release };
+  };
+
+  it("removes a stopped Run's with its worktree, also when the worktree is gone already", async () => {
+    const { coder } = hanging();
+    h = await harness({ scripts: { coder, reviewer: () => review() } });
+    const { engine, store } = h.master;
+    const run = h.run();
+    await waitFor(() => h?.fake.calls.length === 1, 'the coder');
+    const runTmp = join(h.master.paths.tmpDir, run.id);
+    // Made for the coder, which leaves something there.
+    expect(existsSync(runTmp)).toBe(true);
+    writeFile(join(runTmp, 'left.txt'), 'x\n');
+    await engine.cancel(run.id);
+    await h.waitStatus(run.id, 'cancelled');
+    // Kept with the worktree, for a human to look at.
+    const cancelled = store.getRun(run.id);
+    expect(existsSync(cancelled.worktreePath as string)).toBe(true);
+    expect(existsSync(runTmp)).toBe(true);
+
+    await engine.cleanupWorkspace(run.id);
+    expect(existsSync(cancelled.worktreePath as string)).toBe(false);
+    expect(existsSync(runTmp)).toBe(false);
+
+    // Neither worktree nor branch is left to remove: the directory goes all the same.
+    writeFile(join(runTmp, 'left.txt'), 'x\n');
+    await engine.cleanupWorkspace(run.id);
+    expect(existsSync(runTmp)).toBe(false);
+  });
+
+  it("removes the leftover ones of Runs not executing at start, never a trial's", async () => {
+    const home = tmpDir('ares1-home-');
+    const left = join(home, 'tmp', 'run-0123456789');
+    const trial = join(home, 'tmp', 'trial-demo-beef');
+    writeFile(join(left, 'deep', 'left.txt'), 'x\n');
+    writeFile(join(trial, 'left.txt'), 'x\n');
+    h = await harness({ home });
+    await waitFor(() => !existsSync(left), 'the sweep at start');
+    // The trials remove their own.
+    expect(readdirSync(trial)).toEqual(['left.txt']);
+    // Again, nothing more to remove: fine.
+    await h.master.engine.sweepLeftoverRunTmpDirs();
+    expect(readdirSync(join(home, 'tmp'))).toEqual(['trial-demo-beef']);
+  });
+
+  it("keeps an executing Run's, and removes the others", async () => {
+    const { coder, release } = hanging();
+    h = await harness({ scripts: { coder, reviewer: () => review() } });
+    const { engine, paths } = h.master;
+    const run = h.run();
+    await waitFor(() => h?.fake.calls.length === 1, 'the coder');
+    const runTmp = join(paths.tmpDir, run.id);
+    writeFile(join(runTmp, 'in-use.txt'), 'x\n');
+    const left = join(paths.tmpDir, 'run-0123456789');
+    writeFile(join(left, 'left.txt'), 'x\n');
+
+    // Two calls at once share one sweep.
+    await Promise.all([engine.sweepLeftoverRunTmpDirs(), engine.sweepLeftoverRunTmpDirs()]);
+    expect(existsSync(left)).toBe(false);
+    expect(readdirSync(runTmp)).toEqual(['in-use.txt']);
+
+    // The Run goes on with it, and it goes with the merged worktree.
+    release();
+    await h.waitStatus(run.id, 'waiting_approval');
+    engine.approve(run.id, '可以合并');
+    await h.waitStatus(run.id, 'completed');
+    expect(existsSync(runTmp)).toBe(false);
   });
 });
 
@@ -8435,6 +8522,9 @@ describe('engine: a Run that merges a commit from GitHub', () => {
     const worktree = store.getRun(run.id).worktreePath as string;
     expect(contains(worktree, remote, 'HEAD')).toBe(true);
 
+    const runTmp = join(h.master.paths.tmpDir, run.id);
+    expect(existsSync(runTmp)).toBe(true);
+
     // Meanwhile main gets GitHub's commit without the Run (the Master merged it, say).
     git(repoDir, 'merge', '-q', '--no-edit', '-X', 'ours', remote);
     const mainHead = git(repoDir, 'rev-parse', 'main');
@@ -8459,6 +8549,8 @@ describe('engine: a Run that merges a commit from GitHub', () => {
     await waitFor(() => eventsOf(run.id, 'workspace.removed').length === 1, 'the removal');
     expect(existsSync(worktree)).toBe(false);
     expect(git(repoDir, 'branch', '--list', `ares1/${run.id}`)).toBe('');
+    // Its temporary directory went with the worktree.
+    expect(existsSync(runTmp)).toBe(false);
   });
 
   it('completes before its worktree is created when main has the commit already', async () => {

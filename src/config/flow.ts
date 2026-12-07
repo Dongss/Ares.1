@@ -2128,6 +2128,21 @@ export function leftoverTrialWorktrees(
 }
 
 /**
+ * The temporary directories of Runs (`<home>/tmp/<Run id>`) left behind: of `names`, the entries
+ * of tmp/, those of no Run executing now (`executing`, Run ids). A Run that is not executing runs
+ * nothing that uses its directory, and makes it again before it does; one that stopped without
+ * removing it (a failed Run keeping its worktree, a paused one, a Master that crashed) would keep
+ * it for good. Those named like a trial's (`TRIAL_WORKTREE_PREFIX`) stay: they are the trials',
+ * which remove their own. Anything else there is nobody's and goes too.
+ */
+export function leftoverRunTmpDirs(
+  names: readonly string[],
+  executing: ReadonlySet<string>,
+): string[] {
+  return names.filter((name) => !name.startsWith(TRIAL_WORKTREE_PREFIX) && !executing.has(name));
+}
+
+/**
  * How the containers of the services a Run's stages start (`serve: true`) in the repo's image
  * are named, before the Run's and the stage round's ids (`serviceContainerName`). A command's own
  * container is named `ares1-<random id>`, a word of hex digits, which never starts like this or
