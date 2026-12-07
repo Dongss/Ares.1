@@ -166,6 +166,8 @@ web/                  dashboard (React + Vite)
 docs/                 documents for people besides the README (in Chinese)
   examples/           configuration examples laid out like a data directory
 test/
+  global-setup.ts     vitest's global setup: the test run's own temporary directory, TMPDIR of the
+                      run, removed once it is over
   helpers.ts          temp dirs and repos, a Master with fake agents (harness), FakeGitHub and
                       FakeGitLab
   *.test.ts           tests run by npm test
@@ -280,7 +282,7 @@ test/
 - `npm test` must not call real agent CLIs or network services; GitHub uses `FakeGitHub` and GitLab `FakeGitLab` from `test/helpers.ts`. Tests of real CLI behavior go under `test/real/`.
 - Pure dashboard logic (`web/src/lib/`) has a `*.test.ts` next to it. API changes are tested in `test/api.test.ts`.
 - Tests run in Chinese by default. To test English, call `setLang('en')` and reset it with `afterEach(() => setLang('zh'))`. Check that English output has no Chinese characters left.
-- Temporary directories go in the system temp directory (`tmpDir()`), never in the repository.
+- Temporary directories go in the temp directory (`tmpDir()`), never in the repository. During a test run that is the run's own directory, which `test/global-setup.ts` makes in the system temp directory, points TMPDIR at (the workers and the processes tests start inherit it) and removes once the run is over, failed or not; so `tmpDir()` needs no cleanup of its own.
 - `test/cli.smoke.test.ts` starts the Master as a separate process through the CLI (`dist/cli.js` when built, otherwise `src/cli.ts` through tsx) on an empty home, checks `/api/health` and the dashboard, and expects exit code 0 after SIGTERM. It is the safety net before automatic upgrades: the other tests open the Master in-process, so keep it passing whenever startup or shutdown changes.
 
 ## Documents
