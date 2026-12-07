@@ -17,19 +17,21 @@ import {
   type QuotaWaiting,
   quotaAnsweredAt,
   quotaEventDue,
+  quotaLimitEventsFrom,
   quotaNotifyAt,
   quotaRestoredAt,
   quotaTold,
   type ScoutAgentState,
   scoutAgentOrder,
   scoutAgentsWait,
+  scoutWaitingSince,
 } from '../config/flow.js';
 import type { ScoutConfig } from '../config/schema.js';
 import type { Store } from '../store/store.js';
 import type { EventRow, Repo } from '../store/types.js';
 
 /** Nothing waiting: an answer of the API can end a time out of quota, never begin to tell one. */
-const NOTHING_WAITING: QuotaWaiting = { runs: 0, scouts: 0 };
+const NOTHING_WAITING: QuotaWaiting = { runs: 0, scouts: 0, since: null };
 
 export class AgentQuotas {
   constructor(
@@ -85,13 +87,14 @@ export class AgentQuotas {
    * reset time its `scout.rate_limited` gives) has not ended and is for that agent: the newest
    * scout's, or with fallback agents, any of the repo's scout agents, all out of quota, it waits
    * for the first of. A repo whose scout can go on with a fallback agent waits for none.
-   * `usable`: whether an agent can scout (enabled, of a CLI that runs read-only).
+   * `usable`: whether an agent can scout (enabled, of a CLI that runs read-only). `since`: when
+   * the first of them began to wait (`scoutWaitingSince`), null when none does.
    */
   waitingScouts(
     agentId: string,
     scoutOf: (repo: Repo) => Pick<ScoutConfig, 'agent' | 'fallback_agents'> | null,
     usable: (agentId: string) => boolean,
-  ): number {
+  ): { count: number; since: number | null } {
     const now = this.now();
     // What the scout itself chooses its agent by (the Scouting's `agentState`).
     const state = (id: string): ScoutAgentState => {
@@ -100,6 +103,7 @@ export class AgentQuotas {
       return { usable: true, quotaUntil: limit ? Date.parse(limit.until) : null };
     };
     let count = 0;
+    let since: number | null = null;
     for (const repo of this.store.listRepos()) {
       const scoutCfg = scoutOf(repo);
       if (!scoutCfg) continue;
@@ -119,9 +123,14 @@ export class AgentQuotas {
         Number.isNaN(reset) ? undefined : reset,
       );
       if (!wait || Date.parse(wait.until) <= now) continue;
-      if ((wait.agents ?? [limited.agentId]).includes(agentId)) count++;
+      if (!(wait.agents ?? [limited.agentId]).includes(agentId)) continue;
+      count++;
+      const began = scoutWaitingSince(scouts);
+      if (began !== null && !Number.isNaN(began)) {
+        since = since === null ? began : Math.min(since, began);
+      }
     }
-    return count;
+    return { count, since };
   }
 
   /** Record the event due, if any; whether one was. */
@@ -155,21 +164,28 @@ export class AgentQuotas {
   /** The agent's records and its quota now, as agentQuotaLimit counts it. */
   private read(agentId: string) {
     const { attempts, scouts } = this.store.agentApiRecords(agentId);
-    // Only limits after the latest attempt or scout that completed count, and their events are
-    // recorded after them.
     const answeredAt = quotaAnsweredAt(attempts, scouts);
-    const from = Number.isFinite(answeredAt) ? new Date(answeredAt).toISOString() : '';
-    const events = [
-      ...this.store
-        .listEventsOfType(agentWaitEvent('rate_limited'), from)
-        .filter((e) => e.data.agentId === agentId && attemptLimitEvent(e)),
-      // A task whose agent hit its limit and was handed to another one (`on_rate_limit:
-      // switch_agent`) records when the agent it left is expected back there.
-      ...this.store
-        .listEventsOfType('task.agent_switched', from)
-        .filter((e) => e.data.from === agentId && attemptLimitEvent(e)),
-      ...this.store.listEventsOfType('scout.rate_limited', from),
-    ].sort((x, y) => x.id - y.id);
+    // Only limits after the latest attempt or scout that completed count, and their events are
+    // recorded once they ended: an agent that hit none since needs no event read, and one that
+    // did only those from the first of them on, however long its history.
+    const from = quotaLimitEventsFrom(attempts, scouts);
+    const scoutIds = new Set(scouts.map((s) => s.id));
+    const events =
+      from === null
+        ? []
+        : [
+            ...this.store
+              .listEventsOfType(agentWaitEvent('rate_limited'), from)
+              .filter((e) => e.data.agentId === agentId && attemptLimitEvent(e)),
+            // A task whose agent hit its limit and was handed to another one (`on_rate_limit:
+            // switch_agent`) records when the agent it left is expected back there.
+            ...this.store
+              .listEventsOfType('task.agent_switched', from)
+              .filter((e) => e.data.from === agentId && attemptLimitEvent(e)),
+            ...this.store
+              .listEventsOfType('scout.rate_limited', from)
+              .filter((e) => typeof e.data.scoutId === 'string' && scoutIds.has(e.data.scoutId)),
+          ].sort((x, y) => x.id - y.id);
     const limit = agentQuotaLimit(attempts, scouts, events, this.now());
     return { attempts, scouts, answeredAt, limit };
   }

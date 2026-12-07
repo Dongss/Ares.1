@@ -67,6 +67,9 @@ describe('agents out of quota', () => {
     expect(note).toContain('不消耗重试和重做次数');
     expect(note).toContain('重置时间再加 1 分钟');
     expect(note).toContain('on_rate_limit: switch_agent 的阶段先换到额度还在的 Agent 接着做');
+    // The scout still waits for the quota: only the back-off after failures leaves it out.
+    expect(note).toContain('也不计入侦察找不到需求或失败时的退避');
+    expect(note).not.toContain('侦察也不退避');
   });
 
   it('reads in English with no Chinese left', () => {

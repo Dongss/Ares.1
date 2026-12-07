@@ -7456,6 +7456,23 @@ agents:
       expect(eventData(second.id, 'task.rate_limited')).toHaveLength(1);
     });
 
+    it('a pause before it ever waited for the quota does not start the agent', async () => {
+      const { hh, until } = await limitedCoder({ master: LONG });
+      // Queued with work switched off, paused and resumed before its first attempt: the human
+      // asked nothing of coder's quota then.
+      hh.master.engine.setWorking(false);
+      const second = hh.run('第二个');
+      expect((await hh.master.engine.pause(second.id)).status).toBe('paused');
+      hh.master.engine.resume(second.id);
+      hh.master.engine.setWorking(true);
+      await waitFor(() => eventData(second.id, 'task.rate_limited').length === 1, 'the wait');
+      await hh.waitStatus(second.id, 'queued');
+      expect(hh.fake.calls.map((c) => c.prompt.includes('第二个'))).toEqual([false]);
+      expect(eventData(second.id, 'task.rate_limited')).toMatchObject([
+        { agentId: 'coder', retryAt: until, quotaKnown: true },
+      ]);
+    });
+
     it('is work waiting for the quota, which a human is told of once it lasts', async () => {
       let now = Date.now();
       const { hh, until, since } = await limitedCoder({
@@ -7472,6 +7489,33 @@ agents:
       await waitingRun(hh);
       expect(told().map((e) => e.data)).toEqual([
         { agentId: 'coder', since, until, waitingRuns: 2, waitingScouts: 0 },
+      ]);
+    });
+
+    it('is told of once work has waited that long, not at once when the agent ran out long before', async () => {
+      let now = Date.now();
+      const { hh, first, until, since } = await limitedCoder({
+        master: { ...LONG, agentQuotaNotifyAfterMs: 60_000, now: () => now },
+      });
+      const told = () =>
+        hh.master.store
+          .listGlobalEvents({ limit: 500 })
+          .filter((e) => e.type === 'agent.quota_exhausted');
+      // Paused: nothing waits for coder's quota, which stays out.
+      await hh.master.engine.pause(first.id);
+      // Out of quota for 5 minutes when the second Run begins to wait for it: not told then.
+      now = Date.parse(since) + 5 * 60_000;
+      await waitingRun(hh);
+      hh.master.engine.checkQuotas();
+      expect(told()).toEqual([]);
+      now += 59_000;
+      hh.master.engine.checkQuotas();
+      expect(told()).toEqual([]);
+      // Once it has waited that long.
+      now += 2_000;
+      hh.master.engine.checkQuotas();
+      expect(told().map((e) => e.data)).toEqual([
+        { agentId: 'coder', since, until, waitingRuns: 1, waitingScouts: 0 },
       ]);
     });
   });

@@ -73,8 +73,8 @@ export function quotaTitle(row: QuotaRow, now = new Date()): string {
 export function quotasNote(): string {
   const margin = formatMinutes(RATE_LIMIT_WAIT.marginMs / 60_000);
   return t({
-    zh: `Agent 的额度用尽或被限流。用它的 Run 和侦察在原地等，到预计恢复的时间再试，在那之前不再启动它；模板设了 on_rate_limit: switch_agent 的阶段先换到额度还在的 Agent 接着做，没有可换的才等。不算出错，不消耗重试和重做次数，侦察也不退避；挑 Agent 时也先跳过它。预计时间是 CLI 给的重置时间再加 ${margin}，CLI 没给时按退避估计；之后它有一次执行或侦察正常结束，就算恢复了。不用人处理，额度恢复后会自动接着做。`,
-    en: `The agent is out of quota or rate-limited. The Runs and scouts that need it wait in place and try again when it is expected back, not starting it before then; stages whose template sets on_rate_limit: switch_agent go on with another agent that has quota, and wait only when there is none. That is not an error: no retry or redo is used up, and the scout does not back off; picking an agent passes it over too. It is expected back ${margin} after the reset time the CLI gave, or after a backoff when it gave none, and counts as back once one of the agent's executions or scouts ends normally. Nobody needs to act; the work goes on by itself once the quota is back.`,
+    zh: `Agent 的额度用尽或被限流。用它的 Run 和侦察在原地等，到预计恢复的时间再试，在那之前不再启动它；模板设了 on_rate_limit: switch_agent 的阶段先换到额度还在的 Agent 接着做，没有可换的才等。不算出错，不消耗重试和重做次数，也不计入侦察找不到需求或失败时的退避；挑 Agent 时也先跳过它。预计时间是 CLI 给的重置时间再加 ${margin}，CLI 没给时按退避估计；之后它有一次执行或侦察正常结束，就算恢复了。不用人处理，额度恢复后会自动接着做。`,
+    en: `The agent is out of quota or rate-limited. The Runs and scouts that need it wait in place and try again when it is expected back, not starting it before then; stages whose template sets on_rate_limit: switch_agent go on with another agent that has quota, and wait only when there is none. That is not an error: no retry or redo is used up, and it does not count toward the scout's backing off after scouts that found nothing or failed; picking an agent passes it over too. It is expected back ${margin} after the reset time the CLI gave, or after a backoff when it gave none, and counts as back once one of the agent's executions or scouts ends normally. Nobody needs to act; the work goes on by itself once the quota is back.`,
   });
 }
 

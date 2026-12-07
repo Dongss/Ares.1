@@ -472,17 +472,8 @@ export class Scouting {
     const redo = runs.redo.length + (source.awaitingRedo?.(repo) ?? 0);
     const busy = busyText(runs.moving.length, redo, source.kind);
     if (busy) return { reason: busy };
-    if (this.deps.engine.held) {
-      return { reason: t({ zh: '等 Master 升级', en: 'Waiting for the Master to upgrade' }) };
-    }
-    if (overBudget(store, repo, cfg)) {
-      return {
-        reason: t({
-          zh: '今天的自动花费已达上限',
-          en: "Today's automatic spending reached its limit",
-        }),
-      };
-    }
+    const held = this.autoScoutHeld(repo, cfg);
+    if (held) return held;
     // The set interval, the back-off and the wait for the agent's quota or API all hold it; it
     // waits for the latest of them.
     const scouts = store.listScouts({ repoId: repo.id, limit: 200 });
@@ -510,6 +501,27 @@ export class Scouting {
     const stuck = runs.stuck.length;
     if (pending + stuck >= scout.max_proposals) {
       return { reason: waitingForYouText(pending, stuck) };
+    }
+    return null;
+  }
+
+  /**
+   * What holds the automatic scout of the repo back now, whatever its Runs and scouts: the Master
+   * waiting to upgrade, or today's automatic spending at its limit; null when neither does. Asked
+   * before an automatic scout starts (`autoScoutWaiting`) and before it goes on with a fallback
+   * agent (`scoutWithFallbacks`).
+   */
+  private autoScoutHeld(repo: Repo, cfg: ProposalSourceConfig): ScoutWait | null {
+    if (this.deps.engine.held) {
+      return { reason: t({ zh: '等 Master 升级', en: 'Waiting for the Master to upgrade' }) };
+    }
+    if (overBudget(this.deps.store, repo, cfg)) {
+      return {
+        reason: t({
+          zh: '今天的自动花费已达上限',
+          en: "Today's automatic spending reached its limit",
+        }),
+      };
     }
     return null;
   }
@@ -753,7 +765,12 @@ export class Scouting {
    * trigger and direction, until one ends otherwise or none is left. Each scout keeps its own
    * record, so that each agent's quota is told by its own (`agentQuotaLimit`); the one that hit
    * the limit ends `rate_limited` as ever. The repo stays being scouted throughout (`entry`), so no
-   * other scout of it starts in between. Without fallback agents, a limit ends it.
+   * other scout of it starts in between. Without fallback agents, a limit ends it. An automatic
+   * scout goes on only as a new automatic one would start: not once the work switch is off (the
+   * sources start one only while it is on), the Master waits to upgrade or today's automatic
+   * spending reached its limit (`autoScoutHeld`); it ends at the limit then, and the automatic
+   * scout starts with the next agent once nothing holds it. A scout started by hand is held by
+   * none of them when it starts, and goes on all the same.
    */
   private async scoutWithFallbacks<C extends ProposalSourceConfig>(
     source: ProposalSource<C>,
@@ -772,6 +789,9 @@ export class Scouting {
       // told by the agents and quotas of now.
       const scoutCfg = cfg.scout;
       if (this.stopping || !scoutCfg) return;
+      if (scout.trigger === 'auto') {
+        if (!this.deps.store.working || this.autoScoutHeld(repo, cfg)) return;
+      }
       const next = scoutAgentChoice(scoutCfg, (id) => this.agentState(id), tried);
       const runner = next.agentId === null ? null : this.scoutRunner(next.agentId);
       if (!runner) return;

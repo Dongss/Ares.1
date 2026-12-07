@@ -56,6 +56,9 @@ describe('the Home page panel of agent outages', () => {
     expect(note).toContain('不用人处理');
     expect(note).toContain('不消耗重试和重做次数');
     expect(note).toContain('间隔从 1 分钟起翻倍，最长 15 分钟');
+    // The scout still waits for the API: only the back-off after failures leaves it out.
+    expect(note).toContain('也不计入侦察找不到需求或失败时的退避');
+    expect(note).not.toContain('侦察也不退避');
   });
 
   it("sums up the latest error by its first line, and keeps the CLI's whole text", () => {

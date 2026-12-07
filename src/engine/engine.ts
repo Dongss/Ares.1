@@ -1263,18 +1263,23 @@ export class Engine {
   /**
    * The work waiting for the quota of `agentId` now: queued Runs waiting in place for it (the
    * waits `rateLimited` shows, of kind `rate_limited`), and the repos whose automatic scout waits
-   * for it. A Run another agent took over, or one that left the queue, waits for it no more.
+   * for it, with when the first of them began to wait. A Run another agent took over, or one that
+   * left the queue, waits for it no more.
    */
   private quotaWaiting(agentId: string): QuotaWaiting {
     const now = this.now();
     let runs = 0;
+    let since: number | null = null;
     for (const [runId, wait] of this.limitWaits) {
       if (wait.kind !== 'rate_limited' || wait.agentId !== agentId || wait.until <= now) continue;
       try {
-        if (this.store.getRun(runId).status === 'queued') runs++;
+        if (this.store.getRun(runId).status !== 'queued') continue;
       } catch (err) {
         if (!(err instanceof NotFoundError)) throw err;
+        continue;
       }
+      runs++;
+      since = since === null ? wait.began : Math.min(since, wait.began);
     }
     const scouts = this.quotas.waitingScouts(
       agentId,
@@ -1284,7 +1289,9 @@ export class Engine {
         return cli !== undefined && this.deps.adapters.get(cli)?.supportsReadOnly === true;
       },
     );
-    return { runs, scouts };
+    if (scouts.since !== null)
+      since = since === null ? scouts.since : Math.min(since, scouts.since);
+    return { runs, scouts: scouts.count, since };
   }
 
   /**
@@ -2902,8 +2909,8 @@ export class Engine {
 
   /**
    * The task's agent is known to be out of quota (`quotas`) as the task is about to start. Unless
-   * a human asked the Run to try again since its latest attempt started (`humanAskedToTry`: then
-   * the agent starts once, as it would have), its CLI is not started only to hit the limit again:
+   * a human paused and resumed the Run while it waited for the quota (`humanAskedToTry`: then the
+   * agent starts once, as it would have), its CLI is not started only to hit the limit again:
    * by `on_rate_limit`, `switch_agent` hands the task to another agent that can run the stage and
    * whose quota is there, as after an attempt that hit the limit (`waitForAgent`); otherwise, or
    * when there is none, the Run waits for the agent's quota in place, back in the queue until the
@@ -2941,6 +2948,8 @@ export class Engine {
         until: Date.parse(limit.until),
         since: limit.since,
         error: null,
+        // This Run waits from now on, however long the agent has been out of quota.
+        began: this.now(),
       };
     });
     this.limitWaits.set(run.id, wait);
@@ -4621,7 +4630,7 @@ export class Engine {
         error,
       });
       this.setStatus(run.id, 'queued', { queuePos: this.store.queueHead() });
-      return { kind, agentId: attempt.agentId, until, since, error };
+      return { kind, agentId: attempt.agentId, until, since, error, began: Date.parse(since) };
     });
     if (wait) this.limitWaits.set(run.id, wait);
     // One more Run may wait for the quota (none when another agent took the task over): told

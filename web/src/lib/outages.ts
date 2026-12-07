@@ -19,8 +19,8 @@ export function outagesTitle(count: number): string {
 export function outagesNote(): string {
   const backoff = unreachableBackoffText();
   return t({
-    zh: `Agent 的请求没有到达它的 API（网络或地区被拒、连不上），或者 API 过载没有处理。相关的 Run 和侦察在原地等它恢复，按退避再试（${backoff}）：不算出错，不消耗重试和重做次数，不换 Agent，侦察也不退避。不用人处理，API 恢复后会自动接着做。`,
-    en: `The agent's requests do not get to its API (refused for the network or region they come from, or the connection fails), or the API is too overloaded to handle them. The Runs and scouts that need it wait in place and try again ${backoff}. That is not an error: no retry or redo is used up, no other agent takes over, and the scout does not back off. Nobody needs to act; the work goes on by itself once the API answers.`,
+    zh: `Agent 的请求没有到达它的 API（网络或地区被拒、连不上），或者 API 过载没有处理。相关的 Run 和侦察在原地等它恢复，按退避再试（${backoff}）：不算出错，不消耗重试和重做次数，不换 Agent，也不计入侦察找不到需求或失败时的退避。不用人处理，API 恢复后会自动接着做。`,
+    en: `The agent's requests do not get to its API (refused for the network or region they come from, or the connection fails), or the API is too overloaded to handle them. The Runs and scouts that need it wait in place and try again ${backoff}. That is not an error: no retry or redo is used up, no other agent takes over, and it does not count toward the scout's backing off after scouts that found nothing or failed. Nobody needs to act; the work goes on by itself once the API answers.`,
   });
 }
 

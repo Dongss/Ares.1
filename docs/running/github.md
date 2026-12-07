@@ -92,7 +92,11 @@ stages:
 
 侦察的 Agent 额度用尽或被限流（怎么识别见下面的「Agent 出错时」）不算失败，和 Run 遇到限流的处理一致（见下面的「Agent 出错时」）：侦察记为「额度用尽/限流」（`rate_limited`），`error` 里写明预计什么时候恢复额度（CLI 给了重置时间时），费用照常记录，事件列表里记一条 `scout.rate_limited`（看板「事件」页能看到；数据里有 `scoutId`、`repo`，CLI 给了重置时间时还有 `retryAt`），不发系统通知。这样的侦察既不计入上面的连续次数，也不打断已有的连续计数，也不占用 `interval_minutes` 的间隔（间隔从最近一次既没被限流、也没连不上 API 的侦察开始时间算起）。最近一次侦察（被 Master 停止打断的不算）被限流时，自动侦察先等额度恢复：CLI 给了额度重置时间就等到那时再多等 1 分钟，没给就从那次侦察结束时起，按连续被限流的侦察次数等 5、10、20、40 分钟，之后每次 1 小时。到时间后的下一轮检查就会侦察。这个等待和退避、`interval_minutes` 同时生效，取最晚的时间，看板上写明「侦察遇到额度用尽或限流，等额度恢复」和预计时间。重置时间从那次侦察的 `scout.rate_limited` 事件里取，所以 Master 重启（自动升级、保活脚本拉起、崩溃）后照样等到重置时间再多等 1 分钟；只取最近那次被限流的侦察的，更早的侦察给过的重置时间不算。在看板上手动触发侦察不受这个等待限制；手动侦察正常结束或失败后，等待就解除了。
 
-侦察可以配后备 Agent（`scout.fallback_agents`，按顺序写 Agent id，不写就没有），免得一个 Agent 额度用尽后自动侦察停下来、新需求断掉。后备 Agent 和 `scout.agent` 一样，要已启用、用能以只读方式运行的 CLI（claude-code、codex）的 Agent，也不能和 `scout.agent` 重复或写两次；不满足时加载配置报错，这个仓库停用，看板「配置」页在它的键下写明是哪个 Agent、什么问题。用法：
+侦察可以配后备 Agent（`scout.fallback_agents`，按顺序写 Agent id，不写就没有），免得一个 Agent 额度用尽后自动侦察停下来、新需求断掉。后备 Agent 和 `scout.agent` 一样，要已启用、用能以只读方式运行的 CLI（claude-code、codex）的 Agent，也不能和 `scout.agent` 重复或写两次；不满足时加载配置报错，这个仓库停用，看板「配置」页在它的键下写明是哪个 Agent、什么问题。
+
+升级时留意，这一条是加 `fallback_agents` 时变严的：以前 `scout.agent` 填了 CLI 不能只读运行的 Agent（比如 cursor-agent 的），配置照常加载，只是侦察启动时报错、侦察不了，这个仓库别的事照常；现在加载配置时就报错，停用的是这个仓库的整个需求来源，和模板不存在时一样，不只是侦察：不再从 issue（本地需求池里是提案）建 Run、不采纳、不侦察，直到改好。已经这样配的仓库升级后会停用，「配置」页它的键下写着「侦察要以只读方式运行，Agent x 的 CLI cursor-agent 不支持……」；把 `scout.agent` 和 `fallback_agents` 里这样的 Agent 换成 claude-code 或 codex 的，保存后配置自动重新加载，仓库就恢复了。
+
+后备 Agent 的用法：
 
 - 侦察以「额度用尽/限流」结束时，Master 当场按 `scout.agent`、`fallback_agents` 的顺序找第一个已启用、能只读、额度还在的 Agent，用它重新侦察：建一条新的侦察记录（同样的触发方式和方向），`agentId` 是实际用的 Agent。被限流的那条照旧记为 `rate_limited`、记 `scout.rate_limited`，所以每个 Agent 的额度状态（见「Agent 出错时」里按 Agent 记的额度）都按它自己的记录算。整条换 Agent 的过程算这个仓库的同一次侦察，中间不会开始别的侦察；这次侦察里已经限流过的 Agent 不再用。新记录的 `scout.started` 事件里 `agent` 是实际用的 Agent，`fallbackFrom` 按顺序列出换掉的、额度用尽的 Agent（每次侦察的 `scout.started` 都有 `agent`，没换过的没有 `fallbackFrom`）。
 - 侦察开始前就按额度状态知道 `scout.agent` 额度用尽（被限流的侦察或 Run 里的执行都算，预计恢复时间还没到）时，直接用后备 Agent，不先跑一遍注定被限流的侦察；手动侦察也一样。所有 Agent 都额度用尽时，照旧用 `scout.agent`（手动侦察照样能试一次）。

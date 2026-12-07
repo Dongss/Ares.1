@@ -68,6 +68,7 @@ import {
   proposalRestartable,
   quotaAnsweredAt,
   quotaEventDue,
+  quotaLimitEventsFrom,
   quotaNotifyAt,
   quotaRestoredAt,
   quotaTold,
@@ -94,6 +95,7 @@ import {
   scoutFailureStreak,
   scoutLimitWait,
   scoutStartAgent,
+  scoutWaitingSince,
   scoutWaitKind,
   serviceContainerName,
   sourceConfigKey,
@@ -5067,6 +5069,30 @@ describe('scoutLimitWait', () => {
     expect(scoutLimitWait(scouts)).toEqual({ kind: 'rate_limited', count: 1, until: at(15) });
   });
 
+  it('scoutWaitingSince: the end of the first scout of the row the wait counts', () => {
+    expect(scoutWaitingSince([])).toBeNull();
+    expect(scoutWaitingSince([scout(20, 'completed'), scout(10, 'rate_limited')])).toBeNull();
+    expect(scoutWaitingSince([scout(10, 'rate_limited')])).toBe(Date.parse(at(11)));
+    const scouts = [
+      scout(50, 'running'),
+      scout(40, 'interrupted'),
+      scout(30, 'rate_limited'),
+      scout(20, 'interrupted'),
+      scout(15, 'rate_limited'),
+      scout(10, 'failed'),
+      scout(5, 'rate_limited'),
+    ];
+    expect(scoutWaitingSince(scouts)).toBe(Date.parse(at(16)));
+    // A wait for the API counts its own row.
+    expect(
+      scoutWaitingSince([
+        scout(30, 'unreachable'),
+        scout(20, 'unreachable'),
+        scout(10, 'rate_limited'),
+      ]),
+    ).toBe(Date.parse(at(21)));
+  });
+
   it('limitedScout: the newest scout that waits for its agent, which the wait counts from', () => {
     const newest = { ...scout(30, 'rate_limited'), id: 'newest' };
     const scouts = [scout(50, 'running'), scout(40, 'interrupted'), newest, scout(10, 'failed')];
@@ -5223,14 +5249,15 @@ describe("the scout's fallback agents", () => {
   });
 
   describe('scoutAgentsWait', () => {
-    /** A scout that started at minute `min` and ran a minute. */
-    const record = (min: number, status: Scout['status']) => ({
+    /** A scout of `agentId` that started at minute `min` and ran a minute. */
+    const record = (min: number, status: Scout['status'], agentId = 'a') => ({
+      agentId,
       status,
       startedAt: iso(min),
       endedAt: iso(min + 1),
     });
     // a hit its limit first, then b took over and hit its own: b's is the newest.
-    const chain = [record(11, 'rate_limited'), record(10, 'rate_limited')];
+    const chain = [record(11, 'rate_limited', 'b'), record(10, 'rate_limited')];
 
     it('waits as before without fallback agents', () => {
       const alone = { agent: 'a', fallback_agents: [] };
@@ -5272,9 +5299,29 @@ describe("the scout's fallback agents", () => {
     });
 
     it("waits for the newest scout's own limit when no agent tells when it is back", () => {
-      expect(scoutAgentsWait(chain, scout, states({}, ['a', 'b', 'c']), at(180))).toEqual(
-        scoutLimitWait(chain, at(180)),
+      const none = states({}, ['a', 'b', 'c']);
+      expect(scoutAgentsWait(chain, scout, none, at(180))).toEqual(
+        scoutLimitWait(chain.slice(0, 1), at(180)),
       );
+      expect(scoutAgentsWait(chain, scout, none, at(180))?.until).toBe(
+        scoutLimitWait(chain, at(180))?.until,
+      );
+      // Without a reset time, only its own agent's scouts in the row count toward the backoff:
+      // a's limit before it in the chain does not make b's wait longer.
+      expect(scoutAgentsWait(chain, scout, none)).toEqual({
+        kind: 'rate_limited',
+        count: 1,
+        until: iso(12 + 5),
+      });
+      // b's own limits in the row count, those of other agents between them passed over; a scout
+      // that ended otherwise ends the row.
+      const again = [...chain, record(9, 'rate_limited', 'b'), record(8, 'completed', 'b')];
+      expect(scoutAgentsWait(again, scout, none)).toEqual({
+        kind: 'rate_limited',
+        count: 2,
+        until: iso(12 + 10),
+      });
+      expect(scoutLimitWait(again)).toMatchObject({ count: 3 });
     });
   });
 });
@@ -5800,14 +5847,76 @@ describe('agentQuotaLimit', () => {
       ),
     ).toBe(Date.parse(at(15)));
   });
+
+  it('quotaLimitEventsFrom: from the start of the first limit since the latest completion', () => {
+    // No limit, or none since the latest attempt or scout that completed: no event to read.
+    expect(quotaLimitEventsFrom([], [])).toBeNull();
+    expect(quotaLimitEventsFrom([completed('t1', 10)], [scout('s1', 'failed', 12)])).toBeNull();
+    expect(
+      quotaLimitEventsFrom(
+        [limited('t1', 10), completed('t2', 20)],
+        [scout('s1', 'rate_limited', 15)],
+      ),
+    ).toBeNull();
+    // The first limit's start, whether an attempt's or a scout's.
+    expect(quotaLimitEventsFrom([completed('t0', 5), limited('t1', 10)], [])).toBe(at(9));
+    expect(
+      quotaLimitEventsFrom(
+        [limited('t1', 12)],
+        [scout('s0', 'completed', 5), scout('s1', 'rate_limited', 8)],
+      ),
+    ).toBe(at(7));
+    // A limit still running tells from its start.
+    expect(
+      quotaLimitEventsFrom([{ ...limited('t1', 12), endedAt: null }, limited('t2', 20)], []),
+    ).toBe(at(11));
+
+    // Reading only the events from then on changes nothing of the quota, whatever came before.
+    const cases: [
+      Parameters<typeof agentQuotaLimit>[0],
+      Parameters<typeof agentQuotaLimit>[1],
+      Parameters<typeof agentQuotaLimit>[2],
+    ][] = [
+      [[limited('t1', 10)], [], [taskLimit('t1', 10, 60)]],
+      [
+        [limited('t0', 3), completed('t1', 6), limited('t2', 22)],
+        [scout('s0', 'rate_limited', 4), scout('s1', 'rate_limited', 12)],
+        [
+          taskLimit('t0', 3, 100),
+          scoutLimit('s0', 4, 100),
+          scoutLimit('s1', 12, 80),
+          taskLimit('t2', 22, 70),
+        ],
+      ],
+      [
+        [],
+        [scout('s1', 'rate_limited', 10), scout('s2', 'rate_limited', 22)],
+        [scoutLimit('s1', 10), scoutLimit('s2', 22)],
+      ],
+      [
+        [limited('t1', 10), limited('t1', 22)],
+        [],
+        [taskLimit('t1', 10, 20), taskLimit('t1', 22, 50)],
+      ],
+    ];
+    for (const [attempts, scouts, events] of cases) {
+      const from = quotaLimitEventsFrom(attempts, scouts) ?? '';
+      const read = events.filter((e) => e.ts >= from);
+      expect(read.length).toBeLessThanOrEqual(events.length);
+      expect(agentQuotaLimit(attempts, scouts, read, NOW)).toEqual(
+        agentQuotaLimit(attempts, scouts, events, NOW),
+      );
+      expect(agentQuotaLimit(attempts, scouts, read, NOW)).not.toBeNull();
+    }
+  });
 });
 
 describe('telling a human of an agent out of quota with work waiting', () => {
   const at = (minute: number) => new Date(Date.UTC(2026, 11, 2, 13, minute)).toISOString();
   const limit = { since: at(10), until: at(100) };
-  const RUN = { runs: 1, scouts: 0 };
-  const SCOUT = { runs: 0, scouts: 1 };
-  const NONE = { runs: 0, scouts: 0 };
+  const RUN = { runs: 1, scouts: 0, since: null };
+  const SCOUT = { runs: 0, scouts: 1, since: null };
+  const NONE = { runs: 0, scouts: 0, since: null };
   const exhausted = (since = at(10)) => ({
     type: 'agent.quota_exhausted',
     data: { agentId: 'coder', since, until: at(100), waitingRuns: 1, waitingScouts: 0 },
@@ -5837,6 +5946,21 @@ describe('telling a human of an agent out of quota with work waiting', () => {
     expect(quotaEventDue(limit, NEVER, [], RUN, Date.parse(at(10)), 0)).toBe(
       'agent.quota_exhausted',
     );
+  });
+
+  it('counts from when the work began to wait for the quota, when that is later', () => {
+    // Out of quota since minute 10 with nothing waiting (only scouts by hand hit its limit, say);
+    // a Run began to wait at minute 60: told at 90, not at once.
+    const late = { runs: 1, scouts: 0, since: Date.parse(at(60)) };
+    expect(quotaNotifyAt(limit, [], late)).toBe(Date.parse(at(90)));
+    expect(quotaEventDue(limit, NEVER, [], late, Date.parse(at(89)))).toBeNull();
+    expect(quotaEventDue(limit, NEVER, [], late, Date.parse(at(90)))).toBe('agent.quota_exhausted');
+    // Work waiting since before the agent's own since (the start of the attempts that hit the
+    // limit): from the since, as before.
+    const early = { runs: 0, scouts: 1, since: Date.parse(at(8)) };
+    expect(quotaNotifyAt(limit, [], early)).toBe(Date.parse(at(40)));
+    // Told once for the time out of quota, whenever the work began to wait.
+    expect(quotaNotifyAt(limit, [exhausted()], late)).toBeNull();
   });
 
   it('is not due while nothing waits for the quota, or none is out', () => {
@@ -5912,9 +6036,12 @@ describe('recordedLimitWait', () => {
   const now = Date.parse('2026-11-20T10:00:00.000Z');
   const retryAt = '2026-11-20T12:01:00.000Z';
   const since = '2026-11-20T09:00:00.000Z';
+  /** When the events were recorded. */
+  const ts = '2026-11-20T09:40:00.000Z';
   const queued = { status: 'queued' as const };
   const limited = (data: Record<string, unknown> = {}) => ({
     type: 'task.rate_limited',
+    ts,
     data: {
       taskId: 'task_1',
       agentId: 'coder',
@@ -5928,6 +6055,7 @@ describe('recordedLimitWait', () => {
   });
   const unreachable = (data: Record<string, unknown> = {}) => ({
     type: 'task.unreachable',
+    ts,
     data: {
       taskId: 'task_1',
       agentId: 'coder',
@@ -5938,8 +6066,8 @@ describe('recordedLimitWait', () => {
       ...data,
     },
   });
-  const status = (s: string) => ({ type: 'run.status', data: { status: s } });
-  const other = (type: string) => ({ type, data: {} });
+  const status = (s: string) => ({ type: 'run.status', ts, data: { status: s } });
+  const other = (type: string) => ({ type, ts, data: {} });
   /** As waitForAgent leaves them: the limit, then the Run queued in the same transaction. */
   const waiting = [status('running'), other('attempt.started'), limited(), status('queued')];
   const attempt = (taskId: string, outcome: Attempt['outcome'], startedAt = since) => ({
@@ -5950,12 +6078,14 @@ describe('recordedLimitWait', () => {
   const attempts = [attempt('task_0', 'passed'), attempt('task_1', 'rate_limited')];
 
   it('gives back what for, the agent, the time the Run goes on, since when and the error', () => {
+    // It began to wait with the first of the attempts in a row that hit the limit.
     expect(recordedLimitWait(queued, waiting, attempts, now)).toEqual({
       kind: 'rate_limited',
       agentId: 'coder',
       until: Date.parse(retryAt),
       since,
       error: 'You have hit your limit',
+      began: Date.parse(since),
     });
     // Events that do not touch the Run's status leave the wait as it was.
     const later = [...waiting, other('issue.commented')];
@@ -5971,6 +6101,7 @@ describe('recordedLimitWait', () => {
       until: Date.parse(retryAt),
       since,
       error: 'API Error: Connection error.',
+      began: Date.parse(since),
     });
     expect(
       recordedLimitWait(queued, [unreachable({ error: null }), status('queued')], failed, now)
@@ -6007,13 +6138,16 @@ describe('recordedLimitWait', () => {
 
   it('an event recorded before it had `since` waits since the first of the attempts in a row', () => {
     const { since: _, ...old } = limited().data;
-    const events = [{ type: 'task.rate_limited', data: old }, status('queued')];
+    const events = [{ type: 'task.rate_limited', ts, data: old }, status('queued')];
     const series = [
       attempt('task_1', 'passed', '2026-11-20T08:00:00.000Z'),
       attempt('task_1', 'rate_limited', '2026-11-20T08:30:00.000Z'),
       attempt('task_1', 'rate_limited', '2026-11-20T09:30:00.000Z'),
     ];
-    expect(recordedLimitWait(queued, events, series, now)?.since).toBe('2026-11-20T08:30:00.000Z');
+    expect(recordedLimitWait(queued, events, series, now)).toMatchObject({
+      since: '2026-11-20T08:30:00.000Z',
+      began: Date.parse('2026-11-20T08:30:00.000Z'),
+    });
   });
 
   it('no wait once anything changed the Run status after the limit', () => {
@@ -6046,9 +6180,20 @@ describe('recordedLimitWait', () => {
 
   it('gives back a wait for a quota known to be used up, with no attempt of the task made', () => {
     const limit = { since, until: retryAt };
-    const known = { type: 'task.rate_limited', data: knownQuotaWait('task_2', 'coder', limit) };
+    const known = {
+      type: 'task.rate_limited',
+      ts,
+      data: knownQuotaWait('task_2', 'coder', limit),
+    };
     const events = [status('running'), known, status('queued')];
-    const expected = { kind: 'rate_limited', agentId: 'coder', until: Date.parse(retryAt), since };
+    // Since when the agent has been out of quota, but the Run waits only since it was recorded.
+    const expected = {
+      kind: 'rate_limited',
+      agentId: 'coder',
+      until: Date.parse(retryAt),
+      since,
+      began: Date.parse(ts),
+    };
     // The task never ran, or ran before and was sent back for rework.
     expect(recordedLimitWait(queued, events, attempts, now)).toEqual({ ...expected, error: null });
     expect(
@@ -6060,7 +6205,7 @@ describe('recordedLimitWait', () => {
     ).toBeNull();
     expect(recordedLimitWait(queued, events, attempts, Date.parse(retryAt))).toBeNull();
     // Only a limit can be known so: an unreachable API is always tried.
-    const unknown = { type: 'task.unreachable', data: { ...known.data } };
+    const unknown = { type: 'task.unreachable', ts, data: { ...known.data } };
     expect(recordedLimitWait(queued, [unknown, status('queued')], attempts, now)).toBeNull();
   });
 });
@@ -6069,20 +6214,41 @@ describe('humanAskedToTry', () => {
   const status = (s: string) => ({ type: 'run.status', data: { status: s } });
   const other = (type: string) => ({ type, data: {} });
 
-  it('after a pause or a retry, until an attempt starts', () => {
+  /** The Run starts waiting for its agent's quota, after an attempt that hit it or without one. */
+  const waited = [other('task.rate_limited'), status('queued')];
+  const paused = [status('paused'), status('queued'), other('run.resumed')];
+
+  it('after a pause or a retry while the Run waits for the quota, until an attempt starts', () => {
     expect(humanAskedToTry([])).toBe(false);
     expect(humanAskedToTry([status('running'), other('attempt.started')])).toBe(false);
-    // Paused and resumed, before or after an attempt.
-    const paused = [status('paused'), status('queued'), other('run.resumed')];
-    expect(humanAskedToTry(paused)).toBe(true);
-    expect(humanAskedToTry([other('attempt.started'), ...paused, status('running')])).toBe(true);
-    expect(humanAskedToTry([...paused, status('running'), other('attempt.started')])).toBe(false);
-    // Retried after being blocked.
+    // Paused and resumed while waiting, after an attempt that hit the limit or without one.
+    expect(humanAskedToTry([...waited, ...paused])).toBe(true);
+    expect(
+      humanAskedToTry([other('attempt.started'), ...waited, ...paused, status('running')]),
+    ).toBe(true);
+    expect(
+      humanAskedToTry([...waited, ...paused, status('running'), other('attempt.started')]),
+    ).toBe(false);
+    // Retried while waiting.
     const retried = [status('blocked'), other('run.retry'), status('queued')];
-    expect(humanAskedToTry(retried)).toBe(true);
-    expect(humanAskedToTry([...retried, other('attempt.started')])).toBe(false);
+    expect(humanAskedToTry([...waited, ...retried])).toBe(true);
+    expect(humanAskedToTry([...waited, ...retried, other('attempt.started')])).toBe(false);
     // Resumed by the Master itself (an approval, a reply): no human asked to try the agent.
-    expect(humanAskedToTry([status('waiting_approval'), other('run.resumed')])).toBe(false);
+    expect(humanAskedToTry([...waited, status('waiting_approval'), other('run.resumed')])).toBe(
+      false,
+    );
+  });
+
+  it('not for a pause or a retry before the Run waited, or once it got past its wait', () => {
+    // Paused before its first attempt, or retried after being blocked, with no wait for a quota.
+    expect(humanAskedToTry(paused)).toBe(false);
+    expect(humanAskedToTry([status('blocked'), other('run.retry'), status('queued')])).toBe(false);
+    expect(humanAskedToTry([...paused, ...waited])).toBe(false);
+    // Waited, went on once the quota was back, then paused for something else.
+    const past = [...waited, status('running'), other('attempt.started')];
+    expect(humanAskedToTry([...past, ...paused])).toBe(false);
+    // Only a wait for a quota: one for the API asks nothing of it.
+    expect(humanAskedToTry([other('task.unreachable'), status('queued'), ...paused])).toBe(false);
   });
 });
 

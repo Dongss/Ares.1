@@ -47,7 +47,7 @@ import {
 } from '../lib/agents.js';
 import { api } from '../lib/api.js';
 import { formatTime } from '../lib/format.js';
-import { useAction, useReloadOn, useResource } from '../lib/hooks.js';
+import { useAction, useReloadOn, useResource, useTick } from '../lib/hooks.js';
 import { agentQuotaText } from '../lib/quota.js';
 import { href } from '../lib/router.js';
 
@@ -63,6 +63,8 @@ type Outcome =
 export function AgentsPage() {
   const agents = useResource(() => api.agents(), 'agents');
   useReloadOn(agents.reload, isAgentPageEvent, 500);
+  // An agent's 「额度用尽」 line goes once its quota is expected back, between events too.
+  useTick(30_000, agents.data?.some((a) => a.quota !== null) ?? false);
   const config = useResource(() => api.config(), 'config');
   useReloadOn(config.reload, (e) => e.type === 'config.reloaded', 500);
   // What 「重新检查」 was answered with, shown until the configuration tells a later check.

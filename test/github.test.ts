@@ -1650,6 +1650,70 @@ describe('issues: scout', () => {
       });
     });
 
+    for (const [what, holdUp, release] of [
+      [
+        'the work switch is off',
+        (t: Harness) => t.master.engine.setWorking(false),
+        (t: Harness) => t.master.engine.setWorking(true),
+      ],
+      [
+        'the Master waits to upgrade',
+        (t: Harness) => t.master.engine.hold(true),
+        (t: Harness) => t.master.engine.hold(false),
+      ],
+    ] as const) {
+      it(`an automatic scout does not go on with the next agent once ${what}`, async () => {
+        const t = await startWith({ auto: true, fallbackAgents: ['scout2'] });
+        const ran = calls(t, {
+          scout: (ctx) => {
+            holdUp(t);
+            return limited(inMinutes(30))(ctx);
+          },
+          scout2: nothing,
+        });
+        await t.master.issues.poll();
+        await scoutDone(t, t.master.store.listScouts()[0]?.id ?? '');
+        expect(ran).toEqual(['scout']);
+        expect(t.master.store.listScouts().map((s) => [s.agentId, s.status])).toEqual([
+          ['scout', 'rate_limited'],
+        ]);
+        // Once nothing holds it, the automatic scout starts with the next agent.
+        release(t);
+        await t.master.issues.poll();
+        const next = t.master.store.listScouts()[0];
+        expect(next).toMatchObject({ agentId: 'scout2', trigger: 'auto' });
+        await scoutDone(t, next?.id ?? '');
+        expect(ran).toEqual(['scout', 'scout2']);
+      });
+    }
+
+    it("an automatic scout does not go on once today's budget is spent; one started by hand does", async () => {
+      // The limited scout's cost alone spends the day's budget.
+      const t = await startWith({ auto: true, budget: 0.04, fallbackAgents: ['scout2', 'scout3'] });
+      const ran = calls(t, {
+        scout: limited(inMinutes(30)),
+        scout2: limited(inMinutes(30)),
+        scout3: nothing,
+      });
+      await t.master.issues.poll();
+      await scoutDone(t, t.master.store.listScouts()[0]?.id ?? '');
+      expect(ran).toEqual(['scout']);
+      await t.master.issues.poll();
+      expect(waiting(t)).toEqual({ reason: '今天的自动花费已达上限' });
+      expect(t.master.store.listScouts()).toHaveLength(1);
+
+      // The budget does not hold a scout a human started, when it starts nor when it switches.
+      const manual = await t.master.issues.startScout('demo', 'manual');
+      expect(manual.agentId).toBe('scout2');
+      await scoutDone(t, manual.id);
+      expect(ran).toEqual(['scout', 'scout2', 'scout3']);
+      expect(t.master.store.listScouts()[0]).toMatchObject({
+        agentId: 'scout3',
+        status: 'completed',
+        trigger: 'manual',
+      });
+    });
+
     it('without fallback agents ends at the limit, as it always did', async () => {
       const t = await startWith({ auto: true });
       const ran = calls(t, { scout: limited(), scout2: work });

@@ -1585,6 +1585,13 @@ export interface RunLimitWait {
   until: number;
   since: string;
   error: string | null;
+  /**
+   * When the Run began to wait (epoch ms), which the notification of work held up by a quota
+   * counts from (`QuotaWaiting`): `since` after attempts that hit the limit; when the wait was
+   * recorded for a quota known to be out before its task started (`quotaKnown`), whose `since` is
+   * when the agent ran out of it, maybe long before this Run waited.
+   */
+  began: number;
 }
 
 /**
@@ -1602,12 +1609,13 @@ export interface RunLimitWait {
  * - its `retryAt` (the CLI's reset time plus the margin, or the backoff; for `quotaKnown`, when
  *   the agent's quota is expected back) is still ahead of `now`.
  * `since` is the event's; an event recorded before it had one gets the start of the attempts in
- * a row that hit the same (`outcomesInARow`). `events`: the Run's, oldest first; `attempts`: the
- * Run's, oldest first. null: no wait.
+ * a row that hit the same (`outcomesInARow`). `began` is `since`, or for `quotaKnown` when the
+ * event was recorded. `events`: the Run's, oldest first; `attempts`: the Run's, oldest first.
+ * null: no wait.
  */
 export function recordedLimitWait(
   run: Pick<Run, 'status'>,
-  events: readonly Pick<EventRow, 'type' | 'data'>[],
+  events: readonly Pick<EventRow, 'type' | 'ts' | 'data'>[],
   attempts: readonly Pick<Attempt, 'taskId' | 'outcome' | 'startedAt'>[],
   now: number,
 ): RunLimitWait | null {
@@ -1631,31 +1639,38 @@ export function recordedLimitWait(
   if (!unstarted && latest?.outcome !== kind) return null;
   const until = Date.parse(retryAt);
   if (Number.isNaN(until) || until <= now) return null;
-  const began = typeof since === 'string' ? since : outcomesInARow(ofTask, kind).since;
-  const start = began ?? latest?.startedAt;
+  const first = typeof since === 'string' ? since : outcomesInARow(ofTask, kind).since;
+  const start = first ?? latest?.startedAt;
   if (start === undefined) return null;
+  const recordedAt = Date.parse(waited.ts);
   return {
     kind,
     agentId,
     until,
     since: start,
     error: typeof error === 'string' ? error : null,
+    began: unstarted && !Number.isNaN(recordedAt) ? recordedAt : Date.parse(start),
   };
 }
 
 /**
- * Whether a human asked the Run to try again since its latest attempt started (or ever, when none
- * did): paused it (only a human does, and it ran again only once resumed) or retried it. Its next
- * task then starts its agent once even when the agent is known to be out of quota, as pausing and
- * resuming lifts a wait for the quota: the human may know better, and that one attempt tells.
+ * Whether a human asked the Run to try its agent while it waited for the agent's quota: paused it
+ * (only a human does, and it ran again only once resumed) or retried it after the Run's latest
+ * wait for a quota began (its latest `task.rate_limited`), and no attempt started since that wait
+ * began. Its next task then starts its agent once even when the agent is known to be out of
+ * quota, as pausing and resuming lifts a wait for the quota: the human may know better, and that
+ * one attempt tells. A pause for anything else, before the Run ever waited or once it got past
+ * its wait, asks nothing of the quota: the agent is not started only to hit the limit again.
  * `events`: the Run's, oldest first; read from the store, so it holds across a restart.
  */
 export function humanAskedToTry(events: readonly Pick<EventRow, 'type' | 'data'>[]): boolean {
-  const asked = events.findLastIndex(
+  const waited = events.findLastIndex((e) => e.type === agentWaitEvent('rate_limited'));
+  if (waited < 0) return false;
+  const since = events.slice(waited + 1);
+  if (since.some((e) => e.type === 'attempt.started')) return false;
+  return since.some(
     (e) => e.type === 'run.retry' || (e.type === 'run.status' && e.data.status === 'paused'),
   );
-  if (asked < 0) return false;
-  return !events.slice(asked + 1).some((e) => e.type === 'attempt.started');
 }
 
 /**
@@ -1719,6 +1734,40 @@ export function limitedScout<S extends Pick<Scout, 'status'>>(scouts: readonly S
 }
 
 /**
+ * The scouts in a row, counting back from the newest, that ended `status`, newest first: those
+ * cut short by the Master stopping and those still running are passed over, any other status
+ * ends the row. `scouts` are newest first.
+ */
+function scoutsInARow<S extends Pick<Scout, 'status'>>(
+  scouts: readonly S[],
+  status: Scout['status'],
+): S[] {
+  const row: S[] = [];
+  for (const s of scouts) {
+    if (s.status === 'interrupted' || s.status === 'running') continue;
+    if (s.status !== status) break;
+    row.push(s);
+  }
+  return row;
+}
+
+/**
+ * Since when the automatic scout has been waiting for its agents' quota or API (epoch ms): the end
+ * of the first of the scouts in a row, counting back from the newest that counts
+ * (`limitedScout`), that ended the way it did, as `scoutLimitWait` counts them; whatever agents
+ * ran them. null when the newest did not end so: the automatic scout waits for none.
+ */
+export function scoutWaitingSince(
+  scouts: readonly Pick<Scout, 'status' | 'startedAt' | 'endedAt'>[],
+): number | null {
+  const newest = limitedScout(scouts);
+  const kind = newest ? scoutWaitKind(newest.status) : null;
+  if (!newest || !kind) return null;
+  const first = scoutsInARow(scouts, kind).at(-1) ?? newest;
+  return Date.parse(first.endedAt ?? first.startedAt);
+}
+
+/**
  * How long the automatic scout waits after its agent ran out of quota or was rate-limited, or
  * could not reach its API: the same rules as a Run's, counted from when the newest such scout
  * (`limitedScout`) ended, over the scouts in a row (counting back from it) that ended the same
@@ -1741,12 +1790,7 @@ export function scoutLimitWait(
   const newest = limitedScout(scouts);
   const kind = newest ? scoutWaitKind(newest.status) : null;
   if (!newest || !kind) return null;
-  let count = 0;
-  for (const s of scouts) {
-    if (s.status === 'interrupted' || s.status === 'running') continue;
-    if (s.status !== kind) break;
-    count++;
-  }
+  const count = scoutsInARow(scouts, kind).length;
   const from = Date.parse(newest.endedAt ?? newest.startedAt);
   const delay =
     kind === 'rate_limited'
@@ -1857,12 +1901,14 @@ export interface ScoutAgentsWait extends ScoutLimitWait {
  *   quota (`scoutAgentChoice`): the next scout runs with it. Once every one is, until the first of
  *   them is expected back, which may be before the newest scout's own agent: the scout switched
  *   agents, so the newest scout's limit alone does not tell. When none says when (null), the
- *   newest scout's `scoutLimitWait` all the same.
+ *   newest scout's `scoutLimitWait` all the same, counting only its own agent's scouts in the
+ *   row: the others that hit a limit before it in the chain hit their own agents' limits, which
+ *   do not make its wait longer.
  * The back-off and the failures in a row count none of these scouts either way (`scoutBackoff`,
  * `scoutFailureStreak`). null: no wait.
  */
 export function scoutAgentsWait(
-  scouts: Pick<Scout, 'status' | 'startedAt' | 'endedAt'>[],
+  scouts: Pick<Scout, 'agentId' | 'status' | 'startedAt' | 'endedAt'>[],
   scout: Pick<ScoutConfig, 'agent' | 'fallback_agents'>,
   state: (agentId: string) => ScoutAgentState,
   resetAt?: number,
@@ -1873,7 +1919,11 @@ export function scoutAgentsWait(
   if (limit?.kind !== 'rate_limited' || scout.fallback_agents.length === 0) return limit;
   const choice = scoutAgentChoice(scout, state);
   if (choice.agentId !== null) return null;
-  if (choice.until === null) return limit;
+  if (choice.until === null) {
+    const agentId = limitedScout(scouts)?.agentId;
+    const own = scoutsInARow(scouts, 'rate_limited').filter((s) => s.agentId === agentId);
+    return scoutLimitWait(own, resetAt, wait, unreachableWait);
+  }
   return { ...limit, until: new Date(choice.until).toISOString(), agents: choice.outOfQuota };
 }
 
@@ -2168,6 +2218,33 @@ export function quotaAnsweredAt(
 }
 
 /**
+ * From when (ISO) the events `agentQuotaLimit` goes by can tell anything of the agent's quota, so
+ * that they are read from the store from then on rather than over all of its history: the start
+ * of the first of its attempts or scouts that hit a limit after the latest that completed
+ * (`quotaAnsweredAt`). Each limit's event is recorded once its attempt or scout ended, so none
+ * that counts is older. null when none hit a limit since: the agent is not out of quota, whatever
+ * the events say, and none needs to be read.
+ */
+export function quotaLimitEventsFrom(
+  attempts: readonly Pick<Attempt, 'status' | 'outcome' | 'startedAt' | 'endedAt'>[],
+  scouts: readonly Pick<Scout, 'status' | 'startedAt' | 'endedAt'>[],
+): string | null {
+  const answeredAt = quotaAnsweredAt(attempts, scouts);
+  let from = Number.POSITIVE_INFINITY;
+  const limits = [
+    ...attempts.filter((a) => a.outcome === 'rate_limited'),
+    ...scouts.filter((s) => s.status === 'rate_limited'),
+  ];
+  for (const r of limits) {
+    const at = contactAt(r);
+    if (Number.isNaN(at) || at <= answeredAt) continue;
+    const start = Date.parse(r.startedAt);
+    from = Math.min(from, Number.isNaN(start) ? at : Math.min(start, at));
+  }
+  return Number.isFinite(from) ? new Date(from).toISOString() : null;
+}
+
+/**
  * Whether `e` is what a task recorded when an attempt of it hit its agent's limit, its `retryAt`
  * saying when that agent's quota is expected back (the CLI's reset time plus the margin, or the
  * backoff, as the engine worked it out): the Run's wait for the agent (`task.rate_limited`, whose
@@ -2243,10 +2320,11 @@ export function agentQuotaLimit(
 }
 
 /**
- * How long an agent stays out of quota (`agentQuotaLimit`, from its `since`) with work waiting
- * for it before a human is told, once (`agent.quota_exhausted`); once its quota is back they are
- * told once more (`agent.quota_restored`). Runs and scouts wait for a quota by themselves, and the
- * dashboard shows it; only work stopped for that long is worth a notification.
+ * How long an agent stays out of quota (`agentQuotaLimit`, from its `since`, or from when the work
+ * waiting for it began to wait if that is later: `QuotaWaiting`) with work waiting for it before
+ * a human is told, once (`agent.quota_exhausted`); once its quota is back they are told once more
+ * (`agent.quota_restored`). Runs and scouts wait for a quota by themselves, and the dashboard
+ * shows it; only work stopped for that long is worth a notification.
  */
 export const AGENT_QUOTA_NOTIFY_AFTER_MS = 30 * 60_000;
 
@@ -2262,6 +2340,12 @@ export type AgentQuotaEvent = 'agent.quota_exhausted' | 'agent.quota_restored';
 export interface QuotaWaiting {
   runs: number;
   scouts: number;
+  /**
+   * When the first of that work began to wait (epoch ms): the earliest `began` of the Runs'
+   * waits (`RunLimitWait`), and of the scouts' `scoutWaitingSince`. null when nothing waits, or
+   * none tells.
+   */
+  since: number | null;
 }
 
 /**
@@ -2282,11 +2366,14 @@ export function quotaTold(events: readonly Pick<EventRow, 'type' | 'data'>[]): s
 /**
  * When `agent.quota_exhausted` is due for the agent's quota out now (`limit`, from
  * agentQuotaLimit), as things stand (epoch ms): `notifyAfterMs` (AGENT_QUOTA_NOTIFY_AFTER_MS)
- * after it ran out, while work waits for it (`waiting`) and none was recorded for this time out of
- * quota (one with its `since`, or one whose end is not recorded yet: `quotaTold`). null when it
- * will not be: the quota is not out, or nothing waits for it (another agent took the work over,
- * or there was none), so no work stopped; a Run or a scout that starts waiting for it later looks
- * again.
+ * after it ran out, or after the work waiting for it began to wait (`waiting.since`) if that is
+ * later, while work waits for it (`waiting`) and none was recorded for this time out of quota (one
+ * with its `since`, or one whose end is not recorded yet: `quotaTold`): an agent out of quota
+ * long before anything waited for it (only scouts by hand hit its limit, say) held no work up
+ * meanwhile, so work that starts waiting for it then is told of only once it has waited that
+ * long. null when it will not be: the quota is not out, or nothing waits for it (another agent
+ * took the work over, or there was none), so no work stopped; a Run or a scout that starts waiting
+ * for it later looks again.
  */
 export function quotaNotifyAt(
   limit: AgentQuotaLimit | null,
@@ -2299,7 +2386,9 @@ export function quotaNotifyAt(
     (e) => e.type === 'agent.quota_exhausted' && e.data.since === limit.since,
   );
   const since = Date.parse(limit.since);
-  return told || Number.isNaN(since) ? null : since + notifyAfterMs;
+  if (told || Number.isNaN(since)) return null;
+  const waited = waiting.since === null || Number.isNaN(waiting.since) ? since : waiting.since;
+  return Math.max(since, waited) + notifyAfterMs;
 }
 
 /**
