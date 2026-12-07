@@ -259,6 +259,17 @@ const SAMPLES: [string, Record<string, unknown>][] = [
     'agent.reachable',
     { agentId: 'claude', since: '2026-11-23T10:00:00Z', reachableAt: '2026-11-23T11:21:00Z' },
   ],
+  ['agent.trialed', { agent: 'coder', ok: true, kind: null, costUsd: 0.0123, durationMs: 12_400 }],
+  ['agent.trialed', { agent: 'coder', ok: true, kind: null, costUsd: null, durationMs: 9000 }],
+  ['agent.trialed', { agent: 'coder', ok: false, kind: 'auth', costUsd: null, durationMs: 3000 }],
+  [
+    'agent.trialed',
+    { agent: 'coder', ok: false, kind: 'not_installed', costUsd: null, durationMs: 2 },
+  ],
+  [
+    'agent.trialed',
+    { agent: 'coder', ok: false, kind: 'timeout', costUsd: 0.2, durationMs: 180_000 },
+  ],
   ['upgrade.started', { from: 'aaaaaaaa1111', to: 'bbbbbbbb2222' }],
   ['upgrade.started', { from: 'aaaaaaaa1111', to: 'aaaaaaaa1111', reason: 'node_missing' }],
   ['upgrade.done', { from: 'aaaaaaaa1111', to: 'bbbbbbbb2222' }],
@@ -926,6 +937,47 @@ describe('globalEventText', () => {
       `Agent claude reaches its API again: it could not from ${from} to ${to}, for 1h 21m; the Runs and scouts waiting for it go on`,
     );
     expect(globalEventLink(ev('agent.reachable', over))?.label).toBe('See the agents');
+  });
+
+  it("says how an agent's trial went, how long it took and what it cost", () => {
+    const tried = (data: Record<string, unknown>) =>
+      text('agent.trialed', { agent: 'coder', kind: null, costUsd: null, ...data });
+    const worked = { ok: true, costUsd: 0.0123, durationMs: 12_400 };
+    const noLogin = { ok: false, kind: 'auth', durationMs: 3000 };
+    const missing = { ok: false, kind: 'not_installed', durationMs: 2 };
+    expect(tried(worked)).toBe('试跑 Agent coder：成功，用时 12 秒，$0.01');
+    expect(tried({ ok: true, durationMs: 9000 })).toBe(
+      '试跑 Agent coder：成功，用时 9 秒，费用未知',
+    );
+    expect(tried(noLogin)).toBe('试跑 Agent coder 失败：没有登录或没有权限，用时 3 秒，费用未知');
+    expect(tried({ ok: false, kind: 'timeout', costUsd: 0.2, durationMs: 180_000 })).toBe(
+      '试跑 Agent coder 失败：超时，用时 3 分 0 秒，$0.20',
+    );
+    // Nothing was started: no time worth saying, nothing spent.
+    expect(tried(missing)).toBe('试跑 Agent coder 失败：没有安装 CLI');
+    // A kind it does not know yet still says it failed.
+    expect(tried({ ok: false, kind: 'crashed', durationMs: 1000 })).toBe(
+      '试跑 Agent coder 失败，用时 1 秒，费用未知',
+    );
+    expect(text('agent.trialed', {})).toBe('试跑了 Agent，费用未知');
+    // A failure is worth a look, not an error: nothing else failed. Both lead to the Agents page.
+    expect(globalEventTone(ev('agent.trialed', worked))).toBe('neutral');
+    expect(globalEventTone(ev('agent.trialed', noLogin))).toBe('attention');
+    expect(globalEventLink(ev('agent.trialed', noLogin))).toEqual({
+      href: '#/agents',
+      label: '查看 Agent',
+    });
+    setLang('en');
+    expect(tried(worked)).toBe('Tried agent coder: it worked, took 12s, $0.01');
+    expect(tried(noLogin)).toBe(
+      'Trying agent coder failed: not logged in or not allowed, took 3s, cost unknown',
+    );
+    expect(tried({ ok: false, kind: 'rate_limited', costUsd: 0, durationMs: 4000 })).toBe(
+      'Trying agent coder failed: out of quota or rate-limited, took 4s, $0',
+    );
+    expect(tried(missing)).toBe('Trying agent coder failed: CLI not installed');
+    expect(text('agent.trialed', {})).toBe('Tried an agent, cost unknown');
+    expect(globalEventLink(ev('agent.trialed', worked))?.label).toBe('See the agents');
   });
 
   it('says where a wrong access token came from and how many in a row, and when it was told', () => {

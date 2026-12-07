@@ -1,4 +1,4 @@
-import { type FormEvent, type ReactNode, useEffect, useRef, useState } from 'react';
+import { type FormEvent, Fragment, type ReactNode, useEffect, useRef, useState } from 'react';
 import type { AgentSaved, AgentSummary, CliInfo } from '../../../src/api/types.js';
 import { EFFORTS } from '../../../src/config/effort.js';
 import { AGENT_LEVELS, AGENT_PERMISSIONS } from '../../../src/config/flow.js';
@@ -23,6 +23,13 @@ import {
   newAgentForm,
   newAgentRequest,
 } from '../lib/agent-form.js';
+import {
+  type AgentTrialState,
+  agentTrialable,
+  agentTrialSummary,
+  trialTimeLimit,
+  withAgentTrial,
+} from '../lib/agent-trial.js';
 import {
   type AgentPageRow,
   agentCliMissing,
@@ -61,6 +68,8 @@ export function AgentsPage() {
   const [editing, setEditing] = useState<Editing | null>(null);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  // Each agent's trial apart: several agents can be tried at once.
+  const [trials, setTrials] = useState<Record<string, AgentTrialState>>({});
 
   // The Master checks in the background (at start, after a reload): ask again until it is done.
   const reloadConfig = config.reload;
@@ -98,15 +107,38 @@ export function AgentsPage() {
     }
   };
 
+  /** Tries the agent once; answered once the trial is over, at most its timeout later. */
+  const tryAgent = async (id: string) => {
+    setTrials((all) => withAgentTrial(all, id, { status: 'running' }));
+    let state: AgentTrialState;
+    try {
+      state = { status: 'done', result: await api.trialAgent(id) };
+    } catch (err) {
+      state = { status: 'error', error: err instanceof Error ? err.message : String(err) };
+    }
+    setTrials((all) => withAgentTrial(all, id, state));
+  };
+
   const rowButtons = (agent: AgentSummary) => {
     const actions = agentRowActions(agent);
     const entry = agent.entry;
-    if (!entry || (!actions.edit && !actions.toggle && !actions.delete)) return null;
+    const trialable = agentTrialable(agent);
+    if (!entry || (!actions.edit && !actions.toggle && !actions.delete && !trialable)) return null;
     const busy = busyId !== null;
     const toggle = actions.toggle;
     const body = toggle ? agentToggleRequest(entry, toggle === 'enable') : null;
+    const trying = trials[agent.id]?.status === 'running';
     return (
       <div className="agent-actions">
+        {trialable && (
+          <button
+            type="button"
+            disabled={trying || busyId === agent.id}
+            onClick={() => tryAgent(agent.id)}
+          >
+            {trying ? t({ zh: '试跑中…', en: 'Trying…' }) : t({ zh: '试跑', en: 'Try it' })}
+          </button>
+        )}
         {actions.edit && (
           <button
             type="button"
@@ -175,6 +207,28 @@ export function AgentsPage() {
           ),
         })}
       </p>
+      <p className="hint">
+        {t({
+          zh: (
+            <>
+              「试跑」在系统临时目录的一个空目录里让启用的 Agent
+              回答一个极小的任务，看它现在能不能用：CLI
+              装了没有、登录了没有、额度够不够、连不连得上。试跑会真的调用 Agent 的
+              API，花几分钱，最多 {trialTimeLimit()}；它不受 daily_budget_usd 限制，花费计入
+              <a href={href.stats}>「统计」</a>页的「试跑」。
+            </>
+          ),
+          en: (
+            <>
+              <em>Try it</em> has an enabled agent answer a tiny task in an empty temporary
+              directory, to tell whether it can be used now: whether its CLI is installed and logged
+              in, has quota left and reaches its API. A trial really calls the agent's API and costs
+              a few cents, taking at most {trialTimeLimit()}; no daily_budget_usd holds it back, and
+              its cost counts under Trials on the <a href={href.stats}>Stats</a> page.
+            </>
+          ),
+        })}
+      </p>
       <div className="agents-toolbar">
         <button
           type="button"
@@ -230,6 +284,16 @@ export function AgentsPage() {
             totals={agentTotals(agents.data)}
             clis={clis ?? []}
             buttons={rowButtons}
+            trial={(agent) => {
+              const state = trials[agent.id];
+              return state ? (
+                <TrialBox
+                  id={agent.id}
+                  state={state}
+                  onClose={() => setTrials((all) => withAgentTrial(all, agent.id, undefined))}
+                />
+              ) : null;
+            }}
           />
         </div>
       )}
@@ -359,13 +423,18 @@ function CliSection(props: {
   );
 }
 
+/** The columns of the agents' table, which an agent's trial row spans. */
+const AGENT_TABLE_COLUMNS = 11;
+
 function AgentTable(props: {
   agents: AgentSummary[];
   rows: AgentPageRow[];
   totals: ReturnType<typeof agentTotals>;
   clis: readonly CliInfo[];
-  /** The buttons under an agent's id: edit, disable or enable, delete. */
+  /** The buttons under an agent's id: try it, edit, disable or enable, delete. */
   buttons: (agent: AgentSummary) => ReactNode;
+  /** The agent's trial under way or over, in a row of its own under the agent's; null for none. */
+  trial: (agent: AgentSummary) => ReactNode;
 }) {
   const { agents, rows, totals, clis } = props;
   const dash = <span className="muted">—</span>;
@@ -391,72 +460,83 @@ function AgentTable(props: {
           const status = agentStatus(row.state);
           const cliMissing = agentCliMissing(row.cli, clis);
           const agent = agents[i];
+          const trial = agent ? props.trial(agent) : null;
+          const rowClass = [row.state === 'enabled' ? null : 'row-off', trial ? 'has-trial' : null]
+            .filter(Boolean)
+            .join(' ');
           return (
-            <tr key={row.id} className={row.state === 'enabled' ? undefined : 'row-off'}>
-              <td>
-                <code>{row.id}</code>
-                {agent && props.buttons(agent)}
-              </td>
-              <td>{row.cli ?? dash}</td>
-              <td>{row.model ?? dash}</td>
-              <td>
-                {row.effort ??
-                  (row.defaultEffort ? (
-                    <span className="muted">{t({ zh: '默认', en: 'default' })}</span>
+            <Fragment key={row.id}>
+              <tr className={rowClass || undefined}>
+                <td>
+                  <code>{row.id}</code>
+                  {agent && props.buttons(agent)}
+                </td>
+                <td>{row.cli ?? dash}</td>
+                <td>{row.model ?? dash}</td>
+                <td>
+                  {row.effort ??
+                    (row.defaultEffort ? (
+                      <span className="muted">{t({ zh: '默认', en: 'default' })}</span>
+                    ) : (
+                      dash
+                    ))}
+                </td>
+                <td>
+                  <Badge tone={status.tone}>{status.label}</Badge>
+                  {cliMissing && <div className="text-danger hint">{cliMissing}</div>}
+                  {row.reason && (
+                    <div className={row.state === 'invalid' ? 'text-danger hint' : 'hint'}>
+                      {row.reason}
+                    </div>
+                  )}
+                  {row.warnings.map((w) => (
+                    <div key={w} className="text-attention hint">
+                      {w}
+                    </div>
+                  ))}
+                </td>
+                <td className="num">
+                  {row.attempts}
+                  {row.lastAt && (
+                    <div className="hint" title={row.lastAt}>
+                      {t({ zh: '最近使用 ', en: 'Last used ' })}
+                      {formatTime(row.lastAt)}
+                    </div>
+                  )}
+                </td>
+                <td className="num">
+                  {row.outcomes ?? dash}
+                  {row.rates && <div className="hint">{row.rates}</div>}
+                  {row.stopped && <div className="hint">{row.stopped}</div>}
+                </td>
+                <td className="num">{row.runCost ?? dash}</td>
+                <td className="num">
+                  {row.scoutCost ?? dash}
+                  {row.scouts > 0 && <div className="hint">{scoutCount(row.scouts)}</div>}
+                </td>
+                <td className="num">{row.totalCost}</td>
+                <td className="agents-error">
+                  {row.lastError ? (
+                    <>
+                      <div className="hint">
+                        <span title={row.lastError.at}>{formatTime(row.lastError.at)}</span> ·{' '}
+                        <a href={href.run(row.lastError.runId)}>{row.lastError.runId}</a>
+                      </div>
+                      <div className="agents-error-text text-danger" title={row.lastError.message}>
+                        {row.lastError.text}
+                      </div>
+                    </>
                   ) : (
                     dash
-                  ))}
-              </td>
-              <td>
-                <Badge tone={status.tone}>{status.label}</Badge>
-                {cliMissing && <div className="text-danger hint">{cliMissing}</div>}
-                {row.reason && (
-                  <div className={row.state === 'invalid' ? 'text-danger hint' : 'hint'}>
-                    {row.reason}
-                  </div>
-                )}
-                {row.warnings.map((w) => (
-                  <div key={w} className="text-attention hint">
-                    {w}
-                  </div>
-                ))}
-              </td>
-              <td className="num">
-                {row.attempts}
-                {row.lastAt && (
-                  <div className="hint" title={row.lastAt}>
-                    {t({ zh: '最近使用 ', en: 'Last used ' })}
-                    {formatTime(row.lastAt)}
-                  </div>
-                )}
-              </td>
-              <td className="num">
-                {row.outcomes ?? dash}
-                {row.rates && <div className="hint">{row.rates}</div>}
-                {row.stopped && <div className="hint">{row.stopped}</div>}
-              </td>
-              <td className="num">{row.runCost ?? dash}</td>
-              <td className="num">
-                {row.scoutCost ?? dash}
-                {row.scouts > 0 && <div className="hint">{scoutCount(row.scouts)}</div>}
-              </td>
-              <td className="num">{row.totalCost}</td>
-              <td className="agents-error">
-                {row.lastError ? (
-                  <>
-                    <div className="hint">
-                      <span title={row.lastError.at}>{formatTime(row.lastError.at)}</span> ·{' '}
-                      <a href={href.run(row.lastError.runId)}>{row.lastError.runId}</a>
-                    </div>
-                    <div className="agents-error-text text-danger" title={row.lastError.message}>
-                      {row.lastError.text}
-                    </div>
-                  </>
-                ) : (
-                  dash
-                )}
-              </td>
-            </tr>
+                  )}
+                </td>
+              </tr>
+              {trial && (
+                <tr className="agent-trial-row">
+                  <td colSpan={AGENT_TABLE_COLUMNS}>{trial}</td>
+                </tr>
+              )}
+            </Fragment>
           );
         })}
       </tbody>
@@ -514,6 +594,65 @@ function FailureText({ failure }: { failure: AgentSaveFailure }) {
         </ul>
       )}
     </>
+  );
+}
+
+/**
+ * An agent's trial, under its row: under way; over, with how it went and, when it failed, why and
+ * what to do; or why it could not be asked for (a 409, a 404, the Master not reachable).
+ */
+function TrialBox(props: { id: string; state: AgentTrialState; onClose: () => void }) {
+  const { id, state } = props;
+  if (state.status === 'running') {
+    return (
+      <div className="agent-trial" role="status">
+        <div className="agent-trial-head">
+          <Badge tone="active">{t({ zh: '试跑中', en: 'Trying' })}</Badge>
+          <span>
+            {t({
+              zh: `${id} 正在临时目录里回答一个极小的任务，最多 ${trialTimeLimit()}…`,
+              en: `${id} is answering a tiny task in a temporary directory, for at most ${trialTimeLimit()}…`,
+            })}
+          </span>
+        </div>
+      </div>
+    );
+  }
+  const close = (
+    <button type="button" className="link" onClick={props.onClose}>
+      {t({ zh: '关闭', en: 'Close' })}
+    </button>
+  );
+  if (state.status === 'error') {
+    return (
+      <div className="error-box agent-trial" role="alert">
+        <strong>{t({ zh: `没能试跑 ${id}`, en: `Could not try ${id}` })}</strong>
+        <div>{state.error}</div>
+        {close}
+      </div>
+    );
+  }
+  const summary = agentTrialSummary(state.result);
+  const facts = [summary.duration, summary.cost, summary.model].filter((f) => f !== null);
+  return (
+    <div
+      className={state.result.ok ? 'agent-trial agent-trial-ok' : 'agent-trial agent-trial-failed'}
+      role="status"
+    >
+      <div className="agent-trial-head">
+        <strong>{t({ zh: `试跑 ${id}`, en: `Trial of ${id}` })}</strong>
+        <Badge tone={summary.status.tone}>{summary.status.label}</Badge>
+        {summary.kind && <strong className="text-danger">{summary.kind.label}</strong>}
+        <span className="muted">{facts.join(' · ')}</span>
+      </div>
+      <div>
+        {summary.kind
+          ? summary.kind.advice
+          : t({ zh: '这个 Agent 现在能用。', en: 'The agent can be used now.' })}
+      </div>
+      {summary.message && <pre className="agent-trial-message">{summary.message}</pre>}
+      {close}
+    </div>
   );
 }
 

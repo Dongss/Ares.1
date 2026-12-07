@@ -2603,6 +2603,54 @@ button.flow-stage-body:hover:not(:disabled) {
 .agent-outcome-saved ul {
   padding-left: 20px;
 }
+/* An agent's trial, in a row of its own under the agent's: the agent's row loses its line so the
+   two read as one, and the box keeps to a readable width at the left of a table that may be wider
+   than the screen. */
+.table.agents-table tbody tr.has-trial td {
+  border-bottom: none;
+}
+.table.agents-table tbody tr.agent-trial-row td {
+  padding-top: 0;
+  white-space: normal;
+}
+.agent-trial {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  max-width: 760px;
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-2);
+  overflow-wrap: anywhere;
+}
+.agent-trial-ok {
+  border-color: var(--success);
+  background: var(--success-bg);
+}
+.agent-trial-failed {
+  border-color: var(--danger);
+  background: var(--danger-bg);
+}
+.agent-trial-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+.agent-trial-message {
+  max-width: 100%;
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: var(--code-bg);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+}
 .agents-error-text {
   display: -webkit-box;
   -webkit-box-orient: vertical;

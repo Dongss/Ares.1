@@ -7,6 +7,7 @@ import type {
   AgentScoutUse,
   AgentSummary,
   AgentTemplateUse,
+  AgentTrialResult,
   AgentUses,
   AvailabilityView,
   BacklogStatus,
@@ -259,6 +260,14 @@ export const api = {
    * ApiError carries them (`uses`).
    */
   deleteAgent: (agentId: string) => request<AgentSaved>('DELETE', `/api/agents/${id(agentId)}`),
+  /**
+   * Tries the agent once: its CLI answers a tiny task in an empty temporary directory. Answers
+   * once the trial is over (at most `AGENT_TRIAL_TIMEOUT_MS`), a failed one too (`ok: false` and
+   * its `kind`); a 404 for an agent not in agents.yaml, a 409 when it is disabled or invalid,
+   * being tried already, or the Master is stopping.
+   */
+  trialAgent: (agentId: string) =>
+    request<AgentTrialResult>('POST', `/api/agents/${id(agentId)}/trial`),
   /** The agents' outages going on: they could not reach their API. */
   outages: () => request<AgentOutageView[]>('GET', '/api/outages'),
 

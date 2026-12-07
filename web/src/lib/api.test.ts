@@ -108,6 +108,24 @@ describe('changing agents', () => {
   });
 });
 
+describe('trying an agent', () => {
+  it('POSTs no body to the agent by id and answers how the trial went', async () => {
+    const result = { ok: false, durationMs: 1200, kind: 'auth', message: '401 Unauthorized' };
+    const sent = answer(200, result);
+    expect(await api.trialAgent('my agent')).toEqual(result);
+    expect(sent.map((s) => [s.init.method, s.url])).toEqual([
+      ['POST', '/api/agents/my%20agent/trial'],
+    ]);
+    expect(sent[0]?.init.body).toBeUndefined();
+  });
+
+  it('throws the 409 of a trial under way with its reason', async () => {
+    answer(409, { error: 'Agent coder 正在试跑，等这次跑完再试' });
+    const err = await thrown(api.trialAgent('coder'));
+    expect(err).toMatchObject({ message: 'Agent coder 正在试跑，等这次跑完再试', status: 409 });
+  });
+});
+
 describe('logging in', () => {
   afterEach(() => loginSucceeded());
 
