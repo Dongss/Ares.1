@@ -563,6 +563,11 @@ export interface AgentEntry {
   /** `cli` / `model` as written, to recognize an entry whose `config` is null. */
   rawCli: string | null;
   rawModel: string | null;
+  /**
+   * `enabled` as written when it is true or false, so that rewriting an entry whose `config` is
+   * null keeps it; null when left out or not a boolean.
+   */
+  rawEnabled: boolean | null;
   /** Why the entry is invalid. */
   errors: string[];
   /** What to know about a valid entry, e.g. a setting its CLI cannot honor exactly. */

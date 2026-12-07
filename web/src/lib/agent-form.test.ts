@@ -8,6 +8,7 @@ import {
   agentFormFields,
   agentFormOf,
   agentFormProblems,
+  agentFormShown,
   agentRequest,
   agentRowActions,
   agentSavedNote,
@@ -18,6 +19,8 @@ import {
   cliOptions,
   newAgentForm,
   newAgentRequest,
+  pendingHint,
+  unloadedEntryNote,
 } from './agent-form.js';
 import { ApiError } from './api.js';
 
@@ -54,18 +57,20 @@ const entry = (id: string, raw: Record<string, unknown>): AgentEntry => {
     config,
     rawCli: String(raw.cli),
     rawModel: String(raw.model),
+    rawEnabled: typeof raw.enabled === 'boolean' ? raw.enabled : null,
     errors: [],
     warnings: agentSettingWarnings(config),
   };
 };
 
-/** An entry that does not match the schema. */
+/** An entry that does not match the schema, with no `enabled` written. */
 const invalid: AgentEntry = {
   id: 'broken',
   state: 'invalid',
   config: null,
   rawCli: 'codex',
   rawModel: 'gpt-5.5',
+  rawEnabled: null,
   errors: ['tier: 无效的选项'],
   warnings: [],
 };
@@ -148,6 +153,33 @@ describe('the form of an agent in agents.yaml', () => {
       cli: '',
       model: '',
     });
+  });
+
+  it('keeps the enabled an entry that does not load has written, so that saving it does not enable it', () => {
+    const off = { ...invalid, rawEnabled: false };
+    expect(agentFormOf(off).enabled).toBe(false);
+    expect(agentRequest(agentFormOf(off))).toEqual({
+      cli: 'codex',
+      model: 'gpt-5.5',
+      enabled: false,
+    });
+    expect(agentFormOf({ ...invalid, rawEnabled: true }).enabled).toBe(true);
+    // Not written, or not as true or false: the default, enabled.
+    expect(agentFormOf(invalid).enabled).toBe(true);
+    expect('enabled' in agentRequest(agentFormOf(invalid))).toBe(false);
+  });
+
+  it('says what the form of an entry that does not load starts from, and whether saving enables it', () => {
+    expect(unloadedEntryNote(entry('codex', FULL))).toBeNull();
+    expect(unloadedEntryNote({ ...invalid, rawEnabled: false })).toBe(
+      '这一项现在加载不了，表单只认得出它的 cli、model 和 enabled: false，其余各项从默认值开始；保存会按表单整项改写它，它仍然停用。',
+    );
+    expect(unloadedEntryNote(invalid)).toMatch(/保存后它是启用的/);
+    expect(unloadedEntryNote({ ...invalid, rawEnabled: true })).toBe(unloadedEntryNote(invalid));
+    setLang('en');
+    expect(unloadedEntryNote({ ...invalid, rawEnabled: false })).toMatch(/it stays disabled\.$/);
+    expect(unloadedEntryNote(invalid)).toMatch(/and enables it/);
+    expect(unloadedEntryNote(invalid)).not.toMatch(CHINESE);
   });
 
   it('sends back what it was given: the same entry once agents.yaml fills in the defaults', () => {
@@ -301,6 +333,60 @@ describe('agentFormProblems', () => {
   });
 });
 
+describe('agentFormShown', () => {
+  const opts = { isNew: true, ids: ['coder'], clis: CLIS };
+  const none = new Set<keyof AgentForm>();
+
+  it('only names the blank required boxes of a form just opened, telling no problem yet', () => {
+    const fresh = newAgentForm(CLIS);
+    // Save stays disabled all the same.
+    expect(agentFormProblems(fresh, opts)).toEqual(['请填写 id', '请填写 model']);
+    expect(agentFormShown(fresh, { ...opts, touched: none })).toEqual({
+      problems: [],
+      pending: ['id', 'model'],
+    });
+    expect(pendingHint(['id', 'model'])).toBe('还没填：id、model，填好才能保存');
+    expect(pendingHint([])).toBeNull();
+    // No CLI to choose from: the cli box too.
+    expect(agentFormShown(newAgentForm([]), { ...opts, touched: none }).pending).toEqual([
+      'id',
+      'cli',
+      'model',
+    ]);
+  });
+
+  it('tells a blank required box once it was changed, and other problems at once', () => {
+    const typed: AgentForm = { ...newAgentForm(CLIS), id: 'Big' };
+    expect(agentFormShown(typed, { ...opts, touched: new Set(['id']) })).toEqual({
+      problems: ['Agent 的 id 要以小写字母开头，只能包含小写字母、数字、- 和 _'],
+      pending: ['model'],
+    });
+    // Typed in, then emptied again: told now.
+    const emptied: AgentForm = { ...newAgentForm(CLIS), id: 'new' };
+    expect(agentFormShown(emptied, { ...opts, touched: new Set(['id', 'model']) })).toEqual({
+      problems: ['请填写 model'],
+      pending: [],
+    });
+    // Not a required box's problem: told before anything was changed.
+    const priced: AgentForm = { ...newAgentForm(CLIS), priceInput: '1' };
+    expect(agentFormShown(priced, { ...opts, touched: none })).toEqual({
+      problems: ['price 的输入和输出要么都填，要么都不填'],
+      pending: ['id', 'model'],
+    });
+    // Complete: nothing to tell or name.
+    const complete: AgentForm = { ...newAgentForm(CLIS), id: 'new', model: 'm' };
+    expect(agentFormShown(complete, { ...opts, touched: none })).toEqual({
+      problems: [],
+      pending: [],
+    });
+  });
+
+  it('names the boxes in English', () => {
+    setLang('en');
+    expect(pendingHint(['id', 'model'])).toBe('Still to fill in before saving: id, model');
+  });
+});
+
 describe('the buttons of an agent', () => {
   const coder = entry('coder', { cli: 'claude-code', model: 'opus' });
   const off = entry('off', { cli: 'codex', model: 'gpt-5.5', enabled: false });
@@ -366,6 +452,7 @@ const USES: AgentUses = {
 describe('what the page shows of the answer', () => {
   const answer: AgentSaved = {
     agents: [],
+    reloaded: true,
     uses: USES,
     notice: '模板 self-dev 跟着停用',
     warnings: ['workflows/dev.yaml: 不能只读'],
@@ -380,6 +467,28 @@ describe('what the page shows of the answer', () => {
     for (const action of ['created', 'updated', 'enabled', 'deleted'] as const) {
       expect(agentSavedNote(action, 'coder', answer).message).toMatch(/Agent coder/);
     }
+  });
+
+  it('does not say the change is in use when the configuration failed to load again', () => {
+    const failed: AgentSaved = {
+      ...answer,
+      reloaded: false,
+      notice: null,
+      warnings: ['agents.yaml 已经保存，但重新加载配置失败了'],
+    };
+    expect(agentSavedNote('updated', 'coder', failed)).toEqual({
+      message: '已保存 Agent coder，agents.yaml 已改写，但还没生效，见下面的警告。',
+      notice: null,
+      warnings: ['agents.yaml 已经保存，但重新加载配置失败了'],
+    });
+    setLang('en');
+    const en = agentSavedNote('updated', 'coder', failed).message;
+    expect(en).toBe(
+      'Saved agent coder; agents.yaml was rewritten but is not in use yet: see the warnings below.',
+    );
+    expect(agentSavedNote('updated', 'coder', answer).message).toBe(
+      'Saved agent coder; agents.yaml was rewritten and is in use.',
+    );
   });
 
   it('lists where an agent is used', () => {
@@ -441,8 +550,13 @@ describe('in English', () => {
       ...agentFormProblems(newAgentForm([]), { isNew: true, ids: [], clis: CLIS }),
       ...(['created', 'updated', 'disabled', 'enabled', 'deleted'] as const).map(
         (a) =>
-          agentSavedNote(a, 'coder', { agents: [], uses: USES, notice: null, warnings: [] })
-            .message,
+          agentSavedNote(a, 'coder', {
+            agents: [],
+            reloaded: true,
+            uses: USES,
+            notice: null,
+            warnings: [],
+          }).message,
       ),
       ...agentUsesLines(USES),
       agentSaveFailure(new ApiError('x', 400, ['p']), 'coder').error,

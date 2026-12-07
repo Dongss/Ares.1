@@ -77,13 +77,23 @@ export function newAgentForm(clis: readonly CliInfo[]): AgentForm {
 
 /**
  * The form of an agents.yaml entry: what it is set to, the schema's defaults filled in. An entry
- * that does not match the schema has only its `cli` and `model` as written; the rest starts from
- * the defaults, the Master checking what is saved.
+ * that does not match the schema has only its `cli`, `model` and `enabled` as written; the rest
+ * starts from the defaults, the Master checking what is saved. Its `enabled` is the default
+ * (true) when it is not written as true or false, so that saving such an entry enables it
+ * (`unloadedEntryNote` says so).
  */
 export function agentFormOf(entry: AgentEntry): AgentForm {
   const c = entry.config;
   const blank = newAgentForm([]);
-  if (!c) return { ...blank, id: entry.id, cli: entry.rawCli ?? '', model: entry.rawModel ?? '' };
+  if (!c) {
+    return {
+      ...blank,
+      id: entry.id,
+      cli: entry.rawCli ?? '',
+      model: entry.rawModel ?? '',
+      enabled: entry.rawEnabled ?? blank.enabled,
+    };
+  }
   return {
     id: entry.id,
     cli: c.cli,
@@ -99,6 +109,24 @@ export function agentFormOf(entry: AgentEntry): AgentForm {
     priceOutput: c.price ? String(c.price.output) : '',
     timeoutMinutes: c.timeout_minutes === undefined ? '' : String(c.timeout_minutes),
   };
+}
+
+/**
+ * What the form says of an entry that does not match the schema: what it starts from, and whether
+ * the agent is enabled once saved. null for an entry that does.
+ */
+export function unloadedEntryNote(entry: AgentEntry): string | null {
+  if (entry.config) return null;
+  if (entry.rawEnabled === false) {
+    return t({
+      zh: '这一项现在加载不了，表单只认得出它的 cli、model 和 enabled: false，其余各项从默认值开始；保存会按表单整项改写它，它仍然停用。',
+      en: 'This entry does not load now: the form can only tell its cli, model and enabled: false, and the rest starts from the defaults. Saving rewrites the whole entry as the form has it, and it stays disabled.',
+    });
+  }
+  return t({
+    zh: '这一项现在加载不了，表单只认得出它的 cli 和 model，其余各项从默认值开始；保存会按表单整项改写它，保存后它是启用的（没写 enabled: false 的，或者 enabled 写的不是 true、false 的，都按默认的启用）。',
+    en: 'This entry does not load now: the form can only tell its cli and model, and the rest starts from the defaults. Saving rewrites the whole entry as the form has it, and enables it (an entry without enabled: false, or whose enabled is neither true nor false, takes the default: enabled).',
+  });
 }
 
 /** What the form shows for the CLI chosen. */
@@ -218,25 +246,35 @@ function parseNumber(text: string): number | null {
   return s === '' ? null : Number(s);
 }
 
-/**
- * What keeps the form from being sent, in the language in use; empty when nothing does. The
- * Master checks the rest: the ranges of the numbers, effort with --effort in args, and the like.
- * `ids`: the agents in agents.yaml, which a new one's id may not be; `clis`: the CLIs the Master
- * has an adapter for, unknown while it has not said them.
- */
-export function agentFormProblems(
-  form: AgentForm,
-  opts: { isNew: boolean; ids: readonly string[]; clis: readonly CliInfo[] | undefined },
-): string[] {
-  const problems: string[] = [];
+/** What `agentFormProblems` goes by besides the form. */
+export interface AgentFormContext {
+  isNew: boolean;
+  /** The agents in agents.yaml, which a new one's id may not be. */
+  ids: readonly string[];
+  /** The CLIs the Master has an adapter for; undefined while it has not said them. */
+  clis: readonly CliInfo[] | undefined;
+}
+
+/** A field the form cannot be sent without. */
+export type RequiredAgentField = 'id' | 'cli' | 'model';
+
+/** A problem of the form; `blank` when all it says is that this required field is empty. */
+interface FormProblem {
+  text: string;
+  blank?: RequiredAgentField;
+}
+
+function formProblems(form: AgentForm, opts: AgentFormContext): FormProblem[] {
+  const problems: FormProblem[] = [];
+  const add = (text: string) => problems.push({ text });
   if (opts.isNew) {
     const id = form.id.trim();
-    if (!id) problems.push(t({ zh: '请填写 id', en: 'Fill in the id' }));
+    if (!id) problems.push({ text: t({ zh: '请填写 id', en: 'Fill in the id' }), blank: 'id' });
     else {
       const idProblem = agentIdProblem(id);
-      if (idProblem) problems.push(idProblem);
+      if (idProblem) add(idProblem);
       else if (opts.ids.includes(id)) {
-        problems.push(
+        add(
           t({
             zh: `agents.yaml 里已经有 ${id} 了（停用的、无效的也算）`,
             en: `agents.yaml already has ${id} (disabled and invalid ones count too)`,
@@ -245,22 +283,25 @@ export function agentFormProblems(
       }
     }
   }
-  if (!form.cli) problems.push(t({ zh: '请选择 cli', en: 'Choose the cli' }));
-  else if (opts.clis && !opts.clis.some((c) => c.cli === form.cli)) {
-    problems.push(
+  if (!form.cli) {
+    problems.push({ text: t({ zh: '请选择 cli', en: 'Choose the cli' }), blank: 'cli' });
+  } else if (opts.clis && !opts.clis.some((c) => c.cli === form.cli)) {
+    add(
       t({
         zh: `Master 不支持 cli ${form.cli}，请从列表里另选一个`,
         en: `The Master does not support cli ${form.cli}; choose another from the list`,
       }),
     );
   }
-  if (!form.model.trim()) problems.push(t({ zh: '请填写 model', en: 'Fill in the model' }));
+  if (!form.model.trim()) {
+    problems.push({ text: t({ zh: '请填写 model', en: 'Fill in the model' }), blank: 'model' });
+  }
   const input = parseNumber(form.priceInput);
   const output = parseNumber(form.priceOutput);
   if (Number.isNaN(input) || Number.isNaN(output)) {
-    problems.push(t({ zh: 'price 要填数字', en: 'price takes numbers' }));
+    add(t({ zh: 'price 要填数字', en: 'price takes numbers' }));
   } else if ((input === null) !== (output === null)) {
-    problems.push(
+    add(
       t({
         zh: 'price 的输入和输出要么都填，要么都不填',
         en: "Fill in both price's input and output, or neither",
@@ -268,9 +309,54 @@ export function agentFormProblems(
     );
   }
   if (Number.isNaN(parseNumber(form.timeoutMinutes))) {
-    problems.push(t({ zh: 'timeout_minutes 要填数字', en: 'timeout_minutes takes a number' }));
+    add(t({ zh: 'timeout_minutes 要填数字', en: 'timeout_minutes takes a number' }));
   }
   return problems;
+}
+
+/**
+ * What keeps the form from being sent, in the language in use; empty when nothing does. The
+ * Master checks the rest: the ranges of the numbers, effort with --effort in args, and the like.
+ */
+export function agentFormProblems(form: AgentForm, opts: AgentFormContext): string[] {
+  return formProblems(form, opts).map((p) => p.text);
+}
+
+/** What the form shows of its problems (`agentFormShown`). */
+export interface AgentFormShown {
+  /** Told as problems, under the form. */
+  problems: string[];
+  /** Required fields still blank that were not changed yet: named in a hint, not as problems. */
+  pending: RequiredAgentField[];
+}
+
+/**
+ * What the form shows of `agentFormProblems`: a required field that is blank is told as a
+ * problem only once it was changed (`touched`), so that a form just opened does not greet the
+ * person with errors before they have typed anything; until then it is only named as still to be
+ * filled in (`pendingHint`). The other problems are told at once. Whatever is shown, Save stays
+ * disabled while `agentFormProblems` has anything.
+ */
+export function agentFormShown(
+  form: AgentForm,
+  opts: AgentFormContext & { touched: ReadonlySet<keyof AgentForm> },
+): AgentFormShown {
+  const shown: AgentFormShown = { problems: [], pending: [] };
+  for (const problem of formProblems(form, opts)) {
+    if (problem.blank && !opts.touched.has(problem.blank)) shown.pending.push(problem.blank);
+    else shown.problems.push(problem.text);
+  }
+  return shown;
+}
+
+/** The hint by the Save button naming the required fields still to be filled in; null for none. */
+export function pendingHint(fields: readonly RequiredAgentField[]): string | null {
+  if (fields.length === 0) return null;
+  const names = join(fields);
+  return t({
+    zh: `还没填：${names}，填好才能保存`,
+    en: `Still to fill in before saving: ${names}`,
+  });
 }
 
 /** An entry's settings, every field there; the defaults left out by `compactInput`. */
@@ -382,10 +468,16 @@ export function agentSavedNote(action: AgentAction, id: string, saved: AgentSave
         return t({ zh: `已删除 Agent ${id}`, en: `Deleted agent ${id}` });
     }
   })();
-  const suffix = t({
-    zh: '，agents.yaml 已改写并生效。',
-    en: '; agents.yaml was rewritten and is in use.',
-  });
+  // The Master's warnings say why a change saved is not in use yet.
+  const suffix = saved.reloaded
+    ? t({
+        zh: '，agents.yaml 已改写并生效。',
+        en: '; agents.yaml was rewritten and is in use.',
+      })
+    : t({
+        zh: '，agents.yaml 已改写，但还没生效，见下面的警告。',
+        en: '; agents.yaml was rewritten but is not in use yet: see the warnings below.',
+      });
   return { message: message + suffix, notice: saved.notice, warnings: saved.warnings };
 }
 

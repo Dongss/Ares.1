@@ -251,8 +251,8 @@ export interface AgentEditDeps {
    * omitted), put to no use.
    */
   loadCandidate(agentsFile?: string): LoadedConfig;
-  /** Loads the configuration again and puts it in use; whether it loaded. */
-  reload(): boolean;
+  /** Loads the configuration again and puts it in use: null when it loaded, else why it failed. */
+  reload(): string | null;
 }
 
 /** What saving needs of `watcher`, as it is now: made for one save. */
@@ -261,13 +261,17 @@ export function agentEditDeps(watcher: ConfigWatcher, agentsFile: string): Agent
     agentsFile,
     reloadError: watcher.status().reloadError?.message ?? null,
     loadCandidate: (file) => watcher.loadCandidate(file === undefined ? {} : { agentsFile: file }),
-    reload: () => watcher.reload(),
+    reload: () => (watcher.reload() ? null : (watcher.status().reloadError?.message ?? '')),
   };
 }
 
-/** What a save tells besides the change being in use (`AgentSaved`, without `agents`). */
+/** What a save tells (`AgentSaved`, without `agents`). */
 export interface AgentSaveResult {
-  /** Whether the reload put the new configuration in use. */
+  /**
+   * Whether the reload put the new configuration in use. When it did not (config.yaml was broken
+   * meanwhile, say), agents.yaml is saved all the same, the configuration loaded before stays in
+   * use, and `warnings` says so first (`reloadFailedWarning`).
+   */
   reloaded: boolean;
   uses: AgentUses;
   notice: string | null;
@@ -320,8 +324,10 @@ export class AgentEditInvalid extends Error {
  *   args, ...);
  * - an AgentInUseError when an agent to delete is used by a template or a scout (`agentUses`).
  * Problems the change brings elsewhere do not stop it: they are told in the result's `warnings`,
- * and for a disabled agent that is used, in its `notice`. Otherwise the file takes agents.yaml's
- * place in one rename (`replaceChecked`), so nothing ever reads it half written.
+ * and for an agent the change disables while something uses it, in its `notice` (not again for
+ * one disabled already). Otherwise the file takes agents.yaml's place in one rename
+ * (`replaceChecked`), so nothing ever reads it half written. A reload that fails then leaves the
+ * file saved: `reloaded` is false and `warnings` says so first.
  *
  * Every step is synchronous, so two saves never interleave. agents.yaml has no `language`, so a
  * candidate never switches the Master's language.
@@ -360,22 +366,39 @@ export function saveAgent(deps: AgentEditDeps, change: AgentChange): AgentSaveRe
     candidate = loadChecked(deps, temp, change);
   });
   const after = candidate as LoadedConfig;
-  const reloaded = deps.reload();
+  const reloadFailure = deps.reload();
+  const reloaded = reloadFailure === null;
+  const warnings = reloaded ? [] : [reloadFailedWarning(reloadFailure)];
   if (change.action === 'deleted') {
-    return { reloaded, uses: { templates: [], scouts: [] }, notice: null, warnings: [] };
+    return { reloaded, uses: { templates: [], scouts: [] }, notice: null, warnings };
   }
   const uses = agentUses(after, id);
   const entry = after.agentEntries.find((e) => e.id === id);
   const disabled = entry?.state === 'disabled';
-  const warnings = [...(entry?.warnings ?? [])];
+  // Told once, as the agent goes from enabled (or invalid, or new) to disabled: an agent that
+  // was disabled already stopped nothing more by a change of its other settings.
+  const wasDisabled = before.agentEntries.find((e) => e.id === id)?.state === 'disabled';
+  warnings.push(...(entry?.warnings ?? []));
   // Disabling breaks what uses the agent, which the notice tells as a whole.
   if (!disabled) warnings.push(...newProblems(before, after));
   return {
     reloaded,
     uses,
-    notice: disabled && isUsed(uses) ? disabledNotice(id, uses) : null,
+    notice: disabled && !wasDisabled && isUsed(uses) ? disabledNotice(id, uses) : null,
     warnings,
   };
+}
+
+/**
+ * agents.yaml was saved, but the configuration did not load again (`reason`, when told): the one
+ * loaded before stays in use until it loads.
+ */
+export function reloadFailedWarning(reason: string): string {
+  const why = reason.trim();
+  return t({
+    zh: `agents.yaml 已经保存，但重新加载配置失败了，Master 仍在用上一份有效配置；配置能加载之后这次改动才生效${why ? `：${why}` : ''}`,
+    en: `agents.yaml was saved, but loading the configuration again failed, so the Master still uses the last configuration that loaded; the change takes effect once the configuration loads${why ? `: ${why}` : ''}`,
+  });
 }
 
 /** The configuration with `file` as agents.yaml, once the change's own entry has no problems. */

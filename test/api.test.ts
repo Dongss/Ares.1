@@ -7796,6 +7796,7 @@ agents:
       tier: 'mid',
     });
     expect(saved).toMatchObject({
+      reloaded: true,
       uses: { templates: [], scouts: [] },
       notice: null,
       warnings: [],
@@ -7875,6 +7876,43 @@ agents:
       { agent: 'reviewer', action: 'updated' },
       { agent: 'coder3', action: 'deleted' },
     ]);
+  });
+
+  it('tells when the configuration fails to load again after agents.yaml is saved', async () => {
+    const t = await harness({ agents: AGENTS });
+    h = t;
+    const watcher = t.master.configWatcher;
+    const configFile = join(t.home, 'config.yaml');
+    const config = readFileSync(configFile, 'utf8');
+    const reload = watcher.reload.bind(watcher);
+    // config.yaml broken between the check of the edited file and the reload.
+    const spy = vi.spyOn(watcher, 'reload').mockImplementationOnce(() => {
+      writeFile(configFile, 'backlog: [\n');
+      return reload();
+    });
+    let res: Awaited<ReturnType<typeof call>>;
+    try {
+      res = await call('POST', '/api/agents', { id: 'coder3', cli: 'fake', model: 'coder3' });
+    } finally {
+      spy.mockRestore();
+    }
+    // Saved all the same, and recorded: agents.yaml changed.
+    expect(res.status).toBe(201);
+    const saved = res.json as AgentSaved;
+    expect(saved.reloaded).toBe(false);
+    expect(saved.warnings).toEqual([
+      expect.stringMatching(
+        /^agents\.yaml 已经保存，但重新加载配置失败了，Master 仍在用上一份有效配置；配置能加载之后这次改动才生效：/,
+      ),
+    ]);
+    expect(agentsText()).toContain('  coder3:\n');
+    expect(changes()).toEqual([{ agent: 'coder3', action: 'created' }]);
+    // The agents are those of the configuration still in use, without the new one.
+    expect(saved.agents.map((a) => a.id)).not.toContain('coder3');
+    // Once config.yaml loads again, the change is in use.
+    writeFile(configFile, config);
+    expect(watcher.reload()).toBe(true);
+    expect(await listed()).toContainEqual(['coder3', 'enabled']);
   });
 
   it("refuses wrong bodies and entries in the Master's language, leaving agents.yaml as it was", async () => {
@@ -8053,7 +8091,9 @@ describe('POST /api/agents/:id/trial', () => {
       const res = await trial('coder');
       expect(res.status).toBe(200);
       const result = res.json as AgentTrialResult;
-      expect(result).toMatchObject({ ok: false, kind, model: 'coder' });
+      expect(result).toMatchObject({ ok: false, kind });
+      // Not for a CLI whose executable was missing at spawn: nothing was started.
+      expect(result.model).toBe(kind === 'not_installed' ? undefined : 'coder');
       expect(result.message).toContain(said);
       expect(result.message).not.toContain(secret);
       expect(result.message).not.toContain(homedir());

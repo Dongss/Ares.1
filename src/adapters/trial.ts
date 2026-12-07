@@ -70,14 +70,18 @@ export class AgentTrials {
    * When the check of the CLIs found its executable missing, or not executable, nothing is
    * started: the result is `not_installed`, at no cost. Otherwise its adapter starts it in an
    * empty directory made under the temporary directory root (`ares1-agent-trial-*`), its raw
-   * output written beside it, with the environment agents get and no repo's variables, asking it
-   * only to answer `{"ok": true}`, as the agent's model, effort and args say: read-only where the
-   * CLI can be (`supportsReadOnly`), and `safe` permission in any case, for at most
+   * output written beside it and its TMPDIR a directory beside it too (so that what the CLI
+   * leaves there is deleted with the rest), with the environment agents get and no repo's
+   * variables, asking it only to answer `{"ok": true}`, as the agent's model, effort and args
+   * say: read-only where the CLI can be (`supportsReadOnly`), and `safe` permission in any case,
+   * for at most
    * `AGENT_TRIAL_TIMEOUT_MS` rather than the agent's `timeout_minutes`. It is `ok` when the CLI
    * finished its turn; otherwise `kind` says why (`trialFailureKind`), and `message` what the CLI
    * said, through `redactForGitHub` with every registered repo's secret values, then cut to
    * `AGENT_TRIAL_MESSAGE_MAX`. Its cost is what the CLI reported, else estimated from the agent's
-   * `price`, else unknown (left out). Each trial is recorded as a global `agent.trialed` event.
+   * `price`, else unknown (left out); an executable found missing at spawn started nothing, so it
+   * is `not_installed` at no cost and with no model, as when the check found it missing. Each
+   * trial is recorded as a global `agent.trialed` event.
    */
   async run(agentId: string): Promise<AgentTrialResult> {
     // Told and taken before the first await, so that two requests at once never both start.
@@ -180,6 +184,9 @@ export class AgentTrials {
       // Empty, with the raw output beside it rather than in it.
       const workdir = join(dir, 'work');
       mkdirSync(workdir);
+      // The CLI's TMPDIR: what it leaves there goes with the trial's directory.
+      const tmp = join(dir, 'tmp');
+      mkdirSync(tmp);
       let model = agent.model;
       const exec = adapter.start({
         workdir,
@@ -192,7 +199,7 @@ export class AgentTrials {
         timeoutMs: AGENT_TRIAL_TIMEOUT_MS,
         extraArgs: agent.args,
         // No repo's variables and no binDir: the trial is no repo's.
-        env: prepareAgentEnv(this.deps.paths.agentGhConfigDir),
+        env: prepareAgentEnv(this.deps.paths.agentGhConfigDir, {}, { tmpDir: tmp }),
         logPath: join(dir, 'agent.jsonl'),
         onEvent: (event) => {
           if (event.type === 'model') model = event.model;
@@ -201,8 +208,16 @@ export class AgentTrials {
       trial.exec = exec;
       const result = await exec.result;
       const durationMs = now() - started;
-      const costUsd = result.costUsd ?? estimateCost(agent, result.usage);
-      const base = { durationMs, ...(costUsd !== undefined ? { costUsd } : {}), model };
+      // Its executable missing at spawn, nothing was started: no model, at no cost, as when the
+      // check found it missing beforehand.
+      const costUsd = result.notInstalled
+        ? 0
+        : (result.costUsd ?? estimateCost(agent, result.usage));
+      const base = {
+        durationMs,
+        ...(costUsd !== undefined ? { costUsd } : {}),
+        ...(result.notInstalled ? {} : { model }),
+      };
       if (result.status === 'completed') return this.record(agent, { ok: true, ...base });
       if (this.stopped.signal.aborted) {
         return this.record(agent, {

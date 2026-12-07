@@ -33,6 +33,7 @@ const entry = (id: string, state: AgentEntry['state'], cli = 'claude-code'): Age
   config: state === 'invalid' ? null : { ...agent(id, cli), enabled: state === 'enabled' },
   rawCli: cli,
   rawModel: 'opus',
+  rawEnabled: null,
   errors: state === 'invalid' ? ['model: 必填'] : [],
   warnings: [],
 });
@@ -397,7 +398,7 @@ describe('agentProblems', () => {
     ]);
     expect(texts(problems)).toEqual([
       {
-        text: '仓库 off 的侦察用的 Agent gone 用不了，这个仓库的需求来源停用了：',
+        text: '仓库 off 的需求来源停用了（其中侦察用的 Agent gone 用不了）：',
         details: ['侦察用的 Agent gone 不存在或未启用'],
       },
       {
@@ -406,6 +407,26 @@ describe('agentProblems', () => {
       },
     ]);
     expect(agentProblemsNeedConfig(problems)).toBe(true);
+  });
+
+  it("lists every problem of the scout's entry under a title that blames none of them on it", () => {
+    const entryErrors = ['侦察用的 Agent gone 不存在或未启用', 'deliver: pr 要求 push: true'];
+    const problems = agentProblems(
+      view({
+        repoSources: { off: backlog('gone') },
+        errors: { 'config.yaml#backlog.repos.off': entryErrors },
+      }),
+    );
+    expect(texts(problems)).toEqual([
+      {
+        text: '仓库 off 的需求来源停用了（其中侦察用的 Agent gone 用不了）：',
+        details: entryErrors,
+      },
+    ]);
+    setLang('en');
+    expect(texts(problems)[0]?.text).toBe(
+      'The requirements source of repo off is disabled (among other things, its scout agent gone cannot be used):',
+    );
   });
 
   it('goes by the entry of the source the repo takes its requirements from', () => {

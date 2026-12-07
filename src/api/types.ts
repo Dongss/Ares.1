@@ -945,18 +945,26 @@ export interface AgentUses {
 
 /** What POST /api/agents (201), PUT and DELETE /api/agents/:id answer once agents.yaml is saved. */
 export interface AgentSaved {
-  /** GET /api/agents as it is now, the change in use. */
+  /** GET /api/agents as it is now: the change in use, unless `reloaded` is false. */
   agents: AgentSummary[];
+  /**
+   * Whether the configuration loaded again with the change. false: agents.yaml is saved, but the
+   * configuration failed to load (config.yaml broken meanwhile, say), so the one loaded before
+   * stays in use, `agents` included, until it loads; `warnings` says so first, with why.
+   */
+  reloaded: boolean;
   /** Where the agent is used now; empty after DELETE, which is refused while it is used. */
   uses: AgentUses;
   /**
-   * The agent is disabled while `uses` has something: the templates and requirements sources
-   * that are disabled with it until it is enabled again, in a sentence in the Master's language.
+   * This change disabled the agent while `uses` has something: the templates and requirements
+   * sources that are disabled with it until it is enabled again, in a sentence in the Master's
+   * language. null otherwise, an agent disabled already whose other settings changed included.
    */
   notice: string | null;
   /**
-   * What to know, in the Master's language, saving all the same: a setting its CLI cannot honor
-   * exactly, and problems the change brought to templates or requirements sources.
+   * What to know, in the Master's language, saving all the same: that the configuration failed
+   * to load again, a setting its CLI cannot honor exactly, and problems the change brought to
+   * templates or requirements sources.
    */
   warnings: string[];
 }
@@ -1011,12 +1019,13 @@ export interface AgentTrialResult {
   durationMs: number;
   /**
    * What it cost in US dollars: as the CLI reported it, else estimated from the agent's `price`;
-   * omitted when neither tells (unknown, not free).
+   * 0 when nothing was started (`not_installed`); omitted when neither tells (unknown, not free).
    */
   costUsd?: number;
   /**
    * The model the CLI said it used (e.g. the full id behind an alias), else the agent's `model`;
-   * omitted when nothing was started.
+   * omitted when nothing was started: the CLI's executable was found missing before, or at spawn
+   * (`not_installed`).
    */
   model?: string;
   /** Why it did not succeed; omitted when `ok`. */

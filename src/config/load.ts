@@ -239,6 +239,7 @@ export function loadConfig(
         config: null,
         rawCli: rawString(raw, 'cli'),
         rawModel: rawString(raw, 'model'),
+        rawEnabled: rawBoolean(raw, 'enabled'),
         errors: [],
         warnings: [],
       };
@@ -694,6 +695,12 @@ function rawString(raw: unknown, field: string): string | null {
   if (!raw || typeof raw !== 'object') return null;
   const value = (raw as Record<string, unknown>)[field];
   return typeof value === 'string' ? value : null;
+}
+
+function rawBoolean(raw: unknown, field: string): boolean | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const value = (raw as Record<string, unknown>)[field];
+  return typeof value === 'boolean' ? value : null;
 }
 
 function parseMaster(file: string): { master: MasterConfig; warnings: string[] } {

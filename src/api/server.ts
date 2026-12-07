@@ -1155,7 +1155,9 @@ export function createApi(deps: ApiDeps): Hono {
   /**
    * Makes a change to agents.yaml (`saveAgent`), the other agents and the comments left as they
    * are, puts it in use at once and records `agents.changed`. Answers `status` with GET
-   * /api/agents as it is then and what to know; 400 with the problems one by one, 404 for an
+   * /api/agents as it is then and what to know: `reloaded` false, with a warning, when the
+   * configuration then failed to load and the one before stays in use, the file saved all the
+   * same. 400 with the problems one by one, 404 for an
    * agent not in agents.yaml, 409 when templates or scouts use an agent to delete (listing them)
    * or the configuration does not load as it is; agents.yaml unchanged in all of them.
    */
@@ -1172,10 +1174,10 @@ export function createApi(deps: ApiDeps): Hono {
       if (err instanceof AgentEditConflict) return c.json({ error: err.message }, 409);
       throw err;
     }
+    // agents.yaml changed even when the reload failed (`reloaded` false, told in `warnings`).
     store.event(null, 'agents.changed', { agent: change.id, action: change.action });
-    const { reloaded: _reloaded, ...told } = result;
     return c.json(
-      { agents: agentSummaries(store, config()), ...told } satisfies AgentSaved,
+      { agents: agentSummaries(store, config()), ...result } satisfies AgentSaved,
       status,
     );
   };

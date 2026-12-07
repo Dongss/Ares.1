@@ -12,6 +12,7 @@ import {
   clisChecking,
   errorText,
   isAgentPageEvent,
+  newerClis,
   outcomeRates,
 } from './agents.js';
 
@@ -34,6 +35,7 @@ const entry = (id: string, raw: Record<string, unknown>): AgentSummary['entry'] 
   config: { ...AgentSchema.parse(raw), id },
   rawCli: String(raw.cli),
   rawModel: String(raw.model),
+  rawEnabled: typeof raw.enabled === 'boolean' ? raw.enabled : null,
   errors: [],
   warnings: raw.cli === 'codex' && raw.permission === 'safe' ? ['Codex 没有只改文件的模式'] : [],
 });
@@ -170,6 +172,7 @@ describe('agentPageRow', () => {
         config: null,
         rawCli: 'claude-code',
         rawModel: null,
+        rawEnabled: null,
         errors: ['model: 必填'],
         warnings: [],
       }),
@@ -401,6 +404,29 @@ describe('the CLIs together', () => {
         cli('claude-code', { checkedAt: '2026-12-04T08:00:03.000Z' }),
       ]),
     ).toBe('2026-12-04T08:00:03.000Z');
+  });
+
+  it('show the answer of checking again until the configuration tells a later check', () => {
+    const at = (time: string, extra: Partial<CliInfo> = {}) => [
+      cli('codex', { checkedAt: `2026-12-04T08:00:0${time}.000Z`, ...extra }),
+    ];
+    const loaded = at('1', { found: false, problem: 'not_found' });
+    const answered = at('2');
+    // Nothing answered yet, or nothing loaded yet: the one there is.
+    expect(newerClis(loaded, undefined)).toBe(loaded);
+    expect(newerClis(undefined, answered)).toBe(answered);
+    expect(newerClis(undefined, undefined)).toBeUndefined();
+    // The answer of a check that ended after the configuration was loaded.
+    expect(newerClis(loaded, answered)).toBe(answered);
+    // A check under way since, loaded after the answer: each CLI keeps its last time meanwhile.
+    const checking = at('2', { checking: true });
+    expect(newerClis(checking, answered)).toBe(checking);
+    // A later check, after a reload of the configuration, say.
+    const later = at('3');
+    expect(newerClis(later, answered)).toBe(later);
+    // An answer of no check at all never hides what was loaded.
+    expect(newerClis(loaded, [unchecked])).toBe(loaded);
+    expect(newerClis([unchecked], answered)).toBe(answered);
   });
 });
 

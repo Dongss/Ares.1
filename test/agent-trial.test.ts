@@ -287,6 +287,27 @@ describe('AgentTrials.run', () => {
     expect(readdirSync(t.tmpRoot)).toEqual([]);
   });
 
+  it("gives the CLI a TMPDIR of its own beside the workdir, deleted with the trial's directory", async () => {
+    const t = setup();
+    let tmp = '';
+    let left = '';
+    t.scripts.coder = (ctx) => {
+      tmp = ctx.input.env?.TMPDIR ?? '';
+      // What a CLI leaves in its temporary directory.
+      left = join(tmp, 'cli-scratch.json');
+      writeFile(left, '{}');
+      return { structured: { ok: true } };
+    };
+    await t.trials.run('coder');
+    const workdir = t.fake.calls[0]?.workdir ?? '';
+    expect(tmp).not.toBe('');
+    expect(tmp).not.toBe(workdir);
+    expect(dirname(tmp)).toBe(dirname(workdir));
+    expect(existsSync(left)).toBe(false);
+    expect(existsSync(tmp)).toBe(false);
+    expect(readdirSync(t.tmpRoot)).toEqual([]);
+  });
+
   it('deletes the directory when the trial fails too', async () => {
     const t = setup();
     let workdir = '';
@@ -361,12 +382,22 @@ describe('AgentTrials.run: what a failure was', () => {
       error: 'Cannot start claude: spawn claude ENOENT',
       notInstalled: true,
     });
-    expect(result).toMatchObject({
+    // Nothing was started: no model, at no cost, as when the check found it missing.
+    expect(result).toEqual({
       ok: false,
+      durationMs: 0,
+      costUsd: 0,
       kind: 'not_installed',
       message: 'Cannot start claude: spawn claude ENOENT',
     });
-    expect(t.events()[0]).toMatchObject({ kind: 'not_installed' });
+    expect(t.events()[0]).toMatchObject({ kind: 'not_installed', costUsd: 0 });
+    // A priced agent likewise: the cost is not estimated, nothing ran.
+    const priced = await tryWith(
+      { status: 'failed', error: 'spawn priced ENOENT', notInstalled: true },
+      'priced',
+    );
+    expect(priced.result).toMatchObject({ kind: 'not_installed', costUsd: 0 });
+    expect('model' in priced.result).toBe(false);
   });
 
   it('not_installed: the check found no executable, so nothing is started nor made', async () => {

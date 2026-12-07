@@ -262,6 +262,24 @@ export function clisCheckedAt(clis: readonly CliInfo[]): string | null {
 }
 
 /**
+ * The CLIs a page shows: `loaded`, from GET /api/config, or `answered`, what the last POST
+ * /api/clis/refresh answered with, whichever check ended later, so that checking again needs no
+ * second request. On a tie `loaded` wins: loaded after the answer, it may tell a check under way
+ * since (each CLI keeps its last `checkedAt` while it is checked again).
+ */
+export function newerClis(
+  loaded: CliInfo[] | undefined,
+  answered: CliInfo[] | undefined,
+): CliInfo[] | undefined {
+  if (!answered) return loaded;
+  if (!loaded) return answered;
+  const answeredAt = clisCheckedAt(answered);
+  const loadedAt = clisCheckedAt(loaded);
+  if (answeredAt === null) return loaded;
+  return loadedAt === null || answeredAt > loadedAt ? answered : loaded;
+}
+
+/**
  * The mark under an agent's state when its CLI is not on this machine, or cannot be executed:
  * its Runs would fail at once. null when it is there, not checked yet, or unknown to the Master.
  */

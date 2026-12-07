@@ -122,6 +122,7 @@ describe('which agents can be tried', () => {
             state,
             rawCli: 'claude-code',
             rawModel: 'sonnet',
+            rawEnabled: null,
             config: state === 'invalid' ? null : config,
             errors: state === 'invalid' ? ['model: Required'] : [],
             warnings: [],

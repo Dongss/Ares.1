@@ -286,10 +286,12 @@ export function agentProblemText(problem: AgentProblem): AgentProblemText {
       };
     }
     case 'scout_off':
+      // The problems are all those of the repo's entry: the scout's agent is one of them, not
+      // necessarily the cause of the rest (deliver: pr without push, say).
       return {
         text: t({
-          zh: `仓库 ${problem.repo} 的侦察用的 Agent ${problem.agent} 用不了，这个仓库的需求来源停用了：`,
-          en: `The scout agent ${problem.agent} of repo ${problem.repo} cannot be used, so the repo's requirements source is disabled:`,
+          zh: `仓库 ${problem.repo} 的需求来源停用了（其中侦察用的 Agent ${problem.agent} 用不了）：`,
+          en: `The requirements source of repo ${problem.repo} is disabled (among other things, its scout agent ${problem.agent} cannot be used):`,
         }),
         details: problem.errors,
       };

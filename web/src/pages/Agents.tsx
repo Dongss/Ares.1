@@ -13,6 +13,7 @@ import {
   agentFormFields,
   agentFormOf,
   agentFormProblems,
+  agentFormShown,
   agentRequest,
   agentRowActions,
   agentSavedNote,
@@ -22,6 +23,8 @@ import {
   cliOptions,
   newAgentForm,
   newAgentRequest,
+  pendingHint,
+  unloadedEntryNote,
 } from '../lib/agent-form.js';
 import {
   type AgentTrialState,
@@ -31,7 +34,6 @@ import {
   withAgentTrial,
 } from '../lib/agent-trial.js';
 import {
-  type AgentPageRow,
   agentCliMissing,
   agentPageRow,
   agentStatus,
@@ -41,6 +43,7 @@ import {
   clisCheckedAt,
   clisChecking,
   isAgentPageEvent,
+  newerClis,
 } from '../lib/agents.js';
 import { api } from '../lib/api.js';
 import { formatTime } from '../lib/format.js';
@@ -61,8 +64,9 @@ export function AgentsPage() {
   useReloadOn(agents.reload, isAgentPageEvent, 500);
   const config = useResource(() => api.config(), 'config');
   useReloadOn(config.reload, (e) => e.type === 'config.reloaded', 500);
-  const clis = config.data?.clis;
-  const rows = agents.data?.map(agentPageRow) ?? [];
+  // What 「重新检查」 was answered with, shown until the configuration tells a later check.
+  const [checked, setChecked] = useState<CliInfo[]>();
+  const clis = newerClis(config.data?.clis, checked);
   const [editing, setEditing] = useState<Editing | null>(null);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -184,7 +188,7 @@ export function AgentsPage() {
   return (
     <div className="agents-page">
       <h1>Agent</h1>
-      <CliSection clis={clis} error={config.error} reload={reloadConfig} />
+      <CliSection clis={clis} error={config.error} onChecked={setChecked} />
       <h2>{t({ zh: 'Agent 列表', en: 'Agents' })}</h2>
       <p className="hint">
         {t({
@@ -258,7 +262,7 @@ export function AgentsPage() {
       <ErrorBox>{agents.error}</ErrorBox>
       {!agents.data ? (
         !agents.error && <Empty>{t({ zh: '加载中…', en: 'Loading…' })}</Empty>
-      ) : rows.length === 0 ? (
+      ) : agents.data.length === 0 ? (
         <Empty>
           {t({
             zh: (
@@ -278,7 +282,6 @@ export function AgentsPage() {
         <div className={agents.loading ? 'card table-wrap reloading' : 'card table-wrap'}>
           <AgentTable
             agents={agents.data}
-            rows={rows}
             totals={agentTotals(agents.data)}
             clis={clis ?? []}
             buttons={rowButtons}
@@ -337,9 +340,10 @@ export function AgentsPage() {
 function CliSection(props: {
   clis: CliInfo[] | undefined;
   error: string | undefined;
-  reload: () => void;
+  /** What checking again found, as the Master answered once the check ended. */
+  onChecked: (clis: CliInfo[]) => void;
 }) {
-  const { clis, error, reload } = props;
+  const { clis, error, onChecked } = props;
   const action = useAction();
   const checkedAt = clis ? clisCheckedAt(clis) : null;
   const checking = action.busy || (clis !== undefined && clisChecking(clis));
@@ -352,8 +356,9 @@ function CliSection(props: {
           type="button"
           disabled={checking}
           onClick={async () => {
-            await action.run(() => api.refreshClis());
-            reload();
+            // The answer is the list as the check left it: no need to load the configuration.
+            const found = await action.run(() => api.refreshClis());
+            if (found) onChecked(found);
           }}
         >
           {checking
@@ -425,8 +430,8 @@ function CliSection(props: {
 const AGENT_TABLE_COLUMNS = 11;
 
 function AgentTable(props: {
+  /** A row each, in this order; each row is made from its agent, so the two never part. */
   agents: AgentSummary[];
-  rows: AgentPageRow[];
   totals: ReturnType<typeof agentTotals>;
   clis: readonly CliInfo[];
   /** The buttons under an agent's id: try it, edit, disable or enable, delete. */
@@ -434,7 +439,7 @@ function AgentTable(props: {
   /** The agent's trial under way or over, in a row of its own under the agent's; null for none. */
   trial: (agent: AgentSummary) => ReactNode;
 }) {
-  const { agents, rows, totals, clis } = props;
+  const { agents, totals, clis } = props;
   const dash = <span className="muted">—</span>;
   return (
     <table className="table agents-table">
@@ -454,11 +459,11 @@ function AgentTable(props: {
         </tr>
       </thead>
       <tbody>
-        {rows.map((row, i) => {
+        {agents.map((agent) => {
+          const row = agentPageRow(agent);
           const status = agentStatus(row.state);
           const cliMissing = agentCliMissing(row.cli, clis);
-          const agent = agents[i];
-          const trial = agent ? props.trial(agent) : null;
+          const trial = props.trial(agent);
           const rowClass = [row.state === 'enabled' ? null : 'row-off', trial ? 'has-trial' : null]
             .filter(Boolean)
             .join(' ');
@@ -467,7 +472,7 @@ function AgentTable(props: {
               <tr className={rowClass || undefined}>
                 <td>
                   <code>{row.id}</code>
-                  {agent && props.buttons(agent)}
+                  {props.buttons(agent)}
                 </td>
                 <td>{row.cli ?? dash}</td>
                 <td>{row.model ?? dash}</td>
@@ -721,11 +726,15 @@ function AgentFormPanel(props: {
     entry ? agentFormOf(entry) : newAgentForm(clis ?? []),
   );
   const [form, setForm] = useState(initial);
+  // The boxes changed so far: a required one left blank is told only once changed.
+  const [touched, setTouched] = useState<ReadonlySet<keyof AgentForm>>(() => new Set());
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<AgentSaveFailure>();
   const box = useRef<HTMLFormElement>(null);
-  const set = <K extends keyof AgentForm>(key: K, value: AgentForm[K]) =>
+  const set = <K extends keyof AgentForm>(key: K, value: AgentForm[K]) => {
     setForm((f) => ({ ...f, [key]: value }));
+    setTouched((all) => (all.has(key) ? all : new Set([...all, key])));
+  };
 
   // Opened from a row far down the table, the form is above it: bring it into view.
   useEffect(() => {
@@ -741,7 +750,12 @@ function AgentFormPanel(props: {
   const options = cliOptions(clis ?? [], initial.cli || undefined);
   const choice = cliChoiceNote(form.cli, clis ?? []);
   const fields = agentFormFields(form);
-  const problems = agentFormProblems(form, { isNew, ids: props.ids, clis });
+  const context = { isNew, ids: props.ids, clis };
+  // Every problem keeps Save disabled; those of required boxes not changed yet are only named.
+  const problems = agentFormProblems(form, context);
+  const shown = agentFormShown(form, { ...context, touched });
+  const pending = pendingHint(shown.pending);
+  const unloadedNote = entry ? unloadedEntryNote(entry) : null;
   const id = isNew ? form.id.trim() : initial.id;
 
   const submit = async (e: FormEvent) => {
@@ -754,7 +768,7 @@ function AgentFormPanel(props: {
     try {
       // `enabled` is not a box: as the entry has it now, should its row's switch have changed it
       // since the form opened.
-      const enabled = entry?.config?.enabled ?? form.enabled;
+      const enabled = entry ? agentFormOf(entry).enabled : form.enabled;
       answer = isNew
         ? await api.createAgent(newAgentRequest(form))
         : await api.updateAgent(id, agentRequest({ ...form, enabled }));
@@ -778,14 +792,7 @@ function AgentFormPanel(props: {
           </>
         )}
       </h3>
-      {!isNew && entry && !entry.config && (
-        <p className="hint text-attention">
-          {t({
-            zh: '这一项现在加载不了，表单只认得出它的 cli 和 model，其余各项从默认值开始；保存会按表单整项改写它。',
-            en: 'This entry does not load now: the form can only tell its cli and model, and the rest starts from the defaults. Saving rewrites the whole entry as the form has it.',
-          })}
-        </p>
-      )}
+      {unloadedNote && <p className="hint text-attention">{unloadedNote}</p>}
       <fieldset className="agent-fields" disabled={busy}>
         {isNew && (
           <label className="field">
@@ -1024,9 +1031,9 @@ function AgentFormPanel(props: {
           en: 'Saving has the Master rewrite this entry in agents.yaml and put it in use at once; the other agents and the comments in the file stay as they are, the same as editing agents.yaml by hand. Settings equal to the defaults are left out of the file, and fields the entry had that the form leaves empty are removed.',
         })}
       </p>
-      {problems.length > 0 && (
+      {shown.problems.length > 0 && (
         <ul className="source-problems">
-          {problems.map((p) => (
+          {shown.problems.map((p) => (
             <li key={p}>{p}</li>
           ))}
         </ul>
@@ -1039,6 +1046,7 @@ function AgentFormPanel(props: {
         <button type="button" onClick={props.onCancel} disabled={busy}>
           {t({ zh: '取消', en: 'Cancel' })}
         </button>
+        {pending && <span className="hint">{pending}</span>}
       </div>
     </form>
   );

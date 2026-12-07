@@ -18,7 +18,7 @@
 
 Master 自己检查本机有没有每个 CLI，不用等第一个 Run 出错才知道：
 
-- **什么时候查**：启动时、配置重新加载时各查一次，都在后台进行，不耽误启动和监听；看板「Agent」页顶部「本机的 CLI」一节的「重新检查」按钮（API `POST /api/clis/refresh`）也会再查一次，装好 CLI 之后点它就行。同一时间只查一次，正在查的时候再要求查，就等这一次查完。结果只放在内存里，不写数据库，也不记事件。
+- **什么时候查**：启动时、配置重新加载时各查一次，都在后台进行，不耽误启动和监听；看板「Agent」页顶部「本机的 CLI」一节的「重新检查」按钮（API `POST /api/clis/refresh`，查完才返回，返回的就是查完的结果，页面直接用它更新，不再另外读一次配置）也会再查一次，装好 CLI 之后点它就行。同一时间只查一次，正在查的时候再要求查，就等这一次查完。结果只放在内存里，不写数据库，也不记事件。
 - **找哪个文件**：适配器实际启动的那个，也就是 Master 启动时 `bins` 里写的（没写就用上表的默认名字）。改了 `bins` 要重启 Master 才换文件，所以配置重新加载时只重新看「在不在」，不换路径。`bins` 写的是绝对路径，就看这个文件在不在、能不能执行；不是绝对路径，就按 Master 进程的 PATH 逐个目录找，第一个能执行的就是要用的（同名的目录、PATH 里的空项都跳过）。Master 自己找，不调用 `which`，也不经过 shell。
 - **版本**：找到后不经过 shell 运行 `<可执行文件> --version`（标准输入为空，环境和 Agent 一样去掉了 GitHub 和 GitLab 凭据），取标准输出第一个非空行，标准输出是空的就取标准错误的；去掉颜色等控制字符，超过 120 个字截断，用户目录换成 `~`。它在自己的进程组里运行，10 秒还没结束就连同它启动的进程一起结束，算作读不到版本。除此以外什么都不运行，不调用任何 Agent 的 API，也不花钱。
 - **结果**：`GET /api/config` 的 `clis` 每项是 `{ cli, readOnly, bin, found, path, version, problem, checkedAt, checking }`：
@@ -30,7 +30,7 @@ Master 自己检查本机有没有每个 CLI，不用等第一个 Run 出错才�
   - `checkedAt`：这一项上次检查完的时间；`checking`：现在正在检查，这时其余字段还是上一次的结果。
   - `POST /api/clis/refresh` 等这次检查做完，返回同样格式的 `clis` 列表。它是写请求，和别的写请求一样要通过 Origin 检查，本机以外的请求要先登录（见「HTTP API 挡住网页发来的请求」和「人不在机器前：远程打开看板」）。
 - **看板**：「Agent」页顶部「本机的 CLI」一节列出每个 CLI 找没找到、路径（`~` 形式）、版本、能不能以只读方式运行；没找到时写明「安装它，或在 config.yaml 的 bins 里写路径，改了 bins 要重启 Master」，不能执行时提示加上执行权限。正在检查时页面每秒刷新一次，直到查完。下面的 Agent 列表里，CLI 没找到的 Agent 在状态下面标「CLI 没装」（文件在但不能执行的标「CLI 不能执行」），这样的 Agent 一运行就会出错。
-- **首页和说明页的提示**：Agent 跑不起来时，看板首页最上面显示一个红色的提示，列出缺什么，带「去 Agent 页」的链接（有模板或需求来源的问题时还有「去配置页」）；说明页「接入新项目」一节开头的检查项「有能用的 Agent」没通过时给出同样的说明和链接，通过时写「通过」。列出的问题有：agents.yaml 里没有启用的 Agent（写明停用的和无效的）；启用的 Agent 用的 CLI 在本机都没找到或不能执行；启用的 Agent 里没有能以只读方式运行的（需求评估、拆分任务和侦察要用）；没加载的模板文件，原样列出 Master 报的问题（比如「阶段 review：Agent claude-reviewer 不存在或未启用」）；已加载的模板里，某个阶段的 Agent（用 `agent_candidates` 时是全部候选）的 CLI 在本机都用不了，写明模板和阶段；仓库的侦察用的 Agent 不存在或未启用，使这个仓库的需求来源停用（原样列出 Master 报的问题），或者它的 CLI 在本机用不了。还没查完的 CLI 不算缺。提示只读 `GET /api/config`，在 `agents.changed` 和配置重新加载（`config.*` 事件）时刷新，CLI 正在检查时每秒刷新一次，打开页面时也重新读，所以问题都解决后提示自己消失。
+- **首页和说明页的提示**：Agent 跑不起来时，看板首页最上面显示一个红色的提示，列出缺什么，带「去 Agent 页」的链接（有模板或需求来源的问题时还有「去配置页」）；说明页「接入新项目」一节开头的检查项「有能用的 Agent」没通过时给出同样的说明和链接，通过时写「通过」。列出的问题有：agents.yaml 里没有启用的 Agent（写明停用的和无效的）；启用的 Agent 用的 CLI 在本机都没找到或不能执行；启用的 Agent 里没有能以只读方式运行的（需求评估、拆分任务和侦察要用）；没加载的模板文件，原样列出 Master 报的问题（比如「阶段 review：Agent claude-reviewer 不存在或未启用」）；已加载的模板里，某个阶段的 Agent（用 `agent_candidates` 时是全部候选）的 CLI 在本机都用不了，写明模板和阶段；仓库的侦察用的 Agent 不存在或未启用，这个仓库的需求来源因此停用（原样列出 Master 报的这一条目的全部问题，侦察只是其中一条，同一条目的别的问题比如 `deliver: pr` 没开 `push` 也列在一起），或者它的 CLI 在本机用不了。还没查完的 CLI 不算缺。提示只读 `GET /api/config`，在 `agents.changed` 和配置重新加载（`config.*` 事件）时刷新，CLI 正在检查时每秒刷新一次，打开页面时也重新读，所以问题都解决后提示自己消失。
 
 ### 试跑 Agent
 
@@ -45,7 +45,7 @@ Master 自己检查本机有没有每个 CLI，不用等第一个 Run 出错才�
 
 **怎么跑的**：
 
-- 在系统临时目录建一个空目录（`ares1-agent-trial-*`），CLI 在它里面的 `work` 空目录里运行，原始输出写在旁边。无论成功、失败、超时还是被结束，跑完都把整个目录删掉，不在数据目录留任何文件。
+- 在系统临时目录建一个空目录（`ares1-agent-trial-*`），CLI 在它里面的 `work` 空目录里运行，原始输出写在旁边；CLI 的 `TMPDIR` 是旁边的 `tmp` 目录，它写的临时文件也留在这里。无论成功、失败、超时还是被结束，跑完都把整个目录删掉（CLI 写在 `TMPDIR` 的临时文件也一起删掉），不在数据目录留任何文件。
 - 提示词按 Master 的语言写，只让它用 `{"ok": true}` 这个 JSON 回答，不读写文件、不执行命令。用这个 Agent 的 `model`、`effort` 和 `args`。
 - 环境和 Agent 平时的一样，由 Master 准备：没有 GitHub、GitLab 凭据（见「Agent 拿不到 GitHub 和 GitLab 凭据」）；试跑不属于任何仓库，所以也没有任何仓库的环境变量和私密文件，PATH 里没有 `ares1-run`。
 - CLI 能以只读方式运行的（claude-code、codex，见上面的表）以只读方式运行；不能的（cursor-agent）用 `permission: safe`，不管这个 Agent 自己配的 `permission`。
@@ -57,8 +57,8 @@ Master 自己检查本机有没有每个 CLI，不用等第一个 Run 出错才�
 
 - `ok`：是否成功；`false` 时 `kind` 说明原因。
 - `durationMs`：从开始到结束用了多少毫秒。
-- `costUsd`：花了多少美元。优先用 CLI 自己报的；没报就按这个 Agent 的 `price` 和 token 用量估算；都没有就不返回这个字段，表示未知（不是免费），看板写「未知」。`not_installed` 没有调用 API，不花钱：直接返回的是 0，启动时才发现找不到可执行文件的不带这个字段，看板都显示 $0。
-- `model`：CLI 说它实际用的模型（比如别名背后的完整名字），没说就是 Agent 配的 `model`；没启动进程时没有。
+- `costUsd`：花了多少美元。优先用 CLI 自己报的；没报就按这个 Agent 的 `price` 和 token 用量估算；都没有就不返回这个字段，表示未知（不是免费），看板写「未知」。`not_installed` 没有调用 API，不花钱，是 0（直接返回的和启动时才发现找不到可执行文件的都是），看板显示 $0。
+- `model`：CLI 说它实际用的模型（比如别名背后的完整名字），没说就是 Agent 配的 `model`；没启动进程时没有，`not_installed` 都没有（启动时才发现找不到可执行文件的，进程也没起来）。
 - `kind`：失败的种类，成功时没有，见下面。
 - `message`：CLI 的报错，或者出了什么问题，没有可说的时候没有。先把用户目录换成 `~`、把所有登记了的仓库的环境变量和私密文件的值遮住，再截到 500 个字以内（截掉的用 `…` 标出）。
 
@@ -114,13 +114,13 @@ codex exec --json --skip-git-repo-check --ignore-user-config --ignore-rules --mo
 
 想加一个 Agent，或者把编码换成 Codex，在看板「Agent」页就能做：Agent 列表上面有「新增 Agent」按钮，`agents.yaml` 里的每个 Agent 在 id 下面有「修改」「停用」（停用了的是「启用」）和「删除」。它们调用下一节的 API，结果和手改 `agents.yaml` 一样：Master 只改写这一项，别的 Agent 和注释原样保留，校验通过才保存，马上生效。
 
-- 表单每一项按 `agents.yaml` 里的键命名：`id`（只有新增时能填，保存后不能改）、`cli`、`model`、`effort`、`tier`、`cost`、`permission`、`tags`（用逗号分隔）、`timeout_minutes`、`price` 的 `input` 和 `output`（两项都填或都不填）、`args`（每行一个）。修改时从这一项现在的设置开始；`enabled` 不在表单里，保存时保持原样。
+- 表单每一项按 `agents.yaml` 里的键命名：`id`（只有新增时能填，保存后不能改）、`cli`、`model`、`effort`、`tier`、`cost`、`permission`、`tags`（用逗号分隔）、`timeout_minutes`、`price` 的 `input` 和 `output`（两项都填或都不填）、`args`（每行一个）。修改时从这一项现在的设置开始；`enabled` 不在表单里，保存时保持原样（加载不了的项例外，见下面「停用」「启用」那一条）。
 - `cli` 下拉框只列 Master 支持的 CLI，每个后面写着本机检查的结果（找到了、没找到、不能执行、检查中…，和「本机的 CLI」一节一样，见「本机装没装这些 CLI」）和能不能以只读方式运行。选中的 CLI 下面再写一遍：没找到时写明怎么办，不能以只读方式运行的写明它不能用来做需求评估、拆分任务和侦察。
 - 表单只显示所选 CLI 用得上的项：选 cursor-agent 时没有 `effort`，原地说明 effort 写在模型名里（如 `grok-4.7-high`）；选 Codex 再选 `permission: safe` 时，下面显示和加载 `agents.yaml` 时一样的警告（见「Codex CLI」）。
 - 请求体只带和默认值不同的项（`tier: mid`、`cost: mid`、`permission: full`、`enabled: true`、空的 `tags` 和 `args` 都不带），所以这些不写进文件；这一项原来写着的、和默认值一样的行会删掉，原来有、表单里空着的项也会删掉（`PUT` 整项改写）。
-- 「停用」「启用」把这一项现在的全部设置原样提交，只改 `enabled`。加载不了的项（状态「无效」）没有这个按钮，用「修改」改好它或者「删除」；修改时表单只认得出它写的 `cli` 和 `model`，其余各项从默认值开始。已经不在 `agents.yaml` 里、只留有记录的 Agent 没有按钮。「删除」要再点一次确认。
-- 表单发送前先查看得出的问题（id 的格式、重名、Master 不支持的 CLI、没填 `model`、`price` 只填了一项等），有问题时列在表单下面，「保存」点不了。Master 拒绝时，400 逐条显示它说的问题；删除被拒绝时（409，还有模板或侦察用着这个 Agent），按看板的语言列出是哪些模板的哪些阶段、哪些仓库的侦察。
-- 保存成功后表单关掉，列表上面写明做了什么；停用一个还有模板或侦察用着的 Agent 时，一并显示跟着停用的模板和需求来源（`notice`），这次改动带来的警告（`warnings`）也列在那里，用 Master 的语言。页面收到 `agents.changed` 事件就刷新，在别的浏览器或用 API 改的也跟着变。
+- 「停用」「启用」把这一项现在的全部设置原样提交，只改 `enabled`。加载不了的项（状态「无效」）没有这个按钮，用「修改」改好它或者「删除」；修改时表单只认得出它写的 `cli`、`model` 和 `enabled`，其余各项从默认值开始。写着 `enabled: false` 的，保存后仍然停用；没写 `enabled`，或者写的不是 `true`、`false`（这一项可能正因此加载不了）的，保存后是启用的，表单上方的提示写明这一点。已经不在 `agents.yaml` 里、只留有记录的 Agent 没有按钮。「删除」要再点一次确认。
+- 表单发送前先查看得出的问题（id 的格式、重名、Master 不支持的 CLI、没填 `model`、`price` 只填了一项等），有问题时列在表单下面，「保存」点不了。必填的 `id`、`cli`、`model` 空着时，在动过这一项之前不当作问题列出，只在「保存」「取消」旁边用灰字写「还没填：id、model，填好才能保存」，免得表单一打开就满是错误；动过之后又清空的，照常列出。「保存」照样点不了。Master 拒绝时，400 逐条显示它说的问题；删除被拒绝时（409，还有模板或侦察用着这个 Agent），按看板的语言列出是哪些模板的哪些阶段、哪些仓库的侦察。
+- 保存成功后表单关掉，列表上面写明做了什么；停用一个还有模板或侦察用着的 Agent 时，一并显示跟着停用的模板和需求来源（`notice`），这次改动带来的警告（`warnings`）也列在那里，用 Master 的语言。保存了却没能重新加载配置时（`reloaded` 为 `false`），不说「已生效」，而是写明还没生效、看下面的警告。页面收到 `agents.changed` 事件就刷新，在别的浏览器或用 API 改的也跟着变。
 - 窄屏（手机）上表单一项一行，按钮和输入框加高到方便点，Agent 列表在自己的框里横向滚动。
 
 ### 用 API 新增、修改、停用、删除 Agent
@@ -170,11 +170,12 @@ Master 这样改写 `agents.yaml`：
 
 返回：
 
-- 成功（201 / 200）：Master 马上重新加载配置（和改了文件一样，事件列表里记一条 `config.reloaded`），新建的 Run 和下一次执行就用上新设置，不用重启；正在执行的 Run 下一次执行 Agent 时才用上，用到被删的 Agent 的按 Agent 出错处理。另外记一条全局事件 `agents.changed`，数据是 `{ agent, action }`，`action` 是 `created`、`updated` 或 `deleted`（停用、启用也是 `updated`）。返回体是 `{ agents, uses, notice, warnings }`：
+- 成功（201 / 200）：Master 马上重新加载配置（和改了文件一样，事件列表里记一条 `config.reloaded`），新建的 Run 和下一次执行就用上新设置，不用重启；正在执行的 Run 下一次执行 Agent 时才用上，用到被删的 Agent 的按 Agent 出错处理。另外记一条全局事件 `agents.changed`，数据是 `{ agent, action }`，`action` 是 `created`、`updated` 或 `deleted`（停用、启用也是 `updated`）。返回体是 `{ agents, reloaded, uses, notice, warnings }`：
   - `agents`：新的 `GET /api/agents`。
+  - `reloaded`：重新加载配置成功没有，一般是 `true`。`agents.yaml` 已经换上去之后，重新加载还可能失败（比如这期间 `config.yaml` 被手改坏了），这时是 `false`：`agents.yaml` 照样保存了，`agents.changed` 照样记下，状态码照样是 201 / 200，但 Master 仍在用上一份有效配置，`agents` 也是它的；`warnings` 第一条写明这一点和失败的原因。把配置改好、能加载之后，这次改动自动生效。
   - `uses`：现在哪里用到这个 Agent，`{ templates: [{ repo, file, template, stages }], scouts: [{ repo, source }] }`；`repo` 为 `null` 的是数据目录的模板，否则是自带这个模板的仓库；`source` 是 `github`、`gitlab` 或 `backlog`。删除后是空的。
-  - `notice`：这个 Agent 停用了而 `uses` 不空时，用 Master 的语言写明哪些模板和需求来源跟着停用；否则是 `null`。
-  - `warnings`：用 Master 的语言写的、不拦保存的问题：这个 Agent 的设置它的 CLI 做不到（比如 Codex 配 `permission: safe`），以及这次改动给模板、需求来源带来的新问题。
+  - `notice`：这次改动把这个 Agent 停用了（原来是启用的、无效的，或者是新增的）而 `uses` 不空时，用 Master 的语言写明哪些模板和需求来源跟着停用；否则是 `null`。原来就停用了、这次只改别的字段（比如 `model`）的，不再重复提示。
+  - `warnings`：用 Master 的语言写的、不拦保存的问题：重新加载配置失败（见 `reloaded`），这个 Agent 的设置它的 CLI 做不到（比如 Codex 配 `permission: safe`），以及这次改动给模板、需求来源带来的新问题。
 - 400：`{ "error": "设置有问题，agents.yaml 没有改动：<各条问题用「；」连起来>", "problems": ["<一条问题>", …] }`，用 Master 的语言。请求体不对的写成「字段: 原因」，多带了字段时字段写 `(body)`；重名的写明已经存在。
 - 404：`PUT`、`DELETE` 的 Agent 不在 `agents.yaml` 里。
 - 409：删除的 Agent 还在用，`{ "error": "<用 Master 的语言列出模板和阶段、仓库的侦察>", "uses": { … } }`，`uses` 的格式同上；或者配置现在就加载不了（上一次重新加载失败了，或者 `agents.yaml` 现在读不了、`agents` 不是映射），`{ "error": "配置现在加载不了，改好之后才能通过 API 修改 Agent：<原因>" }`，文件一个字节都不动。

@@ -14,6 +14,7 @@ import {
   agentEditDeps,
   agentUses,
   editAgent,
+  reloadFailedWarning,
   saveAgent,
 } from '../src/config/edit-agents.js';
 import {
@@ -1759,6 +1760,28 @@ stages:
     expect(cfg.agentEntries[1]?.errors).toEqual(cfg.errors['agents.yaml#typo']);
     expect(cfg.agentEntries[1]?.rawModel).toBe('sonnet');
     expect(cfg.agentEntries[3]?.errors).toEqual([]);
+  });
+
+  it("keeps an invalid agent's enabled as written, when it is true or false", () => {
+    const paths = home();
+    writeFile(
+      paths.agentsFile,
+      `agents:
+  off: { cli: claude-code, model: sonnet, tierr: high, enabled: false }
+  on: { cli: claude-code, model: sonnet, tierr: high, enabled: true }
+  unsaid: { cli: claude-code, model: sonnet, tierr: high }
+  wrong: { cli: claude-code, model: sonnet, enabled: 'no' }
+  fine: { cli: claude-code, model: sonnet, enabled: false }
+`,
+    );
+    const cfg = loadConfig(paths, ['claude-code']);
+    expect(cfg.agentEntries.map((e) => [e.id, e.state, e.rawEnabled])).toEqual([
+      ['off', 'invalid', false],
+      ['on', 'invalid', true],
+      ['unsaid', 'invalid', null],
+      ['wrong', 'invalid', null],
+      ['fine', 'disabled', false],
+    ]);
   });
 
   it('lists every template file with its path and source, valid or not', () => {
@@ -5852,6 +5875,16 @@ agents:
     expect(watcher.current.agents.has('coder')).toBe(false);
     expect(watcher.current.templates.has('dev')).toBe(false);
     expect(watcher.current.errors['workflows/dev.yaml']).toBeDefined();
+    // Disabled already, it stops nothing more: other settings change without the notice again.
+    const stillDisabled = save({
+      action: 'updated',
+      id: 'coder',
+      input: { cli: 'fake', model: 'coder2', enabled: false },
+    });
+    expect(stillDisabled.notice).toBeNull();
+    expect(stillDisabled.uses.templates).toHaveLength(2);
+    expect(stillDisabled.warnings).toEqual([]);
+    expect(text()).toContain('    model: coder2');
     // Still in agents.yaml, so still not to be deleted.
     expect(() => save({ action: 'deleted', id: 'coder' })).toThrow(AgentInUseError);
 
@@ -5898,6 +5931,52 @@ agents:
       'config.yaml#backlog.repos.demo: 模板 dev 不存在或无效',
     ]);
     expect(watcher.current.templates.has('dev')).toBe(false);
+  });
+
+  it('saves all the same when the configuration then fails to load, and says so first', () => {
+    const { paths, watcher, text } = home();
+    // config.yaml broken between the check of the edited file and the reload.
+    const deps = agentEditDeps(watcher, paths.agentsFile);
+    const breaking = {
+      ...deps,
+      reload: () => {
+        writeFile(paths.configFile, 'backlog: [\n');
+        return deps.reload();
+      },
+    };
+    const saved = saveAgent(breaking, {
+      action: 'updated',
+      id: 'reviewer',
+      input: { cli: 'codex', model: 'gpt-5.5', permission: 'safe' },
+    });
+    expect(saved.reloaded).toBe(false);
+    expect(saved.warnings[0]).toMatch(
+      /^agents\.yaml 已经保存，但重新加载配置失败了，Master 仍在用上一份有效配置；配置能加载之后这次改动才生效：.*config\.yaml/,
+    );
+    // The entry's own warning comes after it.
+    expect(saved.warnings.slice(1)).toEqual([
+      expect.stringMatching(/^Codex 没有「只改文件、不执行命令」的模式/),
+    ]);
+    expect(text()).toContain('  reviewer:\n    cli: codex\n');
+    // The configuration loaded before stays in use until config.yaml loads again.
+    expect(watcher.current.agents.get('reviewer')?.cli).toBe('fake');
+    writeFile(paths.configFile, CONFIG);
+    expect(watcher.reload()).toBe(true);
+    expect(watcher.current.agents.get('reviewer')?.cli).toBe('codex');
+
+    // A delete likewise.
+    const deleted = saveAgent(breaking, { action: 'deleted', id: 'spare' });
+    expect(deleted.reloaded).toBe(false);
+    expect(deleted.warnings).toEqual([expect.stringMatching(/^agents\.yaml 已经保存/)]);
+    expect(text()).not.toContain('spare');
+
+    expect(reloadFailedWarning('')).toBe(
+      'agents.yaml 已经保存，但重新加载配置失败了，Master 仍在用上一份有效配置；配置能加载之后这次改动才生效',
+    );
+    setLang('en');
+    expect(reloadFailedWarning('config.yaml: bad')).toBe(
+      'agents.yaml was saved, but loading the configuration again failed, so the Master still uses the last configuration that loaded; the change takes effect once the configuration loads: config.yaml: bad',
+    );
   });
 
   it('refuses to touch agents.yaml while the configuration does not load', () => {

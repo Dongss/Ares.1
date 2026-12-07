@@ -395,7 +395,12 @@ export class Master {
       (opts.adapters ?? builtinAdapters(initial.master.bins)).map((a) => [a.cli, a]),
     );
     // The executables the adapters were made with: a change of `bins` needs a restart, so a reload
-    // only looks again whether they are there. `--version` gets the agents' environment.
+    // only looks again whether they are there. `--version` gets the agents' environment (no code
+    // host credentials) through `agentEnv` rather than `prepareAgentEnv`, whose emptying of the
+    // agents' gh config directory is for agents and the commands run on their work, so that one
+    // does not inherit a login another wrote there. `--version` is neither: it runs no repo's
+    // code nor any agent's, never calls gh, and its GH_TOKEN, which gh takes before any login kept
+    // in that directory, is an invalid one all the same.
     const cliChecks = new CliChecks([...adapters.values()], {
       env: agentEnv(process.env, paths.agentGhConfigDir),
       now: opts.now,
