@@ -5,6 +5,8 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
   test: {
     include: ['test/real/**/*.test.ts'],
+    // TMPDIR of the run is a directory of its own, removed once the run is over.
+    globalSetup: ['test/global-setup.ts'],
     testTimeout: 300_000,
   },
 });

@@ -38,16 +38,21 @@ export const AGENT_GITLAB_TOKEN = 'ares1-agent-no-gitlab-access';
  * - GitLab tokens are dropped and GITLAB_TOKEN is an invalid one, which glab takes over its
  *   stored login;
  * - git has no credential helper (keychain, gh) or askpass program and never prompts;
- * - `binDir`, when given, comes first in PATH: the Run's directory holding `ares1-run`
- *   (`src/verify/run-script.ts`), for the agents of a repo that registered an image.
- * Everything else stays as it is, PATH, HOME and the agent CLIs' own logins included.
+ * - `opts.binDir`, when given, comes first in PATH: the Run's directory holding `ares1-run`
+ *   (`src/verify/run-script.ts`), for the agents of a repo that registered an image;
+ * - `opts.tmpDir`, when given, is TMPDIR: the Run's temporary directory (`runTmpDir`), which goes
+ *   with the Run, so that what its commands and agents leave there does not pile up in the
+ *   system's. TMPDIR is reserved, so no repo variable sets it either way.
+ * Everything else stays as it is, PATH, HOME, TMPDIR without `opts.tmpDir` and the agent CLIs'
+ * own logins included.
  */
 export function agentEnv(
   base: NodeJS.ProcessEnv,
   ghConfigDir: string,
   repoEnv: Readonly<Record<string, string>> = {},
-  binDir?: string,
+  opts: AgentEnvOptions = {},
 ): NodeJS.ProcessEnv {
+  const { binDir, tmpDir } = opts;
   const env: NodeJS.ProcessEnv = { ...base };
   for (const [name, value] of Object.entries(repoEnv)) {
     if (isReservedEnvName(name)) continue;
@@ -78,21 +83,31 @@ export function agentEnv(
   // PATH is reserved, so no repo variable set it; an empty one would end in an empty entry,
   // which shells take for the current directory.
   if (binDir !== undefined) env.PATH = env.PATH ? `${binDir}${delimiter}${env.PATH}` : binDir;
+  if (tmpDir !== undefined) env.TMPDIR = tmpDir;
   return env;
+}
+
+/** What `agentEnv` sets for a Run's commands and agents, besides the isolation. */
+export interface AgentEnvOptions {
+  /** First in PATH: the directory holding the agent's `ares1-run`. */
+  binDir?: string;
+  /** TMPDIR: the Run's temporary directory (`runTmpDir`), or a trial's, which the caller makes. */
+  tmpDir?: string;
 }
 
 /**
  * `agentEnv` of the Master's environment and the repo's variables (`repoEnv`, none by default),
  * with `ghConfigDir` emptied first: whatever an earlier agent wrote there (a gh login, say) does
- * not reach the next one. `binDir` first in PATH when given (`agentEnv`).
+ * not reach the next one. `opts.binDir` first in PATH and `opts.tmpDir` as TMPDIR when given
+ * (`agentEnv`).
  */
 export function prepareAgentEnv(
   ghConfigDir: string,
   repoEnv: Readonly<Record<string, string>> = {},
-  binDir?: string,
+  opts: AgentEnvOptions = {},
 ): NodeJS.ProcessEnv {
   emptyDir(ghConfigDir);
-  return agentEnv(process.env, ghConfigDir, repoEnv, binDir);
+  return agentEnv(process.env, ghConfigDir, repoEnv, opts);
 }
 
 /** Makes `dir` an empty directory. A symlink put in its place is removed, never followed. */

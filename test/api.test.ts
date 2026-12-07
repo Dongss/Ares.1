@@ -12,7 +12,7 @@ import {
 import { request as httpRequest } from 'node:http';
 import { connect } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parse as parseYaml } from 'yaml';
 import { ClaudeCodeAdapter } from '../src/adapters/claude-code.js';
@@ -6200,6 +6200,15 @@ describe('trying a repo’s commands', () => {
       name.startsWith('trial-'),
     );
 
+  /** The entries of the Master's tmp/ named like a trial's; none while there is no tmp/. */
+  const trialTmpDirs = () => {
+    const root = (h as Harness).master.paths.tmpDir;
+    return existsSync(root) ? readdirSync(root).filter((name) => name.startsWith('trial-')) : [];
+  };
+
+  /** The temporary directory of the trial whose worktree is `dir`: named as it is, under tmp/. */
+  const tmpOf = (dir: string) => join((h as Harness).master.paths.tmpDir, basename(dir));
+
   /** The worktrees git knows of in `repo`, the main one included. */
   const worktrees = (repo: string) =>
     git(repo, 'worktree', 'list', '--porcelain')
@@ -6542,6 +6551,64 @@ describe('trying a repo’s commands', () => {
     }
     // The Master keeps its own.
     expect(process.env.GH_TOKEN).toBe('gho_master');
+  });
+
+  it('gives the commands and the service a temporary directory of their own under tmp/, deleted with the worktree', async () => {
+    const out = tmpDir('ares1-trial-tmp-');
+    const server = [
+      "require('http').createServer((req, res) => res.end('ok'))",
+      ".listen(Number(process.env.PORT), '127.0.0.1');",
+    ].join(' ');
+    h = await harness({
+      setupCommands: [
+        `echo "$TMPDIR" > ${out}/setup.tmp`,
+        `pwd > ${out}/setup.pwd`,
+        'echo left > "$TMPDIR/left.txt"',
+      ],
+      verifyCommands: [],
+    });
+    const { paths } = h.master;
+    await call('POST', '/api/repos/demo/trial', {
+      // What the setup commands left there is there for the verify commands.
+      verifyCommands: [`echo "$TMPDIR" > ${out}/verify.tmp`, 'test -f "$TMPDIR/left.txt"'],
+      serve: {
+        command: `echo "$TMPDIR" > ${out}/serve.tmp; exec ${JSON.stringify(process.execPath)} -e ${JSON.stringify(server)}`,
+      },
+    });
+    const over = await trialOver();
+    expect(over).toMatchObject({ status: 'passed', error: null, serviceResult: { ok: true } });
+    // Under the home's tmp/, named as the trial's worktree is: not in it.
+    const tmp = readFileSync(join(out, 'setup.tmp'), 'utf8').trim();
+    expect(dirname(tmp)).toBe(paths.tmpDir);
+    expect(basename(tmp)).toMatch(new RegExp(`^trial-${h.repo.id}-[0-9a-f]+$`));
+    expect(basename(readFileSync(join(out, 'setup.pwd'), 'utf8').trim())).toBe(basename(tmp));
+    // The same for every command and the service.
+    expect(readFileSync(join(out, 'verify.tmp'), 'utf8').trim()).toBe(tmp);
+    expect(readFileSync(join(out, 'serve.tmp'), 'utf8').trim()).toBe(tmp);
+    // Deleted with the worktree as the trial ended, whatever the commands left there.
+    expect(existsSync(tmp)).toBe(false);
+    expect(trialTmpDirs()).toEqual([]);
+    expect(trialDirs()).toEqual([]);
+  });
+
+  it('makes no temporary directory when there is nothing to run, or a program is missing', async () => {
+    h = await harness({ verifyCommands: [] });
+    const root = h.master.paths.tmpDir;
+    expect(existsSync(root)).toBe(false);
+    await call('POST', '/api/repos/demo/trial', {
+      setupCommands: [],
+      verifyCommands: [],
+      serve: null,
+    });
+    expect((await trialOver()).status).toBe('passed');
+    await call('POST', '/api/repos/demo/trial', {
+      verifyCommands: ['ares1-no-such-program --check'],
+    });
+    expect((await trialOver()).results).toMatchObject([
+      { missingProgram: 'ares1-no-such-program' },
+    ]);
+    // Not even tmp/ itself, which making one would have made.
+    expect(existsSync(root)).toBe(false);
   });
 
   it('tells the dashboard over SSE as it goes, recording no event', async () => {
@@ -6945,6 +7012,75 @@ describe('trying a repo’s commands', () => {
     await waitFor(() => worktrees(repoDir).length === 1, 'git to forget it');
   });
 
+  it('deletes the temporary directories of trials a Master left behind under tmp/, at start and with the leftover workspaces', async () => {
+    h = await harness({ verifyCommands: [] });
+    const root = h.master.paths.tmpDir;
+    const repoId = h.repo.id;
+    const own = `trial-${repoId}-dead01`;
+    // One of the repo, one not told by its name, one of a repo since removed, and a Run's.
+    writeFile(join(root, own, 'file.txt'), 'x\n');
+    writeFile(join(root, 'trial-junk', 'file.txt'), 'x\n');
+    writeFile(join(root, 'trial-repo-0000000000-beef', 'deep', 'file.txt'), 'x\n');
+    const runDir = join(root, 'run-0123456789');
+    writeFile(join(runDir, 'file.txt'), 'x\n');
+
+    // While the repo tries, those named after it stay: one of them is in use.
+    const gate = tmpDir('ares1-gate-');
+    await call('POST', '/api/repos/demo/trial', { verifyCommands: [waitForGate(gate)] });
+    await waitFor(
+      () => trialTmpDirs().length === 4 && trialDirs().length === 1,
+      "the trial's temporary directory and worktree",
+    );
+    const inUse = trialTmpDirs().find(
+      (name) => name.startsWith(`trial-${repoId}-`) && name !== own,
+    );
+    // Named as its worktree is.
+    expect(trialDirs()).toEqual([inUse]);
+    await h.master.trials.sweepLeftovers();
+    expect(trialTmpDirs().sort()).toEqual([inUse, own].sort());
+    // A Run's is the engine's to remove.
+    expect(existsSync(runDir)).toBe(true);
+    writeFile(join(gate, 'go'), '');
+    expect((await trialOver()).status).toBe('passed');
+    // Its own went as it ended; the sweep takes the one left.
+    expect(trialTmpDirs()).toEqual([own]);
+    await h.master.trials.sweepLeftovers();
+    expect(trialTmpDirs()).toEqual([]);
+    expect(existsSync(runDir)).toBe(true);
+
+    // A Master that stopped in a trial: the next one deletes its directory as it starts.
+    const left = join(root, `trial-${repoId}-dead02`);
+    writeFile(join(left, 'file.txt'), 'x\n');
+    const { home, repoDir } = h;
+    await h.close();
+    h = await harness({ home, repoDir });
+    await waitFor(() => !existsSync(left), 'the leftover temporary directory to go');
+  });
+
+  // Root removes it all the same.
+  it.skipIf(process.getuid?.() === 0)(
+    'goes on to the next leftover temporary directory when one cannot be removed, naming it',
+    async () => {
+      h = await harness({ verifyCommands: [] });
+      const root = h.master.paths.tmpDir;
+      const locked = join(root, 'trial-repo-locked-beef');
+      writeFile(join(locked, 'sub', 'file.txt'), 'x\n');
+      writeFile(join(root, 'trial-junk', 'file.txt'), 'x\n');
+      chmodSync(join(locked, 'sub'), 0o500);
+      try {
+        await expect(h.master.trials.sweepLeftovers()).rejects.toThrow(
+          `1 个目录没删掉，下次再试：\n${locked}: `,
+        );
+        expect(trialTmpDirs()).toEqual(['trial-repo-locked-beef']);
+      } finally {
+        chmodSync(join(locked, 'sub'), 0o700);
+      }
+      // The next sweep removes it.
+      await h.master.trials.sweepLeftovers();
+      expect(trialTmpDirs()).toEqual([]);
+    },
+  );
+
   it('goes on to the next leftover worktree when one cannot be removed, naming it', async () => {
     h = await harness({ verifyCommands: [] });
     const { worktreesDir } = h.master.paths;
@@ -7124,6 +7260,10 @@ describe('trying a repo’s commands', () => {
         dirs.add(dir);
         expect(dir).toMatch(new RegExp(`/trial-${(h as Harness).repo.id}-[0-9a-f]+$`));
         expect(args[args.indexOf('-v') + 1]).toBe(`${dir}:${dir}`);
+        // The trial's temporary directory too, at its own path, and the commands' TMPDIR there.
+        const tmp = tmpOf(dir);
+        expect(args[args.indexOf('-v', args.indexOf('-v') + 1) + 1]).toBe(`${tmp}:${tmp}`);
+        expect(run.envFile?.content).toContain(`TMPDIR=${tmp}\n`);
         expect(args[args.indexOf('--user') + 1]).toBe(
           `${process.getuid?.()}:${process.getgid?.()}`,
         );
@@ -7135,9 +7275,10 @@ describe('trying a repo’s commands', () => {
         // The docker CLI itself does not get the repo's variables.
         expect(run.byName).toEqual({});
       }
-      // One worktree for all of them, deleted since.
+      // One worktree for all of them, deleted since with the temporary directory.
       expect(dirs.size).toBe(1);
       expect(trialDirs()).toEqual([]);
+      expect(trialTmpDirs()).toEqual([]);
       expect(worktrees((h as Harness).repoDir)).toHaveLength(1);
       // What the container printed is masked; the log keeps the commands, not docker's arguments.
       expect(over.results[2]?.outputTail).toBe('token=***\n');
@@ -7311,6 +7452,13 @@ describe('trying a repo’s commands', () => {
       expect(service.name).toBe(name);
       expect(service.image).toBe(IMAGE);
       expect(service.args.slice(0, 3)).toEqual(['run', '--rm', '--init']);
+      // The trial's temporary directory mounted at its own path, the service's TMPDIR, as the
+      // commands'.
+      const tmp = tmpOf(dir);
+      const { args } = service;
+      expect(args[args.indexOf('-v', args.indexOf('-v') + 1) + 1]).toBe(`${tmp}:${tmp}`);
+      expect(service.envFile.content).toContain(`TMPDIR=${tmp}\n`);
+      expect(setup.envFile?.content).toContain(`TMPDIR=${tmp}\n`);
       // Published on the port it got, on 127.0.0.1 only, where it answered.
       expect(service.publish).toBe(`127.0.0.1:${port}:${port}`);
       const home = serviceContainerLabels((h as Harness).master.paths.home)['ares1.home'];
@@ -7338,6 +7486,7 @@ describe('trying a repo’s commands', () => {
       expect(over.serviceResult?.outputTail).toContain(`listening on ${port}`);
       expect(readFileSync(over.log as string, 'utf8')).not.toContain(SECRET);
       expect(trialDirs()).toEqual([]);
+      expect(existsSync(tmp)).toBe(false);
       expect(worktrees((h as Harness).repoDir)).toHaveLength(1);
       expect(serviceTexts(over)).toEqual([expect.stringContaining(`已就绪：${url}`)]);
     });

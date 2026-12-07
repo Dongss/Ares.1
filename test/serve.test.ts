@@ -590,6 +590,81 @@ describe('startService in a container', () => {
     expect(log).toMatch(/\[stopped, (signal SIGTERM|exit \d+)\]\n$/);
   });
 
+  it("mounts the Run's temporary directory at its own path as the service's TMPDIR, the look into the image too", async () => {
+    const dir = worktree();
+    const tmp = tmpDir('ares1-run-tmp-');
+    /** What a `docker run` mounted (`-v`). */
+    const mounts = (args: string[]) =>
+      args.flatMap((arg, i) => (args[i - 1] === '-v' ? [arg] : []));
+    const docker = fakeDocker();
+    const command = `echo "tmp=$TMPDIR"; touch "$TMPDIR/left"; exec ${NODE} server.mjs`;
+    const service = ready(
+      await start(dir, { command, container: inContainer(docker, { tmpDir: tmp }) }),
+    );
+    const { port } = service;
+    const [run] = docker.runs();
+    if (!run?.envFile) throw new Error('no env-file');
+    expect(run.args).toEqual([
+      'run',
+      '--rm',
+      '--init',
+      '--name',
+      NAME,
+      '--label',
+      label,
+      '--user',
+      user,
+      '-v',
+      `${dir}:${dir}`,
+      '-v',
+      `${tmp}:${tmp}`,
+      '-w',
+      dir,
+      '-p',
+      `127.0.0.1:${port}:${port}`,
+      '--env-file',
+      run.envFile.path,
+      'node:24',
+      '/bin/sh',
+      '-c',
+      command,
+    ]);
+    expect(envFileVars(run)).toEqual({
+      PORT: String(port),
+      ARES1_SERVICE_URL: service.url,
+      CI: '1',
+      FORCE_COLOR: '0',
+      NO_COLOR: '1',
+      HOME: '/tmp',
+      TMPDIR: tmp,
+    });
+    await service.stop();
+    expect(service.outputTail()).toContain(`tmp=${tmp}\n`);
+    expect(existsSync(join(tmp, 'left'))).toBe(true);
+
+    // The look for a program the image lacks after a 127 mounts it as well.
+    const bare = fakeDocker({ path: tmpDir('ares1-empty-path-') });
+    const missing = failed(
+      await start(dir, {
+        command: 'sh -c "exec sleep 30"',
+        container: inContainer(bare, { tmpDir: tmp }),
+      }),
+    );
+    expect(missing.environment).toEqual({ kind: 'program', missing: 'sh' });
+    const looked = bare.runs();
+    expect(looked).toHaveLength(2);
+    for (const r of looked) expect(mounts(r.args)).toEqual([`${dir}:${dir}`, `${tmp}:${tmp}`]);
+
+    // Without it, the worktree alone and no TMPDIR: the image's own.
+    const alone = fakeDocker();
+    const plain = ready(await start(dir, { container: inContainer(alone) }));
+    await plain.stop();
+    const [first] = alone.runs();
+    if (!first) throw new Error('no docker run');
+    expect(mounts(first.args)).toEqual([`${dir}:${dir}`]);
+    expect(envFileVars(first)).not.toHaveProperty('TMPDIR');
+  });
+
   it('tells whether the service ended by itself before stop, waiting for it when asked', async () => {
     const dir = worktree();
     const gate = join(dir, 'exit-now');

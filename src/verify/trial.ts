@@ -5,6 +5,9 @@
 // Run spends money on them. Like a Run's, they get the repo's environment variables and its secret
 // files in their worktree, whose values are masked in the trial's log and results, and for a repo
 // that registered an image, the commands and the service run in containers of it, as a Run's do.
+// Like a Run, each trial has a temporary directory of its own under the home's tmp/, named as its
+// worktree is, which is the TMPDIR of its commands and service (mounted into their containers) and
+// is removed with the worktree, so that what they leave there does not pile up in the system's.
 // No Run is created and nothing is saved; only the latest trial of each repo is kept, in memory.
 
 import { randomBytes } from 'node:crypto';
@@ -77,7 +80,10 @@ export class RepoTrials {
   readonly live = new EventEmitter<{ notice: [LiveNotice] }>();
   /** The latest trial of each repo, by repo id; changed in place while it runs. */
   private readonly latest = new Map<string, RepoTrial>();
-  /** The trials under way, by repo id; each is over once its worktree is deleted. */
+  /**
+   * The trials under way, by repo id; each is over once its worktree and its temporary directory
+   * are deleted.
+   */
   private readonly running = new Map<string, Promise<void>>();
   /**
    * Aborted when the Master stops: the commands running are killed, and a service still starting
@@ -104,9 +110,11 @@ export class RepoTrials {
    * (`RepoTrialResult.container`, or `RepoTrialService.container`, then says so).
    * Otherwise, with commands to run or a service to try, a
    * worktree of that commit with a detached HEAD is made under worktrees/ (`trialWorktreeName`),
-   * the secret files the repo has as the trial starts are written into it as a Run's worktree gets
-   * them (`writeRepoFiles`: a file not written is said in the log and the Master's, by its path),
-   * and the setup commands run in it. When they all passed, the service is started there as a
+   * and a temporary directory of the same name under tmp/ (`HomePaths.tmpDir`), the TMPDIR of the
+   * commands and the service as a Run's own is theirs (`runTmpDir`); the secret files the repo has
+   * as the trial starts are written into the worktree as a Run's worktree gets them
+   * (`writeRepoFiles`: a file not written is said in the log and the Master's, by its path), and
+   * the setup commands run in it. When they all passed, the service is started there as a
    * command stage starts it (`startService`) and, once it answered, stopped at once, its whole
    * process group gone, before the verify commands run: they run whether it answered or not, but
    * a service that did not makes the trial fail (when it failed for the environment, as a Run's
@@ -117,14 +125,16 @@ export class RepoTrials {
    * credentials) and the variables the repo has as the trial starts (`readRepoSecrets`); when the
    * repo registered an image, in containers of it through the docker executable config.yaml
    * names (`commandContainer`), the variables in the container and not the docker CLI's, the
+   * trial's temporary directory mounted at its own path and their TMPDIR there too, the
    * service's container named after the trial's worktree (`trialServiceContainerName`), labelled
    * as this Master's (`serviceContainerLabels`) and removed as the service stops; the commands
    * `defaults.command_timeout_minutes` each and each stopping at the first failure, all output in
    * `trial-<repo>.log` under the logs directory (overwritten each time), killed when the Master
    * stops. The values of those variables and what the repo's secret files hold are masked
    * (`maskSecrets`) in the log as it is written, and in the output tails and the error of the
-   * trial before they are kept; `get` masks those the repo has by then as well. The worktree is
-   * deleted whatever comes of it, after the service is gone and before the trial counts as over.
+   * trial before they are kept; `get` masks those the repo has by then as well. The worktree and
+   * the temporary directory are deleted whatever comes of it, after the service is gone and before
+   * the trial counts as over; a trial with nothing to run makes neither.
    */
   start(repo: Repo, input: RepoTrialInput = {}): RepoTrial {
     if (this.stopped.signal.aborted) {
@@ -191,7 +201,7 @@ export class RepoTrials {
 
   /**
    * Forgets the latest trial of the repo with id `repoId`, when the repo is removed. A trial
-   * under way runs to its end and deletes its worktree, but is not kept.
+   * under way runs to its end and deletes its worktree and temporary directory, but is not kept.
    */
   forget(repoId: string): void {
     this.latest.delete(repoId);
@@ -199,10 +209,12 @@ export class RepoTrials {
 
   /**
    * Deletes the trial worktrees a previous Master left under worktrees/, having stopped before it
-   * got to (`leftoverTrialWorktrees`), and has git forget them. Called with the other leftover
-   * worktrees: at start and then daily. The worktrees of trials under way stay. A call while one
-   * is in progress joins it. A directory that cannot be removed does not stop the others: once
-   * each has been tried, the call rejects naming those left, which the next sweep tries again.
+   * got to (`leftoverTrialWorktrees`), and has git forget them, and the trials' temporary
+   * directories it left under tmp/, which go by the same names and the same rule. Called with the
+   * other leftover worktrees: at start and then daily. The worktrees and temporary directories of
+   * trials under way stay. A call while one is in progress joins it. A directory that cannot be
+   * removed does not stop the others: once each has been tried, the call rejects naming those
+   * left, which the next sweep tries again.
    */
   sweepLeftovers(): Promise<void> {
     this.sweeping ??= this.sweepNow().finally(() => {
@@ -226,6 +238,8 @@ export class RepoTrials {
     const { paths } = this.deps;
     const signal = this.stopped.signal;
     let dir: string | undefined;
+    // The trial's temporary directory, once made.
+    let tmp: string | undefined;
     let service: RunningService | undefined;
     // The values of the variables the commands and the service get, and what the repo's secret
     // files hold, which they may print.
@@ -240,19 +254,27 @@ export class RepoTrials {
         });
         return;
       }
-      // As a Run's commands get them: the repo's variables, which cannot undo the isolation, and
-      // what to mask of them and of its secret files.
+      // The worktree, the temporary directory and the service's container, when it gets one, are
+      // all named with the same word.
+      const suffix = randomBytes(4).toString('hex');
+      // Named as the worktree is, so that the sweep tells a leftover one by the same rule; made
+      // only once there is something to run, before anything may use it.
+      const tmpDir = join(paths.tmpDir, trialWorktreeName(repo.id, suffix));
+      // As a Run's commands get them: the repo's variables, which cannot undo the isolation, the
+      // trial's temporary directory as TMPDIR, and what to mask of them and of its secret files.
       const repoSecrets = readRepoSecrets(paths, repo.id);
       secrets = repoSecrets.secrets;
-      const env = prepareAgentEnv(paths.agentGhConfigDir, repoSecrets.vars);
+      const env = prepareAgentEnv(paths.agentGhConfigDir, repoSecrets.vars, { tmpDir });
       // As a Run's: with an image, the setup and verify commands and the service run in
-      // containers of it with the repo's variables, and the docker CLI without them, so that none
-      // of them (a DOCKER_HOST meant for the project's own tests, say) changes where or how docker
-      // runs them. Without one, they all run on this machine with `env`.
+      // containers of it with the repo's variables and the temporary directory mounted, their
+      // TMPDIR there too, and the docker CLI without them, so that none of the variables (a
+      // DOCKER_HOST meant for the project's own tests, say) changes where or how docker runs
+      // them. Without one, they all run on this machine with `env`.
       const container = commandContainer(
         repo.container,
         this.deps.config().master.bins,
         repoSecrets.vars,
+        tmpDir,
       );
       const commandEnv = container ? agentEnv(process.env, paths.agentGhConfigDir) : env;
       const missing = firstMissing(trial, commandEnv, container);
@@ -287,8 +309,10 @@ export class RepoTrials {
       }
       const { serve } = trial;
       if (trial.setupCommands.length === 0 && trial.verifyCommands.length === 0 && !serve) return;
-      // The service's container, when it gets one, is named with the same word.
-      const suffix = randomBytes(4).toString('hex');
+      // Before any command or container may use it: docker would make a missing one itself, as
+      // root on Linux. Set before it is made, so that the end removes whatever was made of it.
+      tmp = tmpDir;
+      mkdirSync(tmp, { recursive: true });
       dir = join(paths.worktreesDir, trialWorktreeName(repo.id, suffix));
       try {
         await addDetachedWorktree(repo.path, dir, trial.sha);
@@ -336,6 +360,7 @@ export class RepoTrials {
                     image: container.image,
                     bin: container.bin,
                     env: container.env,
+                    tmpDir: container.tmpDir,
                     name: trialServiceContainerName(repo.id, suffix),
                     labels: serviceContainerLabels(paths.home),
                   },
@@ -407,6 +432,20 @@ export class RepoTrials {
       await service?.stop().catch(() => {});
       // Never rejects; were it to, the sweep would delete the worktree later.
       if (dir) await dropWorktree(repo.path, dir).catch(() => {});
+      // Whatever the commands and the service left there goes with it; one not removed now is
+      // the sweep's.
+      if (tmp) {
+        try {
+          rmSync(tmp, { recursive: true, force: true });
+        } catch (err) {
+          console.warn(
+            t({
+              zh: `[试运行] 没能删除仓库 ${repo.name} 试运行的临时目录 ${tmp}，之后的清理会再试：${errorMessage(err)}`,
+              en: `[trial] Could not remove the temporary directory ${tmp} of the trial of repo ${repo.name}; the next sweep will try again: ${errorMessage(err)}`,
+            }),
+          );
+        }
+      }
       // The outputs are masked already (`runCommand`, `startService`); an error may quote one.
       maskTrial(trial, secrets);
       trial.status = outcome(trial);
@@ -417,6 +456,49 @@ export class RepoTrials {
   }
 
   private async sweepNow(): Promise<void> {
+    // Each directory on its own: one that fails is tried again next time, and the others go now.
+    const failed: string[] = [];
+    this.sweepTmpDirs(failed);
+    await this.sweepWorktrees(failed);
+    if (failed.length > 0) {
+      throw new Error(
+        t({
+          zh: `${failed.length} 个目录没删掉，下次再试：\n${failed.join('\n')}`,
+          en: `${failed.length === 1 ? '1 directory was' : `${failed.length} directories were`} not removed and will be tried again next time:\n${failed.join('\n')}`,
+        }),
+      );
+    }
+  }
+
+  /**
+   * Removes the trials' temporary directories left under tmp/, by the rule of their worktrees
+   * (`leftoverTrialWorktrees`): those of the repos not trying now. Pushes onto `failed` each it
+   * could not remove. Synchronous from reading the directory to the last removal, so that no trial
+   * starts meanwhile and makes one this would take for a leftover.
+   */
+  private sweepTmpDirs(failed: string[]): void {
+    const root = this.deps.paths.tmpDir;
+    let names: string[];
+    try {
+      names = readdirSync(root);
+    } catch {
+      return; // no temporary directory made yet
+    }
+    for (const name of leftoverTrialWorktrees(names, this.trying())) {
+      const dir = join(root, name);
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch (err) {
+        failed.push(`${dir}: ${errorMessage(err)}`);
+      }
+    }
+  }
+
+  /**
+   * Deletes the trial worktrees left under worktrees/ (`leftoverTrialWorktrees`) and has git forget
+   * them. Pushes onto `failed` each it could not remove; ends early when the Master stops.
+   */
+  private async sweepWorktrees(failed: string[]): Promise<void> {
     const { worktreesDir } = this.deps.paths;
     let names: string[];
     try {
@@ -424,8 +506,6 @@ export class RepoTrials {
     } catch {
       return; // no worktree made yet
     }
-    // Each directory on its own: one that fails is tried again next time, and the others go now.
-    const failed: string[] = [];
     let unknown = false;
     for (const name of leftoverTrialWorktrees(names, this.trying())) {
       if (this.stopped.signal.aborted) return;
@@ -446,14 +526,6 @@ export class RepoTrials {
     // Of a repo removed since, or not told by the name: any registered repo may still list it.
     if (unknown) {
       for (const repo of this.deps.store.listRepos()) await pruneWorktrees(repo.path);
-    }
-    if (failed.length > 0) {
-      throw new Error(
-        t({
-          zh: `${failed.length} 个目录没删掉，下次再试：\n${failed.join('\n')}`,
-          en: `${failed.length === 1 ? '1 directory was' : `${failed.length} directories were`} not removed and will be tried again next time:\n${failed.join('\n')}`,
-        }),
-      );
     }
   }
 

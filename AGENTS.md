@@ -131,7 +131,8 @@ src/
   verify/serve.ts     a stage's service: a free port, the start command in its own process group or a
                       container of the repo's image, the wait, the stop; the sweep of leftover ones
   verify/trial.ts     trial runs of a repo's setup and verify commands and of its service from the
-                      dashboard, kept in memory, and the sweep of the worktrees they leave behind
+                      dashboard, kept in memory, and the sweep of the worktrees and temporary
+                      directories they leave behind
   verify/run-script.ts `ares1-run`, with which the coding, review and acceptance agents of a repo
                       with an image run the project's commands in its container: the script and
                       its env-file of names, in the Run's directory under the data directory
@@ -169,6 +170,8 @@ docs/                 documents for people besides the README (in Chinese)
   running/            running, configuring and upgrading, one file per topic
   examples/           configuration examples laid out like a data directory
 test/
+  global-setup.ts     vitest's global setup: the test run's own temporary directory, TMPDIR of the
+                      run, removed once it is over
   helpers.ts          temp dirs and repos, a Master with fake agents (harness), FakeGitHub and
                       FakeGitLab
   *.test.ts           tests run by npm test
@@ -218,8 +221,10 @@ test/
     proposals a human may start over (`proposalRestartable`) or edit (`proposalEditable`), which local proposals are a
     human's own drafts, never auto-accepted nor holding the scout back (`authorDecides`), raw log
     retention (`runRawLogsExpired` /
-    `scoutRawLogExpired`), leftover worktrees (`leftoverWorkspaces`), how trial worktrees are named
-    and which are left over (`trialWorktreeName` / `leftoverTrialWorktrees`), which template a repo's
+    `scoutRawLogExpired`), leftover worktrees (`leftoverWorkspaces`), how trial worktrees and their
+    temporary directories are named and which are left over (`trialWorktreeName` /
+    `leftoverTrialWorktrees`), which Runs'
+    temporary directories under the home's tmp/ are left over (`leftoverRunTmpDirs`), which template a repo's
     Runs get by id, the home directory's or the repo's own (`resolveTemplate`), where a repo's
     requirements come from, GitHub, GitLab or the local backlog (`requirementSource`: a name in
     more than one of `github.repos`, `gitlab.repos`, `backlog.repos` is the first's), and how
@@ -290,7 +295,7 @@ test/
 - `npm test` must not call real agent CLIs or network services; GitHub uses `FakeGitHub` and GitLab `FakeGitLab` from `test/helpers.ts`. Tests of real CLI behavior go under `test/real/`.
 - Pure dashboard logic (`web/src/lib/`) has a `*.test.ts` next to it. API changes are tested in `test/api.test.ts`.
 - Tests run in Chinese by default. To test English, call `setLang('en')` and reset it with `afterEach(() => setLang('zh'))`. Check that English output has no Chinese characters left.
-- Temporary directories go in the system temp directory (`tmpDir()`), never in the repository.
+- Temporary directories go in the temp directory (`tmpDir()`), never in the repository. During a test run that is the run's own directory, which `test/global-setup.ts` makes in the system temp directory, points TMPDIR at (the workers and the processes tests start inherit it) and removes once the run is over, failed or not; so `tmpDir()` needs no cleanup of its own.
 - `test/cli.smoke.test.ts` starts the Master as a separate process through the CLI (`dist/cli.js` when built, otherwise `src/cli.ts` through tsx) on an empty home, checks `/api/health` and the dashboard, and expects exit code 0 after SIGTERM. It is the safety net before automatic upgrades: the other tests open the Master in-process, so keep it passing whenever startup or shutdown changes.
 
 ## Documents

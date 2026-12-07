@@ -361,7 +361,8 @@ github:
   - 因为 issue 改过而被终止的 Run（记过 `run.goal_changed`）：`reason: goal_changed`，`newRun` 取那条事件里的。
 - 不碰：人在看板上终止的 Run、关闭 issue 或终止迭代时随之终止的 Run、还没结束的 Run（排队、执行中、等审批、卡住、暂停）、失败后还要重做的 Run、每个 issue 或每条提案最后一次失败的 Run，以及既不是从 issue 也不是从本地提案来的 Run。
 - 记录：删掉时照旧在那个 Run 上记一条 `workspace.removed`（数据和当时那次一样：路径、分支、`reason` 和对应的 Run id）。已经记过 `workspace.cleanup_failed` 的 Run 照样再试，还是删不掉就再记一条 `workspace.cleanup_failed`，接着删下一个，不影响 Master。已经删掉或者本来就不在的不再处理，所以重复补删不会重复记事件。补删整体出错（比如读数据库失败）只在 Master 的输出里打一行警告，下一轮再试。
-- 试运行的临时工作目录（见「试运行准备命令和检查命令」）：同样的时机，`worktrees/` 下以 `trial-` 开头、对应的仓库当前没有在试运行的目录都删掉（试运行自己总是先删掉目录才算结束，所以这些只会是 Master 在试运行中途崩溃留下的），再让对应仓库的 git 忘掉它们（`git worktree prune`）；目录名里看不出仓库、或者仓库已经移除的，删掉后对所有登记的仓库都 prune 一遍。某个目录删不掉时接着删下一个，这一轮做完后在 Master 的输出里写一条警告，列出没删掉的目录，下一轮再试。不记事件。
+- 试运行的临时工作目录（见「试运行准备命令和检查命令」）：同样的时机，`worktrees/` 下以 `trial-` 开头、对应的仓库当前没有在试运行的目录都删掉（试运行自己总是先删掉目录才算结束，所以这些只会是 Master 在试运行中途崩溃留下的），再让对应仓库的 git 忘掉它们（`git worktree prune`）；目录名里看不出仓库、或者仓库已经移除的，删掉后对所有登记的仓库都 prune 一遍。试运行的临时目录按同样的规则删：`tmp/` 下以 `trial-` 开头、对应的仓库当前没有在试运行的目录（目录名里看不出仓库、或者仓库已经移除的也删），正在试运行的仓库的不动。某个目录删不掉时接着删下一个，这一轮做完后在 Master 的输出里写一条警告，列出没删掉的目录，下一轮再试。不记事件。
+- Run 的临时目录：同样的时机，`tmp/` 下不属于正在执行的 Run 的目录都删掉（`trial-` 开头的除外，它们是试运行的，见上一条），规则见「数据目录」的「Run 的临时目录」。
 - 服务容器：登记了容器镜像的仓库，Master 异常退出时留下的服务容器（`ares1-serve-…`、`ares1-trial-…`）也在同样的时机删掉，仓库之后去掉了镜像或者被移除也一样，规则见「运行环境（容器镜像）」的「异常退出时留下的容器」。
 - 服务进程组：没登记镜像的仓库，Master 异常退出时留下的服务进程组也在同样的时机结束（启动时另外在恢复 Run 之前先扫一次），规则见「起服务再跑命令（`serve: true`）」里 Master 崩溃时留下的服务。
 
@@ -390,7 +391,7 @@ GitLab 仓库按作者对项目的权限判断：Developer 及以上（Developer
 - `GH_CONFIG_DIR` 指向数据目录下的空目录 `data/agent-gh-config/`，gh 在里面是未登录状态。每次启动 Agent、运行命令之前都会把它清空，Agent 往里面写的东西留不到下一次。
 - 去掉 `GITLAB_TOKEN`、`GITLAB_ACCESS_TOKEN`、`OAUTH_TOKEN`、`GLAB_TOKEN`、`CI_JOB_TOKEN`、`GITLAB_PRIVATE_TOKEN`、`GITLAB_OAUTH_TOKEN`（glab 和 python-gitlab 等工具从这些变量读 token），再把 `GITLAB_TOKEN` 设成一个无效的值 `ares1-agent-no-gitlab-access`。glab 优先用 `GITLAB_TOKEN`，GitLab 会拒绝它，glab 也就不会退回去用存在 `~/.config/glab-cli` 里的登录。`GITLAB_HOST` 这类只说明连哪个 GitLab 的变量不是凭据，照常保留。
 - git 的凭据助手（钥匙串、gh 等）全部清掉，去掉 `GIT_ASKPASS`、`SSH_ASKPASS`，并设置 `GIT_TERMINAL_PROMPT=0`：通过 https 访问需要登录的仓库（GitHub、GitLab 都一样）会直接失败，不会弹出要密码的提示。
-- 其他环境变量原样保留，包括 `PATH`、`HOME`，以及 Claude Code、cursor-agent 和 Codex CLI 自己的登录信息（比如 `CODEX_HOME`、`OPENAI_API_KEY`）。
+- 其他环境变量原样保留，包括 `PATH`、`HOME`，以及 Claude Code、cursor-agent 和 Codex CLI 自己的登录信息（比如 `CODEX_HOME`、`OPENAI_API_KEY`）。只有 `TMPDIR` 例外：Run 里运行代码的命令、服务和 Agent 拿到的是这个 Run 自己的临时目录（见「数据目录」的「Run 的临时目录」）。
 - 仓库登记的环境变量（哪些命令和 Agent 拿得到见「登记仓库」的「仓库的环境变量」）先加进去，上面这几条在它们之后才设，所以仓库变量改不了其中任何一条。
 - 给 Agent 的提示词也写明：需求、讨论和 issue 的内容都已经在提示词里，不要自己去 GitHub 或 GitLab 读（`gh issue view`、`glab issue view` 这类命令在这里也拿不到凭据）。
 

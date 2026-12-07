@@ -39,6 +39,7 @@ import {
   iterationKind,
   iterationProgress,
   iterationStatusOf,
+  leftoverRunTmpDirs,
   leftoverServiceContainers,
   leftoverTrialWorktrees,
   leftoverWorkspaces,
@@ -4063,6 +4064,31 @@ describe('trial worktrees', () => {
       'trial-',
     ]);
     expect(leftoverTrialWorktrees(['run-x', 'scouts'], new Set())).toEqual([]);
+  });
+});
+
+describe("Runs' temporary directories", () => {
+  it("lists those of Runs not executing, never a trial's", () => {
+    const names = [
+      'run-0123456789',
+      'run-aaaaaaaaaa',
+      'trial-repo-aaaaaaaaaa-01',
+      'trial-junk',
+      'junk',
+    ];
+    expect(leftoverRunTmpDirs(names, new Set())).toEqual([
+      'run-0123456789',
+      'run-aaaaaaaaaa',
+      'junk',
+    ]);
+    // An executing Run is using its own.
+    expect(leftoverRunTmpDirs(names, new Set(['run-aaaaaaaaaa']))).toEqual([
+      'run-0123456789',
+      'junk',
+    ]);
+    // The trials' go with their own sweep, whatever is executing.
+    expect(leftoverRunTmpDirs(['trial-repo-aaaaaaaaaa-01'], new Set())).toEqual([]);
+    expect(leftoverRunTmpDirs([], new Set(['run-0123456789']))).toEqual([]);
   });
 });
 

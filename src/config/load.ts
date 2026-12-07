@@ -68,6 +68,13 @@ export interface HomePaths {
    * in `api-token` (`api/auth.ts`).
    */
   secretsDir: string;
+  /**
+   * The temporary directories of the Runs and of the trial runs, one each (`runTmpDir`): the
+   * TMPDIR of their commands, services and agents, so that what those leave there is removed with
+   * them instead of piling up in the system's. Not in a worktree, so nothing there goes into a
+   * commit. Short, right under the home: a unix socket made there must fit macOS's 104 bytes.
+   */
+  tmpDir: string;
 }
 
 export function homePaths(home: string): HomePaths {
@@ -85,7 +92,13 @@ export function homePaths(home: string): HomePaths {
     agentGhConfigDir: join(dataDir, 'agent-gh-config'),
     agentRunDir: join(dataDir, 'agent-run'),
     secretsDir: join(home, 'secrets'),
+    tmpDir: join(home, 'tmp'),
   };
+}
+
+/** The temporary directory of the Run `runId` (`HomePaths.tmpDir`): `<home>/tmp/<runId>`. */
+export function runTmpDir(paths: Pick<HomePaths, 'tmpDir'>, runId: string): string {
+  return join(paths.tmpDir, runId);
 }
 
 /**

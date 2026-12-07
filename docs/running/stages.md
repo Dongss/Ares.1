@@ -235,7 +235,7 @@ Agent 最后回复的 JSON（字段名和枚举值在各种语言下都一样）
 
 Ares.1 用自己仓库的 `self-dev` 模板开发自己时，登记了启动命令，看板和 API 的改动就会被验收 Agent 实际跑一遍。在看板「仓库」页点 Ares.1 仓库的「修改」，在「服务」一栏填：
 
-- 启动命令：`npm run build && node dist/cli.js --home "$(mktemp -d)" --port "$PORT"`
+- 启动命令：`npm run build && node dist/cli.js --home "$(mktemp -d "${TMPDIR:-/tmp}/ares1-accept.XXXXXX")" --port "$PORT"`
 - 就绪路径：`/api/health`
 - 就绪超时：留空用默认的 120 秒，构建也算在里面，机器慢时调大。
 
@@ -244,16 +244,16 @@ Ares.1 用自己仓库的 `self-dev` 模板开发自己时，登记了启动命�
 ```bash
 curl -X PATCH http://127.0.0.1:4870/api/repos/<仓库名> \
   -H 'Content-Type: application/json' \
-  -d '{"serve": {"command": "npm run build && node dist/cli.js --home \"$(mktemp -d)\" --port \"$PORT\"", "readyPath": "/api/health"}}'
+  -d '{"serve": {"command": "npm run build && node dist/cli.js --home \"$(mktemp -d \"${TMPDIR:-/tmp}/ares1-accept.XXXXXX\")\" --port \"$PORT\"", "readyPath": "/api/health"}}'
 ```
 
 为什么这样写：
 
 - 先构建：`npm run build` 编译 Master 到 `dist/`、构建看板到 `dist/web/`，验收的是这个 Run 的代码，不是正在运行的 Master。
-- `--home "$(mktemp -d)"`：每次用一个新建的空数据目录（在系统临时目录里），不碰 `~/.ares1` 里的数据，也不和正在运行的 Master 抢同一个数据库。空数据目录里没有登记的仓库，这个 Master 不会去读 GitHub、GitLab 或调度 Agent；`upgrade.auto` 默认关着，也不会自己升级。
+- `--home "$(mktemp -d "${TMPDIR:-/tmp}/ares1-accept.XXXXXX")"`：每次用一个新建的空数据目录，不碰 `~/.ares1` 里的数据，也不和正在运行的 Master 抢同一个数据库。它建在 `$TMPDIR` 下，也就是这个 Run 自己的临时目录里（见「数据目录」的「Run 的临时目录」）；写明模板，是因为 macOS 自带的 `mktemp` 不带模板时不看 `TMPDIR`，`mktemp -d` 会建到系统临时目录里。空数据目录里没有登记的仓库，这个 Master 不会去读 GitHub、GitLab 或调度 Agent；`upgrade.auto` 默认关着，也不会自己升级。
 - `--port "$PORT"`：监听 Master 为这个 Run 分配的端口，不用 `config.yaml` 里的 4870（正在运行的 Master 占着它），几个 Run 同时验收时也各用各的端口。`--home`、`--port` 是 `ares1` 命令的参数，以 `src/cli.ts` 为准。
 - 就绪路径 `/api/health`：Master 启动完成、开始监听后它就返回 200。验收 Agent 环境里的 `$ARES1_SERVICE_URL` 就是这个 Master 的看板地址，API 在它下面的 `/api/`。
-- 验收结束后 Master 停掉整个进程组，临时 Master 收到 SIGTERM 正常退出；临时数据目录留在系统临时目录里，由系统清理，Master 不删它（它不知道启动命令建了哪些目录）。每个目录不大（一个几乎空的数据库和日志），但每次起服务都新建一个，系统多久清理一次临时目录又各不相同（有的定期清理，有的只在重启时清空）：Run 多、机器又很少重启时，它们会越积越多，可以隔一阵手动删掉。想让它们好认，可以把启动命令里的 `mktemp -d` 换成 `mktemp -d "${TMPDIR:-/tmp}/ares1-accept.XXXXXX"`，清理时只删 `ares1-accept.` 开头的目录，不会误删别的程序的临时文件。
+- 验收结束后 Master 停掉整个进程组，临时 Master 收到 SIGTERM 正常退出；临时数据目录留在这个 Run 的临时目录里，随它一起删（Run 完成删掉工作目录时，或者启动时和每天的补删），不用手动清理。每次起服务都新建一个，同一个 Run 验收几轮就有几个，到 Run 结束时一起删掉。以前按 `--home "$(mktemp -d)"` 登记的，在 Linux 上（GNU 的 `mktemp` 看 `TMPDIR`）同样落在 Run 的临时目录里；在 macOS 上仍然建在系统临时目录里、Master 不删（它不知道启动命令在别处建了哪些目录），把启动命令改成上面的写法就行。
 
 保存前可以点「试运行表单里的命令和服务」，确认服务能就绪（见「试运行准备命令和检查命令」）。
 

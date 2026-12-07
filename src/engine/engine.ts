@@ -1,5 +1,13 @@
 import { EventEmitter } from 'node:events';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
@@ -36,6 +44,7 @@ import {
   discussionReplyWait,
   LEFTOVER_WORKSPACE_EVENTS,
   type LeftoverWorkspaceReason,
+  leftoverRunTmpDirs,
   leftoverWorkspaces,
   levelRank,
   outcomesInARow,
@@ -62,6 +71,7 @@ import {
   type LoadedConfig,
   loadRepoTemplates,
   repoTemplateKey,
+  runTmpDir,
 } from '../config/load.js';
 import { type RepoFiles, readRepoEnv, readRepoFiles, readRepoSecrets } from '../config/repo-env.js';
 import {
@@ -511,8 +521,9 @@ interface RunEnv {
   /**
    * The container the Run's commands (setup, verify, a command stage's, a merge's checks) and a
    * stage's service run in when its repo registered an image (`Repo.container`), with the repo's
-   * variables (`commandContainer`); undefined for this machine's /bin/sh with `env`. The agents
-   * run on this machine either way, with `env`.
+   * variables and the Run's temporary directory, mounted and its TMPDIR there too
+   * (`commandContainer`); undefined for this machine's /bin/sh with `env`. The agents run on this
+   * machine either way, with `env`.
    */
   container?: CommandContainer;
 }
@@ -777,6 +788,8 @@ export class Engine {
   private sweeping: Promise<void> | undefined;
   /** The `sweepLeftoverServiceGroups` in progress; a second call joins it, `stop` waits for it. */
   private sweepingGroups: Promise<ServiceGroupRecord[]> | undefined;
+  /** The `sweepLeftoverRunTmpDirs` in progress; a second call joins it, `stop` waits for it. */
+  private sweepingTmpDirs: Promise<void> | undefined;
   /** Wakes `checkReplyTimeouts` at the next discussion's deadline. */
   private replyTimer: ReturnType<typeof setTimeout> | undefined;
   /** Wakes `checkDirtyTargets` while Runs wait for their target branch's changes to clear. */
@@ -980,6 +993,7 @@ export class Engine {
       this.stopActive(),
       this.sweeping?.catch(() => {}),
       this.sweepingGroups?.catch(() => {}),
+      this.sweepingTmpDirs?.catch(() => {}),
     ]);
   }
 
@@ -2193,6 +2207,57 @@ export class Engine {
   }
 
   /**
+   * Removes the temporary directories under tmp/ of the Runs not executing now
+   * (`leftoverRunTmpDirs`): those a Master stopped before it removed them with their worktrees
+   * (crashed, restarted), or could not remove then, and those of the Runs that ended or stopped
+   * keeping their worktrees (failed, cancelled, paused, waiting), which would otherwise keep them
+   * for good. A Run makes its directory again before it next runs anything in it. The trials'
+   * there are theirs to remove. Called with the leftover worktrees: once the Runs are recovered
+   * at start, and then daily. Ends early when the engine stops. A directory that cannot be removed
+   * does not stop the others: once each has been tried, the call rejects naming those left, which
+   * the next sweep tries again. A call while one is in progress joins it.
+   */
+  sweepLeftoverRunTmpDirs(): Promise<void> {
+    this.sweepingTmpDirs ??= this.sweepLeftoverRunTmpDirsNow().finally(() => {
+      this.sweepingTmpDirs = undefined;
+    });
+    return this.sweepingTmpDirs;
+  }
+
+  private async sweepLeftoverRunTmpDirsNow(): Promise<void> {
+    const root = this.deps.paths.tmpDir;
+    let names: string[];
+    try {
+      names = readdirSync(root);
+    } catch {
+      return; // no Run has made one yet
+    }
+    const failed: string[] = [];
+    for (const name of leftoverRunTmpDirs(names, new Set(this.active.keys()))) {
+      // One at a time, so that the Master goes on meanwhile and a stop ends the sweep early.
+      await new Promise((resolve) => setImmediate(resolve));
+      if (this.stopping) return;
+      // Looked at again right before, with nothing in between: a Run that started executing
+      // since may be using its directory.
+      if (this.active.has(name)) continue;
+      const dir = join(root, name);
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch (err) {
+        failed.push(`${dir}: ${errorMessage(err)}`);
+      }
+    }
+    if (failed.length > 0) {
+      throw new Error(
+        t({
+          zh: `${failed.length} 个目录没删掉，下次再试：\n${failed.join('\n')}`,
+          en: `${failed.length === 1 ? '1 directory was' : `${failed.length} directories were`} not removed and will be tried again next time:\n${failed.join('\n')}`,
+        }),
+      );
+    }
+  }
+
+  /**
    * Ends the process groups of the services (`serve: true` stages) a Master left running on this
    * machine, having stopped without stopping them (crashed, killed, the machine losing power), by
    * their records in the Runs' directories (`sweepLeftoverServiceGroups`): those of the Runs not
@@ -2280,6 +2345,9 @@ export class Engine {
     }
     // A Run that has just failed (budget abort) may still be leaving its drive loop.
     await this.activeOf(runId)?.done;
+    // Of no use without the worktree, and there to remove also when the worktree is gone already;
+    // not a Run a human started again meanwhile, now using it.
+    if (!this.active.has(runId)) this.removeRunTmpDir(runId);
     const before = await this.inspectWorkspace(run);
     if (!before.worktreeExists && !before.branchExists) return run;
     const { path, branch } = before.workspace;
@@ -3941,8 +4009,9 @@ export class Engine {
    * registered an image (`writeRunScript`), in the Run's directory under the data directory, with
    * the image and the docker executable config.yaml names now, the names of the repo's variables
    * and, with a service (`service`), its `PORT` and `ARES1_SERVICE_URL`; with the service in a
-   * container (`serviceContainer`), on that container's network. null for a repo without an
-   * image, whose agents get nothing of it.
+   * container (`serviceContainer`), on that container's network. Its containers mount the Run's
+   * temporary directory (`runTmpDir`, made here) and get it as TMPDIR, as the agent and the Run's
+   * commands do. null for a repo without an image, whose agents get nothing of it.
    */
   private writeAgentRunScript(
     run: Run,
@@ -3961,6 +4030,7 @@ export class Engine {
       names: Object.keys(readRepoEnv(this.deps.paths, run.repoId, () => {})),
       service,
       ...(serviceContainer ? { network: serviceContainer } : {}),
+      tmpDir: this.runTmpDir(run),
       env: process.env,
     });
   }
@@ -4705,6 +4775,7 @@ export class Engine {
                 image: container.image,
                 bin: container.bin,
                 env: container.env,
+                tmpDir: container.tmpDir,
                 name: serviceContainerName(run.id, sr.id),
                 labels: serviceContainerLabels(this.deps.paths.home),
               },
@@ -5479,7 +5550,10 @@ export class Engine {
     }
   }
 
-  /** Remove the Run's worktree and branch once nothing on them is missing from the target. */
+  /**
+   * Remove the Run's worktree and branch once nothing on them is missing from the target, and its
+   * temporary directory with them (`removeRunTmpDir`).
+   */
   private async removeMergedWorkspace(run: Run): Promise<void> {
     const repo = this.store.getRepo(run.repoId);
     if (run.worktreePath && run.branch) {
@@ -5495,6 +5569,7 @@ export class Engine {
         (typeof mergeCommit === 'string' && (await isAncestor(repo.path, mergeCommit, target)))
       ) {
         await removeWorktree(repo.path, run.worktreePath, run.branch);
+        this.removeRunTmpDir(run.id);
         this.store.event(run.id, 'workspace.removed', {});
       }
     }
@@ -5621,9 +5696,11 @@ export class Engine {
 
   /**
    * Remove the worktree and branch of a Run `completeMergedRemote` completed, also when its
-   * worktree is not recorded yet (an interrupted setup left it). Called holding the merge lock.
+   * worktree is not recorded yet (an interrupted setup left it), and its temporary directory
+   * (`removeRunTmpDir`), also when there is neither. Called holding the merge lock.
    */
   private async removeObsoleteWorkspace(run: Run): Promise<void> {
+    this.removeRunTmpDir(run.id);
     const state = await this.inspectWorkspace(run);
     if (!state.worktreeExists && !state.branchExists) return;
     const { path, branch } = state.workspace;
@@ -6236,32 +6313,69 @@ export class Engine {
    * credentials. With `run`, the variables its repo has now (`readRepoSecrets`, read anew each
    * time) go in too, as `runEnv` gives them: for the agents that work on its code or check it
    * (agent, review and acceptance stages). Without, for those that only read it (an assessment,
-   * a plan), as for the scout. `binDir`, the directory of the agent's `ares1-run` when it has one
-   * (`writeAgentRunScript`), comes first in PATH.
+   * a plan), as for the scout, and with the system's TMPDIR, not the Run's (`runEnv`).
+   * `binDir`, the directory of the agent's `ares1-run` when it has one (`writeAgentRunScript`),
+   * comes first in PATH.
    */
-  private agentEnv(run?: Pick<Run, 'repoId'>, binDir?: string): NodeJS.ProcessEnv {
+  private agentEnv(run?: Pick<Run, 'id' | 'repoId'>, binDir?: string): NodeJS.ProcessEnv {
     if (!run) return prepareAgentEnv(this.deps.paths.agentGhConfigDir);
     if (binDir === undefined) return this.runEnv(run).env;
     const { vars } = readRepoSecrets(this.deps.paths, run.repoId);
-    return prepareAgentEnv(this.deps.paths.agentGhConfigDir, vars, binDir);
+    const tmpDir = this.runTmpDir(run);
+    return prepareAgentEnv(this.deps.paths.agentGhConfigDir, vars, { binDir, tmpDir });
+  }
+
+  /**
+   * The Run's temporary directory (`runTmpDir`), made if missing: the TMPDIR of its commands, its
+   * service and the agents that work on its code or check it, apart from its worktree.
+   */
+  private runTmpDir(run: Pick<Run, 'id'>): string {
+    const dir = runTmpDir(this.deps.paths, run.id);
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  /**
+   * Removes the Run's temporary directory (`runTmpDir`), with its worktree: nothing its commands,
+   * service and agents left there is of use any more. Nothing there is fine. Never throws: what
+   * cannot be removed is warned about in the Master's log, and left to the sweep
+   * (`sweepLeftoverRunTmpDirs`), so that it fails no Run and no removal of a worktree.
+   */
+  private removeRunTmpDir(runId: string): void {
+    const dir = runTmpDir(this.deps.paths, runId);
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch (err) {
+      console.warn(
+        t({
+          zh: `[临时目录] 没能删除 Run ${runId} 的临时目录 ${dir}，之后的清理会再试：${errorMessage(err)}`,
+          en: `[temporary directories] Could not remove the temporary directory ${dir} of Run ${runId}; the next sweep will try again: ${errorMessage(err)}`,
+        }),
+      );
+    }
   }
 
   /**
    * The environment of the Run's commands (setup, verify, a command stage's, a merge's checks)
    * and of its service: the agents' (`agentEnv`) with the variables the Run's repo has now, read
    * anew each time, which cannot undo the agents' isolation from the code hosts
-   * (`prepareAgentEnv`). `secrets`: the values of those variables and what the repo's secret
-   * files hold (`readRepoSecrets`), which a command or service given `env` may print, masked in
-   * its log and in what is stored of its output. When the repo registered an image, `container`:
-   * its commands, and a stage's service, run in a container of it with those variables, through
-   * the docker executable config.yaml names now (`commandContainer`); run the commands with
-   * `commandEnv`, the service with `withStageService`.
+   * (`prepareAgentEnv`), and the Run's temporary directory as TMPDIR (`runTmpDir`), so that what
+   * they leave there goes with the Run. `secrets`: the values of those variables and what the
+   * repo's secret files hold (`readRepoSecrets`), which a command or service given `env` may
+   * print, masked in its log and in what is stored of its output. When the repo registered an
+   * image, `container`: its commands, and a stage's service, run in a container of it with those
+   * variables, through the docker executable config.yaml names now (`commandContainer`), the
+   * Run's temporary directory mounted at its own path and their TMPDIR there as here (a variable
+   * of the repo cannot be it, being reserved); run the commands with `commandEnv`, the service
+   * with `withStageService`.
    */
-  private runEnv(run: Pick<Run, 'repoId'>): RunEnv {
+  private runEnv(run: Pick<Run, 'id' | 'repoId'>): RunEnv {
     const { vars, secrets } = readRepoSecrets(this.deps.paths, run.repoId);
-    const env = prepareAgentEnv(this.deps.paths.agentGhConfigDir, vars);
+    // Made before any command or container may use it: docker would make a missing one itself.
+    const tmpDir = this.runTmpDir(run);
+    const env = prepareAgentEnv(this.deps.paths.agentGhConfigDir, vars, { tmpDir });
     const repo = this.store.getRepo(run.repoId);
-    const container = commandContainer(repo.container, this.cfg.master.bins, vars);
+    const container = commandContainer(repo.container, this.cfg.master.bins, vars, tmpDir);
     return { env, secrets, ...(container ? { container } : {}) };
   }
 

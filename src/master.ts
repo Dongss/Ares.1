@@ -558,8 +558,10 @@ export class Master {
     });
     // Leftover worktrees of failed and cancelled Runs, and of trials a Master stopped in, go with
     // the raw logs: at start, once the engine has recovered the Runs, and then daily; so do the
-    // services a Master stopped in, their process groups on this machine and their containers,
-    // and the env-files of containers left a day in the system's temporary directory.
+    // temporary directories of the Runs not executing and of those trials, the services a Master
+    // stopped in, their
+    // process groups on this machine and their containers, and the env-files of containers left a
+    // day in the system's temporary directory.
     const logPruner = new RawLogPruner(store, opts.now, () => {
       engine.sweepLeftoverServiceGroups().catch((err) => {
         console.warn(leftoverServiceGroupsWarning(err));
@@ -572,11 +574,19 @@ export class Master {
           }),
         );
       });
+      engine.sweepLeftoverRunTmpDirs().catch((err) => {
+        console.warn(
+          t({
+            zh: `[临时目录] 补删不在执行中的 Run 留下的临时目录失败：${errorMessage(err)}`,
+            en: `[temporary directories] Could not remove the leftover temporary directories of Runs not executing: ${errorMessage(err)}`,
+          }),
+        );
+      });
       trials.sweepLeftovers().catch((err) => {
         console.warn(
           t({
-            zh: `[工作目录] 补删试运行留下的工作目录失败：${errorMessage(err)}`,
-            en: `[workspaces] Could not remove the leftover working directories of trials: ${errorMessage(err)}`,
+            zh: `[工作目录] 补删试运行留下的工作目录和临时目录失败：${errorMessage(err)}`,
+            en: `[workspaces] Could not remove the leftover working and temporary directories of trials: ${errorMessage(err)}`,
           }),
         );
       });

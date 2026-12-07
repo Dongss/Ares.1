@@ -249,6 +249,9 @@ const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set([
   'CI',
   'FORCE_COLOR',
   'NO_COLOR',
+  // Set by the Master to the Run's own temporary directory, or the trial's (agentEnv), removed
+  // with it.
+  'TMPDIR',
   // Where programs and the agent CLIs' logins are found.
   'PATH',
   'HOME',
@@ -263,7 +266,8 @@ const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set([
 /**
  * Whether a repo may not set the environment variable `name` for its commands and agents: the
  * Master sets it itself (PORT, ARES1_SERVICE_URL and every other ARES1_ one, CI, the color
- * switches), it finds programs and logins (PATH, HOME), or it keeps them from the code hosts'
+ * switches, TMPDIR: the Run's own temporary directory, which goes with the Run), it finds
+ * programs and logins (PATH, HOME), or it keeps them from the code hosts'
  * credentials (the token, askpass and gh config variables, GIT_TERMINAL_PROMPT, and git's
  * GIT_CONFIG_* config, which could bring back a credential helper). Case-sensitive, like the
  * environment.
@@ -2177,7 +2181,8 @@ function trialRepoOf(name: string, prefix: string): string | null {
  * the entries of worktrees/, those named like a trial's (`TRIAL_WORKTREE_PREFIX`) but of no repo
  * trying its commands now (`trying`, repo ids). A trial deletes its worktree before it counts as
  * over, so a repo that is not trying has no worktree of its own left in use. A name the repo
- * cannot be read from is nobody's.
+ * cannot be read from is nobody's. The same rule picks the trials' leftover temporary directories
+ * among the entries of tmp/, named as their worktrees are.
  */
 export function leftoverTrialWorktrees(
   names: readonly string[],
@@ -2188,6 +2193,22 @@ export function leftoverTrialWorktrees(
     const repo = trialWorktreeRepo(name);
     return repo === null || !trying.has(repo);
   });
+}
+
+/**
+ * The temporary directories of Runs (`<home>/tmp/<Run id>`) left behind: of `names`, the entries
+ * of tmp/, those of no Run executing now (`executing`, Run ids). A Run that is not executing runs
+ * nothing that uses its directory, and makes it again before it does; one that stopped without
+ * removing it (a failed Run keeping its worktree, a paused one, a Master that crashed) would keep
+ * it for good. Those named like a trial's (`TRIAL_WORKTREE_PREFIX`) stay: they are the trials',
+ * which remove their own, and the trials' sweep those left behind. Anything else there is
+ * nobody's and goes too.
+ */
+export function leftoverRunTmpDirs(
+  names: readonly string[],
+  executing: ReadonlySet<string>,
+): string[] {
+  return names.filter((name) => !name.startsWith(TRIAL_WORKTREE_PREFIX) && !executing.has(name));
 }
 
 /**
