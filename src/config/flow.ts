@@ -1102,6 +1102,14 @@ export function requirementSource(
   return null;
 }
 
+/**
+ * Key of the problems of a repo's entry under config.yaml's `<source>.repos` in the
+ * configuration's `errors`, e.g. "config.yaml#github.repos.app": problems there disable the entry.
+ */
+export function sourceConfigKey(source: RequirementSource, repoName: string): string {
+  return `config.yaml#${source}.repos.${repoName}`;
+}
+
 /** `poll_minutes` when a source does not say. */
 const DEFAULT_POLL_MINUTES = 5;
 

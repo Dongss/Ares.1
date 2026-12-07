@@ -159,7 +159,8 @@ web/                  dashboard (React + Vite)
   src/components/     ui.tsx (common), AgentOutput, Attempts, DiffPanel, FlowChart, IterationCard,
                       Notifications, WorkSwitch, RepoForms (a repo's register, commands, service,
                       trial and source forms), OnboardWizard (the Repos page's wizard bringing a
-                      project in)
+                      project in), AgentProblems (what keeps agents from running: the Home page's
+                      panel and the guide's check)
   src/lib/            API calls, SSE, whether a login is needed (session.ts), routing, language
                       choice, formatting, each page's pure logic
   src/styles.css      all styles

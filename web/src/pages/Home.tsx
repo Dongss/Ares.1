@@ -3,6 +3,7 @@ import type { AgentOutageView, ConfigView, RunSummary } from '../../../src/api/t
 import { ITERATION_OPEN_STATUSES } from '../../../src/config/flow.js';
 import { t } from '../../../src/i18n.js';
 import type { HostPlatform, Repo } from '../../../src/store/types.js';
+import { AgentProblemsPanel } from '../components/AgentProblems.js';
 import { IterationCard } from '../components/IterationCard.js';
 import { Badge, Empty, ErrorBox, Pre } from '../components/ui.js';
 import { api } from '../lib/api.js';
@@ -91,6 +92,7 @@ export function HomePage({
   if (runs.length === 0) {
     return (
       <div className="home">
+        <AgentProblemsPanel />
         <OutagesPanel />
         <SleepPanel />
         <OpenIterations repoId={null} />
@@ -142,6 +144,7 @@ export function HomePage({
 
   return (
     <div className="home">
+      <AgentProblemsPanel />
       <OutagesPanel />
       <SleepPanel />
       <RunFilters filter={filter} counts={counts} repos={repos} />

@@ -79,6 +79,7 @@ import {
   scoutLimitWait,
   scoutWaitKind,
   serviceContainerName,
+  sourceConfigKey,
   sourcePollMinutes,
   splitUnfinishedRuns,
   stageAgentIds,
@@ -4498,6 +4499,13 @@ describe('requirementSource', () => {
     expect(source(['a'], ['a'], 'a', ['a'])).toBe('github');
     expect(source(null, ['g'], 'g', ['g'])).toBe('gitlab');
     expect(source([], [], 'constructor', [])).toBeNull();
+  });
+
+  it("keys each source's entry problems the way loading records them", () => {
+    expect(sourceConfigKey('github', 'app')).toBe(githubConfigKey('app'));
+    expect(sourceConfigKey('gitlab', 'app')).toBe(gitlabConfigKey('app'));
+    expect(sourceConfigKey('backlog', 'app')).toBe(backlogConfigKey('app'));
+    expect(sourceConfigKey('backlog', 'app')).toBe('config.yaml#backlog.repos.app');
   });
 });
 

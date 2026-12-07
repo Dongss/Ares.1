@@ -9,6 +9,7 @@ import { brandName, brandSlogan } from '../../../src/brand.js';
 import { changeRequestTerms } from '../../../src/config/flow.js';
 import { join, t } from '../../../src/i18n.js';
 import type { HostPlatform, Repo } from '../../../src/store/types.js';
+import { AgentReadyCheck } from '../components/AgentProblems.js';
 import { Badge, Empty, ErrorBox, Pre } from '../components/ui.js';
 import { accessNow, rotateCommand, sshTunnelCommand } from '../lib/access.js';
 import { api } from '../lib/api.js';
@@ -354,6 +355,7 @@ function OnboardSection() {
   const runtimeStep = onboardStepNumber('runtime');
   return (
     <>
+      <AgentReadyCheck />
       <p>
         {t({
           zh: (

@@ -8,6 +8,7 @@ import {
   agentPageRow,
   agentStatus,
   agentTotals,
+  CLI_CHECK_POLL_MS,
   cliCheckRow,
   clisCheckedAt,
   clisChecking,
@@ -17,9 +18,6 @@ import { api } from '../lib/api.js';
 import { formatTime } from '../lib/format.js';
 import { useAction, useReloadOn, useResource } from '../lib/hooks.js';
 import { href } from '../lib/router.js';
-
-/** How often the page asks again while the Master checks the CLIs. */
-const CLI_CHECK_POLL_MS = 1000;
 
 /** Every agent with its executions, outcomes, cost and latest error. */
 export function AgentsPage() {

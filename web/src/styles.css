@@ -577,6 +577,44 @@ textarea:focus {
   margin: 0;
 }
 
+/* What keeps agents from running: the Home page's panel and the guide's check. */
+.agent-problems {
+  margin-bottom: 20px;
+  border-left: 3px solid var(--danger);
+}
+.agent-problem-list {
+  margin: 0 0 10px;
+  padding-left: 20px;
+}
+.agent-problem-list li {
+  margin: 3px 0;
+}
+.agent-problem-list ul {
+  margin: 2px 0 6px;
+  padding-left: 18px;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+.agent-problem-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+.agent-problems p:last-child,
+.guide-check-failed p:last-child {
+  margin-bottom: 0;
+}
+.guide-check .badge {
+  margin-right: 6px;
+}
+.guide-check-failed {
+  margin-bottom: 12px;
+  padding: 10px 14px;
+  border-left: 3px solid var(--danger);
+  border-radius: 6px;
+  background: var(--danger-bg);
+}
+
 /* The Home page's tip when the machine slept through much of the last 24 hours. */
 .sleep-tip {
   margin-bottom: 20px;

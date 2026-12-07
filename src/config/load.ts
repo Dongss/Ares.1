@@ -12,6 +12,7 @@ import {
   type RequirementSource,
   resolveTemplate,
   runsAgent,
+  sourceConfigKey,
   stageAgentIds,
   type TemplateSource,
   templateSplits,
@@ -632,17 +633,17 @@ function wholeLAutoAccepted(
 
 /** Key of a GitHub repo's problems in `errors`. */
 export function githubConfigKey(repoName: string): string {
-  return `config.yaml#github.repos.${repoName}`;
+  return sourceConfigKey('github', repoName);
 }
 
 /** Key of a GitLab repo's problems in `errors`. */
 export function gitlabConfigKey(repoName: string): string {
-  return `config.yaml#gitlab.repos.${repoName}`;
+  return sourceConfigKey('gitlab', repoName);
 }
 
 /** Key of a local backlog repo's problems in `errors`. */
 export function backlogConfigKey(repoName: string): string {
-  return `config.yaml#backlog.repos.${repoName}`;
+  return sourceConfigKey('backlog', repoName);
 }
 
 /** Why a local backlog repo with push: true is disabled: its clone has no remote `remote`. */

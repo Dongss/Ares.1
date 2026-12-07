@@ -247,6 +247,9 @@ export function cliCheckRow(cli: CliInfo): CliCheckRow {
   };
 }
 
+/** How often a page asks again while the Master checks the CLIs (`clisChecking`). */
+export const CLI_CHECK_POLL_MS = 1000;
+
 /** Whether a check of the CLIs is going on, so that the page asks again shortly. */
 export function clisChecking(clis: readonly CliInfo[]): boolean {
   return clis.some((c) => c.checking);
