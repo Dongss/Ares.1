@@ -67,24 +67,27 @@ export function quotaTitle(row: QuotaRow, now = new Date()): string {
 
 /**
  * What the panel says of every agent out of quota: nobody needs to act, the Runs and scouts of
- * the agent wait for it in place and go on by themselves once it is back.
+ * the agent wait for it in place (or, where the template says so, go on with another agent) and
+ * go on by themselves once it is back.
  */
 export function quotasNote(): string {
   const margin = formatMinutes(RATE_LIMIT_WAIT.marginMs / 60_000);
   return t({
-    zh: `Agent 的额度用尽或被限流。用它的 Run 和侦察在原地等，到预计恢复的时间再试：不算出错，不消耗重试和重做次数，不换 Agent，侦察也不退避。预计时间是 CLI 给的重置时间再加 ${margin}，CLI 没给时按退避估计；之后它有一次执行或侦察正常结束，就算恢复了。不用人处理，额度恢复后会自动接着做。`,
-    en: `The agent is out of quota or rate-limited. The Runs and scouts that need it wait in place and try again when it is expected back. That is not an error: no retry or redo is used up, no other agent takes over, and the scout does not back off. It is expected back ${margin} after the reset time the CLI gave, or after a backoff when it gave none, and counts as back once one of the agent's executions or scouts ends normally. Nobody needs to act; the work goes on by itself once the quota is back.`,
+    zh: `Agent 的额度用尽或被限流。用它的 Run 和侦察在原地等，到预计恢复的时间再试，在那之前不再启动它；模板设了 on_rate_limit: switch_agent 的阶段先换到额度还在的 Agent 接着做，没有可换的才等。不算出错，不消耗重试和重做次数，侦察也不退避；挑 Agent 时也先跳过它。预计时间是 CLI 给的重置时间再加 ${margin}，CLI 没给时按退避估计；之后它有一次执行或侦察正常结束，就算恢复了。不用人处理，额度恢复后会自动接着做。`,
+    en: `The agent is out of quota or rate-limited. The Runs and scouts that need it wait in place and try again when it is expected back, not starting it before then; stages whose template sets on_rate_limit: switch_agent go on with another agent that has quota, and wait only when there is none. That is not an error: no retry or redo is used up, and the scout does not back off; picking an agent passes it over too. It is expected back ${margin} after the reset time the CLI gave, or after a backoff when it gave none, and counts as back once one of the agent's executions or scouts ends normally. Nobody needs to act; the work goes on by itself once the quota is back.`,
   });
 }
 
 /**
  * Whether an event may begin or end an agent's quota running out: an attempt or a scout that
- * ended (hit a limit, or completed), or agents.yaml changed.
+ * ended (hit a limit, or completed; a task that left its agent for its quota records when that
+ * agent is expected back with the switch), or agents.yaml changed.
  */
 export function quotasOutdatedBy(e: Pick<EventRow, 'type'>): boolean {
   return (
     e.type === 'attempt.finished' ||
     e.type === 'task.rate_limited' ||
+    e.type === 'task.agent_switched' ||
     e.type.startsWith('scout.') ||
     e.type === 'config.reloaded' ||
     e.type === 'agents.changed'

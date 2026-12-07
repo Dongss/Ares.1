@@ -42,6 +42,8 @@ import {
   conflictBlocker,
   deliversByPr,
   discussionReplyWait,
+  humanAskedToTry,
+  knownQuotaWait,
   LEFTOVER_WORKSPACE_EVENTS,
   type LeftoverWorkspaceReason,
   leftoverRunTmpDirs,
@@ -49,6 +51,7 @@ import {
   levelRank,
   outcomesInARow,
   plansStage,
+  type QuotaWaiting,
   RATE_LIMIT_WAIT,
   type RateLimitWait,
   REPO_SOURCE_DEFAULTS,
@@ -88,6 +91,7 @@ import {
   RunOverridesSchema,
   replyTimeoutHours,
   rollbackTarget,
+  type ScoutConfig,
   type StageDef,
   stageVerifyCommands,
   type TemplateFile,
@@ -118,6 +122,7 @@ import {
   type HostPlatform,
   type ReplyEntry,
   type ReplyTimeoutEntry,
+  type Repo,
   type Run,
   type RunIssue,
   type RunPullRequest,
@@ -266,6 +271,11 @@ export interface EngineDeps {
    */
   agentUnreachableNotifyAfterMs?: number;
   /**
+   * How long an agent stays out of quota with Runs or scouts waiting for it before
+   * `agent.quota_exhausted` tells a human; default `AGENT_QUOTA_NOTIFY_AFTER_MS`.
+   */
+  agentQuotaNotifyAfterMs?: number;
+  /**
    * How often a Run blocked on uncommitted changes on its target branch looks again whether they
    * are gone; default `DIRTY_TARGET_CHECK_MS`.
    */
@@ -287,21 +297,23 @@ export const AGENT_RETRY_BACKOFF: Backoff = { firstMs: 30_000, maxMs: 600_000 };
  * The agent to switch a task to after its agent kept erroring or could not run at all
  * (`on_agent_error: switch_agent`): one the task has not tried yet that can run the stage, those
  * of the current agent's tier or higher first (any tier when the current agent is gone from
- * agents.yaml), then the cheaper first; agents.yaml's order decides the rest. Undefined when
- * there is none. `agents` holds only enabled agents.
+ * agents.yaml), then the cheaper first; agents.yaml's order decides the rest. Those `limited`
+ * says are out of quota are passed over, unless all of them are: then the choice goes as if none
+ * were. Undefined when there is none. `agents` holds only enabled agents.
  */
 export function switchCandidate(
   agents: Iterable<AgentConfig>,
   current: AgentConfig | undefined,
   tried: ReadonlySet<string>,
   usable: (agent: AgentConfig) => boolean,
+  limited: (agent: AgentConfig) => boolean = () => false,
 ): AgentConfig | undefined {
   const floor = current ? levelRank(current.tier) : 0;
   const lower = (a: AgentConfig) => (levelRank(a.tier) >= floor ? 0 : 1);
   const candidates = [...agents].filter((a) => !tried.has(a.id) && usable(a));
   // Array.prototype.sort is stable: equal ranks keep the file order.
   candidates.sort((a, b) => lower(a) - lower(b) || levelRank(a.cost) - levelRank(b.cost));
-  return candidates[0];
+  return candidates.find((a) => !limited(a)) ?? candidates[0];
 }
 
 /**
@@ -809,6 +821,8 @@ export class Engine {
   private readonly limitWaits = new Map<string, RunLimitWait>();
   /** Wakes `kick` when the first wait in `limitWaits` ends. */
   private limitTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Wakes `checkQuotas` when `agent.quota_exhausted` is next due for an agent. */
+  private quotaTimer: ReturnType<typeof setTimeout> | undefined;
   /**
    * Queued Runs held back by a Run they overlap (`conflictWith`), by Run id: the Run each waits
    * for and the overlapping paths, as its latest `run.waiting_conflict` event recorded them, so
@@ -847,7 +861,9 @@ export class Engine {
   readonly outages: AgentOutages;
   /**
    * Whether an agent is out of quota or rate-limited across its Runs and scouts, and when its
-   * quota is expected back: read from the store each time.
+   * quota is expected back: read from the store each time. A time out of quota that holds work up
+   * is told once it lasts and once it is over: the engine checks it (`checkQuotas`) and records
+   * its attempts that completed there, and so do the scouts (src/backlog/scouting.ts).
    */
   readonly quotas: AgentQuotas;
 
@@ -858,7 +874,7 @@ export class Engine {
     this.limitWait = deps.rateLimitWait ?? RATE_LIMIT_WAIT;
     this.unreachableWait = deps.unreachableWait ?? UNREACHABLE_WAIT;
     this.outages = new AgentOutages(deps.store, deps.agentUnreachableNotifyAfterMs);
-    this.quotas = new AgentQuotas(deps.store, this.now);
+    this.quotas = new AgentQuotas(deps.store, this.now, deps.agentQuotaNotifyAfterMs);
   }
 
   private get cfg(): LoadedConfig {
@@ -905,6 +921,8 @@ export class Engine {
     }
     this.restoreLimitWaits();
     this.restoreConflictWaits();
+    // An agent may have stayed out of quota long enough meanwhile, with work waiting for it.
+    this.checkQuotas();
     // Discussions may have timed out while the Master was not running, and target branches may
     // have been cleaned up. Runs blocked on the environment try again in this Master's: it may
     // have been restarted on another node (after a version manager deleted the last one), or with
@@ -991,6 +1009,8 @@ export class Engine {
     this.envTimer = undefined;
     clearTimeout(this.limitTimer);
     this.limitTimer = undefined;
+    clearTimeout(this.quotaTimer);
+    this.quotaTimer = undefined;
     this.limitWaits.clear();
     this.conflictWaits.clear();
     this.outlasted.clear();
@@ -1207,6 +1227,75 @@ export class Engine {
       since: wait.since,
       error: wait.error,
     };
+  }
+
+  /**
+   * Tell a human of the agents whose quota has been out long enough with work waiting for it
+   * (`agent.quota_exhausted`, through `quotas`), and wake again when the next is due. Each time
+   * out of quota is told once, from the store, so a check too many (or one after a restart)
+   * records nothing twice. Called when a Run or a scout hits a limit, which may start work
+   * waiting, and when the engine starts; the end is told with the attempt or scout that
+   * completed. Agents of agents.yaml and those queued Runs wait for are looked at.
+   */
+  checkQuotas(): void {
+    clearTimeout(this.quotaTimer);
+    this.quotaTimer = undefined;
+    if (this.stopping) return;
+    const agents = new Set(this.cfg.agents.keys());
+    for (const wait of this.limitWaits.values()) agents.add(wait.agentId);
+    let wake: number | undefined;
+    for (const agentId of agents) {
+      const next = this.store.tx(() =>
+        this.quotas.settle(agentId, () => this.quotaWaiting(agentId)),
+      );
+      if (next !== null) wake = Math.min(wake ?? next, next);
+    }
+    if (wake !== undefined) {
+      const timer = setTimeout(
+        () => this.checkQuotas(),
+        Math.max(0, Math.min(wake - this.now(), MAX_TIMER_MS)),
+      );
+      timer.unref();
+      this.quotaTimer = timer;
+    }
+  }
+
+  /**
+   * The work waiting for the quota of `agentId` now: queued Runs waiting in place for it (the
+   * waits `rateLimited` shows, of kind `rate_limited`), and the repos whose automatic scout waits
+   * for it. A Run another agent took over, or one that left the queue, waits for it no more.
+   */
+  private quotaWaiting(agentId: string): QuotaWaiting {
+    const now = this.now();
+    let runs = 0;
+    for (const [runId, wait] of this.limitWaits) {
+      if (wait.kind !== 'rate_limited' || wait.agentId !== agentId || wait.until <= now) continue;
+      try {
+        if (this.store.getRun(runId).status === 'queued') runs++;
+      } catch (err) {
+        if (!(err instanceof NotFoundError)) throw err;
+      }
+    }
+    const scouts = this.quotas.waitingScouts(
+      agentId,
+      (repo) => this.autoScoutOf(repo),
+      (id) => {
+        const cli = this.cfg.agents.get(id)?.cli;
+        return cli !== undefined && this.deps.adapters.get(cli)?.supportsReadOnly === true;
+      },
+    );
+    return { runs, scouts };
+  }
+
+  /**
+   * The repo's scout settings when its scout starts by itself (`scout.auto` of its entry under the
+   * source its requirements come from, `requirementSource`); null when it does not.
+   */
+  private autoScoutOf(repo: Pick<Repo, 'name'>): ScoutConfig | null {
+    const source = requirementSource(this.cfg.master, repo.name);
+    if (!source) return null;
+    const scout = this.cfg.master[source]?.repos[repo.name]?.scout;
+    return scout?.auto === true ? scout : null;
   }
 
   /**
@@ -2707,10 +2796,11 @@ export class Engine {
    * Who starts a round of an agent stage. A stage with one `agent` always gets it. A stage with
    * `agent_candidates` gets the one `chooseStageAgent` picks by the Run's assessed difficulty,
    * among the candidates that have an adapter and, when the round runs read-only (an assessment,
-   * or a round that is planned first), can run so; `selection` is then what `agent.selected`
-   * records. When no candidate can run it, the first one, so that its task goes the way of any
-   * agent that cannot run (`agentUnavailable`, by `on_agent_error`). The choice holds for the
-   * round: reworks keep the task's agent, and a planned round's steps go to it too.
+   * or a round that is planned first), can run so, passing over those out of quota (`quotas`)
+   * unless all of them are; `selection` is then what `agent.selected` records. When no candidate
+   * can run it, the first one, so that its task goes the way of any agent that cannot run
+   * (`agentUnavailable`, by `on_agent_error`). The choice holds for the round: reworks keep the
+   * task's agent, and a planned round's steps go to it too.
    */
   private stageAgent(
     run: Run,
@@ -2718,7 +2808,7 @@ export class Engine {
     planned: boolean,
   ): {
     agentId: string;
-    selection?: Pick<AgentSelection, 'difficulty' | 'reason' | 'candidates'>;
+    selection?: Pick<AgentSelection, 'difficulty' | 'reason' | 'candidates' | 'outOfQuota'>;
   } {
     const candidates = stageAgentIds(eff.def);
     const [first] = candidates;
@@ -2733,17 +2823,24 @@ export class Engine {
     if (!eff.def.agent_candidates) return { agentId: first };
     const difficulty = assessedDifficulty(run.discussion);
     const readOnly = eff.def.kind === 'assess' || planned;
-    const chosen = chooseStageAgent(candidates, this.cfg.agents, difficulty, (id) => {
+    const usable = (id: string) => {
       const cli = this.cfg.agents.get(id)?.cli;
       const adapter = cli === undefined ? undefined : this.deps.adapters.get(cli);
       return adapter !== undefined && (!readOnly || adapter.supportsReadOnly === true);
-    });
+    };
+    const outOfQuota = candidates.filter(
+      (id) => this.cfg.agents.has(id) && usable(id) && this.quotas.limit(id) !== null,
+    );
+    const chosen = chooseStageAgent(candidates, this.cfg.agents, difficulty, usable, (id) =>
+      outOfQuota.includes(id),
+    );
     return {
       agentId: chosen?.id ?? first,
       selection: {
         difficulty: difficulty ?? null,
         reason: chosen?.reason ?? 'unavailable',
         candidates,
+        ...(outOfQuota.length > 0 ? { outOfQuota } : {}),
       },
     };
   }
@@ -2788,23 +2885,99 @@ export class Engine {
     if (budget !== undefined && run.costUsd >= budget) {
       return this.budgetExceeded(run, sr, eff, budget);
     }
-    if (task.kind === 'plan') {
-      if (!adapter.supportsReadOnly) {
-        return this.agentUnavailable(run, eff, task, 'read_only_unsupported');
-      }
-      return this.runPlanTask(run, sr, eff, task, agent, adapter, signal);
+    // A stage's plan and an assessment run read-only.
+    if ((task.kind === 'plan' || eff.def.kind === 'assess') && !adapter.supportsReadOnly) {
+      return this.agentUnavailable(run, eff, task, 'read_only_unsupported');
     }
+    if (this.heldByQuota(run, eff, task)) return;
+    if (task.kind === 'plan') return this.runPlanTask(run, sr, eff, task, agent, adapter, signal);
     if (eff.def.kind === 'review')
       return this.runReviewTask(run, sr, eff, task, agent, adapter, signal);
     if (eff.def.kind === 'acceptance')
       return this.runAcceptanceTask(run, sr, eff, task, agent, adapter, signal);
-    if (eff.def.kind === 'assess') {
-      if (!adapter.supportsReadOnly) {
-        return this.agentUnavailable(run, eff, task, 'read_only_unsupported');
-      }
+    if (eff.def.kind === 'assess')
       return this.runAssessTask(run, sr, eff, task, agent, adapter, signal);
-    }
     return this.runAgentTask(run, sr, eff, task, agent, adapter, signal);
+  }
+
+  /**
+   * The task's agent is known to be out of quota (`quotas`) as the task is about to start. Unless
+   * a human asked the Run to try again since its latest attempt started (`humanAskedToTry`: then
+   * the agent starts once, as it would have), its CLI is not started only to hit the limit again:
+   * by `on_rate_limit`, `switch_agent` hands the task to another agent that can run the stage and
+   * whose quota is there, as after an attempt that hit the limit (`waitForAgent`); otherwise, or
+   * when there is none, the Run waits for the agent's quota in place, back in the queue until the
+   * quota is expected back, using up nothing. The wait's `task.rate_limited` (`knownQuotaWait`)
+   * keeps it across a Master restart (`recordedLimitWait`). True when the task does not start now.
+   */
+  private heldByQuota(run: Run, eff: EffectiveStage, task: Task): boolean {
+    const limit = this.quotas.limit(task.agentId);
+    if (!limit || humanAskedToTry(this.store.listEvents(run.id))) return false;
+    const next =
+      eff.escalate.on_rate_limit === 'switch_agent'
+        ? this.switchTarget(eff, task, this.triedAgents(task), 'only')
+        : undefined;
+    if (next) {
+      this.store.tx(() =>
+        this.switchForQuota(run, task, task.agentId, next, {
+          retryAt: limit.until,
+          since: limit.since,
+          quotaKnown: true,
+        }),
+      );
+      return true;
+    }
+    const wait = this.store.tx((): RunLimitWait => {
+      this.store.updateTask(task.id, { status: 'pending' });
+      this.store.event(
+        run.id,
+        agentWaitEvent('rate_limited'),
+        knownQuotaWait(task.id, task.agentId, limit),
+      );
+      this.setStatus(run.id, 'queued', { queuePos: this.store.queueHead() });
+      return {
+        kind: 'rate_limited',
+        agentId: task.agentId,
+        until: Date.parse(limit.until),
+        since: limit.since,
+        error: null,
+      };
+    });
+    this.limitWaits.set(run.id, wait);
+    // One more Run waits for the quota: told once the agent has been out of it long enough.
+    this.checkQuotas();
+    return true;
+  }
+
+  /**
+   * Hand the task, whose agent `from` is out of quota, to `next` (`on_rate_limit: switch_agent`):
+   * it goes on from where it is, the worktree's changes and the feedback for a rework kept, in a
+   * new session (another agent cannot resume this one's). Nothing is used up: neither a retry,
+   * nor an attempt of the requirement. `limit`: when `from` is expected back (`retryAt`) and what
+   * told so, for the event (`task.agent_switched` with `reason: 'rate_limited'`); after an
+   * attempt that hit the limit, `from`'s quota is read from it (`attemptLimitEvent`). Inside a
+   * transaction.
+   */
+  private switchForQuota(
+    run: Run,
+    task: Task,
+    from: string,
+    next: AgentConfig,
+    limit: Record<string, unknown> & { retryAt: string },
+  ): void {
+    this.store.updateTask(task.id, {
+      status: 'pending',
+      agentId: next.id,
+      sessionId: null,
+      sessionAgentId: null,
+    });
+    this.store.event(run.id, 'task.agent_switched', {
+      taskId: task.id,
+      from,
+      to: next.id,
+      reason: 'rate_limited',
+      ...limit,
+    });
   }
 
   /**
@@ -4199,6 +4372,8 @@ export class Engine {
       // The API answered: the end of an outage of the agent a human was told of. One that hit a
       // limit or could not reach the API is told in waitForAgent, once its outcome says so.
       if (attemptApiContact(a) === 'answered') this.outages.answered(agent.id, 'run');
+      // Ran to the end: the quota is back, the end of a time out of quota a human was told of.
+      if (a.status === 'completed') this.quotas.answered(agent.id);
       return a;
     });
     this.checkAbort(opts.signal);
@@ -4275,7 +4450,7 @@ export class Engine {
     signal: AbortSignal,
   ): Promise<void> {
     if (result.errorKind === 'rate_limited' || result.errorKind === 'unreachable') {
-      return this.waitForAgent(run, task, attempt, result, result.errorKind);
+      return this.waitForAgent(run, eff, task, attempt, result, result.errorKind);
     }
     const error =
       result.error ?? t({ zh: `执行状态：${result.status}`, en: `Status: ${result.status}` });
@@ -4368,21 +4543,27 @@ export class Engine {
   /**
    * The agent is out of quota or rate-limited (`rate_limited`), or could not reach its API
    * (`unreachable`: the network refused or dropped the request, or the API was overloaded). Both
-   * pass on their own and say nothing about the requirement or the code: no retry is used up, no
-   * other agent takes over, nobody is asked, and the Run does not fail, so its issue or proposal
-   * keeps its attempts. The task goes back to pending with the same agent and feedback (a rework
-   * resumes the session of the attempt that stopped, which knows what it did so far; the worktree
-   * keeps its changes, as after an agent error), and the Run goes back to the head of the queue,
-   * no longer counting as executing until it is tried again; other Runs go on meanwhile. A limit
-   * waits until the quota is expected back (`rateLimitDelayMs`); an unreachable API by the
-   * backoff of `UNREACHABLE_WAIT` over the times in a row the task's agent could not reach it, as
-   * long as it takes. The wait is in `limitWaits`, and its `task.rate_limited` or
-   * `task.unreachable` event keeps it across a Master restart (`restoreLimitWaits`), with when the
-   * series of waits began (`since`) and the CLI's error. An outage of the agent that lasts, across
-   * its Runs and scouts, is told to a human once, and once more when it is over (`outages`).
+   * pass on their own and say nothing about the requirement or the code: no retry is used up,
+   * nobody is asked, and the Run does not fail, so its issue or proposal keeps its attempts.
+   * A limit with `on_rate_limit: switch_agent` hands the task to another agent that can run the
+   * stage, has not run the task yet and whose quota is there (`switchTarget` with `only`), which
+   * goes on with it at once (`switchForQuota`); its event records when the agent left is expected
+   * back. Otherwise, or when there is none, no other agent takes over: the task goes back to
+   * pending with the same agent and feedback (a rework resumes the session of the attempt that
+   * stopped, which knows what it did so far; the worktree keeps its changes, as after an agent
+   * error), and the Run goes back to the head of the queue, no longer counting as executing until
+   * it is tried again; other Runs go on meanwhile. A limit waits until the quota is expected back
+   * (`rateLimitDelayMs`); an unreachable API by the backoff of `UNREACHABLE_WAIT` over the times
+   * in a row the task's agent could not reach it, as long as it takes. The wait is in
+   * `limitWaits`, and its `task.rate_limited` or `task.unreachable` event keeps it across a
+   * Master restart (`restoreLimitWaits`), with when the series of waits began (`since`) and the
+   * CLI's error. An outage of the agent that lasts, across its Runs and scouts, is told to a
+   * human once, and once more when it is over (`outages`); so is a time out of quota that lasts
+   * with work waiting for it (`quotas`, `checkQuotas`).
    */
   private waitForAgent(
     run: Run,
+    eff: EffectiveStage,
     task: Task,
     attempt: Attempt,
     result: AgentResult,
@@ -4390,7 +4571,11 @@ export class Engine {
   ): void {
     const now = this.now();
     const error = result.error ?? null;
-    const wait = this.store.tx((): RunLimitWait => {
+    const next =
+      kind === 'rate_limited' && eff.escalate.on_rate_limit === 'switch_agent'
+        ? this.switchTarget(eff, task, this.triedAgents(task), 'only')
+        : undefined;
+    const wait = this.store.tx((): RunLimitWait | null => {
       this.store.updateAttempt(attempt.id, { outcome: kind });
       // An outage of the agent told once it lasts; a limit is an answer of its API, ending one.
       if (kind === 'unreachable') this.outages.unreachable(attempt.agentId, 'run');
@@ -4414,6 +4599,16 @@ export class Engine {
         delayMs = backoffMs(this.unreachableWait, series.count);
       }
       const until = now + delayMs;
+      if (next) {
+        // When the agent left is expected back, as the Run would have waited for it.
+        this.switchForQuota(run, task, attempt.agentId, next, {
+          retryAt: new Date(until).toISOString(),
+          delayMs,
+          ...resetAt,
+          error,
+        });
+        return null;
+      }
       this.store.updateTask(task.id, { status: 'pending' });
       this.store.event(run.id, agentWaitEvent(kind), {
         taskId: task.id,
@@ -4428,7 +4623,10 @@ export class Engine {
       this.setStatus(run.id, 'queued', { queuePos: this.store.queueHead() });
       return { kind, agentId: attempt.agentId, until, since, error };
     });
-    this.limitWaits.set(run.id, wait);
+    if (wait) this.limitWaits.set(run.id, wait);
+    // One more Run may wait for the quota (none when another agent took the task over): told
+    // once the agent has been out of it long enough.
+    if (kind === 'rate_limited') this.checkQuotas();
   }
 
   /**
@@ -4462,23 +4660,47 @@ export class Engine {
   }
 
   /**
-   * Who takes over a task whose agent kept erroring or cannot run; undefined when nobody is left.
-   * A stage with `agent_candidates` switches only among them (the enabled ones, in the list's
-   * order); one with a single `agent`, among all enabled agents (agents.yaml's order).
+   * Who takes over a task whose agent kept erroring or cannot run, or is out of quota; undefined
+   * when nobody is left. A stage with `agent_candidates` switches only among them (the enabled
+   * ones, in the list's order); one with a single `agent`, among all enabled agents (agents.yaml's
+   * order). Agents out of quota (`quotas`) are passed over: `prefer` takes one of them still when
+   * all are (an error or an agent that cannot run is no reason to wait); `only` never does (the
+   * task left its agent for its quota, and another out of quota would not do better).
    */
   private switchTarget(
     eff: EffectiveStage,
     task: Task,
     tried: readonly string[],
+    quota: 'prefer' | 'only' = 'prefer',
   ): AgentConfig | undefined {
     const readOnly = eff.def.kind === 'assess' || task.kind === 'plan';
     const agents = eff.def.agent_candidates
       ? eff.def.agent_candidates.flatMap((id) => this.cfg.agents.get(id) ?? [])
       : this.cfg.agents.values();
-    return switchCandidate(agents, this.cfg.agents.get(task.agentId), new Set(tried), (agent) => {
-      const adapter = this.deps.adapters.get(agent.cli);
-      return adapter !== undefined && (!readOnly || adapter.supportsReadOnly === true);
-    });
+    // Each agent's quota is read from the store once.
+    const limits = new Map<string, boolean>();
+    const limited = (agent: AgentConfig) => {
+      let out = limits.get(agent.id);
+      if (out === undefined) {
+        out = this.quotas.limit(agent.id) !== null;
+        limits.set(agent.id, out);
+      }
+      return out;
+    };
+    return switchCandidate(
+      agents,
+      this.cfg.agents.get(task.agentId),
+      new Set(tried),
+      (agent) => {
+        const adapter = this.deps.adapters.get(agent.cli);
+        return (
+          adapter !== undefined &&
+          (!readOnly || adapter.supportsReadOnly === true) &&
+          (quota === 'prefer' || !limited(agent))
+        );
+      },
+      limited,
+    );
   }
 
   /** Final failure: roll the worktree back to before the task. */

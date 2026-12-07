@@ -4,11 +4,13 @@
 
 ## 通知
 
-只在需要你做点什么时通知：Run 卡住或失败、等审批、提案等人决定、迭代受阻、侦察连续失败、Agent 连不上 API 超过 30 分钟（以及它恢复时）、推送或升级失败、目标分支没能拉取 GitHub、GitLab 或 git 远端上的新提交、同一个来源地址连续 5 次输错看板的访问令牌；Run 完成、侦察完成、迭代完成、拉取成功都不通知。通过 PR 交付（GitHub 的 `deliver: pr`）或 MR 交付（GitLab 的 `deliver: mr`）时，等 PR 或 MR 合并不通知（GitHub、GitLab 会通知评审者），PR 或 MR 上要求修改、CI 或流水线没过、冲突时 Run 回去返工也不通知（issue 上有评论），返工用完 `max_loops` 后按 `on_exhausted` 停下来或失败时照常通知，PR 或 MR 没合并就被关掉按「Run 失败了」通知；Run 没做完就结束后 Master 关掉还开着的 PR 或 MR 也不另发通知。
+只在需要你做点什么时通知：Run 卡住或失败、等审批、提案等人决定、迭代受阻、侦察连续失败、Agent 连不上 API 超过 30 分钟（以及它恢复时）、Agent 额度用尽超过 30 分钟又有工作在等它（以及额度恢复时）、推送或升级失败、目标分支没能拉取 GitHub、GitLab 或 git 远端上的新提交、同一个来源地址连续 5 次输错看板的访问令牌；Run 完成、侦察完成、迭代完成、拉取成功都不通知。通过 PR 交付（GitHub 的 `deliver: pr`）或 MR 交付（GitLab 的 `deliver: mr`）时，等 PR 或 MR 合并不通知（GitHub、GitLab 会通知评审者），PR 或 MR 上要求修改、CI 或流水线没过、冲突时 Run 回去返工也不通知（issue 上有评论），返工用完 `max_loops` 后按 `on_exhausted` 停下来或失败时照常通知，PR 或 MR 没合并就被关掉按「Run 失败了」通知；Run 没做完就结束后 Master 关掉还开着的 PR 或 MR 也不另发通知。
 
 侦察失败（Agent 出错或超时、输出不符合约定、建临时工作目录失败等）时，事件列表里记一条 `scout.failed`（看板「事件」页能看到，标成红色），数据里有 `scoutId`、`repo`、`message`（错误信息）和 `streak`：这个仓库从最近一次侦察往回数连续失败的次数（包括这一次；自动和手动触发的都算）。额度用尽或被限流的、连不上 API 的（它们记的是 `scout.rate_limited`、`scout.unreachable`，不记 `scout.failed`）、被 Master 停止打断的、还在进行的侦察既不计数，也不打断计数，所以几个小时的网络故障不会让侦察报「连续失败」；正常结束的侦察（哪怕没找到需求）让计数从头开始。`streak` 正好到 3 时通知一次「侦察连续失败：<仓库名>」，正文是错误信息的第一行，点开是「需求」页；之后接着失败不再通知，直到有侦察正常结束、又连续失败 3 次。被 Master 停止打断的侦察也记 `scout.failed`，但不带 `streak`，不通知。
 
 Agent 连不上它的 API（网络或地区被拒、连不上、连接中断、服务过载）时，Run 和侦察都原地等它恢复，不消耗次数，所以单次连不上不通知。按 Agent 算，从它第一次连不上起（Run 里的执行和侦察都算）持续了 30 分钟以上时，事件列表里记一条 `agent.unreachable`（看板「事件」页标成橙色，带着去「Agent」页的链接），并通知「Agent 连不上 API：<Agent>」，正文写明从什么时候开始连不上、Run 和侦察都在等它恢复，以及报错原文的第一行（最多 200 个字），点开是首页（首页最上面显示正在发生的故障，见「Agent 出错时」）。之后它第一次拿到 API 的回应时记一条 `agent.reachable`，并通知「Agent 又连上了 API：<Agent>」，正文写明从几点到几点、连不上了多久。每次故障只通知这一对；不到 30 分钟就恢复的不记也不通知。两条通知的种类都是 `unreachable`。故障怎么算见「Agent 出错时」。
+
+Agent 额度用尽或被限流时，Run 和侦察都原地等到预计恢复的时间，不消耗次数，看板的「Agent」页和首页也写着，所以单次限流不通知。额度用尽按 Agent 算（Run 里的执行和侦察一起看，「从几点起」「预计几点恢复」的算法见 [Agent 出错时](agents.md#agent-出错时)），从它用尽起过了 30 分钟、而且这时还有工作正因为它停着时，事件列表里记一条全局事件 `agent.quota_exhausted`（看板「事件」页标成橙色，带着去「Agent」页的链接），并通知「Agent <名字> 额度用尽，工作在等，预计 HH:mm 恢复」（时间是 Master 所在机器的本地时间，不是当天的带上日期），正文写明从什么时候起用尽、有几个 Run 和几个侦察在等它。数据里有 `agentId`、`since`（从几点起）、`until`（预计几点恢复）、`waitingRuns` 和 `waitingScouts`。「工作在等」指：排着队原地等这个 Agent 额度的 Run（看板上写着「额度用尽或被限流，预计 HH:mm 继续」的那些），加上自动侦察正在等它额度的仓库（最近一次侦察是这个 Agent 额度用尽，还没到再侦察的时间，而且这个仓库开着自动侦察；侦察配了后备 Agent（`scout.fallback_agents`）时，`scout.agent` 和后备 Agent 都额度用尽才算在等，这时算在等其中每一个）。一个 Run 或侦察都没有在等它时（比如 Run 按 `on_rate_limit: switch_agent` 换到额度还在的 Agent 接着做了，侦察换到后备 Agent 接着侦察了，等着的 Run 被暂停、终止了，仓库关了自动侦察，或者被限流的只是手动触发的侦察），工作没有因为它停下，不记也不通知；之后又有 Run 或侦察因为它停下来，再按同样的条件判断。这个 Agent 之后第一次有执行或侦察正常结束（`completed`）时，记一条 `agent.quota_restored`（数据里有 `agentId`、`since` 和 `restoredAt`，即那次执行或侦察结束的时间），并通知「Agent <名字> 额度已恢复」，正文写明从几点到几点、用尽了多久。只是到了预计恢复的时间、还没有执行或侦察用上额度，不算恢复。每次额度用尽只通知这一对：中间再被限流算同一次，不再通知；不到 30 分钟就恢复的，两条都不记。两条通知的种类都是 `quota`，配了 `dashboard_url` 时点开是「Agent」页。是否该记、记过没有每次都从执行、侦察的记录和这两种事件里推出来：Master 引擎在 Run 或侦察被限流时、到了「用尽起 30 分钟」时（自己定时）、以及启动时各查一次，重启后不会重复通知，停机期间满了 30 分钟的启动时补上。
 
 迭代的一个子 issue 用完重做次数后以失败关闭，或者被人关成不做，又没有别的子 issue 替换它时，迭代进入「受阻」，事件列表里记一条 `iteration.blocked`（看板「事件」页能看到，标成橙色），数据里有 `repo`、`iterationId`、`issue`（迭代 issue）、`position` 和 `child`（是计划里的第几步、哪个子 issue）、`reason`（`failed` 是用完重做次数，`dropped` 是被人关掉），并通知「迭代受阻：<仓库名>」，点开是看板上这个迭代的页面（`#/iterations/<id>`）。每次进入受阻通知一次；那个子 issue 被重新打开、或者侦察换个做法补了一个子 issue 替换它之后，迭代回到进行中（`iteration.unblocked`），之后再受阻会再通知。
 
@@ -74,7 +76,7 @@ notify:
   }
   ```
 
-  配了 `dashboard_url` 时还多一个 `url`（见下面的「直达链接」）。`kind` 是通知的种类（`approval`、`discussion`、`blocked`、`failed`、`proposals`、`iteration`、`scout`、`unreachable`、`github`、`pull`、`upgrade`、`login`；只由脚本在 Master 停了、起不来时发的 `master_down`，见下面；以及人在看板上点「发一条测试通知」时发的 `test`，见下面的「测试通知」），`title`、`body` 是通知的标题和正文（按 `language` 的语言），`text` 是「标题\n正文」，`runId` 是相关的 Run（没有时为 `null`），`about` 说明点开该去哪里（`run` 是 Run 详情页，`issues` 是「需求」页，`master` 没有特定页面），`eventType` 是引起通知的事件类型，`at` 是事件发生的时间。Slack 的入站 webhook 会显示 `text`、忽略其他字段，可以直接接。
+  配了 `dashboard_url` 时还多一个 `url`（见下面的「直达链接」）。`kind` 是通知的种类（`approval`、`discussion`、`blocked`、`failed`、`proposals`、`iteration`、`scout`、`unreachable`、`quota`、`github`、`pull`、`upgrade`、`login`；只由脚本在 Master 停了、起不来时发的 `master_down`，见下面；以及人在看板上点「发一条测试通知」时发的 `test`，见下面的「测试通知」），`title`、`body` 是通知的标题和正文（按 `language` 的语言），`text` 是「标题\n正文」，`runId` 是相关的 Run（没有时为 `null`），`about` 说明点开该去哪里（`run` 是 Run 详情页，`issues` 是「需求」页，`agents` 是「Agent」页，`master` 没有特定页面），`eventType` 是引起通知的事件类型，`at` 是事件发生的时间。Slack 的入站 webhook 会显示 `text`、忽略其他字段，可以直接接。
 - `format: text`：`Content-Type: text/plain; charset=utf-8`，正文就是「标题\n正文」，适合 ntfy 这类直接显示正文的服务。
 - 直达链接：在 `config.yaml` 顶层写上 `dashboard_url`（人在别的设备上打开看板用的地址，比如经 SSH 隧道或反向代理访问时的地址），每条通知就带上直接打开相关页面的链接，人在手机上点一下就到了要处理的地方：
 
@@ -82,7 +84,7 @@ notify:
   dashboard_url: https://ares.example.com   # 只能是 http:// 或 https:// 开头；不能带用户名和密码
   ```
 
-  - 链接是 `dashboard_url` 后面接看板的页面：关于某个 Run 的（等审批、卡住、失败，交给合并 Run 的分叉）是 `#/runs/<id>`；迭代受阻是这个迭代的页面 `#/iterations/<id>`（事件里没有迭代 id 时是「需求」页）；提案等人决定（GitHub、GitLab 和本地提案池的都是）、侦察连续失败、访问 GitHub 或 git 远端失败等是「需求」页 `#/issues`；其余的（升级失败、Agent 连不上 API、看板登录连续输错、测试通知）是首页 `#/`。规则和浏览器通知点开去的页面是同一套（`src/notify/notice.ts` 的 `noticePath`）。
+  - 链接是 `dashboard_url` 后面接看板的页面：关于某个 Run 的（等审批、卡住、失败，交给合并 Run 的分叉）是 `#/runs/<id>`；迭代受阻是这个迭代的页面 `#/iterations/<id>`（事件里没有迭代 id 时是「需求」页）；提案等人决定（GitHub、GitLab 和本地提案池的都是）、侦察连续失败、访问 GitHub 或 git 远端失败等是「需求」页 `#/issues`；Agent 额度用尽、工作在等和额度已恢复是「Agent」页 `#/agents`；其余的（升级失败、Agent 连不上 API、看板登录连续输错、测试通知）是首页 `#/`。规则和浏览器通知点开去的页面是同一套（`src/notify/notice.ts` 的 `noticePath`）。
   - 地址末尾的 `/` 有没有都一样：`https://ares.example.com` 和 `https://ares.example.com/` 都得到 `https://ares.example.com/#/runs/<id>`。反向代理把看板放在某个路径下时写上路径（`https://example.com/ares1` 得到 `https://example.com/ares1/#/…`）；从浏览器地址栏复制来的地址带着 `#/…` 也没关系，会换成通知要去的页面。
   - `format: json` 时多一个 `url` 字段，值就是这个链接，`text` 末尾也多一行「看板：<链接>」（英文为 `Dashboard: <链接>`），只显示 `text` 的服务（Slack）也看得到；`format: text` 时正文末尾多这一行。
   - 链接在标题和正文打码、换 `~` 之后才接上：`dashboard_url` 不是密钥，不打码，也不把里面的路径换成 `~`，所以仓库变量的值碰巧出现在地址里也不会把链接打坏。地址里不能有用户名和密码（配置校验时拒绝）：本机以外的请求由 Master 自己用访问令牌鉴权（见「人不在机器前：远程打开看板」），反向代理也可以再加一层。

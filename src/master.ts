@@ -146,6 +146,11 @@ export interface MasterOptions {
    */
   agentUnreachableNotifyAfterMs?: number;
   /**
+   * How long an agent stays out of quota with Runs or scouts waiting for it before a human is
+   * told (tests shorten it).
+   */
+  agentQuotaNotifyAfterMs?: number;
+  /**
    * How often a Run blocked on uncommitted changes on its target branch looks again whether they
    * are gone (tests shorten it).
    */
@@ -451,6 +456,7 @@ export class Master {
       rateLimitWait: opts.rateLimitWait,
       unreachableWait: opts.unreachableWait,
       agentUnreachableNotifyAfterMs: opts.agentUnreachableNotifyAfterMs,
+      agentQuotaNotifyAfterMs: opts.agentQuotaNotifyAfterMs,
       dirtyTargetCheckMs: opts.dirtyTargetCheckMs,
       nodeMissing,
     });

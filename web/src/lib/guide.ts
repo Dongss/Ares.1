@@ -1098,6 +1098,11 @@ function noticeHandling(kind: NoticeKind): string {
         en: `No retry is needed and no attempt is used up: the Runs and scouts waiting try again by themselves after ${join(steps)} minutes, then every ${max}, and go on once it gets through; while it lasts, the top of the Home page says since when and shows the latest error. Tell the cause from the error in the body: the network or region refused (another network, or a proxy or VPN exit that is not allowed), no network or DNS on this machine, or the provider overloaded or down (see its status page). To try at once after fixing the network, pause and resume a waiting Run, or click "Let the AI find work" on the Issues page. "Agent reaches its API again" says it is over`,
       });
     }
+    case 'quota':
+      return t({
+        zh: '不用重试，也不会用掉次数：等着的 Run 和侦察到预计恢复的时间自己再试，额度回来就接着做；「Agent」页这个 Agent 那一行写着它从几点起额度用尽、预计几点恢复，首页最上面也列着。等不及的话，给它的账号加额度或升级套餐，然后暂停再恢复等着的 Run，或者在「需求」页点「让 AI 找活」，马上再试。收到「Agent 额度已恢复」就是恢复了',
+        en: 'No retry is needed and no attempt is used up: the Runs and scouts waiting try again by themselves when the quota is expected back, and go on once it is; the agent\'s row on the Agents page says since when it has been out and when it is expected back, and so does the top of the Home page. If it cannot wait, add quota to its account or upgrade its plan, then pause and resume a waiting Run, or click "Let the AI find work" on the Issues page, to try at once. "Agent has its quota back" says it is over',
+      });
     case 'github':
       return t({
         zh: '看「需求」页 GitHub 或 GitLab 一节的错误信息，多半是 gh 或 glab 没登录、账号没有权限（比如推送受保护的分支）、网络不通或推送不能快进；修好后下次检查会自动重试',

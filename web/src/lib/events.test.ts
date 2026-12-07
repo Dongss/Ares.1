@@ -259,6 +259,30 @@ const SAMPLES: [string, Record<string, unknown>][] = [
     'agent.reachable',
     { agentId: 'claude', since: '2026-11-23T10:00:00Z', reachableAt: '2026-11-23T11:21:00Z' },
   ],
+  [
+    'agent.quota_exhausted',
+    {
+      agentId: 'claude',
+      since: '2026-11-23T10:00:00Z',
+      until: '2026-11-23T15:01:00Z',
+      waitingRuns: 2,
+      waitingScouts: 1,
+    },
+  ],
+  [
+    'agent.quota_exhausted',
+    {
+      agentId: 'claude',
+      since: '2026-11-23T10:00:00Z',
+      until: '2026-11-23T15:01:00Z',
+      waitingRuns: 1,
+      waitingScouts: 0,
+    },
+  ],
+  [
+    'agent.quota_restored',
+    { agentId: 'claude', since: '2026-11-23T10:00:00Z', restoredAt: '2026-11-23T15:03:00Z' },
+  ],
   ['agent.trialed', { agent: 'coder', ok: true, kind: null, costUsd: 0.0123, durationMs: 12_400 }],
   ['agent.trialed', { agent: 'coder', ok: true, kind: null, costUsd: null, durationMs: 9000 }],
   ['agent.trialed', { agent: 'coder', ok: false, kind: 'auth', costUsd: null, durationMs: 3000 }],
@@ -964,6 +988,45 @@ describe('globalEventText', () => {
       `Agent claude reaches its API again: it could not from ${from} to ${to}, for 1h 21m; the Runs and scouts waiting for it go on`,
     );
     expect(globalEventLink(ev('agent.reachable', over))?.label).toBe('See the agents');
+  });
+
+  it('says an agent out of quota held work up and was told, how much, and when it was back', () => {
+    const since = '2026-11-23T10:00:00Z';
+    const until = '2026-11-23T15:01:00Z';
+    const told = { agentId: 'claude', since, until, waitingRuns: 2, waitingScouts: 1 };
+    const over = { agentId: 'claude', since, restoredAt: '2026-11-23T15:03:00Z' };
+    const [from, back, to] = [since, until, over.restoredAt].map((iso) => formatTime(iso, NOW));
+    expect(text('agent.quota_exhausted', told)).toBe(
+      `Agent claude 从 ${from} 起额度用尽，预计 ${back} 恢复，有 2 个 Run、1 个侦察在等它，已通知你；它们在原地等，不消耗重试和重做次数`,
+    );
+    expect(text('agent.quota_exhausted', { ...told, waitingRuns: 0 })).toContain(
+      '，有 1 个侦察在等它，',
+    );
+    expect(text('agent.quota_exhausted', {})).toBe(
+      'Agent ? 额度用尽，有工作在等它，已通知你；它们在原地等，不消耗重试和重做次数',
+    );
+    expect(text('agent.quota_restored', over)).toBe(
+      `Agent claude 额度已恢复：从 ${from} 到 ${to}，额度用尽了 5 小时 3 分；等着它的 Run 和侦察接着做`,
+    );
+    expect(text('agent.quota_restored', { agentId: 'claude' })).toBe(
+      'Agent claude 额度已恢复；等着它的 Run 和侦察接着做',
+    );
+    // Worth a look while it lasts, not an error. Both lead to the Agents page.
+    expect(globalEventTone(ev('agent.quota_exhausted', told))).toBe('attention');
+    expect(globalEventTone(ev('agent.quota_restored', over))).toBe('neutral');
+    const agents = { href: '#/agents', label: '查看 Agent' };
+    expect(globalEventLink(ev('agent.quota_exhausted', told))).toEqual(agents);
+    expect(globalEventLink(ev('agent.quota_restored', over))).toEqual(agents);
+    setLang('en');
+    expect(text('agent.quota_exhausted', told)).toBe(
+      `Agent claude has been out of quota since ${from}, expected back at ${back}, and 2 Runs and 1 scout are waiting for it, so you were told; they wait in place, using up no retry or attempt`,
+    );
+    expect(text('agent.quota_exhausted', { ...told, waitingRuns: 1, waitingScouts: 0 })).toBe(
+      `Agent claude has been out of quota since ${from}, expected back at ${back}, and 1 Run is waiting for it, so you were told; they wait in place, using up no retry or attempt`,
+    );
+    expect(text('agent.quota_restored', over)).toBe(
+      `Agent claude has its quota back: it was out of quota from ${from} to ${to}, for 5h 3m; the Runs and scouts waiting for it go on`,
+    );
   });
 
   it("says how an agent's trial went, how long it took and what it cost", () => {

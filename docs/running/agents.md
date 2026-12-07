@@ -12,7 +12,7 @@
 | `cursor-agent` | `cursor-agent` | 不能 | 写在模型名里（比如 `grok-4.7-high`），不能配 `effort` 字段 | 不报，配了 `price` 由 Master 估算 |
 | `codex` | `codex` | 能 | 传给 `-c model_reasoning_effort=…` | 不报，配了 `price` 由 Master 估算 |
 
-需求评估、拆分任务（`planning: auto` / `llm`）和侦察都以只读方式运行，只能用能以只读方式运行的 CLI 的 Agent，否则加载模板时报错、侦察不启动；出错换 Agent 时，这几步也只换到这些 CLI 的 Agent。同时配上 claude-code 和 codex 的 Agent，一家的额度用完时，这几步还能换另一家接着做。
+需求评估、拆分任务（`planning: auto` / `llm`）和侦察都以只读方式运行，只能用能以只读方式运行的 CLI 的 Agent，否则加载模板时报错、侦察不启动；出错或额度用尽换 Agent 时，这几步也只换到这些 CLI 的 Agent。同时配上 claude-code 和 codex 的 Agent，模板再写上 `on_rate_limit: switch_agent`（见下面「Agent 出错时」），一家的额度用完时，Run 就换另一家接着做，不用停下来等。
 
 ### 本机装没装这些 CLI
 
@@ -203,18 +203,18 @@ stages:
   - `high`：涉及核心的状态机、git 操作、数据库迁移，或者对正确性要求很高的改动。
 
   评估提示词里的说明和 Run 详情页显示的含义来自 `src/config/flow.ts` 的同一个定义。难度记在讨论记录里，Run 详情页「需求评估」的结论旁边、规模后面显示「难度 mid」和它的含义。起作用的是最近一次 go 的难度；评估没给难度不算出错，照常开工，按没有难度处理；ask、drop 时给了也照样记下，但不起作用。
-- 写了 `agent_candidates` 的阶段每一轮开始时挑一次（规则在 `src/config/flow.ts` 的 `chooseStageAgent`），只看能跑这一轮的候选：已启用（在 `agents.yaml` 里、没被停用），CLI 有对应的 Adapter，这一轮要以只读方式运行（需求评估、要拆分的轮次）时 CLI 还要支持只读。在这些候选里：
+- 写了 `agent_candidates` 的阶段每一轮开始时挑一次（规则在 `src/config/flow.ts` 的 `chooseStageAgent`），只看能跑这一轮的候选：已启用（在 `agents.yaml` 里、没被停用），CLI 有对应的 Adapter，这一轮要以只读方式运行（需求评估、要拆分的轮次）时 CLI 还要支持只读。其中额度用尽的（见下面「Agent 出错时」里额度按 Agent 记的那一条）先跳过，免得新一轮交给它、一启动又被限流；能跑的候选都额度用尽时不跳过，照下面的规则挑。在这些候选里：
   - 有难度时，在档次（`tier`）不低于难度的候选里挑成本（`cost`）最低的，成本一样就按列表的顺序；
   - 没有一个候选的档次够时，挑档次最高的，再一样挑成本低的，再一样按列表的顺序；
   - 没有难度时（模板里没有需求评估阶段，评估没给，Run 的评估是在评估会给出难度之前做的，或者是需求评估阶段自己，它在给出 go 之前还没有难度），用列表里第一个。
 
   按示例的 `agents.yaml`，上面的编码阶段难度为 `low` 时挑 `claude-docs`（low / low），`mid` 时挑 `claude-reviewer`（mid / mid），`high` 时挑 `claude-coder`（high / high），没有难度时用第一个 `claude-coder`。所以把拿不准时想用的 Agent 写在第一个。
-- 选中的 Agent 做完这一轮：检查没过的返工沿用同一个 Agent，不重新挑；只有出错换 Agent（见下面）会换人。评审打回、审批驳回等回退到这个阶段时，新一轮重新挑一次；难度在 Run 里不变，通常还是同一个，除非这期间 `agents.yaml` 变了（比如候选被停用）。
+- 选中的 Agent 做完这一轮：检查没过的返工沿用同一个 Agent，不重新挑；只有出错换 Agent 和额度用尽换 Agent（见下面）会换人。评审打回、审批驳回等回退到这个阶段时，新一轮重新挑一次；难度在 Run 里不变，通常还是同一个，除非这期间 `agents.yaml` 变了（比如候选被停用）。
 - 要拆分的轮次（`planning: llm`，或者规模为 L 时的 `planning: auto`，见下面的「拆分任务」）只在支持只读的候选里挑，拆分和拆出的各步都交给选中的这个 Agent；拆分时换过 Agent，各步也仍由它做。
 - 没有一个候选能跑这一轮时，先交给列表里第一个，它没法启动，按 `on_agent_error` 处理（见下面「Agent 出错时」里的「Agent 不可用」）。
-- 每次挑选都和建这一轮的 Task 在同一个事务里记一条 `agent.selected` 事件，数据有：阶段（`stageId`）、轮次（`round`）、这一轮的第一个 Task（`taskId`，要拆分时是拆分任务）、选中的 Agent（`agentId`）、难度（`difficulty`，没有难度时为 `null`）、为什么选它（`reason`：`fit` = 档次够的里成本最低，`highest` = 没有档次够的、挑了档次最高的，`first` = 没有难度、用第一个，`unavailable` = 没有能用的候选、先交给第一个）和候选列表（`candidates`，模板里的顺序）。Run 详情页的事件里用看板的语言写成一句话，比如「阶段 implement 第 1 轮：按难度 mid，从候选（claude-coder、claude-reviewer、claude-docs）里选了 claude-reviewer：档次够用、成本最低」。只写 `agent` 的阶段不记。
+- 每次挑选都和建这一轮的 Task 在同一个事务里记一条 `agent.selected` 事件，数据有：阶段（`stageId`）、轮次（`round`）、这一轮的第一个 Task（`taskId`，要拆分时是拆分任务）、选中的 Agent（`agentId`）、难度（`difficulty`，没有难度时为 `null`）、为什么选它（`reason`：`fit` = 档次够的里成本最低，`highest` = 没有档次够的、挑了档次最高的，`first` = 没有难度、用第一个，`unavailable` = 没有能用的候选、先交给第一个）和候选列表（`candidates`，模板里的顺序）；有能跑这一轮、但额度用尽的候选时，还有 `outOfQuota`（这些候选，按模板里的顺序；选中的也在里面，说明能跑的都额度用尽，是不看额度挑的）。Run 详情页的事件里用看板的语言写成一句话，比如「阶段 implement 第 1 轮：按难度 mid，从候选（claude-coder、claude-reviewer、claude-docs）里选了 claude-reviewer：档次够用、成本最低」，跳过了额度用尽的候选时后面加上「（跳过了额度用尽的 claude-docs）」。只写 `agent` 的阶段不记。
 - 看板的流程图（「配置」页和 Run 详情页）里，写了候选的阶段按模板的顺序列出每个候选的模型、effort、档次和成本，并写明按难度挑选的规则；「说明」页讲到这个阶段由谁做时也写成「按难度从……中选出的 Agent」。
-- 出错换 Agent（`on_agent_error: switch_agent`）时只在这个阶段的候选里换，见下面的「Agent 出错时」。
+- 出错换 Agent（`on_agent_error: switch_agent`）和额度用尽换 Agent（`on_rate_limit: switch_agent`）时只在这个阶段的候选里换，见下面的「Agent 出错时」。
 - 加载模板时检查，有错误的模板被停用，看板「配置」页写明原因：
   - `agent` 和 `agent_candidates` 只能写一个；Agent 执行的阶段两个都不写也是错误。
   - `agent_candidates` 不能是空列表，同一个 Agent 不能写两次。
@@ -233,11 +233,14 @@ defaults:
   escalate:
     max_retries: 2               # 不写也是 2
     on_agent_error: switch_agent # 不写也是 switch_agent
+    on_rate_limit: switch_agent  # 不写是 wait：额度用尽时原地等；switch_agent = 换到额度还在的 Agent 接着做
 ```
+
+`on_rate_limit` 和其他 `escalate` 项一样，可以写在 `defaults` 里，也可以按阶段写，阶段的优先；见下面额度用尽的那一条。
 
 - 出错后先等一会儿再用同一个 Agent 重试，最多 `max_retries` 次。第一次等 30 秒，之后每次翻倍，最长 10 分钟。等待期间 Run 仍算在正在执行的 Run 里，占着仓库 `concurrency.per_repo` 的一个名额；暂停、终止或停止 Master 会马上结束等待。出错重试和返工分开计数，`max_retries` 对两者各自生效。
 - 同一个 Agent 的重试用完后，按 `on_agent_error` 处理：
-  - `switch_agent`（默认）：挑一个这个 Task 还没用过、已启用的 Agent 接着做，需求评估阶段和拆分任务（见下面的「拆分任务」）只挑支持只读的。先挑档次（`tier`）不低于当前 Agent 的，其中挑成本（`cost`）低的，再一样就按顺序；没有档次不低于它的，就在剩下的里挑成本低的。从哪些 Agent 里挑看阶段怎么写：只写 `agent` 时在 `agents.yaml` 的所有 Agent 里挑，按文件里的顺序；写了 `agent_candidates` 时只在这个阶段的候选里挑，按候选列表的顺序，不会换到候选以外的 Agent（见上面的「按难度选 Agent」）。换上的 Agent 同样有 `max_retries` 次重试。没有可换的 Agent 时，Run 结束、标为失败。
+  - `switch_agent`（默认）：挑一个这个 Task 还没用过、已启用的 Agent 接着做，需求评估阶段和拆分任务（见下面的「拆分任务」）只挑支持只读的。先挑档次（`tier`）不低于当前 Agent 的，其中挑成本（`cost`）低的，再一样就按顺序；没有档次不低于它的，就在剩下的里挑成本低的。额度用尽的 Agent 先跳过，都用尽时照样按这个顺序挑。从哪些 Agent 里挑看阶段怎么写：只写 `agent` 时在 `agents.yaml` 的所有 Agent 里挑，按文件里的顺序；写了 `agent_candidates` 时只在这个阶段的候选里挑，按候选列表的顺序，不会换到候选以外的 Agent（见上面的「按难度选 Agent」）。换上的 Agent 同样有 `max_retries` 次重试。没有可换的 Agent 时，Run 结束、标为失败。
   - `retry`：不换 Agent，重试用完后 Run 结束、标为失败。
   - `human`：重试用完后 Run 卡住，等人重试（可以换 Agent）或终止。没人在场时 Run 会一直停在那里，加载模板时会提示改成 `switch_agent`。
 - Run 因此失败时，`error` 里写明最后是哪个 Agent 出了什么错、试过哪些 Agent。工作目录和分支保留，Master 接着做别的；issue 按 `max_run_attempts` 自动重做（见上面的「Run 失败后自动重做」），重做时这个错误会交给新 Run 的 Agent。
@@ -247,7 +250,13 @@ defaults:
   - `human`：Run 卡住（Agent 不可用），等人确认 Agent 可用或换一个 Agent 后重试。
   - Run 因此失败时，`error` 里写明是哪个 Task、哪个 Agent、为什么不可用，以及按哪种 `on_agent_error` 结束；还没开始执行，工作目录不回滚，和分支一起保留。issue 同样按 `max_run_attempts` 自动重做。
 - 人在看板上重试卡住的 Run 后，返工次数和出错重试次数都重新计算。
-- 额度用尽或被限流不算出错：不消耗重试次数，不换 Agent，也不卡住等人。Run 回到队首排队，不再算在正在执行的 Run 里，别的 Run 照常执行；CLI 给了额度重置时间就等到那时再多等 1 分钟，没给就按连续被限流的次数等 5、10、20、40 分钟，之后每次 1 小时。到时间后从同一个 Task 接着做（返工意见不变）。等待期间 Run 详情页和事件列表会写明「额度用尽或被限流，预计 HH:mm 继续」。这个时间记在 `task.rate_limited` 事件的 `retryAt` 里，Master 重启（自动升级、保活脚本拉起、崩溃）后从事件里取回，Run 照样等到那时再继续，详情页也照样显示预计时间。想马上再试，可以暂停后再恢复，等待就此解除，重启后也不会再等。侦察遇到额度用尽或限流时按同样的规则等待，见上面「接入 GitHub」里侦察退避之后的一段。各个 CLI 的限流这样识别：
+- 额度用尽或被限流不算出错：不消耗重试次数，也不卡住等人，Run 不会因此失败，issue 和本地提案的尝试次数（`max_run_attempts`）都不变。怎么接着做看生效的 `on_rate_limit`：
+  - `wait`（默认，不写就是它）：不换 Agent，原地等。Run 回到队首排队，不再算在正在执行的 Run 里，别的 Run 照常执行；CLI 给了额度重置时间就等到那时再多等 1 分钟，没给就按连续被限流的次数等 5、10、20、40 分钟，之后每次 1 小时。到时间后从同一个 Task 接着做（返工意见不变）。等待期间 Run 详情页和事件列表会写明「额度用尽或被限流，预计 HH:mm 继续」。这个时间记在 `task.rate_limited` 事件的 `retryAt` 里，Master 重启（自动升级、保活脚本拉起、崩溃）后从事件里取回，Run 照样等到那时再继续，详情页也照样显示预计时间。想马上再试，可以暂停后再恢复，等待就此解除，重启后也不会再等。
+  - `switch_agent`：先找能换的 Agent，找法和出错换 Agent 一样（能跑这个阶段，需求评估和拆分任务只找支持只读的，写了 `agent_candidates` 的阶段只在候选里找，已启用，这个 Task 还没用过），另外排除额度用尽的。找到就马上把 Task 交给它接着做：Run 不回队列，工作目录里已有的改动和返工意见都保留，不接着原来的会话（另一个 Agent 接不上），不消耗重试次数，也不算进 `max_run_attempts`。事件列表里记一条 `task.agent_switched`，数据是 `taskId`、`from`、`to`、`reason: 'rate_limited'`、原来那个 Agent 预计恢复的时间 `retryAt`（就是 `wait` 时 Run 会继续的时间），以及 `delayMs`、CLI 给的重置时间 `resetAt` 和报错原文 `error`；看板上写成「Agent X 额度用尽，换到 Agent Y 接着做（X 预计 HH:mm 恢复）」。找不到（都额度用尽、都试过了，或者能跑这一阶段的只有它）时照 `wait` 原地等当前这个 Agent；换过去的 Agent 又被限流、再没有可换的，也这样等。出错换 Agent 的 `task.agent_switched` 不写 `reason`，Agent 不可用时 `reason` 为 `unavailable`，看板据此分别写成「出错且重试用完」「无法执行」。
+  - 已知额度用尽的 Agent 不再启动它白试：Task 要启动 Agent 之前，先看这个 Agent 是不是额度用尽（下面「额度也按 Agent 记」那一条）。是的话，`switch_agent` 有可换的就直接换（`task.agent_switched` 的数据里没有 `delayMs`、`resetAt`、`error`，改为 `since` 和 `quotaKnown: true`，看板上加一句「已知它额度用尽，没有启动它」）；否则 Run 不启动 CLI，回到队列等到预计恢复的时间，记一条 `task.rate_limited`，`retryAt` 是预计恢复的时间，另有 `since`（从几点起额度用尽）、`error: null` 和 `quotaKnown: true`，看板上写成「Agent X 额度用尽或被限流，预计 HH:mm 继续：已知它额度用尽，没有启动它白试一次」。所以一个 Run 被限流后，排队的别的 Run 不会再拿同一个 Agent 一个个去撞限流。等待的显示（Run 详情页、首页排队的卡片、API 的 `rateLimited`）和重启后取回都和上面一样，重启后不需要对应的执行记录也能取回。人在看板上暂停后恢复、或者重试卡住的 Run 时，下一个 Task 照样启动它一次（以 Run 的最近一次执行开始之后有没有暂停或重试为准，重启后也一样），由这一次告诉 Master 额度回来没有。
+  - 侦察遇到额度用尽或限流时，配了后备 Agent（`scout.fallback_agents`）就当场换下一个额度还在的接着侦察；没配，或者都额度用尽了，按 `wait` 的规则等待，见上面「接入 GitHub」里侦察退避之后的一段和侦察的后备 Agent。
+
+  各个 CLI 的限流这样识别：
   - Claude Code：以它输出的限流事件（`rate_limit_event`）为准，重置时间也从事件里取。没有限流事件时，再看失败结果里 CLI 自己的错误文字，按下面同样的规则兜底。
   - cursor-agent：它不输出限流事件，只看失败时 CLI 自己的错误文字：失败的 `result` 事件里的文字，没有 `result` 事件、进程自己退出时则看 stderr 的末尾。超时、被停止或没能启动的不算限流。Agent 在回复里写的文字一律不看（Agent 讨论限流时不会被误判），成功的结果也不看。
   - Codex CLI：同样只看失败时 CLI 自己的错误文字：`turn.failed` 事件和最后一个 `error` 事件里的文字，没有这些事件、进程自己退出时则看 stderr 的末尾（比如额度用完时它报 `Quota exceeded. Check your plan and billing details.`）。中途重连时它也会发 `error` 事件（比如 `Reconnecting... 1/5 (… 429 …)`），这一轮最后完成了就不算失败，也不算限流。超时、被停止或没能启动的不算限流，Agent 回复的文字一律不看。
@@ -255,8 +264,9 @@ defaults:
   - 错误文字里的重置时间按这个顺序找：Claude 老格式 `limit reached|<epoch>`、ISO 8601 时间、reset 或 retry 后面不远处 10 位的 epoch 秒数（13 位的毫秒数也行），然后是 Codex 的两种写法：`try again in 2 hours 5 minutes`（`retry in 90s` 之类也行，从现在算起）和 `try again at 3:15 PM`、`try again at Nov 25th, 2026 3:15 PM`（按本机时区；只有钟点时取下一次到这个钟点的时间）。找不到、已经过去或在 31 天以后的，当作没给重置时间。
   - 额度也按 Agent 记，Run 里的执行和侦察一起看，按它们结束的先后排：这个 Agent 最后一次正常结束（`completed`，不论通过、要返工还是输出不合约定）的执行或侦察之后，又有执行或侦察额度用尽、被限流，它就算额度用尽。「从几点起」是那之后第一次被限流的执行或侦察结束的时间；「预计几点恢复」看最近一次：执行取它那条 `task.rate_limited` 事件的 `retryAt`（就是 Run 继续的时间，CLI 给的重置时间多等 1 分钟，没给就是退避），侦察按自动侦察的等待规则算（`scout.rate_limited` 事件里 CLI 给的重置时间多等 1 分钟，没给就按这个 Agent 连续被限流的侦察次数退避）。之后有一次执行或侦察正常结束，或者预计恢复的时间已经过了，就不算用尽。连不上 API、别的出错、超时、被停止、中断的，既不开始也不结束额度用尽：它们说明不了额度回来没有。这些每次都从执行、侦察的记录和这两种事件里推出来，不另外保存，Master 重启后照样算得出来。
   - API：`GET /api/agents` 的每一项有 `quota`，额度用尽时是 `{ since, until }`（ISO 时间：从几点起、预计几点恢复），不在用尽时是 `null`；已经不在 `agents.yaml` 里的 Agent 总是 `null`，它不会再运行。新增、修改、停用、删除 Agent 返回的 `agents` 里也有。
-  - 看板「Agent」页这个 Agent 那一行的状态下面写「额度用尽（从 HH:mm 起），预计 HH:mm 恢复」，不是今天的时间带上日期。首页最上面（连不上 API 的面板下面）列出额度用尽的 Agent，每个一行，写明同样的时间，再说明相关的 Run 和侦察在原地等，不算出错，不消耗次数，不用人处理；没有额度用尽的 Agent 时不显示。首页在执行结束、`task.rate_limited`、侦察的事件和 Agent 配置改动时刷新，预计恢复的时间过了就不再列出。
-  - 引擎和侦察都能按 Agent 查它现在是否额度用尽（引擎的 `quotas`）。侦察按它挑后备 Agent、算全部用尽时等到几点（见「接入 GitHub」里侦察的后备 Agent `scout.fallback_agents`）；Run 换 Agent、挑 Agent 和通知还没按它来。
+  - 看板「Agent」页这个 Agent 那一行的状态下面写「额度用尽（从 HH:mm 起），预计 HH:mm 恢复」，不是今天的时间带上日期。首页最上面（连不上 API 的面板下面）列出额度用尽的 Agent，每个一行，写明同样的时间，再说明相关的 Run 和侦察在原地等、在那之前不再启动它（设了 `on_rate_limit: switch_agent` 的阶段先换到额度还在的 Agent，配了后备 Agent 的侦察换到后备 Agent），挑 Agent 时也先跳过它，不算出错，不消耗次数，不用人处理；没有额度用尽的 Agent 时不显示。首页在执行结束、`task.rate_limited`、`task.agent_switched`、侦察的事件和 Agent 配置改动时刷新，预计恢复的时间过了就不再列出。
+  - 执行被限流后换了 Agent（`on_rate_limit: switch_agent`）时，「预计几点恢复」取 `task.agent_switched` 事件的 `retryAt`，和原地等时取 `task.rate_limited` 一样；启动前就已知额度用尽而记的两种事件（`quotaKnown: true`）只是照抄已知的时间，不另算。
+  - 引擎和侦察都能按 Agent 查它现在是否额度用尽（引擎的 `quotas`）。侦察按它挑后备 Agent、算全部用尽时等到几点（见「接入 GitHub」里侦察的后备 Agent `scout.fallback_agents`）。引擎用它挑 Agent（新一轮挑候选、出错换 Agent 时先跳过额度用尽的）、额度用尽时找可换的 Agent，以及 Task 启动 Agent 之前的检查（见上面）。它也用来通知：额度用尽超过 30 分钟、又有 Run 或自动侦察因为它停着（换到别的 Agent 接着做的 Run、换到后备 Agent 接着侦察的仓库都不算在等；侦察的 Agent 和后备 Agent 都用尽时，自动侦察算在等其中每一个）时，记一条 `agent.quota_exhausted` 并通知一次，之后它有执行或侦察正常结束时记 `agent.quota_restored` 再通知一次，见 [通知](notify.md#通知)。
 - Agent 连不上它的 API（请求没有到达 API，或者 API 没有处理：网络或地区被拒、连不上、连接中断、服务过载）也不算出错。这种故障说明不了需求和代码，可能持续几个小时，等环境恢复就好：
   - 不消耗 `max_retries` 的重试次数，不换 Agent，不卡住等人，Run 也不会因此失败，所以 issue 和本地提案的尝试次数（`max_run_attempts`）都不变。连不上 API 的执行既不计入连续出错的次数，也不让它重新计数：之前出错过一次，中间连不上几次，再出错就算连续第二次。
   - Run 原地等待：这次执行的结果记为 `unreachable`（看板上是「连不上 API」），Task 回到待执行，Agent 和返工意见不变（返工时接着上次的会话，工作目录保留已有的改动），Run 回到队首排队，不再算在正在执行的 Run 里，别的 Run 照常执行。按这个 Task 连续连不上的次数等 1、2、4、8 分钟，之后每次 15 分钟，次数不限，到时间后用同一个 Agent 重试同一个 Task，直到连上为止；连上之后这次执行通过、要返工还是出错，都照常处理。连不上和额度用尽分开计数：中间夹着一次额度用尽，连不上的等待从 1 分钟重新算起。

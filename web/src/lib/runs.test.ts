@@ -589,13 +589,73 @@ describe('rate limits', () => {
     expect(eventText({ type: 'task.passed', data: { taskId: 't' } }, now)).toBeNull();
   });
 
+  it('says a Run waited without starting an agent known to be out of quota', () => {
+    const data = { taskId: 't', agentId: 'coder', retryAt: today, since: today, error: null };
+    expect(eventText(event({ ...data, quotaKnown: true }), now)).toBe(
+      'Agent coder 额度用尽或被限流，预计 14:05:00 继续：已知它额度用尽，没有启动它白试一次',
+    );
+  });
+
+  it('says which agent took a task over from one out of quota, and why others switched', () => {
+    const switched = (data: Record<string, unknown>) => ({
+      type: 'task.agent_switched',
+      data: { taskId: 't', from: 'coder', to: 'coder2', ...data },
+    });
+    const limit = { reason: 'rate_limited', retryAt: today, delayMs: 1, resetAt: null, error: 'x' };
+    expect(eventText(switched(limit), now)).toBe(
+      'Agent coder 额度用尽，换到 Agent coder2 接着做（coder 预计 14:05:00 恢复）。不算出错，不消耗重试和重做次数',
+    );
+    expect(
+      eventText(switched({ reason: 'rate_limited', retryAt: tomorrow, quotaKnown: true }), now),
+    ).toBe(
+      'Agent coder 额度用尽，换到 Agent coder2 接着做（coder 预计 11-21 03:30 恢复）：已知它额度用尽，没有启动它。不算出错，不消耗重试和重做次数',
+    );
+    expect(eventText(switched({ reason: 'rate_limited' }), now)).toBe(
+      'Agent coder 额度用尽，换到 Agent coder2 接着做。不算出错，不消耗重试和重做次数',
+    );
+    expect(
+      eventText(switched({ reason: 'unavailable', unavailable: 'read_only_unsupported' }), now),
+    ).toBe('Agent coder 无法执行（它的 CLI 不支持只读），换到 Agent coder2 接着做');
+    expect(eventText(switched({ reason: 'unavailable', unavailable: 'missing' }), now)).toBe(
+      'Agent coder 无法执行（它不存在、未启用或没有对应的 Adapter），换到 Agent coder2 接着做',
+    );
+    // A switch after errors records no reason (as before reasons were recorded).
+    expect(eventText(switched({ error: 'boom' }), now)).toBe(
+      'Agent coder 出错且重试用完，换到 Agent coder2 接着做',
+    );
+    expect(eventText(switched({ to: undefined }), now)).toBeNull();
+  });
+
   it('in English', () => {
     setLang('en');
     const text = eventText(event({ agentId: 'coder', retryAt: today }), now);
     expect(text).toBe(
       'Agent coder is out of quota or rate-limited; expected to continue at 14:05:00',
     );
-    expect(text).not.toMatch(/[一-鿿]/);
+    const known = eventText(event({ agentId: 'coder', retryAt: today, quotaKnown: true }), now);
+    expect(known).toBe(
+      'Agent coder is out of quota or rate-limited; expected to continue at 14:05:00: it is known to be out of quota, so it was not started only to hit the limit again',
+    );
+    const switched = (data: Record<string, unknown>) =>
+      eventText(
+        { type: 'task.agent_switched', data: { from: 'coder', to: 'coder2', ...data } },
+        now,
+      );
+    const texts = [
+      switched({ reason: 'rate_limited', retryAt: today }),
+      switched({ reason: 'rate_limited', retryAt: today, quotaKnown: true }),
+      switched({ reason: 'unavailable', unavailable: 'read_only_unsupported' }),
+      switched({ reason: 'unavailable', unavailable: 'missing' }),
+      switched({}),
+    ];
+    expect(texts).toEqual([
+      'Agent coder is out of quota, so Agent coder2 carries on (coder is expected back at 14:05:00). This is not an error: no retry or redo is used up',
+      'Agent coder is out of quota, so Agent coder2 carries on (coder is expected back at 14:05:00): it was known to be out of quota, so it was not started. This is not an error: no retry or redo is used up',
+      'Agent coder cannot run (its CLI cannot run read-only), so Agent coder2 carries on',
+      'Agent coder cannot run (it does not exist, is disabled or has no adapter), so Agent coder2 carries on',
+      'Agent coder kept failing after its retries, so Agent coder2 carries on',
+    ]);
+    for (const line of [text, known, ...texts]) expect(line).not.toMatch(/[一-鿿]/);
   });
 });
 
@@ -1185,6 +1245,29 @@ describe('the agent a stage with agent_candidates picked', () => {
       '阶段 implement 第 1 轮：需求评估没有给出难度，用候选（cheap、coder、strong）里第一个能用的 cheap',
       '阶段 implement 第 1 轮：候选（cheap、coder、strong）都不能跑这个阶段，先交给第一个 cheap，之后按 on_agent_error 处理',
     ]);
+  });
+
+  it('says which candidates it passed over for their quota', () => {
+    expect(eventText(selected({ outOfQuota: ['cheap'] }))).toBe(
+      '阶段 implement 第 1 轮：按难度 mid，从候选（cheap、coder、strong）里选了 coder：档次够用、成本最低（跳过了额度用尽的 cheap）',
+    );
+    // Every usable candidate was: chosen as if none were.
+    expect(eventText(selected({ outOfQuota: ['cheap', 'coder', 'strong'] }))).toBe(
+      '阶段 implement 第 1 轮：按难度 mid，从候选（cheap、coder、strong）里选了 coder：档次够用、成本最低（能用的候选 cheap、coder、strong 都额度用尽，仍按原来的规则挑）',
+    );
+    // Recorded before it was, or not a list: nothing said of it.
+    expect(eventText(selected({ outOfQuota: [] }))).toBe(eventText(selected({})));
+    expect(eventText(selected({ outOfQuota: 'cheap' }))).toBe(eventText(selected({})));
+    setLang('en');
+    const texts = [
+      eventText(selected({ outOfQuota: ['cheap'] })),
+      eventText(selected({ outOfQuota: ['cheap', 'coder'] })),
+    ];
+    expect(texts).toEqual([
+      'Stage implement, round 1: by difficulty mid, coder was picked from the candidates (cheap, coder, strong) as the cheapest whose tier is enough (passing over cheap, out of quota)',
+      'Stage implement, round 1: by difficulty mid, coder was picked from the candidates (cheap, coder, strong) as the cheapest whose tier is enough (the usable candidates, cheap, coder, are all out of quota, so the usual rules picked one all the same)',
+    ]);
+    for (const text of texts) expect(text).not.toMatch(/[一-鿿]/);
   });
 
   it('shows only the data when it is not of that shape', () => {

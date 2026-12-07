@@ -1463,6 +1463,58 @@ describe('issues: scout', () => {
       );
       expect(`${scout.error}\n${waiting(t)?.reason}`).not.toMatch(/[一-鿿]/);
     });
+
+    it("tells a human once the agent's quota has held the automatic scout up 30 minutes, and once more when it is back", async () => {
+      const resetAt = Date.now() + 120 * MIN;
+      const t = await autoScouts((n) =>
+        n === 1 ? limited(new Date(resetAt).toISOString()) : nothing,
+      );
+      const first = await pollNewScout(t);
+      expect(first.status).toBe('rate_limited');
+      // Just out of quota: nothing told yet.
+      expect(events(t, 'agent.quota_exhausted')).toEqual([]);
+      elapse(t, 29 * MIN);
+      t.master.engine.checkQuotas();
+      expect(events(t, 'agent.quota_exhausted')).toEqual([]);
+
+      // 31 minutes since it ran out, the automatic scout still waiting for it: told, once.
+      elapse(t, 2 * MIN);
+      t.master.engine.checkQuotas();
+      const since = t.master.store.getScout(first.id).endedAt;
+      const told = {
+        agentId: 'scout',
+        since,
+        until: new Date(resetAt + MIN).toISOString(),
+        waitingRuns: 0,
+        waitingScouts: 1,
+      };
+      expect(events(t, 'agent.quota_exhausted')).toEqual([told]);
+      t.master.engine.checkQuotas();
+      expect(events(t, 'agent.quota_exhausted')).toEqual([told]);
+      expect(events(t, 'agent.quota_restored')).toEqual([]);
+
+      // A scout started by hand completes: the quota is back, told once more, and only once.
+      const manual = await scoutDone(t, (await t.master.issues.startScout('demo', 'manual')).id);
+      expect(manual.status).toBe('completed');
+      expect(events(t, 'agent.quota_restored')).toEqual([
+        { agentId: 'scout', since, restoredAt: manual.endedAt },
+      ]);
+      t.master.engine.checkQuotas();
+      expect(events(t, 'agent.quota_exhausted')).toHaveLength(1);
+      expect(events(t, 'agent.quota_restored')).toHaveLength(1);
+    });
+
+    it('tells nothing of a scout started by hand that hit the limit: no scout waits for the quota', async () => {
+      const t = await start(config({ auto: false }));
+      t.scripts.scout = limited(new Date(Date.now() + 120 * MIN).toISOString());
+      const manual = await scoutDone(t, (await t.master.issues.startScout('demo', 'manual')).id);
+      expect(manual.status).toBe('rate_limited');
+      elapse(t, 31 * MIN);
+      // Out of quota all the same.
+      expect(t.master.engine.quotas.limit('scout')).not.toBeNull();
+      t.master.engine.checkQuotas();
+      expect(events(t, 'agent.quota_exhausted')).toEqual([]);
+    });
   });
 
   describe("switching to a fallback agent when the scout's agent is out of quota", () => {
@@ -1670,6 +1722,41 @@ describe('issues: scout', () => {
         "The scout's agents (scout, scout2) are all out of quota; waiting for the first to come back",
       );
       expect(reason).not.toMatch(/[一-鿿]/);
+    });
+
+    it('tells a human of every scout agent out of quota once all of them hold the automatic scout up', async () => {
+      const reset = inMinutes(120);
+      const t = await startWith({ auto: true, fallbackAgents: ['scout2'] });
+      calls(t, { scout: limited(reset), scout2: limited(reset) });
+      await t.master.issues.poll();
+      await scoutDone(t, t.master.store.listScouts()[0]?.id ?? '');
+      expect(t.master.store.listScouts().map((s) => [s.agentId, s.status])).toEqual([
+        ['scout2', 'rate_limited'],
+        ['scout', 'rate_limited'],
+      ]);
+      elapse(t, 31 * MIN);
+      t.master.engine.checkQuotas();
+      // The automatic scout waits for both, not only for the newest scout's agent: whichever
+      // comes back first, it scouts with.
+      const told = events(t, 'agent.quota_exhausted')
+        .map((e) => [e.agentId, e.waitingRuns, e.waitingScouts])
+        .sort();
+      expect(told).toEqual([
+        ['scout', 0, 1],
+        ['scout2', 0, 1],
+      ]);
+    });
+
+    it('tells nothing of the agent a fallback agent took over from: no scout waits for it', async () => {
+      const t = await startWith({ auto: true, fallbackAgents: ['scout2'] });
+      calls(t, { scout: limited(inMinutes(120)), scout2: nothing });
+      await t.master.issues.poll();
+      await scoutDone(t, t.master.store.listScouts()[0]?.id ?? '');
+      elapse(t, 31 * MIN);
+      // Out of quota all the same, but the repo scouts with scout2 meanwhile.
+      expect(t.master.engine.quotas.limit('scout')).not.toBeNull();
+      t.master.engine.checkQuotas();
+      expect(events(t, 'agent.quota_exhausted')).toEqual([]);
     });
   });
 

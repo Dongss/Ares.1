@@ -15,6 +15,8 @@ defaults:                      # 整个模板的默认设置，阶段里的 esca
     max_retries: 1               # 检查没过时最多返工 1 次；Agent 出错时也只重试 1 次（两者分开计数）。默认 2
     on_agent_error: switch_agent # Agent 出错且重试用完后：换一个 Agent 再试，都不行就结束 Run、标为失败（默认）。
                                  # retry = 不换 Agent，重试用完就失败；human = 卡住等人（没人在场时就停在那里，加载时会警告）
+    on_rate_limit: wait          # Agent 额度用尽或被限流时：原地等额度恢复，不换 Agent（默认）；
+                                 # switch_agent = 换一个额度还在的 Agent 接着做，没有可换的才等
     on_budget_exceeded: abort    # 花费达到 budget_usd 后：结束 Run、标为失败（默认）；pause = 卡住等人调高预算（加载时会警告）
     on_exhausted: fail           # 返工 max_retries 次仍没通过，或回退超过 max_loops：结束 Run、标为失败，
                                  # 从 issue 来的会带着失败原因自动重做（默认）；human = 卡住等人（加载时会警告）

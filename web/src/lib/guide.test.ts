@@ -924,6 +924,20 @@ describe('notifications', () => {
           null,
         ),
       ],
+      [
+        'quota',
+        ev(
+          'agent.quota_exhausted',
+          {
+            agentId: 'coder',
+            since: '2026-11-18T23:00:00.000Z',
+            until: '2026-11-19T00:30:00.000Z',
+            waitingRuns: 1,
+            waitingScouts: 0,
+          },
+          null,
+        ),
+      ],
       ['github', ev('github.error', { message: 'x' }, null)],
       ['pull', ev('github.diverged', { repo: 'demo', local: 'a', remote: 'b' }, null)],
       ['upgrade', ev('upgrade.failed', { message: 'x' }, null)],
@@ -933,7 +947,14 @@ describe('notifications', () => {
     for (const [kind, event] of samples) {
       const notice = noticeFor(event, 'goal');
       expect(notice?.kind).toBe(kind);
-      // The title is the label the guide shows, then the detail if any.
+      // The title is the label the guide shows, then the detail if any; an agent out of quota is
+      // named in the middle of it, with when its quota is expected back after.
+      if (kind === 'quota') {
+        expect(notice?.title).toMatch(
+          /^Agent coder 额度用尽，工作在等，预计 [\d-]*\s?\d\d:\d\d 恢复$/,
+        );
+        continue;
+      }
       expect(notice?.title.startsWith(NOTICE_KINDS[kind].label)).toBe(true);
     }
     expect(noticeFor(ev('run.blocked', { kind: 'merge_conflict' }), 'g')?.title).toBe(

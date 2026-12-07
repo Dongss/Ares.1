@@ -957,6 +957,129 @@ describe('an agent that cannot reach its API', () => {
   });
 });
 
+describe('an agent out of quota with work waiting for it', () => {
+  afterEach(() => setLang('zh'));
+  // In local time, which the notification shows.
+  const since = new Date(2026, 11, 2, 21, 25).toISOString();
+  const until = new Date(2026, 11, 2, 23, 1).toISOString();
+  const restoredAt = new Date(2026, 11, 2, 23, 46).toISOString();
+  const quota = (type: string, data: Record<string, unknown>) => ({
+    id: 13,
+    runId: null,
+    ts: new Date(2026, 11, 2, 21, 56).toISOString(),
+    type,
+    data: { agentId: 'claude-coder', since, ...data },
+  });
+  const exhausted = (data: Record<string, unknown> = {}) =>
+    quota('agent.quota_exhausted', { until, waitingRuns: 2, waitingScouts: 1, ...data });
+  const restored = (data: Record<string, unknown> = {}) =>
+    quota('agent.quota_restored', { restoredAt, ...data });
+
+  it('is told with the agent and when the quota is expected back, since when and what waits', () => {
+    expect(noticeFor(exhausted(), undefined)).toEqual({
+      kind: 'quota',
+      title: 'Agent claude-coder 额度用尽，工作在等，预计 23:01 恢复',
+      body: '从 2026-12-02 21:25 起额度用尽，有 2 个 Run、1 个侦察在等它，没有别的 Agent 接手。它们在原地等，不算出错，不消耗重试和重做次数，额度恢复后自动接着做',
+      runId: null,
+      about: 'agents',
+    });
+    // A part that is 0 is left out; a time of another day comes with its date.
+    expect(noticeFor(exhausted({ waitingRuns: 0 }), undefined)?.body).toMatch(
+      /，有 1 个侦察在等它，/,
+    );
+    expect(noticeFor(exhausted({ waitingScouts: 0 }), undefined)?.body).toMatch(
+      /，有 2 个 Run在等它，/,
+    );
+    const tomorrow = new Date(2026, 11, 3, 9, 0).toISOString();
+    expect(noticeFor(exhausted({ until: tomorrow }), undefined)?.title).toBe(
+      'Agent claude-coder 额度用尽，工作在等，预计 12-03 09:00 恢复',
+    );
+    expect(
+      noticeFor(exhausted({ agentId: undefined, until: undefined, since: undefined }), undefined),
+    ).toMatchObject({
+      title: 'Agent 额度用尽，工作在等',
+      body: expect.stringMatching(/^额度用尽，/),
+    });
+  });
+
+  it('is told once more when it is over, with how long it lasted', () => {
+    expect(noticeFor(restored(), undefined)).toEqual({
+      kind: 'quota',
+      title: 'Agent claude-coder 额度已恢复',
+      body: '从 2026-12-02 21:25 到 2026-12-02 23:46，额度用尽了 2 小时 21 分钟；等着它的 Run 和侦察接着做',
+      runId: null,
+      about: 'agents',
+    });
+    expect(noticeFor(restored({ since: undefined }), undefined)?.body).toBe(
+      '它的额度又能用了；等着它的 Run 和侦察接着做',
+    );
+  });
+
+  it('leads to the Agents page', () => {
+    expect(noticePath(exhausted(), { runId: null, about: 'agents' })).toBe('#/agents');
+    const notice = noticeFor(restored(), undefined);
+    expect(notice && noticePath(restored(), notice)).toBe('#/agents');
+  });
+
+  it('is told in English without Chinese', () => {
+    setLang('en');
+    expect(noticeFor(exhausted(), undefined)).toMatchObject({
+      kind: 'quota',
+      title: 'Agent claude-coder is out of quota and work is waiting; expected back at 23:01',
+      body: 'It has been out of quota since 2026-12-02 21:25, and 2 Runs and 1 scout are waiting for it, with no other agent to take over. They wait in place, which is no error and uses up no retry or attempt, and go on by themselves once the quota is back',
+    });
+    expect(noticeFor(exhausted({ waitingRuns: 1, waitingScouts: 0 }), undefined)?.body).toMatch(
+      /, and 1 Run is waiting for it,/,
+    );
+    expect(noticeFor(restored(), undefined)).toMatchObject({
+      title: 'Agent claude-coder has its quota back',
+      body: 'It was out of quota from 2026-12-02 21:25 to 2026-12-02 23:46, for 2 hours 21 minutes; the Runs and scouts waiting for it go on',
+    });
+    const texts = [
+      noticeFor(exhausted(), undefined),
+      noticeFor(exhausted({ waitingRuns: 0, waitingScouts: 0, since: undefined }), undefined),
+      noticeFor(restored({ since: undefined }), undefined),
+    ].map((n) => `${n?.title}\n${n?.body}`);
+    texts.push(`${NOTICE_KINDS.quota.label}\n${NOTICE_KINDS.quota.when}`);
+    for (const text of texts) expect(text).not.toMatch(/[一-鿿]/);
+  });
+
+  it('says when it is sent: after 30 minutes with work waiting, once each way', () => {
+    expect(NOTICE_KINDS.quota.when).toContain('超过 30 分钟');
+    expect(NOTICE_KINDS.quota.when).toContain('每次额度用尽只通知这一对');
+    expect(NOTICE_KINDS.quota.when).toContain('没有工作在等它');
+  });
+
+  it('goes to the webhook, linked to the Agents page with dashboard_url', async () => {
+    const hook = await startHook();
+    h = await harness({
+      config: `dashboard_url: https://ares.example.com\n${webhookYaml(hook.url)}`,
+    });
+    const { store, webhook } = h.master;
+    store.event(null, 'agent.quota_exhausted', exhausted().data);
+    store.event(null, 'agent.quota_restored', restored().data);
+    await webhook.idle();
+    const link = 'https://ares.example.com/#/agents';
+    expect(hook.received.map((r) => JSON.parse(r.body))).toEqual([
+      expect.objectContaining({
+        kind: 'quota',
+        // Recorded now: the day comes with the time.
+        title: 'Agent claude-coder 额度用尽，工作在等，预计 12-02 23:01 恢复',
+        runId: null,
+        about: 'agents',
+        eventType: 'agent.quota_exhausted',
+        url: link,
+      }),
+      expect.objectContaining({
+        kind: 'quota',
+        title: 'Agent claude-coder 额度已恢复',
+        eventType: 'agent.quota_restored',
+        url: link,
+      }),
+    ]);
+  });
+});
+
 describe('the target branch cannot take the commits on GitHub', () => {
   afterEach(() => setLang('zh'));
   const ev = (type: string, data: Record<string, unknown>) => ({

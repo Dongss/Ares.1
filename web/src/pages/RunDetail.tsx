@@ -557,8 +557,8 @@ function AgentWaitPanel({ wait }: { wait: RateLimitedWait }) {
         <h2>{rateLimitText(wait)}</h2>
         <p>
           {t({
-            zh: '这不算出错，不消耗重试次数，也不用人处理：等待期间它不算在正在执行的 Run 里，排队的其他 Run 照常执行，到时间后从同一个 Task 接着做。想马上再试，可以暂停后再恢复。',
-            en: 'This is not an error: it uses up no retries and needs no human. Meanwhile it does not count among the executing Runs, so other queued Runs go ahead, and the same Task carries on at that time. To try again right away, pause and resume the Run.',
+            zh: '这不算出错，不消耗重试次数，也不用人处理：等待期间它不算在正在执行的 Run 里，排队的其他 Run 照常执行，到时间后从同一个 Task 接着做。想马上再试，可以暂停后再恢复。模板的阶段设了 on_rate_limit: switch_agent 时，会先换到额度还在的 Agent 接着做，没有可换的才在这里等。',
+            en: 'This is not an error: it uses up no retries and needs no human. Meanwhile it does not count among the executing Runs, so other queued Runs go ahead, and the same Task carries on at that time. To try again right away, pause and resume the Run. Where the stage sets on_rate_limit: switch_agent in its template, another agent with quota carries on instead, and the Run waits here only when there is none.',
           })}
         </p>
       </div>

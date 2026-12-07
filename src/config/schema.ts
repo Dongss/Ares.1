@@ -460,6 +460,12 @@ export const EscalateSchema = z.strictObject({
    * `fail` ends the Run as failed (a Run from an issue is redone); `human` waits for a human.
    */
   on_exhausted: z.enum(['fail', 'human']).optional(),
+  /**
+   * When a task's agent is out of quota or rate-limited: `wait` (the default) waits for its quota
+   * in place; `switch_agent` hands the task to another agent that can run the stage and whose
+   * quota is there, and waits only when there is none.
+   */
+  on_rate_limit: z.enum(['wait', 'switch_agent']).optional(),
 });
 export type Escalate = z.infer<typeof EscalateSchema>;
 
