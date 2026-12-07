@@ -62,7 +62,8 @@ src/
   adapters/           agent adapters: types.ts (interface), claude-code.ts, cursor-agent.ts, codex.ts,
                       fake.ts (tests), process.ts (processes, agents' env), rate-limit.ts,
                       tool-summary.ts, detect.ts (whether each adapter's CLI is on this machine:
-                      its executable and version, checked in the background and kept)
+                      its executable and version, checked in the background and kept), trial.ts
+                      (trial runs of an agent: a tiny task in an empty temporary directory)
   engine/
     engine.ts         workflow engine: queue, state machine, checks, rework, agent errors, rollback,
                       approvals, merge, recovery after restart, removing Runs' worktrees

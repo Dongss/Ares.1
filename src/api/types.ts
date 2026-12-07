@@ -1014,7 +1014,10 @@ export interface AgentTrialResult {
    * omitted when neither tells (unknown, not free).
    */
   costUsd?: number;
-  /** The model the CLI said it used, e.g. the full id behind an alias; omitted when it did not. */
+  /**
+   * The model the CLI said it used (e.g. the full id behind an alias), else the agent's `model`;
+   * omitted when nothing was started.
+   */
   model?: string;
   /** Why it did not succeed; omitted when `ok`. */
   kind?: AgentTrialKind;
