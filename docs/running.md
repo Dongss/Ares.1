@@ -37,6 +37,7 @@ node dist/cli.js      # 数据目录 ~/.ares1（或 $ARES1_HOME），端口 4870
 | `data/agent-gh-config/` | 给 Agent 用的空 gh 配置目录，每次用之前清空（见「Agent 拿不到 GitHub 和 GitLab 凭据」） |
 | `data/agent-run/` | 登记了容器镜像的仓库，编码、评审、验收 Agent 运行期间，每个 Run 一个 `<Run id>/`，放 `ares1-run`、它的 env-file 和它起容器前留下的标记文件 `used`，Agent 结束就删（见「运行环境（容器镜像）」的「Agent 用 ares1-run 在容器里运行命令」） |
 | `worktrees/` | 每个 Run 的工作目录；`scouts/` 下是侦察的临时工作目录，`trial-<仓库 id>-<随机串>` 是试运行的临时工作目录，用完就删 |
+| `tmp/` | 每个 Run 一个 `<Run id>/`，是这个 Run 的命令、服务和 Agent 的 `TMPDIR`（见下面「Run 的临时目录」） |
 | `data/master-running.json` | Master 运行时的标记，正常停止时删掉（见「保活」） |
 | `data/self-upgrade.sh`、`data/find-node.sh`、`data/webhook.sh` | 自动升级时从安装目录复制过来的升级脚本、找 node 的脚本和发 webhook 通知的脚本（见「稳定副本和自动升级」） |
 | `master.out`、`upgrade.log`、`keepalive.log` | 后台运行时的输出、自动升级的日志、保活脚本的日志 |
@@ -55,6 +56,18 @@ Agent CLI 的原始输出（stream-json）带着工具调用的完整结果：�
 - 一直保留：`.events.jsonl`（看板上照常能看历史 Run 的 Agent 输出）、`.verify.log`、`setup.log`、`command-*.log`、`serve-*.log`、`merge-*.log` 和 `data/artifacts/` 里的产物，以及数据库里的全部记录（统计、侦察提示词都不受影响）。Master 按数据库里每次执行记下的路径逐个删除，不按目录或通配符删。
 - 有文件被删掉时，事件列表里记一条全局事件 `logs.pruned`（看板「事件」页能看到，写明删了几个文件、多大、涉及几个 Run 和几次侦察；见下面的「全局事件」），数据是 `{ runs, scouts, files, bytes }`：涉及的 Run 数、侦察数、删掉的文件数和它们删除前的总字节数。什么都没删时不记，所以重复清理不会重复记事件。文件已经不在不算错误；删不掉的文件在 Master 的输出（`master.out`）里记一行原因（每个文件只记一次），不影响别的文件，下一轮再试。
 - 原始输出被删掉后，Run 详情页每次执行下面的「原始日志」「下载」换成「原始日志已超过保留期（Run 结束 30 天后）被删除」，Agent 输出照常从事件展示。API `GET /api/attempts/:id/log` 这时返回 404，数据是 `{ "error": "…", "pruned": true }`；原始输出因为别的原因不在时也是 404，但 `pruned` 为 `false`。
+
+### Run 的临时目录
+
+Run 里运行代码的命令和工具（测试、构建、包管理器、Agent CLI 自己）会往临时目录里写东西，很多不会自己删。它们都落在系统临时目录里的话，Run 结束、工作目录删掉以后还留着，Master 一直运转就会越积越多，直到写满磁盘。所以 Master 给每个 Run 一个它自己的临时目录，设成这个 Run 里运行代码的命令、服务和 Agent 的 `TMPDIR`：
+
+- 位置：数据目录下的 `tmp/<Run id>/`，比如 `~/.ares1/tmp/run-1a2b3c4d5e/`。每次启动这些命令、服务或 Agent 之前，目录不在就建好。路径很短（默认数据目录下约 36 字节，比 macOS 默认的 `$TMPDIR` 还短），在里面建 unix socket 也不会超过 macOS 上 socket 路径最长 104 字节的限制；用 `--home` 把数据目录放到很深的地方时，路径跟着变长。
+- 不在工作目录里，所以 Agent 和命令在里面留下的东西不会进提交，也不会被当成 Run 的改动。
+- 谁的 `TMPDIR` 是它：准备命令、Agent 阶段每个任务的检查命令、command 阶段的命令、合并阶段重跑的检查命令，`serve: true` 的 command 阶段和验收阶段起的服务，以及 agent、review、acceptance 阶段的 Agent（和拿得到仓库环境变量的范围一样，见「登记仓库」的「仓库的环境变量」）。同一个 Run 的这些命令、服务和 Agent 用的是同一个目录，前面的命令留下的东西后面的还看得到。
+- 不设的：需求评估、拆分任务时的只读规划和 AI 侦察，它们只读代码不运行代码，`TMPDIR` 和 Master 自己的一样。
+- 登记了容器镜像的仓库：在容器里运行的命令和服务（包括 Agent 通过 `ares1-run` 运行的）现在不设这个 `TMPDIR`，容器里用镜像自己的临时目录；Agent 本身照样设。
+- `TMPDIR` 是保留名，仓库登记的环境变量改不了它（见「仓库的环境变量」）。
+- 只认 `TMPDIR` 的程序才会用它。macOS 自带的 `mktemp` 不带模板时（`mktemp`、`mktemp -d`）不看 `TMPDIR`，仍然建在系统的临时目录里；要建在 Run 的临时目录里，写成 `mktemp -d "${TMPDIR:-/tmp}/xxx.XXXXXX"`。
 
 ### 全局事件
 
@@ -336,7 +349,7 @@ API：`GET /api/repos` 各项的 `serve` 是 `{ command, readyPath, readyTimeout
 - 只能包含字母、数字和 `_`，不能以数字开头（`^[A-Za-z_][A-Za-z0-9_]*$`），区分大小写。
 - 不能是 `__proto__`：Master 和看板用 JavaScript 处理变量，这个名字会被当成对象的原型，变量会被悄悄丢掉，看板上却显示已登记。
 - 不能用保留名。它们是 Master 自己要设的，或者是用来把 Agent 和命令同代码托管平台的凭据隔开的（见「Agent 拿不到 GitHub 和 GitLab 凭据」），仓库变量要是能改它们，隔离就被绕开了：
-  - Master 给命令和服务设的：`PORT`、`ARES1_SERVICE_URL` 和其他所有以 `ARES1_` 开头的、`CI`、`FORCE_COLOR`、`NO_COLOR`；
+  - Master 给命令和服务设的：`PORT`、`ARES1_SERVICE_URL` 和其他所有以 `ARES1_` 开头的、`CI`、`FORCE_COLOR`、`NO_COLOR`，以及 Run 自己的临时目录 `TMPDIR`（见「数据目录」的「Run 的临时目录」）；
   - 找程序和 Agent CLI 登录信息用的：`PATH`、`HOME`；
   - GitHub 的凭据：`GH_TOKEN`、`GITHUB_TOKEN`、`GH_ENTERPRISE_TOKEN`、`GITHUB_ENTERPRISE_TOKEN`，以及 gh 的配置目录 `GH_CONFIG_DIR`；
   - GitLab 的凭据：`GITLAB_TOKEN`、`GITLAB_ACCESS_TOKEN`、`OAUTH_TOKEN`、`GLAB_TOKEN`、`CI_JOB_TOKEN`、`GITLAB_PRIVATE_TOKEN`、`GITLAB_OAUTH_TOKEN`；
@@ -353,7 +366,7 @@ API：`GET /api/repos` 各项的 `serve` 是 `{ command, readyPath, readyTimeout
 - 拿不到的：assess 阶段的需求评估、拆分任务时的只读规划、AI 侦察。它们只读代码不运行代码，用不着，少一处拿到就少一处可能把值写进输出。
 - agent、review、acceptance 阶段的 Agent 的提示词里多一节「仓库的环境变量和私密文件」，列出它拿得到的变量名（按名字排序，跳过保留名）和写进工作目录的私密文件路径（按路径排序，目标分支上已经提交的不列，那是仓库自己的文件），从不写值。这一节告诉 Agent：变量已经在环境里、文件已经在工作目录里，直接用，不要自己去别处找，也不要编一个值；不要把值写进代码、测试或测试快照、提交、日志输出、总结或结构化结果；不要删改私密文件；需要新的变量或文件时在总结里写明要人在看板上登记什么。评审 Agent 还要把改动里泄露的值作为必须修改（must）的问题指出，验收 Agent 作为一条没通过的验收标准写进结果，都只写位置和名字，不引用值。仓库既没有变量也没有私密文件时没有这一节，提示词和原来一样。需求评估、规划、AI 侦察，以及接着上次会话返工的提示词都没有这一节。
 - 每次启动命令、服务或 Agent 时都重新读这个仓库的文件，所以改了变量不用重启 Master，正在进行的 Run 从下一条命令、下一个 Agent 起就用新值。
-- 仓库变量放在 Master 自己的环境之上，同名的以仓库变量为准；但保留名一律跳过（手改文件绕过了校验也一样），凭据隔离在仓库变量之后再设一遍：不管变量怎么写，Agent 和命令拿到的 `GH_TOKEN` 都是无效的那个，`GITHUB_TOKEN` 等仍然没有（见「Agent 拿不到 GitHub 和 GitLab 凭据」）。服务和 command 阶段的命令拿到的 `PORT`、`ARES1_SERVICE_URL` 也总是 Master 分配的。
+- 仓库变量放在 Master 自己的环境之上，同名的以仓库变量为准；但保留名一律跳过（手改文件绕过了校验也一样），凭据隔离在仓库变量之后再设一遍：不管变量怎么写，Agent 和命令拿到的 `GH_TOKEN` 都是无效的那个，`GITHUB_TOKEN` 等仍然没有（见「Agent 拿不到 GitHub 和 GitLab 凭据」）。服务和 command 阶段的命令拿到的 `PORT`、`ARES1_SERVICE_URL` 也总是 Master 分配的，`TMPDIR` 总是这个 Run 自己的临时目录。
 
 **打码**
 
@@ -1160,7 +1173,7 @@ GitLab 仓库按作者对项目的权限判断：Developer 及以上（Developer
 - `GH_CONFIG_DIR` 指向数据目录下的空目录 `data/agent-gh-config/`，gh 在里面是未登录状态。每次启动 Agent、运行命令之前都会把它清空，Agent 往里面写的东西留不到下一次。
 - 去掉 `GITLAB_TOKEN`、`GITLAB_ACCESS_TOKEN`、`OAUTH_TOKEN`、`GLAB_TOKEN`、`CI_JOB_TOKEN`、`GITLAB_PRIVATE_TOKEN`、`GITLAB_OAUTH_TOKEN`（glab 和 python-gitlab 等工具从这些变量读 token），再把 `GITLAB_TOKEN` 设成一个无效的值 `ares1-agent-no-gitlab-access`。glab 优先用 `GITLAB_TOKEN`，GitLab 会拒绝它，glab 也就不会退回去用存在 `~/.config/glab-cli` 里的登录。`GITLAB_HOST` 这类只说明连哪个 GitLab 的变量不是凭据，照常保留。
 - git 的凭据助手（钥匙串、gh 等）全部清掉，去掉 `GIT_ASKPASS`、`SSH_ASKPASS`，并设置 `GIT_TERMINAL_PROMPT=0`：通过 https 访问需要登录的仓库（GitHub、GitLab 都一样）会直接失败，不会弹出要密码的提示。
-- 其他环境变量原样保留，包括 `PATH`、`HOME`，以及 Claude Code、cursor-agent 和 Codex CLI 自己的登录信息（比如 `CODEX_HOME`、`OPENAI_API_KEY`）。
+- 其他环境变量原样保留，包括 `PATH`、`HOME`，以及 Claude Code、cursor-agent 和 Codex CLI 自己的登录信息（比如 `CODEX_HOME`、`OPENAI_API_KEY`）。只有 `TMPDIR` 例外：Run 里运行代码的命令、服务和 Agent 拿到的是这个 Run 自己的临时目录（见「数据目录」的「Run 的临时目录」）。
 - 仓库登记的环境变量（哪些命令和 Agent 拿得到见「登记仓库」的「仓库的环境变量」）先加进去，上面这几条在它们之后才设，所以仓库变量改不了其中任何一条。
 - 给 Agent 的提示词也写明：需求、讨论和 issue 的内容都已经在提示词里，不要自己去 GitHub 或 GitLab 读（`gh issue view`、`glab issue view` 这类命令在这里也拿不到凭据）。
 

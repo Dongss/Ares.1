@@ -247,6 +247,8 @@ const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set([
   'CI',
   'FORCE_COLOR',
   'NO_COLOR',
+  // Set by the Master to the Run's own temporary directory (agentEnv), removed with the Run.
+  'TMPDIR',
   // Where programs and the agent CLIs' logins are found.
   'PATH',
   'HOME',
@@ -261,7 +263,8 @@ const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set([
 /**
  * Whether a repo may not set the environment variable `name` for its commands and agents: the
  * Master sets it itself (PORT, ARES1_SERVICE_URL and every other ARES1_ one, CI, the color
- * switches), it finds programs and logins (PATH, HOME), or it keeps them from the code hosts'
+ * switches, TMPDIR: the Run's own temporary directory, which goes with the Run), it finds
+ * programs and logins (PATH, HOME), or it keeps them from the code hosts'
  * credentials (the token, askpass and gh config variables, GIT_TERMINAL_PROMPT, and git's
  * GIT_CONFIG_* config, which could bring back a credential helper). Case-sensitive, like the
  * environment.

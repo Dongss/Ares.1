@@ -772,6 +772,71 @@ agents:
     expect(process.env.GH_TOKEN).toBe('gho_master');
     expect(process.env.GITLAB_TOKEN).toBe('glpat-master');
   });
+
+  it("gives the Run's commands and the agents working on its code a temporary directory of its own, outside the worktree", async () => {
+    const out = tmpDir('ares1-tmp-seen-');
+    // What each command saw as TMPDIR, and a file it left there.
+    const record = (name: string) =>
+      `printf %s "$TMPDIR" > ${out}/${name}.tmpdir && echo x > "$TMPDIR/${name}.left"`;
+    const seen: { model: string; tmp?: string; files: string[] | null; workdir: string }[] = [];
+    const recordAgent = (ctx: FakeContext) => {
+      const tmp = ctx.input.env?.TMPDIR;
+      seen.push({
+        model: ctx.input.model,
+        ...(tmp === undefined ? {} : { tmp }),
+        files: tmp !== undefined && existsSync(tmp) ? readdirSync(tmp).sort() : null,
+        workdir: ctx.input.workdir,
+      });
+    };
+    h = await harness({
+      agents: ASSESS_AGENTS_YAML,
+      workflow: ASSESS_WORKFLOW_YAML,
+      setupCommands: [record('setup')],
+      verifyCommands: [record('verify'), 'grep -q ok feature.txt'],
+      scripts: {
+        assessor: (ctx) => {
+          recordAgent(ctx);
+          return assessment('go');
+        },
+        coder: (ctx) => {
+          recordAgent(ctx);
+          writeFile(join(ctx.input.workdir, 'feature.txt'), 'ok\n');
+          return done();
+        },
+        reviewer: (ctx) => {
+          recordAgent(ctx);
+          return review();
+        },
+      },
+    });
+    const run = h.run();
+    await h.waitStatus(run.id, 'completed');
+    const runTmp = join(h.master.paths.tmpDir, run.id);
+    expect(runTmp).toBe(join(h.master.paths.home, 'tmp', run.id));
+
+    for (const name of ['setup', 'verify']) {
+      expect(readFileSync(join(out, `${name}.tmpdir`), 'utf8'), name).toBe(runTmp);
+    }
+    expect(seen.map((s) => s.model)).toEqual(['assessor', 'coder', 'reviewer']);
+    for (const s of seen.filter((s) => s.model !== 'assessor')) {
+      expect(s.tmp, s.model).toBe(runTmp);
+      expect(runTmp.startsWith(s.workdir), s.model).toBe(false);
+    }
+    // There while the Run goes on, with what its commands left: the same directory throughout.
+    expect(seen.slice(1).map((s) => [s.model, s.files])).toEqual([
+      ['coder', ['setup.left']],
+      ['reviewer', ['setup.left', 'verify.left']],
+    ]);
+    // The assessment only reads the code: the Master's own TMPDIR, not the Run's.
+    const assessor = seen[0];
+    expect(assessor?.tmp).not.toBe(runTmp);
+    expect(assessor?.tmp).toBe(process.env.TMPDIR);
+    // Nothing of it went into the work.
+    expect(git(h.repoDir, 'ls-tree', '-r', '--name-only', 'main').split('\n')).toEqual([
+      'README.md',
+      'feature.txt',
+    ]);
+  });
 });
 
 /** TEST_WORKFLOW_YAML with an E2E command stage (`e2e`, lines of YAML) between review and merge. */
@@ -5159,6 +5224,8 @@ describe("engine: commands in a container of the repo's image", () => {
       script: string;
       envFile: string;
       workdir: string;
+      /** Its TMPDIR. */
+      tmp: string | undefined;
       status: number | null;
       output: string;
     }
@@ -5184,6 +5251,7 @@ describe("engine: commands in a container of the repo's image", () => {
         script: readFileSync(join(first, 'ares1-run'), 'utf8'),
         envFile: readFileSync(join(dirname(first), 'env'), 'utf8'),
         workdir: ctx.input.workdir,
+        tmp: env.TMPDIR,
         status: ran.status,
         output: `${ran.stdout}${ran.stderr}`,
       });
@@ -5241,6 +5309,8 @@ describe("engine: commands in a container of the repo's image", () => {
         expect(s.first, model).toBe(join(dir, 'bin'));
         expect(s.found, model).toBe(join(dir, 'bin', 'ares1-run'));
         expect(s.first.startsWith(s.workdir), model).toBe(false);
+        // The Run's own temporary directory, as the agents of a repo without an image get.
+        expect(s.tmp, model).toBe(join((h as Harness).master.paths.tmpDir, run.id));
         // Neither the script nor its env-file holds a value, only the names.
         for (const text of [s.script, s.envFile]) {
           expect(text, model).not.toContain(SECRET);

@@ -51,7 +51,7 @@ const setup = (
     env: process.env,
   });
   const ghDir = join(tmpDir('ares1-gh-'), 'gh');
-  const env = agentEnv(opts.base ?? process.env, ghDir, vars, script.binDir);
+  const env = agentEnv(opts.base ?? process.env, ghDir, vars, { binDir: script.binDir });
   const run = (args: string, cwd = worktree, extra: NodeJS.ProcessEnv = {}) =>
     spawnSync('/bin/sh', ['-c', `ares1-run ${args}`], {
       cwd,

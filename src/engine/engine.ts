@@ -62,6 +62,7 @@ import {
   type LoadedConfig,
   loadRepoTemplates,
   repoTemplateKey,
+  runTmpDir,
 } from '../config/load.js';
 import { type RepoFiles, readRepoEnv, readRepoFiles, readRepoSecrets } from '../config/repo-env.js';
 import {
@@ -6236,30 +6237,46 @@ export class Engine {
    * credentials. With `run`, the variables its repo has now (`readRepoSecrets`, read anew each
    * time) go in too, as `runEnv` gives them: for the agents that work on its code or check it
    * (agent, review and acceptance stages). Without, for those that only read it (an assessment,
-   * a plan), as for the scout. `binDir`, the directory of the agent's `ares1-run` when it has one
-   * (`writeAgentRunScript`), comes first in PATH.
+   * a plan), as for the scout, and with the system's TMPDIR, not the Run's (`runEnv`).
+   * `binDir`, the directory of the agent's `ares1-run` when it has one (`writeAgentRunScript`),
+   * comes first in PATH.
    */
-  private agentEnv(run?: Pick<Run, 'repoId'>, binDir?: string): NodeJS.ProcessEnv {
+  private agentEnv(run?: Pick<Run, 'id' | 'repoId'>, binDir?: string): NodeJS.ProcessEnv {
     if (!run) return prepareAgentEnv(this.deps.paths.agentGhConfigDir);
     if (binDir === undefined) return this.runEnv(run).env;
     const { vars } = readRepoSecrets(this.deps.paths, run.repoId);
-    return prepareAgentEnv(this.deps.paths.agentGhConfigDir, vars, binDir);
+    const tmpDir = this.runTmpDir(run);
+    return prepareAgentEnv(this.deps.paths.agentGhConfigDir, vars, { binDir, tmpDir });
+  }
+
+  /**
+   * The Run's temporary directory (`runTmpDir`), made if missing: the TMPDIR of its commands, its
+   * service and the agents that work on its code or check it, apart from its worktree.
+   */
+  private runTmpDir(run: Pick<Run, 'id'>): string {
+    const dir = runTmpDir(this.deps.paths, run.id);
+    mkdirSync(dir, { recursive: true });
+    return dir;
   }
 
   /**
    * The environment of the Run's commands (setup, verify, a command stage's, a merge's checks)
    * and of its service: the agents' (`agentEnv`) with the variables the Run's repo has now, read
    * anew each time, which cannot undo the agents' isolation from the code hosts
-   * (`prepareAgentEnv`). `secrets`: the values of those variables and what the repo's secret
-   * files hold (`readRepoSecrets`), which a command or service given `env` may print, masked in
-   * its log and in what is stored of its output. When the repo registered an image, `container`:
-   * its commands, and a stage's service, run in a container of it with those variables, through
-   * the docker executable config.yaml names now (`commandContainer`); run the commands with
-   * `commandEnv`, the service with `withStageService`.
+   * (`prepareAgentEnv`), and the Run's temporary directory as TMPDIR (`runTmpDir`), so that what
+   * they leave there goes with the Run. `secrets`: the values of those variables and what the
+   * repo's secret files hold (`readRepoSecrets`), which a command or service given `env` may
+   * print, masked in its log and in what is stored of its output. When the repo registered an
+   * image, `container`: its commands, and a stage's service, run in a container of it with those
+   * variables (TMPDIR not among them, being reserved), through the docker executable config.yaml
+   * names now (`commandContainer`); run the commands with `commandEnv`, the service with
+   * `withStageService`.
    */
-  private runEnv(run: Pick<Run, 'repoId'>): RunEnv {
+  private runEnv(run: Pick<Run, 'id' | 'repoId'>): RunEnv {
     const { vars, secrets } = readRepoSecrets(this.deps.paths, run.repoId);
-    const env = prepareAgentEnv(this.deps.paths.agentGhConfigDir, vars);
+    const env = prepareAgentEnv(this.deps.paths.agentGhConfigDir, vars, {
+      tmpDir: this.runTmpDir(run),
+    });
     const repo = this.store.getRepo(run.repoId);
     const container = commandContainer(repo.container, this.cfg.master.bins, vars);
     return { env, secrets, ...(container ? { container } : {}) };
