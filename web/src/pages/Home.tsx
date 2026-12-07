@@ -46,6 +46,13 @@ import {
   outagesTitle,
   outageTitle,
 } from '../lib/outages.js';
+import {
+  agentsOutOfQuota,
+  quotasNote,
+  quotasOutdatedBy,
+  quotasTitle,
+  quotaTitle,
+} from '../lib/quota.js';
 import { href } from '../lib/router.js';
 import {
   conflictWaitText,
@@ -94,6 +101,7 @@ export function HomePage({
       <div className="home">
         <AgentProblemsPanel />
         <OutagesPanel />
+        <QuotasPanel />
         <SleepPanel />
         <OpenIterations repoId={null} />
         <Empty>
@@ -146,6 +154,7 @@ export function HomePage({
     <div className="home">
       <AgentProblemsPanel />
       <OutagesPanel />
+      <QuotasPanel />
       <SleepPanel />
       <RunFilters filter={filter} counts={counts} repos={repos} />
       <OpenIterations repoId={filter.repoId} />
@@ -204,6 +213,35 @@ function OutagesPanel() {
         ))}
       </ul>
       <p className="hint outages-note">{outagesNote()}</p>
+    </section>
+  );
+}
+
+/**
+ * The agents out of quota or rate-limited now, each since when and when it is expected back;
+ * nothing when none is. Nobody needs to act: their Runs and scouts wait in place and go on by
+ * themselves.
+ */
+function QuotasPanel() {
+  const agents = useResource(() => api.agents(), 'agents');
+  useReloadOn(agents.reload, quotasOutdatedBy, 500);
+  // Gone once the quota is expected back, between events too.
+  useTick(30_000, agents.data?.some((a) => a.quota !== null) ?? false);
+  if (!agents.data) return <ErrorBox>{agents.error}</ErrorBox>;
+  const now = new Date();
+  const rows = agentsOutOfQuota(agents.data, now);
+  if (rows.length === 0) return null;
+  return (
+    <section className="panel panel-attention quotas" aria-live="polite">
+      <h2>{quotasTitle(rows.length)}</h2>
+      <ul className="quota-list">
+        {rows.map((row) => (
+          <li key={row.agentId} className="quota">
+            {quotaTitle(row, now)}
+          </li>
+        ))}
+      </ul>
+      <p className="hint quotas-note">{quotasNote()}</p>
     </section>
   );
 }

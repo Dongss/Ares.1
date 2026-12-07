@@ -1149,8 +1149,10 @@ export function createApi(deps: ApiDeps): Hono {
     return c.json((deps.clis?.list() ?? []) satisfies CliInfo[]);
   });
 
-  // Agents with what they did: executions, outcomes, cost, latest error.
-  app.get('/api/agents', (c) => c.json(agentSummaries(store, config()) satisfies AgentSummary[]));
+  // Agents with what they did (executions, outcomes, cost, latest error) and whether each is out
+  // of quota now, since when and until when.
+  const agentList = () => agentSummaries(store, config(), (id) => engine.quotas.limit(id));
+  app.get('/api/agents', (c) => c.json(agentList() satisfies AgentSummary[]));
 
   /**
    * Makes a change to agents.yaml (`saveAgent`), the other agents and the comments left as they
@@ -1176,10 +1178,7 @@ export function createApi(deps: ApiDeps): Hono {
     }
     // agents.yaml changed even when the reload failed (`reloaded` false, told in `warnings`).
     store.event(null, 'agents.changed', { agent: change.id, action: change.action });
-    return c.json(
-      { agents: agentSummaries(store, config()), ...result } satisfies AgentSaved,
-      status,
-    );
+    return c.json({ agents: agentList(), ...result } satisfies AgentSaved, status);
   };
 
   app.post('/api/agents', async (c) => {

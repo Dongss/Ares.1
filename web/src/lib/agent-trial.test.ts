@@ -129,6 +129,7 @@ describe('which agents can be tried', () => {
           },
     runs: NO_RUNS,
     scouts: NO_SCOUTS,
+    quota: null,
   });
 
   it('tries only enabled entries of agents.yaml', () => {

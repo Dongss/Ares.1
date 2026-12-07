@@ -51,6 +51,7 @@ const summary = (
   entry: e,
   runs: { ...NO_RUNS, ...runs },
   scouts: { ...NO_SCOUTS, ...scouts },
+  quota: null,
 });
 
 const coder = summary(

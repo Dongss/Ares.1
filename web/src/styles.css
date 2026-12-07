@@ -537,27 +537,36 @@ textarea:focus {
   padding: 0 16px 12px;
 }
 
-/* The Home page's agents that cannot reach their API: one row each, above everything else. */
-.outages {
+/*
+ * The Home page's agents that cannot reach their API, and those out of quota: one row each, above
+ * everything else.
+ */
+.outages,
+.quotas {
   margin-bottom: 20px;
   border-left: 3px solid var(--attention);
 }
-.outage-list {
+.outage-list,
+.quota-list {
   margin: 0 0 8px;
   padding: 0;
   list-style: none;
 }
-.outage {
+.outage,
+.quota {
   padding: 8px 0;
   border-bottom: 1px solid var(--border);
 }
-.outage:first-child {
+.outage:first-child,
+.quota:first-child {
   padding-top: 0;
 }
-.outage:last-child {
+.outage:last-child,
+.quota:last-child {
   border-bottom: none;
 }
-.outage-title {
+.outage-title,
+.quota {
   font-weight: 600;
 }
 .outage-error {
@@ -573,7 +582,8 @@ textarea:focus {
 .outage-error .pre {
   max-height: 240px;
 }
-.outages .outages-note {
+.outages .outages-note,
+.quotas .quotas-note {
   margin: 0;
 }
 

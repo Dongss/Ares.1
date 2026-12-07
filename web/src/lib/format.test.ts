@@ -9,6 +9,7 @@ import {
   FAIL_REASON,
   formatAttemptCost,
   formatBytes,
+  formatClock,
   formatCost,
   formatDuration,
   formatMinutes,
@@ -210,6 +211,9 @@ describe('format helpers', () => {
     const now = new Date(2026, 10, 18, 20, 0, 0);
     expect(formatTime(new Date(2026, 10, 18, 14, 3, 21).toISOString(), now)).toBe('14:03:21');
     expect(formatTime(new Date(2026, 10, 17, 9, 5, 0).toISOString(), now)).toBe('11-17 09:05');
+    // To the minute.
+    expect(formatClock(new Date(2026, 10, 18, 14, 3, 21).toISOString(), now)).toBe('14:03');
+    expect(formatClock(new Date(2026, 10, 19, 9, 5, 0).toISOString(), now)).toBe('11-19 09:05');
   });
 
   it('formats tokens', () => {

@@ -241,6 +241,7 @@ import {
   reworkPrompt,
   taskPrompt,
 } from './prompts.js';
+import { AgentQuotas } from './quota.js';
 import { conflictWaitSpans } from './times.js';
 
 export interface EngineDeps {
@@ -844,6 +845,11 @@ export class Engine {
    * attempts there, and so do the scouts (src/backlog/scouting.ts).
    */
   readonly outages: AgentOutages;
+  /**
+   * Whether an agent is out of quota or rate-limited across its Runs and scouts, and when its
+   * quota is expected back: read from the store each time.
+   */
+  readonly quotas: AgentQuotas;
 
   constructor(private readonly deps: EngineDeps) {
     this.store = deps.store;
@@ -852,6 +858,7 @@ export class Engine {
     this.limitWait = deps.rateLimitWait ?? RATE_LIMIT_WAIT;
     this.unreachableWait = deps.unreachableWait ?? UNREACHABLE_WAIT;
     this.outages = new AgentOutages(deps.store, deps.agentUnreachableNotifyAfterMs);
+    this.quotas = new AgentQuotas(deps.store, this.now);
   }
 
   private get cfg(): LoadedConfig {

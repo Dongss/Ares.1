@@ -886,6 +886,30 @@ export interface AgentSummary {
   runs: Omit<AgentAttemptTotals, 'agentId'>;
   /** Scouts. */
   scouts: Omit<AgentScoutTotals, 'agentId'>;
+  /**
+   * The agent is out of quota or rate-limited now, across its Runs and scouts; null when it is
+   * not, and for an agent no longer in agents.yaml, which runs nothing.
+   */
+  quota: AgentQuotaView | null;
+}
+
+/**
+ * An agent out of quota or rate-limited (`agentQuotaLimit` in src/config/flow.ts): one of its
+ * attempts in Runs or its scouts hit a limit after the last of them that completed, and the quota
+ * is not expected back yet. Its Runs and scouts wait for it in place meanwhile; it is over with
+ * the first of them that completes, or once `until` is past.
+ */
+export interface AgentQuotaView {
+  /**
+   * Since when (ISO): the end of the agent's first attempt or scout that hit a limit after the
+   * last one that completed.
+   */
+  since: string;
+  /**
+   * When the quota is expected back (ISO), as the newest of them says: the reset time the CLI
+   * gave plus a margin, else the backoff. Its Runs and scouts try again then.
+   */
+  until: string;
 }
 
 /**

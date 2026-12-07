@@ -1166,20 +1166,22 @@ export class Store {
   }
 
   /**
-   * What an agent's attempts in Runs and its scouts say of its API, which its outages are read
-   * from (`agentOutage` in src/config/flow.ts): their status, outcome, error and times, oldest
-   * first, without the prompts and outputs. Read-only.
+   * What an agent's attempts in Runs and its scouts say of its API, which its outages and its
+   * quota running out are read from (`agentOutage`, `agentQuotaLimit` in src/config/flow.ts):
+   * their status, outcome, error and times, with the attempt's task and the scout's id (which
+   * their limits' events name), oldest first, without the prompts and outputs. Read-only.
    */
   agentApiRecords(agentId: string): {
-    attempts: Pick<Attempt, 'status' | 'outcome' | 'error' | 'startedAt' | 'endedAt'>[];
-    scouts: Pick<Scout, 'status' | 'error' | 'startedAt' | 'endedAt'>[];
+    attempts: Pick<Attempt, 'taskId' | 'status' | 'outcome' | 'error' | 'startedAt' | 'endedAt'>[];
+    scouts: Pick<Scout, 'id' | 'status' | 'error' | 'startedAt' | 'endedAt'>[];
   } {
     const attempts = this.db
       .prepare(
-        `SELECT status, outcome, error, started_at, ended_at FROM attempts WHERE agent_id = ?
-         ORDER BY COALESCE(ended_at, started_at), rowid`,
+        `SELECT task_id, status, outcome, error, started_at, ended_at FROM attempts
+         WHERE agent_id = ? ORDER BY COALESCE(ended_at, started_at), rowid`,
       )
       .all(agentId) as {
+      task_id: string;
       status: Attempt['status'];
       outcome: Attempt['outcome'];
       error: string | null;
@@ -1188,10 +1190,11 @@ export class Store {
     }[];
     const scouts = this.db
       .prepare(
-        `SELECT status, error, started_at, ended_at FROM scouts WHERE agent_id = ?
+        `SELECT id, status, error, started_at, ended_at FROM scouts WHERE agent_id = ?
          ORDER BY COALESCE(ended_at, started_at), rowid`,
       )
       .all(agentId) as {
+      id: string;
       status: Scout['status'];
       error: string | null;
       started_at: string;
@@ -1199,6 +1202,7 @@ export class Store {
     }[];
     return {
       attempts: attempts.map((a) => ({
+        taskId: a.task_id,
         status: a.status,
         outcome: a.outcome,
         error: a.error,
@@ -1206,6 +1210,7 @@ export class Store {
         endedAt: a.ended_at,
       })),
       scouts: scouts.map((s) => ({
+        id: s.id,
         status: s.status,
         error: s.error,
         startedAt: s.started_at,

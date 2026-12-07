@@ -256,15 +256,27 @@ export function formatRunTime(
 
 const pad = (n: number) => String(n).padStart(2, '0');
 
+const sameDay = (d: Date, now: Date) =>
+  d.getFullYear() === now.getFullYear() &&
+  d.getMonth() === now.getMonth() &&
+  d.getDate() === now.getDate();
+
+/** "11-17 14:03": the date and the clock to the minute (local time). */
+const dateAndClock = (d: Date) =>
+  `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+
 /** "14:03:21" today, "11-17 14:03" otherwise (local time). */
 export function formatTime(iso: string, now = new Date()): string {
   const d = new Date(iso);
-  const sameDay =
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate();
-  if (sameDay) return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  if (sameDay(d, now)) return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  return dateAndClock(d);
+}
+
+/** To the minute: "14:03" today, "11-17 14:03" otherwise (local time). */
+export function formatClock(iso: string, now = new Date()): string {
+  const d = new Date(iso);
+  if (sameDay(d, now)) return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return dateAndClock(d);
 }
 
 export function formatTokens(n: number): string {

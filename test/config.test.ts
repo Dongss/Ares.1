@@ -20,6 +20,7 @@ import {
 import {
   AGENT_UNREACHABLE_NOTIFY_AFTER_MS,
   agentOutage,
+  agentQuotaLimit,
   attemptApiContact,
   attemptsAllowed,
   authorDecides,
@@ -61,6 +62,7 @@ import {
   proposalRedoAllowed,
   proposalRedoDueAt,
   proposalRestartable,
+  quotaAnsweredAt,
   RATE_LIMIT_WAIT,
   REDO_BACKOFF_MAX_HOURS,
   rateLimitDelayMs,
@@ -5180,6 +5182,220 @@ describe('agent outages', () => {
         { type: 'agent.unreachable' },
       ]),
     ).toBe(true);
+  });
+});
+
+describe('agentQuotaLimit', () => {
+  const at = (minute: number) => new Date(Date.UTC(2026, 11, 2, 13, minute)).toISOString();
+  const NOW = Date.parse(at(30));
+  /** An attempt of `taskId` that ended at `minute`, having started a minute before. */
+  const attempt = (
+    taskId: string,
+    status: Attempt['status'],
+    outcome: Attempt['outcome'],
+    minute: number,
+  ) => ({ taskId, status, outcome, startedAt: at(minute - 1), endedAt: at(minute) });
+  const limited = (taskId: string, minute: number) =>
+    attempt(taskId, 'failed', 'rate_limited', minute);
+  const completed = (taskId: string, minute: number) =>
+    attempt(taskId, 'completed', 'passed', minute);
+  /** The `task.rate_limited` of a limit at `minute`: its Run goes on at `retryMinute`. */
+  const taskLimit = (taskId: string, minute: number, retryMinute: number) => ({
+    type: 'task.rate_limited',
+    ts: at(minute),
+    data: {
+      taskId,
+      agentId: 'coder',
+      retryAt: at(retryMinute),
+      delayMs: (retryMinute - minute) * 60_000,
+      since: at(minute - 1),
+      error: 'You have hit your limit',
+    },
+  });
+  const scout = (id: string, status: Scout['status'], minute: number) => ({
+    id,
+    status,
+    startedAt: at(minute - 1),
+    endedAt: at(minute),
+  });
+  /** The `scout.rate_limited` of a scout, with the CLI's reset time when given. */
+  const scoutLimit = (scoutId: string, minute: number, resetMinute?: number) => ({
+    type: 'scout.rate_limited',
+    ts: at(minute),
+    data: {
+      scoutId,
+      repo: 'acme/app',
+      ...(resetMinute === undefined ? {} : { retryAt: at(resetMinute) }),
+    },
+  });
+
+  it('is out of quota after a limit alone: since the limit, until its Run goes on', () => {
+    expect(agentQuotaLimit([], [], [], NOW)).toBeNull();
+    expect(
+      agentQuotaLimit([completed('t1', 5)], [scout('s1', 'completed', 6)], [], NOW),
+    ).toBeNull();
+    expect(agentQuotaLimit([limited('t1', 10)], [], [taskLimit('t1', 10, 60)], NOW)).toEqual({
+      since: at(10),
+      until: at(60),
+    });
+    // Completed before the limit: out of quota all the same.
+    expect(
+      agentQuotaLimit(
+        [completed('t0', 5), limited('t1', 10)],
+        [scout('s0', 'completed', 7)],
+        [taskLimit('t1', 10, 60)],
+        NOW,
+      ),
+    ).toEqual({ since: at(10), until: at(60) });
+    // A scout's limit alone: until the reset time the CLI gave plus a minute.
+    expect(
+      agentQuotaLimit([], [scout('s1', 'rate_limited', 10)], [scoutLimit('s1', 10, 90)], NOW),
+    ).toEqual({ since: at(10), until: at(91) });
+  });
+
+  it('is not once an attempt or a scout completed after the limit', () => {
+    const events = [taskLimit('t1', 10, 60)];
+    expect(agentQuotaLimit([limited('t1', 10), completed('t2', 20)], [], events, NOW)).toBeNull();
+    expect(
+      agentQuotaLimit([limited('t1', 10)], [scout('s1', 'completed', 20)], events, NOW),
+    ).toBeNull();
+    // Whatever came of it: sent back for rework, or its output not in the agreed format.
+    for (const outcome of ['rework', 'agent_error', null] as const) {
+      expect(
+        agentQuotaLimit(
+          [limited('t1', 10), attempt('t2', 'completed', outcome, 20)],
+          [],
+          events,
+          NOW,
+        ),
+        String(outcome),
+      ).toBeNull();
+    }
+    // A limit after it begins another.
+    expect(
+      agentQuotaLimit(
+        [limited('t1', 10), completed('t2', 15), limited('t3', 20)],
+        [],
+        [...events, taskLimit('t3', 20, 50)],
+        NOW,
+      ),
+    ).toEqual({ since: at(20), until: at(50) });
+  });
+
+  it('is not ended by attempts or scouts that tell nothing of the quota', () => {
+    const attempts = [
+      limited('t1', 10),
+      attempt('t2', 'failed', 'unreachable', 11),
+      attempt('t3', 'failed', 'agent_error', 12),
+      attempt('t4', 'timeout', 'agent_error', 13),
+      attempt('t5', 'stopped', null, 14),
+      attempt('t6', 'interrupted', null, 15),
+      { ...attempt('t7', 'running', null, 16), endedAt: null },
+    ];
+    const scouts = [
+      scout('s1', 'failed', 17),
+      scout('s2', 'interrupted', 18),
+      scout('s3', 'unreachable', 19),
+      { ...scout('s4', 'running', 20), endedAt: null },
+    ];
+    expect(agentQuotaLimit(attempts, scouts, [taskLimit('t1', 10, 60)], NOW)).toEqual({
+      since: at(10),
+      until: at(60),
+    });
+  });
+
+  it('is not once the quota is expected back', () => {
+    const attempts = [limited('t1', 10)];
+    const events = [taskLimit('t1', 10, 60)];
+    expect(agentQuotaLimit(attempts, [], events, Date.parse(at(59)))).toEqual({
+      since: at(10),
+      until: at(60),
+    });
+    expect(agentQuotaLimit(attempts, [], events, Date.parse(at(60)))).toBeNull();
+    expect(agentQuotaLimit(attempts, [], events, Date.parse(at(61)))).toBeNull();
+    // A scout's limit without a reset time: the automatic scout's backoff, 5 minutes for one.
+    const scouts = [scout('s1', 'rate_limited', 10)];
+    const noReset = [scoutLimit('s1', 10)];
+    expect(agentQuotaLimit([], scouts, noReset, Date.parse(at(14)))).toEqual({
+      since: at(10),
+      until: at(15),
+    });
+    expect(agentQuotaLimit([], scouts, noReset, Date.parse(at(15)))).toBeNull();
+  });
+
+  it("counts Runs' and scouts' limits together: since the first, until the newest says", () => {
+    // A scout hit the limit first, then a Run.
+    expect(
+      agentQuotaLimit(
+        [limited('t1', 12)],
+        [scout('s1', 'rate_limited', 5)],
+        [scoutLimit('s1', 5, 100), taskLimit('t1', 12, 72)],
+        NOW,
+      ),
+    ).toEqual({ since: at(5), until: at(72) });
+    // A Run first, then a scout.
+    expect(
+      agentQuotaLimit(
+        [limited('t1', 5)],
+        [scout('s1', 'rate_limited', 12)],
+        [taskLimit('t1', 5, 40), scoutLimit('s1', 12, 100)],
+        NOW,
+      ),
+    ).toEqual({ since: at(5), until: at(101) });
+    // The scouts' backoff counts the agent's scouts in a row that hit a limit: 5, then 10 minutes.
+    expect(
+      agentQuotaLimit(
+        [],
+        [scout('s1', 'rate_limited', 10), scout('s2', 'rate_limited', 22)],
+        [scoutLimit('s1', 10), scoutLimit('s2', 22)],
+        NOW,
+      ),
+    ).toEqual({ since: at(10), until: at(32) });
+    // With the wait given.
+    expect(
+      agentQuotaLimit([], [scout('s1', 'rate_limited', 10)], [scoutLimit('s1', 10)], NOW, {
+        firstMs: 3_600_000,
+        maxMs: 3_600_000,
+        marginMs: 0,
+      }),
+    ).toEqual({ since: at(10), until: at(70) });
+  });
+
+  it("matches each attempt's limit with its task's event recorded from its end on", () => {
+    // The same task hit the limit twice: the newest limit's Run goes on at minute 50.
+    expect(
+      agentQuotaLimit(
+        [limited('t1', 10), limited('t1', 22)],
+        [],
+        [taskLimit('t1', 10, 20), taskLimit('t1', 22, 50)],
+        NOW,
+      ),
+    ).toEqual({ since: at(10), until: at(50) });
+    // Without an event of its own, a limit tells no time the quota is expected back: passed over.
+    expect(agentQuotaLimit([limited('t1', 10)], [], [taskLimit('t2', 10, 60)], NOW)).toBeNull();
+    expect(agentQuotaLimit([limited('t1', 10)], [], [taskLimit('t1', 9, 60)], NOW)).toBeNull();
+    // Nor does another scout's event give a scout's limit its reset time: the backoff instead.
+    expect(
+      agentQuotaLimit(
+        [],
+        [scout('s1', 'rate_limited', 10)],
+        [scoutLimit('s2', 10, 90)],
+        Date.parse(at(12)),
+      ),
+    ).toEqual({ since: at(10), until: at(15) });
+  });
+
+  it('quotaAnsweredAt: the end of the latest attempt or scout that completed', () => {
+    expect(quotaAnsweredAt([], [])).toBe(Number.NEGATIVE_INFINITY);
+    expect(quotaAnsweredAt([limited('t1', 10)], [scout('s1', 'failed', 12)])).toBe(
+      Number.NEGATIVE_INFINITY,
+    );
+    expect(
+      quotaAnsweredAt(
+        [completed('t1', 10), limited('t2', 20)],
+        [scout('s1', 'completed', 15), scout('s2', 'rate_limited', 25)],
+      ),
+    ).toBe(Date.parse(at(15)));
   });
 });
 

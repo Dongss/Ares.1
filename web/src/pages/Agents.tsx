@@ -48,6 +48,7 @@ import {
 import { api } from '../lib/api.js';
 import { formatTime } from '../lib/format.js';
 import { useAction, useReloadOn, useResource } from '../lib/hooks.js';
+import { agentQuotaText } from '../lib/quota.js';
 import { href } from '../lib/router.js';
 
 /** The form open on the page: a new agent's, or an agent's in agents.yaml by id. */
@@ -441,6 +442,7 @@ function AgentTable(props: {
 }) {
   const { agents, totals, clis } = props;
   const dash = <span className="muted">—</span>;
+  const now = new Date();
   return (
     <table className="table agents-table">
       <thead>
@@ -463,6 +465,7 @@ function AgentTable(props: {
           const row = agentPageRow(agent);
           const status = agentStatus(row.state);
           const cliMissing = agentCliMissing(row.cli, clis);
+          const quota = agentQuotaText(agent.quota, now);
           const trial = props.trial(agent);
           const rowClass = [row.state === 'enabled' ? null : 'row-off', trial ? 'has-trial' : null]
             .filter(Boolean)
@@ -487,6 +490,7 @@ function AgentTable(props: {
                 <td>
                   <Badge tone={status.tone}>{status.label}</Badge>
                   {cliMissing && <div className="text-danger hint">{cliMissing}</div>}
+                  {quota && <div className="text-attention hint">{quota}</div>}
                   {row.reason && (
                     <div className={row.state === 'invalid' ? 'text-danger hint' : 'hint'}>
                       {row.reason}

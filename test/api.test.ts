@@ -2464,6 +2464,51 @@ agents:
     expect(h.master.store.listGlobalEventsOfType('agent.unreachable')).toEqual([]);
   });
 
+  it('says which agents are out of quota, since when and until when, across a Master restart', async () => {
+    const master = { rateLimitWait: { firstMs: 600_000, maxMs: 600_000, marginMs: 60_000 } };
+    h = await harness({ master });
+    // The agents out of quota, with theirs; every other one has none.
+    const quotas = async () =>
+      ((await call('GET', '/api/agents')).json as AgentSummary[]).flatMap((a) =>
+        a.quota ? [[a.id, a.quota]] : [],
+      );
+    expect(await quotas()).toEqual([]);
+
+    // The CLI says when its quota comes back.
+    const resetAt = new Date(Date.now() + 2 * 3_600_000).toISOString();
+    h.scripts.coder = () => ({
+      status: 'failed',
+      error: "You've hit your limit",
+      errorKind: 'rate_limited',
+      retryAt: resetAt,
+    });
+    const { id } = h.run('g');
+    await waitFor(
+      () => h?.master.store.listEvents(id).some((e) => e.type === 'task.rate_limited') === true,
+      'the rate limit',
+    );
+    await h.waitStatus(id, 'queued');
+    const [attempt] = h.master.store.listRunAttempts(id);
+    const limit = h.master.store.listEvents(id).find((e) => e.type === 'task.rate_limited');
+    // When the Run goes on: the CLI's reset time plus the margin.
+    expect(limit?.data.retryAt).toBe(new Date(Date.parse(resetAt) + 60_000).toISOString());
+    const quota = { since: attempt?.endedAt, until: limit?.data.retryAt };
+    expect(quota.since).toEqual(expect.any(String));
+    expect(await quotas()).toEqual([['coder', quota]]);
+
+    // Read again from the store by the next Master.
+    const { home, repoDir } = h;
+    await h.close();
+    h = await harness({ home, repoDir, master });
+    expect(await quotas()).toEqual([['coder', quota]]);
+
+    // Tried again at once, the agent completes: its quota is back.
+    expect((await call('POST', `/api/runs/${id}/pause`)).json.status).toBe('paused');
+    expect((await call('POST', `/api/runs/${id}/resume`)).status).toBe(200);
+    await h.waitStatus(id, 'waiting_approval');
+    expect(await quotas()).toEqual([]);
+  });
+
   it('says when the issue of a failed run is redone, only while it waits for that', async () => {
     h = await harness();
     const store = h.master.store;
