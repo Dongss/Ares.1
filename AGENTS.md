@@ -130,7 +130,8 @@ src/
   verify/serve.ts     a stage's service: a free port, the start command in its own process group or a
                       container of the repo's image, the wait, the stop; the sweep of leftover ones
   verify/trial.ts     trial runs of a repo's setup and verify commands and of its service from the
-                      dashboard, kept in memory, and the sweep of the worktrees they leave behind
+                      dashboard, kept in memory, and the sweep of the worktrees and temporary
+                      directories they leave behind
   verify/run-script.ts `ares1-run`, with which the coding, review and acceptance agents of a repo
                       with an image run the project's commands in its container: the script and
                       its env-file of names, in the Run's directory under the data directory
@@ -216,8 +217,9 @@ test/
     proposals a human may start over (`proposalRestartable`) or edit (`proposalEditable`), which local proposals are a
     human's own drafts, never auto-accepted nor holding the scout back (`authorDecides`), raw log
     retention (`runRawLogsExpired` /
-    `scoutRawLogExpired`), leftover worktrees (`leftoverWorkspaces`), how trial worktrees are named
-    and which are left over (`trialWorktreeName` / `leftoverTrialWorktrees`), which Runs'
+    `scoutRawLogExpired`), leftover worktrees (`leftoverWorkspaces`), how trial worktrees and their
+    temporary directories are named and which are left over (`trialWorktreeName` /
+    `leftoverTrialWorktrees`), which Runs'
     temporary directories under the home's tmp/ are left over (`leftoverRunTmpDirs`), which template a repo's
     Runs get by id, the home directory's or the repo's own (`resolveTemplate`), where a repo's
     requirements come from, GitHub, GitLab or the local backlog (`requirementSource`: a name in

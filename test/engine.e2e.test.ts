@@ -889,12 +889,14 @@ describe("engine: removing the Runs' temporary directories", () => {
   it("removes the leftover ones of Runs not executing at start, never a trial's", async () => {
     const home = tmpDir('ares1-home-');
     const left = join(home, 'tmp', 'run-0123456789');
-    const trial = join(home, 'tmp', 'trial-demo-beef');
     writeFile(join(left, 'deep', 'left.txt'), 'x\n');
-    writeFile(join(trial, 'left.txt'), 'x\n');
     h = await harness({ home });
     await waitFor(() => !existsSync(left), 'the sweep at start');
-    // The trials remove their own.
+    // A trial's is the trials' to remove (their own sweep at start takes those left behind),
+    // never the engine's.
+    const trial = join(home, 'tmp', 'trial-demo-beef');
+    writeFile(join(trial, 'left.txt'), 'x\n');
+    await h.master.engine.sweepLeftoverRunTmpDirs();
     expect(readdirSync(trial)).toEqual(['left.txt']);
     // Again, nothing more to remove: fine.
     await h.master.engine.sweepLeftoverRunTmpDirs();

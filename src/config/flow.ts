@@ -247,7 +247,8 @@ const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set([
   'CI',
   'FORCE_COLOR',
   'NO_COLOR',
-  // Set by the Master to the Run's own temporary directory (agentEnv), removed with the Run.
+  // Set by the Master to the Run's own temporary directory, or the trial's (agentEnv), removed
+  // with it.
   'TMPDIR',
   // Where programs and the agent CLIs' logins are found.
   'PATH',
@@ -2114,7 +2115,8 @@ function trialRepoOf(name: string, prefix: string): string | null {
  * the entries of worktrees/, those named like a trial's (`TRIAL_WORKTREE_PREFIX`) but of no repo
  * trying its commands now (`trying`, repo ids). A trial deletes its worktree before it counts as
  * over, so a repo that is not trying has no worktree of its own left in use. A name the repo
- * cannot be read from is nobody's.
+ * cannot be read from is nobody's. The same rule picks the trials' leftover temporary directories
+ * among the entries of tmp/, named as their worktrees are.
  */
 export function leftoverTrialWorktrees(
   names: readonly string[],
@@ -2133,7 +2135,8 @@ export function leftoverTrialWorktrees(
  * nothing that uses its directory, and makes it again before it does; one that stopped without
  * removing it (a failed Run keeping its worktree, a paused one, a Master that crashed) would keep
  * it for good. Those named like a trial's (`TRIAL_WORKTREE_PREFIX`) stay: they are the trials',
- * which remove their own. Anything else there is nobody's and goes too.
+ * which remove their own, and the trials' sweep those left behind. Anything else there is
+ * nobody's and goes too.
  */
 export function leftoverRunTmpDirs(
   names: readonly string[],

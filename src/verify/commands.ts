@@ -88,11 +88,11 @@ export interface CommandContainer {
    */
   network?: string;
   /**
-   * The Run's temporary directory (`runTmpDir`), an absolute path: mounted at its own path besides
-   * the worktree, and the container's TMPDIR (`containerCommandEnv`), so that what the command
-   * leaves there goes with the Run, as on this machine. The looks into the image after a failure
-   * mount it too. Unset (a trial, the checks of a merge from the remote), the container keeps the
-   * image's own temporary directory and mounts the worktree alone.
+   * The Run's temporary directory (`runTmpDir`), or a trial's, an absolute path: mounted at its
+   * own path besides the worktree, and the container's TMPDIR (`containerCommandEnv`), so that
+   * what the command leaves there goes with the Run or the trial, as on this machine. The looks
+   * into the image after a failure mount it too. Unset (the checks of a merge from the remote),
+   * the container keeps the image's own temporary directory and mounts the worktree alone.
    */
   tmpDir?: string;
 }

@@ -91,7 +91,7 @@ export function agentEnv(
 export interface AgentEnvOptions {
   /** First in PATH: the directory holding the agent's `ares1-run`. */
   binDir?: string;
-  /** TMPDIR: the Run's temporary directory (`runTmpDir`), which the caller makes. */
+  /** TMPDIR: the Run's temporary directory (`runTmpDir`), or a trial's, which the caller makes. */
   tmpDir?: string;
 }
 

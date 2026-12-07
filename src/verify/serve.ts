@@ -56,8 +56,9 @@ import {
 
 /**
  * A container of the repo's image the service runs in instead of this machine's /bin/sh: the
- * image, the docker executable, the repo's variables and the Run's temporary directory (mounted
- * at its own path, the service's TMPDIR) of the commands' container (`commandContainer`), with a
+ * image, the docker executable, the repo's variables and the Run's or the trial's temporary
+ * directory (mounted at its own path, the service's TMPDIR) of the commands' container
+ * (`commandContainer`), with a
  * name and labels of its own.
  */
 export interface ServiceContainer extends Omit<CommandContainer, 'network'> {
