@@ -1935,6 +1935,12 @@ export function outageTold(events: readonly Pick<EventRow, 'type'>[]): boolean {
 export const CLI_VERSION_TIMEOUT_MS = 10_000;
 
 /**
+ * How long a trial run of an agent (a tiny task in an empty temporary directory, to tell whether
+ * the agent can be used) may take; past it, it is stopped and counts as `timeout`.
+ */
+export const AGENT_TRIAL_TIMEOUT_MS = 3 * 60_000;
+
+/**
  * How often the Master looks at the clock to tell whether the machine slept. Its timers run on a
  * clock that stops while the machine sleeps, so a look due during a sleep comes only once the
  * machine is awake again, the wall clock having moved on by the whole sleep.

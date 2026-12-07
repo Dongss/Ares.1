@@ -143,6 +143,11 @@ export interface ProcessOutcome {
   ended: 'exit' | 'stopped' | 'timeout' | 'spawn_error';
   stderrTail: string;
   spawnError?: string;
+  /**
+   * With `spawn_error`: the error's code (`err.code`), e.g. ENOENT when there is no such
+   * executable, EACCES when it cannot be executed.
+   */
+  spawnErrorCode?: string;
 }
 
 export interface RunningProcess {
@@ -197,7 +202,7 @@ export function runProcess(opts: ProcessOptions): RunningProcess {
       resolve(outcome);
     };
 
-    child.on('error', (err) => {
+    child.on('error', (err: NodeJS.ErrnoException) => {
       exited = true;
       finish({
         exitCode: null,
@@ -205,6 +210,7 @@ export function runProcess(opts: ProcessOptions): RunningProcess {
         ended: 'spawn_error',
         stderrTail,
         spawnError: err.message,
+        ...(typeof err.code === 'string' ? { spawnErrorCode: err.code } : {}),
       });
     });
 

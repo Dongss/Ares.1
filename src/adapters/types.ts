@@ -76,6 +76,12 @@ export interface AgentResult {
   errorKind?: 'rate_limited' | 'unreachable';
   /** With `rate_limited`: when the quota comes back (ISO time), if the CLI said. */
   retryAt?: string;
+  /**
+   * The CLI could not be started because its executable does not exist (ENOENT at spawn), with
+   * status `failed`. Only tells a trial run's kind (`trialFailureKind`); the engine goes by
+   * `errorKind` and counts this as any other agent error.
+   */
+  notInstalled?: true;
   exitCode: number | null;
 }
 

@@ -211,6 +211,7 @@ test/
     how often the Master looks at the clock, which gap between two looks is a sleep of the
     machine and which sleeps are one (`SLEEP_CHECK_MS` / `SLEEP_GAP_MS` / `SLEEP_MERGE_MS`),
     how long a CLI's `--version` may take when the Master checks for it (`CLI_VERSION_TIMEOUT_MS`),
+    how long a trial run of an agent may take (`AGENT_TRIAL_TIMEOUT_MS`),
     the redo wait of issues and local proposals (`redoDelayMs` / `redoDueAfter` / `redoDueAt` /
     `proposalRedoDueAt`), how many Runs a requirement gets (`attemptsAllowed`), which local
     proposals a human may start over (`proposalRestartable`) or edit (`proposalEditable`), which local proposals are a

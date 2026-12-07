@@ -454,6 +454,7 @@ describe('CodexAdapter', () => {
     expect(result.status).toBe('failed');
     expect(result.error).toMatch(/无法启动 \/nonexistent\/codex/);
     expect(result).not.toHaveProperty('errorKind');
+    expect(result.notInstalled).toBe(true);
 
     setLang('en');
     const en = await new CodexAdapter('/nonexistent/codex').start(input('x')).result;

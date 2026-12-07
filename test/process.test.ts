@@ -273,10 +273,30 @@ describe('runProcess', () => {
     expect(proc.pid).toBeUndefined();
     const outcome = await proc.done;
 
-    expect(outcome).toMatchObject({ exitCode: null, signal: null, ended: 'spawn_error' });
+    expect(outcome).toMatchObject({
+      exitCode: null,
+      signal: null,
+      ended: 'spawn_error',
+      spawnErrorCode: 'ENOENT',
+    });
     expect(outcome.spawnError).toContain('ENOENT');
     // Nothing to stop.
     await proc.stop();
+  });
+
+  it("reports the spawn error's code: EACCES for a file that cannot be executed", async () => {
+    const dir = tmp();
+    const bin = join(dir, 'not-executable');
+    writeFile(bin, '#!/bin/sh\necho hi\n');
+    const outcome = await runProcess({
+      bin,
+      args: [],
+      cwd: dir,
+      timeoutMs: 10_000,
+      logPath: join(dir, 'agent.log'),
+    }).done;
+
+    expect(outcome).toMatchObject({ ended: 'spawn_error', spawnErrorCode: 'EACCES' });
   });
 
   it('stop() SIGKILLs group members that ignore SIGTERM after the leader has exited', async () => {

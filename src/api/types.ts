@@ -979,6 +979,53 @@ export interface AgentInUse {
   uses: AgentUses;
 }
 
+/**
+ * Why a trial run of an agent did not succeed, and so what a human has to do about it:
+ * - `not_installed`: its CLI is not on this machine: starting it found no such executable
+ *   (ENOENT), or the check of the CLIs had already found none, and then nothing was started.
+ *   Install the CLI, or point config.yaml's `bins` at it;
+ * - `auth`: the CLI is not logged in, or its account may not use the API or the model (an
+ *   invalid API key, 401, 403, an expired token). Log in again;
+ * - `rate_limited`: out of quota or rate-limited. Wait for the quota to come back;
+ * - `unreachable`: the request never reached the agent's API, or the API did not handle it
+ *   (network refused, no connection, overloaded). Check the network or proxy;
+ * - `timeout`: no answer within the trial's time (`AGENT_TRIAL_TIMEOUT_MS`);
+ * - `failed`: any other failure; its message tells what.
+ */
+export type AgentTrialKind =
+  | 'not_installed'
+  | 'auth'
+  | 'rate_limited'
+  | 'unreachable'
+  | 'timeout'
+  | 'failed';
+
+/**
+ * A trial run of an agent: a tiny task through its CLI, in an empty temporary directory, to tell
+ * whether the agent can be used on this machine now.
+ */
+export interface AgentTrialResult {
+  /** The CLI finished the task; with false, `kind` tells why not. */
+  ok: boolean;
+  /** How long it took, from asking to the answer, in milliseconds. */
+  durationMs: number;
+  /**
+   * What it cost in US dollars: as the CLI reported it, else estimated from the agent's `price`;
+   * omitted when neither tells (unknown, not free).
+   */
+  costUsd?: number;
+  /** The model the CLI said it used, e.g. the full id behind an alias; omitted when it did not. */
+  model?: string;
+  /** Why it did not succeed; omitted when `ok`. */
+  kind?: AgentTrialKind;
+  /**
+   * The CLI's error, or what went wrong, in short, through `redactForGitHub` before it is cut
+   * short: the user's home directory as `~`, secret values masked. Omitted when there is nothing
+   * to say.
+   */
+  message?: string;
+}
+
 /** GET /api/health */
 export interface HealthView {
   ok: boolean;
