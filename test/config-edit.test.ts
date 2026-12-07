@@ -316,6 +316,58 @@ describe('editRepoSource', () => {
     expect(raw(out).github?.repos?.site).toEqual({ template: 'plain', auto_merge: true });
   });
 
+  it("writes the scout's fallback agents, keeping the comments of the lines that stay", () => {
+    const input: RepoSourceInput = {
+      platform: 'github',
+      issues_repo: 'me/app',
+      template: 'self-dev',
+      scout: { agent: 'claude', fallback_agents: ['codex', 'haiku'], auto: true },
+      auto_accept: { max_risk: 'low' },
+      push: true,
+    };
+    const out = edit(CONFIG, 'app', input);
+    expect(raw(out).github?.repos?.app).toMatchObject({
+      scout: { agent: 'claude', fallback_agents: ['codex', 'haiku'], auto: true },
+    });
+    // Written right after the agent, in the order given.
+    expect(out).toContain(
+      '      scout:\n        agent: claude # read-only\n        fallback_agents: [ codex, haiku ]\n        auto: true\n',
+    );
+    expect(out).toContain('# the main repo');
+    expect(out).toContain('# max_size: M');
+    expect(out).toContain('push: true # push after merge');
+
+    // A list written by hand as a block, with comments: changed or not, it stays a block, and the
+    // comments around it stay (yaml puts the one after the key on a line of its own).
+    const byHand = CONFIG.replace(
+      '        agent: claude          # read-only\n',
+      '        agent: claude          # read-only\n' +
+        '        # when claude is out of quota\n' +
+        '        fallback_agents:       # in this order\n' +
+        '          - codex\n',
+    );
+    const reordered = edit(byHand, 'app', input);
+    expect(raw(reordered).github?.repos?.app).toMatchObject({
+      scout: { fallback_agents: ['codex', 'haiku'] },
+    });
+    expect(reordered).toContain('        # when claude is out of quota\n        fallback_agents:');
+    expect(reordered).toContain('# in this order');
+    expect(reordered).toContain('          - codex\n          - haiku\n        auto: true\n');
+    expect(reordered).toContain('agent: claude # read-only');
+    const same = { ...input, scout: { agent: 'claude', fallback_agents: ['codex'], auto: true } };
+    const kept = edit(byHand, 'app', same);
+    expect(kept).toContain('        # when claude is out of quota\n        fallback_agents:');
+    expect(kept).toContain('# in this order');
+    expect(kept).toContain('          - codex\n        auto: true\n');
+    expect(raw(kept).github?.repos?.app).toMatchObject({ scout: { fallback_agents: ['codex'] } });
+
+    // None left: the field goes, so the schema's default (none) applies.
+    const none = edit(byHand, 'app', { ...input, scout: { agent: 'claude', auto: true } });
+    expect(raw(none).github?.repos?.app).toMatchObject({ scout: { agent: 'claude', auto: true } });
+    expect(none).not.toContain('fallback_agents');
+    expect(none).toContain('agent: claude # read-only');
+  });
+
   it('removes the scout for scout: null', () => {
     const out = edit(CONFIG, 'app', {
       platform: 'github',
@@ -512,6 +564,7 @@ describe('saveRepoSource', () => {
   coder: { cli: fake, model: coder }
   reviewer: { cli: fake, model: reviewer }
   scout: { cli: claude-code, model: haiku }
+  spare: { cli: codex, model: gpt-5 }
   writer: { cli: cursor-agent, model: auto }
   off: { cli: claude-code, model: haiku, enabled: false }
 `;
@@ -636,6 +689,36 @@ github:
       '侦察要以只读方式运行，Agent writer 的 CLI cursor-agent 不支持，请换用 claude-code、codex 的 Agent',
     ]);
     expect(readFileSync(paths.configFile, 'utf8')).toBe(SAVED);
+    expect(leftovers(paths.home)).toEqual([]);
+  });
+
+  it('saves fallback agents, and refuses those that cannot scout', () => {
+    const { paths, watcher, save } = home(SAVED);
+    const scouted = (fallback_agents: string[]): RepoSourceInput => ({
+      platform: 'github',
+      template: 'dev',
+      scout: { agent: 'scout', fallback_agents },
+      push: true,
+    });
+    expect(refusal(() => save('app', scouted(['writer', 'ghost', 'scout'])))).toEqual([
+      '侦察要以只读方式运行，后备 Agent writer 的 CLI cursor-agent 不支持，请换用 claude-code、codex 的 Agent',
+      '侦察的后备 Agent ghost 不存在或未启用',
+      '侦察的后备 Agent scout 就是 scout.agent 本身，换不了：从 fallback_agents 里删掉它',
+    ]);
+    expect(readFileSync(paths.configFile, 'utf8')).toBe(SAVED);
+
+    expect(save('app', scouted(['spare']))).toBe(true);
+    expect(watcher.current.master.github?.repos.app?.scout?.fallback_agents).toEqual(['spare']);
+    const text = readFileSync(paths.configFile, 'utf8');
+    // The comments of the lines that stay are still there.
+    expect(text).toContain('# my Master');
+    expect(text).toContain('# issues on GitHub');
+    expect(text).toContain('template: dev # the template of its Runs');
+    expect(raw(text).github?.repos?.app).toEqual({
+      template: 'dev',
+      scout: { agent: 'scout', fallback_agents: ['spare'] },
+      push: true,
+    });
     expect(leftovers(paths.home)).toEqual([]);
   });
 

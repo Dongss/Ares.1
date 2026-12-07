@@ -127,7 +127,8 @@ export function agentIds(text: string): string[] {
  * Where the configuration uses agent `id`: the stages of every template file that name it in
  * `agent` or `agent_candidates` (`stageAgentIds`), the home directory's and the repos' own, valid
  * or not (one that names a disabled agent is invalid until the agent is enabled again), with the
- * version in use of a repo's file that now fails; and the repos whose scout it is.
+ * version in use of a repo's file that now fails; and the repos whose scout it is, or one of whose
+ * scout's fallback agents.
  */
 export function agentUses(
   config: Pick<LoadedConfig, 'master' | 'templateFiles' | 'repoTemplates'>,
@@ -147,7 +148,10 @@ export function agentUses(
   const scouts: AgentScoutUse[] = [];
   for (const source of ['github', 'gitlab', 'backlog'] as const) {
     for (const [repo, settings] of Object.entries(config.master[source]?.repos ?? {})) {
-      if (settings.scout?.agent === id) scouts.push({ repo, source });
+      if (settings.scout?.agent === id) scouts.push({ repo, source, fallback: false });
+      else if (settings.scout?.fallback_agents.includes(id)) {
+        scouts.push({ repo, source, fallback: true });
+      }
     }
   }
   return { templates, scouts };
@@ -212,12 +216,18 @@ function placesOf(uses: AgentUses): string[] {
       en: `${use.stages.length === 1 ? 'stage' : 'stages'} ${stages} of template ${name} (${where})`,
     });
   });
-  const scouts = uses.scouts.map((use) =>
-    t({
-      zh: `仓库 ${use.repo} 的侦察（config.yaml 的 ${use.source}.repos.${use.repo}.scout.agent）`,
-      en: `the scout of repo ${use.repo} (${use.source}.repos.${use.repo}.scout.agent in config.yaml)`,
-    }),
-  );
+  const scouts = uses.scouts.map((use) => {
+    const key = `${use.source}.repos.${use.repo}.scout.${use.fallback ? 'fallback_agents' : 'agent'}`;
+    return use.fallback
+      ? t({
+          zh: `仓库 ${use.repo} 的侦察的后备 Agent（config.yaml 的 ${key}）`,
+          en: `a fallback agent of the scout of repo ${use.repo} (${key} in config.yaml)`,
+        })
+      : t({
+          zh: `仓库 ${use.repo} 的侦察（config.yaml 的 ${key}）`,
+          en: `the scout of repo ${use.repo} (${key} in config.yaml)`,
+        });
+  });
   return [...templates, ...scouts];
 }
 

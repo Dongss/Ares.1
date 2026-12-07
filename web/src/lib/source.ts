@@ -122,22 +122,63 @@ export interface ScoutAgentOption {
 
 /**
  * The agents that can scout: enabled ones (`ConfigView.agents`) of a CLI that can run read-only
- * (`ConfigView.clis`), in agents.yaml's order. `current`, the scout agent the entry names, is
- * offered too when it is not one of them, marked unusable.
+ * (`ConfigView.clis`), in agents.yaml's order. `current`, the scout agent the entry names (or its
+ * fallback agents), is offered too when it is not one of them, marked unusable.
  */
 export function scoutAgentOptions(
   view: Pick<ConfigView, 'agents' | 'clis'>,
-  current?: string,
+  current?: string | readonly string[],
 ): ScoutAgentOption[] {
   const readOnly = new Set(view.clis.filter((c) => c.readOnly).map((c) => c.cli));
   const options: ScoutAgentOption[] = view.agents
     .filter((a) => readOnly.has(a.cli))
     .map((a) => ({ id: a.id, cli: a.cli, usable: true }));
-  if (current && !options.some((o) => o.id === current)) {
-    const agent = view.agents.find((a) => a.id === current);
-    options.push({ id: current, cli: agent?.cli ?? '', usable: false });
+  const set = typeof current === 'string' ? [current] : (current ?? []);
+  for (const id of set) {
+    if (!id || options.some((o) => o.id === id)) continue;
+    const agent = view.agents.find((a) => a.id === id);
+    options.push({ id, cli: agent?.cli ?? '', usable: false });
   }
   return options;
+}
+
+/**
+ * The agents the form offers to add to the scout's fallback agents: those that can scout, neither
+ * the scout's agent nor one of its fallback agents already.
+ */
+export function fallbackAgentChoices(
+  options: readonly ScoutAgentOption[],
+  form: Pick<SourceForm, 'scoutAgent' | 'scoutFallbackAgents'>,
+): ScoutAgentOption[] {
+  return options.filter(
+    (o) => o.usable && o.id !== form.scoutAgent && !form.scoutFallbackAgents.includes(o.id),
+  );
+}
+
+/**
+ * The form with `agent` as the scout's agent: taken out of its fallback agents if it was one, since
+ * the scout would only switch to itself.
+ */
+export function withScoutAgent<F extends Pick<SourceForm, 'scoutAgent' | 'scoutFallbackAgents'>>(
+  form: F,
+  agent: string,
+): F {
+  return {
+    ...form,
+    scoutAgent: agent,
+    scoutFallbackAgents: form.scoutFallbackAgents.filter((id) => id !== agent),
+  };
+}
+
+/** The fallback agents with the one at `index` a place earlier, the order the scout takes them. */
+export function fallbackAgentRaised(agents: readonly string[], index: number): string[] {
+  const list = [...agents];
+  const agent = list[index];
+  const before = list[index - 1];
+  if (index <= 0 || agent === undefined || before === undefined) return list;
+  list[index - 1] = agent;
+  list[index] = before;
+  return list;
 }
 
 export function scoutAgentLabel(option: ScoutAgentOption): string {
@@ -203,6 +244,8 @@ export interface SourceForm {
   template: string;
   /** The scout's agent; empty: no scouting. */
   scoutAgent: string;
+  /** `fallback_agents`, in the order the scout switches to them. */
+  scoutFallbackAgents: string[];
   scoutAuto: boolean;
   scoutIntervalMinutes: string;
   scoutMaxProposals: string;
@@ -243,6 +286,7 @@ export function sourceFormInit(
     issuesRepo: host?.issuesRepo ?? '',
     template: s?.template ?? sourceTemplateOptions(view, repo)[0]?.id ?? '',
     scoutAgent: s?.scout?.agent ?? '',
+    scoutFallbackAgents: [...(s?.scout?.fallback_agents ?? d.scout.fallback_agents)],
     scoutAuto: s?.scout?.auto ?? d.scout.auto,
     scoutIntervalMinutes: String(s?.scout?.interval_minutes ?? d.scout.interval_minutes),
     scoutMaxProposals: String(s?.scout?.max_proposals ?? d.scout.max_proposals),
@@ -274,6 +318,7 @@ export function sourceRequest(form: SourceForm): RepoSourceInput {
 
   if (form.scoutAgent) {
     const scout: NonNullable<RepoSourceFieldsInput['scout']> = { agent: form.scoutAgent };
+    if (form.scoutFallbackAgents.length > 0) scout.fallback_agents = [...form.scoutFallbackAgents];
     if (form.scoutAuto !== d.scout.auto) scout.auto = form.scoutAuto;
     const interval = numberOf(form.scoutIntervalMinutes);
     if (interval !== undefined && interval !== d.scout.interval_minutes) {
@@ -423,10 +468,12 @@ export function sourceRemotesNote(
 
 /**
  * What is sure to be refused, told before the form is sent: GitLab without `issues_repo`, a pull
- * or merge request without `push`, no template, a scout agent that cannot scout, and a local
- * backlog repo's push to a remote whose name git would not take (`gitRemoteNameProblem`) or that
- * its clone does not have, among `remotes` once they are known (`sourceRemoteProblem`). The Master
- * checks everything again, so an empty list does not mean it will take the settings.
+ * or merge request without `push`, no template, a scout agent or fallback agent that cannot scout
+ * (`scoutAgents`: the options with those the entry names, `scoutAgentOptions`), a fallback agent
+ * that is the scout agent itself, and a local backlog repo's push to a remote whose name git would
+ * not take (`gitRemoteNameProblem`) or that its clone does not have, among `remotes` once they are
+ * known (`sourceRemoteProblem`). The Master checks everything again, so an empty list does not mean
+ * it will take the settings.
  */
 export function sourceFormProblems(
   form: SourceForm,
@@ -454,6 +501,26 @@ export function sourceFormProblems(
         en: `The scout agent ${agent.id} cannot scout: the scout needs an enabled agent that can run read-only`,
       }),
     );
+  }
+  if (form.scoutAgent) {
+    for (const id of form.scoutFallbackAgents) {
+      const fallback = scoutAgents.find((a) => a.id === id);
+      if (id === form.scoutAgent) {
+        problems.push(
+          t({
+            zh: `后备 Agent ${id} 就是侦察 Agent 本身，从后备里移除它`,
+            en: `The fallback agent ${id} is the scout agent itself; remove it from the fallbacks`,
+          }),
+        );
+      } else if (!fallback?.usable) {
+        problems.push(
+          t({
+            zh: `后备 Agent ${id} 用不了：侦察要用启用的、能以只读方式运行的 Agent`,
+            en: `The fallback agent ${id} cannot scout: the scout needs an enabled agent that can run read-only`,
+          }),
+        );
+      }
+    }
   }
   const remote = form.remote.trim();
   if (form.platform === 'backlog' && form.push && remote !== '') {

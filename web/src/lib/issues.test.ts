@@ -12,6 +12,7 @@ import {
   budgetText,
   CATEGORY,
   deliveryText,
+  fallbackAgentText,
   GITHUB,
   gapsByGoal,
   gapsHeading,
@@ -26,6 +27,8 @@ import {
   RISK,
   remoteSyncLines,
   SCOUT_STATUS,
+  scoutAgentsText,
+  scoutFallbackText,
   scoutGoalBlocker,
   scoutGoalText,
   scoutPlan,
@@ -120,9 +123,13 @@ describe('config.yaml examples', () => {
 });
 
 describe('issues display', () => {
+  afterEach(() => setLang('zh'));
+
   it('describes the scout plan and why it waits', () => {
     const scout = {
       agent: 'a',
+      fallbackAgents: [],
+      fallback: null,
       auto: true,
       intervalMinutes: 0,
       maxProposals: 5,
@@ -159,6 +166,36 @@ describe('issues display', () => {
         now,
       ),
     ).toBe('侦察遇到额度用尽或限流，等额度恢复（11-20 09:01 之后）');
+  });
+
+  it('names the fallback agents, and the one the latest scout ran with', () => {
+    const scout = { agent: 'a', fallbackAgents: [], fallback: null, running: false };
+    expect(scoutAgentsText(scout)).toBe('a');
+    expect(scoutAgentsText({ ...scout, fallbackAgents: ['b', 'c'] })).toBe(
+      'a（额度用尽时依次换用 b、c）',
+    );
+    expect(scoutFallbackText(scout)).toBeNull();
+    const ran = { ...scout, fallback: { agent: 'c', from: ['a', 'b'] } };
+    expect(scoutFallbackText(ran)).toBe('上次侦察用的是后备 Agent c（a、b 额度用尽）');
+    expect(scoutFallbackText({ ...ran, running: true })).toBe(
+      '正在用后备 Agent c（a、b 额度用尽）侦察',
+    );
+    expect(fallbackAgentText('b', [])).toBe('后备 Agent b');
+
+    setLang('en');
+    const texts = [
+      scoutAgentsText({ ...scout, fallbackAgents: ['b', 'c'] }),
+      scoutFallbackText(ran),
+      scoutFallbackText({ ...ran, running: true }),
+      fallbackAgentText('b', ['a']),
+    ];
+    expect(texts).toEqual([
+      'a (then b, c when out of quota)',
+      'The last scout ran with the fallback agent c (a, b out of quota)',
+      'Scouting with the fallback agent c (a, b out of quota)',
+      'the fallback agent b (a out of quota)',
+    ]);
+    for (const text of texts) expect(text).not.toMatch(/[一-鿿]/);
   });
 
   it("says why a scout takes no direction while an iteration is under way, and shows a scout's", () => {
@@ -316,6 +353,8 @@ describe('issues display in English', () => {
   const cjk = /[\u4e00-\u9fff]/;
   const scout = {
     agent: 'a',
+    fallbackAgents: [],
+    fallback: null,
     auto: true,
     intervalMinutes: 60,
     maxProposals: 5,

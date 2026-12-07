@@ -174,6 +174,7 @@ API：
 | `issues_repo` | `issues_repo` | 只有 GitHub、GitLab 有。GitHub 可留空（由 gh 按仓库的远端推断），写 `owner/name`；GitLab 必填，写 `group/name` 或 `group/subgroup/name` |
 | 模板 | `template` | 从数据目录的模板和这个仓库自带的模板里选；仓库自带的和数据目录同 id 的只列数据目录那份（Run 用的就是它），选项后面写着来自哪里 |
 | 侦察 `agent` | `scout.agent` | 选「不侦察」就不写 `scout`；只列已启用、CLI 能以只读方式运行的 Agent（`GET /api/config` 的 `clis` 里 `readOnly` 为 true 的），一个都没有时写明原因 |
+| `fallback_agents` | `scout.fallback_agents` | 选了侦察 Agent 才显示。侦察的 Agent 额度用尽时按这个顺序换下一个（见「接入 GitHub」里侦察的后备 Agent）：从下拉框里添加，只列已启用、能只读运行、又不是侦察 Agent 本身的 Agent；列表里每个可以「上移」或「移除」。换侦察 Agent 时，新选的如果在后备里，就从后备里去掉 |
 | `auto`、`interval_minutes`、`max_proposals` | `scout.auto` 等 | 选了侦察 Agent 才显示 |
 | `max_risk`、`max_size`、`max_per_day` | `auto_accept.*` | `max_per_day` 留空表示不限 |
 | `auto_merge`、`max_run_attempts` | 同名 | |
@@ -182,15 +183,15 @@ API：
 | `remote` | `remote` | 只有本地提案池有，勾上 `push` 才显示：本机仓库的 git 远端名（`git remote` 列出的），留空就是 `origin`。输入框可以从本机仓库现有的远端里选，下面列出每个远端的名字和地址 |
 | `deliver` | `deliver` | 只有 GitHub、GitLab 有；在 GitHub 上是 `push` 或 `pr`，在 GitLab 上是 `push` 或 `mr` |
 
-- 只把和默认值不同的项写进文件（默认值：`auto_accept.max_risk: none`、`auto_accept.max_size: L`、`auto_merge: false`、`max_run_attempts: 3`、`scout.auto: true`、`scout.interval_minutes: 0`、`scout.max_proposals: 5`、`push: false`、`deliver: push`、`remote: origin`），留空的数字和留空的 `remote` 也不写，`config.yaml` 保持简洁；效果和写上默认值一样。
+- 只把和默认值不同的项写进文件（默认值：`auto_accept.max_risk: none`、`auto_accept.max_size: L`、`auto_merge: false`、`max_run_attempts: 3`、`scout.fallback_agents` 为空、`scout.auto: true`、`scout.interval_minutes: 0`、`scout.max_proposals: 5`、`push: false`、`deliver: push`、`remote: origin`），留空的数字和留空的 `remote` 也不写，`config.yaml` 保持简洁；效果和写上默认值一样。
 - 换平台时表单里填过的其他项都留着，换回来还在；只是保存时只带选定平台有的字段。
 - 本地提案池取消勾选 `push` 时 `remote` 输入框隐藏，条目里原来的 `remote` 照样写回文件，再勾上时还在；这时填的不是合法远端名的不写。
-- 有些问题在发出去之前就能看出来，表单上用提醒色逐条列出，并且「保存」按钮不能点：选了 GitLab 却没填 `issues_repo`、`deliver` 选了 `pr` / `mr` 却没勾 `push`、本地提案池勾了 `push` 而 `remote` 不是合法的 git 远端名（只能有英文字母、数字和 `.` `_` `-`，不能以 `-` 或 `.` 开头等，和 `config.yaml` 的校验一样）或者本机仓库没有这个远端（列出现有的远端；一个远端都没有时提示先 `git remote add`）、没有模板可选、已经设置的侦察 Agent 不能只读运行或已不存在。
+- 有些问题在发出去之前就能看出来，表单上用提醒色逐条列出，并且「保存」按钮不能点：选了 GitLab 却没填 `issues_repo`、`deliver` 选了 `pr` / `mr` 却没勾 `push`、本地提案池勾了 `push` 而 `remote` 不是合法的 git 远端名（只能有英文字母、数字和 `.` `_` `-`，不能以 `-` 或 `.` 开头等，和 `config.yaml` 的校验一样）或者本机仓库没有这个远端（列出现有的远端；一个远端都没有时提示先 `git remote add`）、没有模板可选、已经设置的侦察 Agent 或后备 Agent 不能只读运行或已不存在、后备 Agent 就是侦察 Agent 本身。
 - 本机仓库的远端是表单打开时读的（`GET /api/repos/:id/remotes`，见下面的「API」）。在终端里加了远端之后点远端列表后面的「重新读取远端」，不用关掉表单。读不出来时（目录没了、git 出错）表单写明读不到，不拦保存，由 Master 保存时检查。
 - 保存成功后表单收起，仓库列表和配置都重新读取，「需求来源」一行显示新的来源。
 - Master 拒绝时（400）表单不收起，`problems` 逐条列在表单上；配置当前就加载不了（409）时显示 Master 给的原因，先去「配置」页看是哪里出错、手动改好。
 
-已经设置但现在无效的模板或侦察 Agent（比如模板文件删了、Agent 停用了）在下拉框里照样列出，标着「不存在或无效」「不能只读运行」或「不存在或未启用」，方便看出现在的设置是什么、换一个。
+已经设置但现在无效的模板、侦察 Agent 或后备 Agent（比如模板文件删了、Agent 停用了）在下拉框或后备列表里照样列出，标着「不存在或无效」「不能只读运行」或「不存在或未启用」，方便看出现在的设置是什么、换一个。
 
 #### API
 
@@ -229,7 +230,7 @@ Master 这样改写 `config.yaml`：
 换上去之前，Master 把改好的文件按加载规则完整加载一遍（用现在的 `agents.yaml`、数据目录的 `workflows/` 和各仓库自带的模板），有下面这些问题时返回 400，`config.yaml` 不变：
 
 - 整个 `config.yaml` 校验不通过。
-- 这个仓库在 `github.repos`、`gitlab.repos`、`backlog.repos` 任何一处下有错：模板不存在（仓库自带的模板也算，见「仓库自带的流程模板」），侦察用的 Agent 不存在或没启用，`deliver: pr` / `deliver: mr` 没有 `push: true`，`gitlab` 少了 `issues_repo`，本地提案池 `push: true` 而本机仓库没有 `remote` 这个远端等。
+- 这个仓库在 `github.repos`、`gitlab.repos`、`backlog.repos` 任何一处下有错：模板不存在（仓库自带的模板也算，见「仓库自带的流程模板」），侦察用的 Agent 或后备 Agent 不存在、没启用或 CLI 不能只读运行，`deliver: pr` / `deliver: mr` 没有 `push: true`，`gitlab` 少了 `issues_repo`，本地提案池 `push: true` 而本机仓库没有 `remote` 这个远端等。
 - 侦察用的 Agent 不能以只读方式运行（它的 CLI 不支持只读，比如 cursor-agent）：手改时这样的配置能加载，侦察时才失败，这里提前拦下。
 
 只拦这个仓库的问题；别的仓库或文件里原来就有的错误和警告不拦，照旧显示在「配置」页上。

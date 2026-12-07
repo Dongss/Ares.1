@@ -173,7 +173,7 @@ Master 这样改写 `agents.yaml`：
 - 成功（201 / 200）：Master 马上重新加载配置（和改了文件一样，事件列表里记一条 `config.reloaded`），新建的 Run 和下一次执行就用上新设置，不用重启；正在执行的 Run 下一次执行 Agent 时才用上，用到被删的 Agent 的按 Agent 出错处理。另外记一条全局事件 `agents.changed`，数据是 `{ agent, action }`，`action` 是 `created`、`updated` 或 `deleted`（停用、启用也是 `updated`）。返回体是 `{ agents, reloaded, uses, notice, warnings }`：
   - `agents`：新的 `GET /api/agents`。
   - `reloaded`：重新加载配置成功没有，一般是 `true`。`agents.yaml` 已经换上去之后，重新加载还可能失败（比如这期间 `config.yaml` 被手改坏了），这时是 `false`：`agents.yaml` 照样保存了，`agents.changed` 照样记下，状态码照样是 201 / 200，但 Master 仍在用上一份有效配置，`agents` 也是它的；`warnings` 第一条写明这一点和失败的原因。把配置改好、能加载之后，这次改动自动生效。
-  - `uses`：现在哪里用到这个 Agent，`{ templates: [{ repo, file, template, stages }], scouts: [{ repo, source }] }`；`repo` 为 `null` 的是数据目录的模板，否则是自带这个模板的仓库；`source` 是 `github`、`gitlab` 或 `backlog`。删除后是空的。
+  - `uses`：现在哪里用到这个 Agent，`{ templates: [{ repo, file, template, stages }], scouts: [{ repo, source, fallback }] }`；`repo` 为 `null` 的是数据目录的模板，否则是自带这个模板的仓库；`source` 是 `github`、`gitlab` 或 `backlog`；`fallback` 为 `true` 时它是这个仓库侦察的后备 Agent（`scout.fallback_agents`），否则是 `scout.agent`。删除后是空的。
   - `notice`：这次改动把这个 Agent 停用了（原来是启用的、无效的，或者是新增的）而 `uses` 不空时，用 Master 的语言写明哪些模板和需求来源跟着停用；否则是 `null`。原来就停用了、这次只改别的字段（比如 `model`）的，不再重复提示。
   - `warnings`：用 Master 的语言写的、不拦保存的问题：重新加载配置失败（见 `reloaded`），这个 Agent 的设置它的 CLI 做不到（比如 Codex 配 `permission: safe`），以及这次改动给模板、需求来源带来的新问题。
 - 400：`{ "error": "设置有问题，agents.yaml 没有改动：<各条问题用「；」连起来>", "problems": ["<一条问题>", …] }`，用 Master 的语言。请求体不对的写成「字段: 原因」，多带了字段时字段写 `(body)`；重名的写明已经存在。
@@ -256,7 +256,7 @@ defaults:
   - 额度也按 Agent 记，Run 里的执行和侦察一起看，按它们结束的先后排：这个 Agent 最后一次正常结束（`completed`，不论通过、要返工还是输出不合约定）的执行或侦察之后，又有执行或侦察额度用尽、被限流，它就算额度用尽。「从几点起」是那之后第一次被限流的执行或侦察结束的时间；「预计几点恢复」看最近一次：执行取它那条 `task.rate_limited` 事件的 `retryAt`（就是 Run 继续的时间，CLI 给的重置时间多等 1 分钟，没给就是退避），侦察按自动侦察的等待规则算（`scout.rate_limited` 事件里 CLI 给的重置时间多等 1 分钟，没给就按这个 Agent 连续被限流的侦察次数退避）。之后有一次执行或侦察正常结束，或者预计恢复的时间已经过了，就不算用尽。连不上 API、别的出错、超时、被停止、中断的，既不开始也不结束额度用尽：它们说明不了额度回来没有。这些每次都从执行、侦察的记录和这两种事件里推出来，不另外保存，Master 重启后照样算得出来。
   - API：`GET /api/agents` 的每一项有 `quota`，额度用尽时是 `{ since, until }`（ISO 时间：从几点起、预计几点恢复），不在用尽时是 `null`；已经不在 `agents.yaml` 里的 Agent 总是 `null`，它不会再运行。新增、修改、停用、删除 Agent 返回的 `agents` 里也有。
   - 看板「Agent」页这个 Agent 那一行的状态下面写「额度用尽（从 HH:mm 起），预计 HH:mm 恢复」，不是今天的时间带上日期。首页最上面（连不上 API 的面板下面）列出额度用尽的 Agent，每个一行，写明同样的时间，再说明相关的 Run 和侦察在原地等，不算出错，不消耗次数，不用人处理；没有额度用尽的 Agent 时不显示。首页在执行结束、`task.rate_limited`、侦察的事件和 Agent 配置改动时刷新，预计恢复的时间过了就不再列出。
-  - 引擎和侦察都能按 Agent 查它现在是否额度用尽（引擎的 `quotas`）。这次只用来显示：换 Agent、挑 Agent 和通知还没按它来。
+  - 引擎和侦察都能按 Agent 查它现在是否额度用尽（引擎的 `quotas`）。侦察按它挑后备 Agent、算全部用尽时等到几点（见「接入 GitHub」里侦察的后备 Agent `scout.fallback_agents`）；Run 换 Agent、挑 Agent 和通知还没按它来。
 - Agent 连不上它的 API（请求没有到达 API，或者 API 没有处理：网络或地区被拒、连不上、连接中断、服务过载）也不算出错。这种故障说明不了需求和代码，可能持续几个小时，等环境恢复就好：
   - 不消耗 `max_retries` 的重试次数，不换 Agent，不卡住等人，Run 也不会因此失败，所以 issue 和本地提案的尝试次数（`max_run_attempts`）都不变。连不上 API 的执行既不计入连续出错的次数，也不让它重新计数：之前出错过一次，中间连不上几次，再出错就算连续第二次。
   - Run 原地等待：这次执行的结果记为 `unreachable`（看板上是「连不上 API」），Task 回到待执行，Agent 和返工意见不变（返工时接着上次的会话，工作目录保留已有的改动），Run 回到队首排队，不再算在正在执行的 Run 里，别的 Run 照常执行。按这个 Task 连续连不上的次数等 1、2、4、8 分钟，之后每次 15 分钟，次数不限，到时间后用同一个 Agent 重试同一个 Task，直到连上为止；连上之后这次执行通过、要返工还是出错，都照常处理。连不上和额度用尽分开计数：中间夹着一次额度用尽，连不上的等待从 1 分钟重新算起。

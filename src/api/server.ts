@@ -2107,6 +2107,7 @@ function sourceSettings(repo: ProposalSourceConfig): RepoSourceSettings {
     scout: scout
       ? {
           agent: scout.agent,
+          fallback_agents: scout.fallback_agents,
           auto: scout.auto,
           interval_minutes: scout.interval_minutes,
           max_proposals: scout.max_proposals,

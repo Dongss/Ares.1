@@ -143,6 +143,7 @@ const settings = {
 };
 const scout = {
   agent: 'claude-reviewer',
+  fallback_agents: [],
   auto: REPO_SOURCE_DEFAULTS.scout.auto,
   interval_minutes: 0,
   max_proposals: 5,

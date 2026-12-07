@@ -1649,6 +1649,18 @@ textarea:focus {
   margin: 0 0 12px;
   min-height: 34px;
 }
+/* The scout's fallback agents in the order it takes them, each with its buttons, then the box adding one. */
+.fallback-agents ol {
+  margin: 0 0 6px;
+  padding-left: 22px;
+}
+.fallback-agents li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  margin-bottom: 2px;
+}
 /* The remotes of a local backlog repo's clone, below the box naming the one it pushes to. */
 .source-remotes {
   margin: -4px 0 12px;
