@@ -2923,6 +2923,39 @@ stages:
     expect(effectiveStage(bare, 'a', {}).escalate.on_agent_error).toBe('switch_agent');
   });
 
+  it('the default self-dev template hands work out of quota to another agent, with only Claude agents too', () => {
+    for (const lang of ['zh', 'en'] as const) {
+      setLang(lang);
+      const paths = home();
+      // The default agents.yaml has two claude-code agents only: the template loads as it is.
+      const cfg = loadConfig(paths, ['claude-code'], ['claude-code']);
+      expect([...cfg.agents.values()].map((a) => a.cli)).toEqual(['claude-code', 'claude-code']);
+      expect(cfg.warnings['workflows/self-dev.yaml']).toBeUndefined();
+      expect(cfg.errors['workflows/self-dev.yaml']).toBeUndefined();
+      const selfDev = cfg.templates.get('self-dev') as WorkflowTemplate;
+      expect(selfDev.defaults?.escalate?.on_rate_limit).toBe('switch_agent');
+      for (const stage of selfDev.stages) {
+        expect(effectiveStage(selfDev, stage.id, {}).escalate.on_rate_limit, stage.id).toBe(
+          'switch_agent',
+        );
+      }
+      // The comment says what the other choice does.
+      const source = readFileSync(join(paths.workflowsDir, 'self-dev.yaml'), 'utf8');
+      expect(source).toMatch(/on_rate_limit: switch_agent +# .*wait = /);
+    }
+    setLang('zh');
+    // So does this repo's own template, the one Ares.1 develops itself with.
+    const own = TemplateSchema.parse(
+      parseYaml(
+        readFileSync(
+          fileURLToPath(new URL('../.ares1/workflows/self-dev.yaml', import.meta.url)),
+          'utf8',
+        ),
+      ),
+    );
+    expect(effectiveStage(own, 'implement', {}).escalate.on_rate_limit).toBe('switch_agent');
+  });
+
   it('does not wait for a human once reworks or rollbacks are used up by default', () => {
     for (const lang of ['zh', 'en'] as const) {
       setLang(lang);
@@ -5983,15 +6016,15 @@ function claudeCoder(changes: Partial<AgentInput> = {}): AgentInput {
 
 describe('editAgent', () => {
   it('adds an agent after the others, set off as they are, leaving the file before it as written', () => {
-    const out = editAgent(EXAMPLE_AGENTS, 'codex-coder', {
+    const out = editAgent(EXAMPLE_AGENTS, 'codex-docs', {
       cli: 'codex',
       model: 'gpt-5.5',
       effort: 'high',
-      tags: ['coding'],
+      tags: ['docs'],
       price: { input: 1.25, output: 10 },
     });
     expect(out).toBe(
-      `${EXAMPLE_AGENTS}\n  codex-coder:\n    cli: codex\n    model: gpt-5.5\n    effort: high\n    tags: [coding]\n    price:\n      input: 1.25\n      output: 10\n`,
+      `${EXAMPLE_AGENTS}\n  codex-docs:\n    cli: codex\n    model: gpt-5.5\n    effort: high\n    tags: [docs]\n    price:\n      input: 1.25\n      output: 10\n`,
     );
     // Without blank lines between the agents, none before the new one either.
     const tight = 'agents:\n  a:\n    cli: fake\n    model: a\n  b:\n    cli: fake\n    model: b\n';
@@ -6072,10 +6105,7 @@ describe('editAgent', () => {
   it('removes an agent with the comment lines above it, leaving one blank line between the others', () => {
     // In the middle, at the start and at the end of the file.
     expect(editAgent(EXAMPLE_AGENTS, 'cursor-grok', null)).toBe(
-      exampleWithout(
-        '  # 另一家的模型（通过 cursor-agent 运行）',
-        '  # 另一家能以只读方式运行的 CLI',
-      ),
+      exampleWithout('  # 另一家的模型（通过 cursor-agent 运行）', '  # 停用的 Agent'),
     );
     expect(editAgent(EXAMPLE_AGENTS, 'claude-coder', null)).toBe(
       exampleWithout('  # 主力编码', '  # 评审、需求评估、侦察'),

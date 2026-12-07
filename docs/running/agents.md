@@ -12,7 +12,7 @@
 | `cursor-agent` | `cursor-agent` | 不能 | 写在模型名里（比如 `grok-4.7-high`），不能配 `effort` 字段 | 不报，配了 `price` 由 Master 估算 |
 | `codex` | `codex` | 能 | 传给 `-c model_reasoning_effort=…` | 不报，配了 `price` 由 Master 估算 |
 
-需求评估、拆分任务（`planning: auto` / `llm`）和侦察都以只读方式运行，只能用能以只读方式运行的 CLI 的 Agent，否则加载模板时报错、侦察不启动；出错或额度用尽换 Agent 时，这几步也只换到这些 CLI 的 Agent。同时配上 claude-code 和 codex 的 Agent，模板再写上 `on_rate_limit: switch_agent`（见下面「Agent 出错时」），一家的额度用完时，Run 就换另一家接着做，不用停下来等。
+需求评估、拆分任务（`planning: auto` / `llm`）和侦察都以只读方式运行，只能用能以只读方式运行的 CLI 的 Agent，否则加载模板时报错、侦察不启动；出错或额度用尽换 Agent 时，这几步也只换到这些 CLI 的 Agent。同时配上 claude-code 和 codex 的 Agent，模板再写上 `on_rate_limit: switch_agent`（默认的 self-dev 模板已经写了），一家的额度用完时，Run 就换另一家接着做，不用停下来等；怎么配见下面的[额度用完时换另一家 Agent](#额度用完时换另一家-agent)。
 
 ### 本机装没装这些 CLI
 
@@ -282,7 +282,31 @@ defaults:
   - 怎么认出连不上：和限流一样，只看 CLI 自己的报错，不看 Agent 的回答（Agent 讨论网络时不会被误判），成功的结果也不看；超时、被停止或没能启动的不算。Claude Code 看失败结果里的错误文字，没有结果时看 stderr 的末尾；cursor-agent 看失败的 `result` 事件里的文字，没有 `result` 事件时看 stderr 的末尾；Codex CLI 看 `turn.failed` 事件和最后一个 `error` 事件里的文字，没有这些事件时看 stderr 的末尾（中途重连后这一轮完成了的，不算失败）。
   - 错误文字的规则（不区分大小写）：`Request blocked before it reached … API`，network … isn't allowed（网络或地区被拒，比如 `API Error: Request blocked before it reached Anthropic's API (HTTP 403) · the network this request came from isn't allowed`）；`ECONNREFUSED`、`ECONNRESET`、`ETIMEDOUT`、`ENOTFOUND`、`EAI_AGAIN`；`fetch failed`、`error sending request for url`、`stream disconnected before completion`；紧跟在 API Error 后面的 `Connection error`、`Request timed out`，以及 `APIConnectionError`、`APIConnectionTimeoutError`；`overloaded_error`（Claude 的服务过载）；紧跟在 HTTP、status 或 API Error 后面的 529、502、503、504（比如 `HTTP 503`、`unexpected status 503`、`API Error: 529`；5290、行号之类的数字不算）。同时像限流的算限流。单独的 401、403，以及 invalid api key、unauthorized、authentication failed、not logged in 这类登录和权限错误不算，文字里同时有网络错误也不算：那要人来处理。认错了 Run 会一直等下去，所以规则宁紧勿松：没认出来的照常按出错处理，只是多用一次重试。
 
-数据目录里已经装好的 `workflows/self-dev.yaml` 不会自动更新。旧版本写的是 `on_agent_error: human`：出错时会先自动重试，重试用完后才卡住等人，加载时也会提示。想让它出错时也不等人，就手动改成 `switch_agent`；给 Ares.1 自己用的，也可以改用仓库自带的 `.ares1/workflows/self-dev.yaml`，它跟着代码更新（见「从数据目录的模板切换到仓库自带的」）。
+数据目录里已经装好的 `workflows/self-dev.yaml` 不会自动更新。旧版本写的是 `on_agent_error: human`：出错时会先自动重试，重试用完后才卡住等人，加载时也会提示。想让它出错时也不等人，就手动改成 `switch_agent`；想让额度用完时换 Agent 接着做（见下面「额度用完时换另一家 Agent」），也要手动在 `defaults.escalate` 里加上 `on_rate_limit: switch_agent`，旧版本没有这一行，不写就是原地等。给 Ares.1 自己用的，也可以改用仓库自带的 `.ares1/workflows/self-dev.yaml`，它跟着代码更新（见[从数据目录的模板切换到仓库自带的](repo-setup.md#从数据目录的模板切换到仓库自带的)）。
+
+## 额度用完时换另一家 Agent
+
+默认的 `self-dev.yaml` 和仓库自带的 `.ares1/workflows/self-dev.yaml` 在 `defaults.escalate` 里写了 `on_rate_limit: switch_agent`：Agent 额度用尽或被限流时，先换一个额度还在的 Agent 接着做，没有可换的才原地等。规则在上面「Agent 出错时」里额度用尽的那一条，这里只讲怎么配后备的 Agent。
+
+只有默认的 `claude-coder` 和 `claude-reviewer` 时，模板照常加载，Run 照常运行，只是换不出什么：同一家 CLI、同一个账号的几个 Agent，额度是一起用完的。`claude-coder` 额度用尽时，会先换到 `claude-reviewer` 白试一次（它还没被限流过，Master 不知道它也用尽了），它也被限流后才原地等；要是它的额度还在，编码就落到了档次更低的 Agent 上。所以后备要配别家的 CLI，在 `agents.yaml` 里加一个 Codex CLI 的 Agent：
+
+```yaml
+agents:
+  # ……原有的 claude-coder、claude-reviewer……
+  codex-coder:                # Claude 额度用完时编码的后备
+    cli: codex
+    model: gpt-5.5
+    effort: xhigh
+    tier: high                # 不低于 claude-coder：换 Agent 时先挑档次不低于原来那个的
+    cost: mid
+    price: { input: 1.25, output: 10 }  # Codex 不报花费，配了价格才算得进预算；数字按你账号的实际价格填写
+    # permission 不写 = full：编码要执行构建、测试等命令
+```
+
+- **换给谁**：只写 `agent` 的阶段（self-dev 的阶段都是）在 `agents.yaml` 里所有已启用的 Agent 中挑：先挑档次不低于原来那个的，其中成本低的，成本一样按文件里的顺序；需求评估和拆分任务只挑能以只读方式运行的 CLI（claude-code、codex）的 Agent。上面的 `codex-coder` 档次够、成本比 `claude-coder` 低，`claude-coder` 额度用尽时编码和拆分任务都换给它；`claude-reviewer` 额度用尽时，需求评估、评审和验收也会换给它。想让这几步用便宜一档的，再加一个 `tier: mid` 的 Codex Agent，写在 `codex-coder` 前面（成本一样时按文件里的顺序），比如 [`docs/examples/agents.yaml`](../examples/agents.yaml) 里的 `codex-reviewer`，示例里两个都有，可以照抄。写了 `agent_candidates` 的阶段只在候选里换，候选里要有别家的 Agent。
+- **换的时候**：不接着原来的会话（另一家的 Agent 接不上），工作目录里已有的改动和返工意见都保留；不消耗重试次数，也不算进 issue 和本地提案的 `max_run_attempts`。事件列表里记一条 `task.agent_switched`，看板上写成「Agent X 额度用尽，换到 Agent Y 接着做」。之后的 Task 要启动的 Agent 已知额度用尽时，不再启动它白试，直接换。
+- **仍然原地等**：找不到可换的 Agent 时，照 `wait` 原地等当前这个 Agent 恢复额度。能换的都额度用尽了、这个 Task 已经都试过了、能跑这一阶段的只有它（比如需求评估和拆分任务只能用 claude-code、codex 的 Agent，别家只配了 cursor-agent 的），或者阶段写了 `agent_candidates`、候选里没有别家的 Agent，都是这种情况；换过去的 Agent 又被限流、再没有可换的，也原地等。侦察不换 Agent，总是原地等，见[接入 GitHub](github.md#接入-github)里侦察额度用尽的那一段。
+- **生效范围**：改了 `agents.yaml` 保存后自动生效，不用改模板。数据目录里已经装好的旧版 `workflows/self-dev.yaml` 没有 `on_rate_limit` 这一行，要手动加上，见上面「Agent 出错时」最后一段。
 
 ## 拆分任务
 

@@ -6,7 +6,7 @@ import { parse as parseYaml } from 'yaml';
 import { defaultSelfDevYaml } from '../src/config/defaults.js';
 import { chooseStageAgent } from '../src/config/flow.js';
 import { homePaths, loadConfig, validateTemplate } from '../src/config/load.js';
-import { TemplateSchema } from '../src/config/schema.js';
+import { type AgentConfig, TemplateSchema } from '../src/config/schema.js';
 import { switchCandidate } from '../src/engine/engine.js';
 import { setLang } from '../src/i18n.js';
 import { BUILTIN_CLIS, BUILTIN_READ_ONLY_CLIS } from '../src/master.js';
@@ -202,6 +202,37 @@ describe('configuration examples (docs/examples)', () => {
       errors: [],
       warnings: [],
     });
+  });
+
+  it('the default self-dev template switches out of Claude to the Codex agents the comments name', () => {
+    const cfg = loadExamples();
+    const selfDev = TemplateSchema.parse(parseYaml(defaultSelfDevYaml()));
+    expect(selfDev.defaults?.escalate?.on_rate_limit).toBe('switch_agent');
+    // Each stage names one agent, so it switches among all enabled agents, in agents.yaml's order.
+    expect(selfDev.stages.filter((s) => s.agent).map((s) => [s.id, s.agent])).toEqual([
+      ['assess', 'claude-reviewer'],
+      ['implement', 'claude-coder'],
+      ['review', 'claude-reviewer'],
+      ['e2e', 'claude-reviewer'],
+    ]);
+    expect(selfDev.stages.some((s) => s.agent_candidates)).toBe(false);
+    /** Who takes over from `from` out of quota, the agents `limited` says are out of it passed over. */
+    const switched = (from: string, readOnly: boolean, limited: (a: AgentConfig) => boolean) =>
+      switchCandidate(
+        cfg.agents.values(),
+        cfg.agents.get(from),
+        new Set([from]),
+        (a) => !limited(a) && (!readOnly || BUILTIN_READ_ONLY_CLIS.includes(a.cli)),
+      )?.id;
+    // Whether the other Claude agent is known to be out of quota yet or not.
+    for (const limited of [() => false, (a: AgentConfig) => a.cli === 'claude-code']) {
+      // Coding, and splitting it read-only.
+      expect(switched('claude-coder', false, limited)).toBe('codex-coder');
+      expect(switched('claude-coder', true, limited)).toBe('codex-coder');
+      // Assessing read-only, reviewing and accepting.
+      expect(switched('claude-reviewer', true, limited)).toBe('codex-reviewer');
+      expect(switched('claude-reviewer', false, limited)).toBe('codex-reviewer');
+    }
   });
 
   it('the README describes every example file', () => {

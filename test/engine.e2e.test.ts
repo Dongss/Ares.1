@@ -31,6 +31,7 @@ import {
   ACCEPTANCE_REPORT_JSON_SCHEMA,
   ASSESS_REPORT_JSON_SCHEMA,
   PLAN_REPORT_JSON_SCHEMA,
+  TASK_REPORT_JSON_SCHEMA,
 } from '../src/engine/contracts.js';
 import { AGENT_RETRY_BACKOFF, attemptEventsPath, InvalidStateError } from '../src/engine/engine.js';
 import { LABELS, RETRIES_EXHAUSTED_MARKER } from '../src/github/issues.js';
@@ -3896,6 +3897,54 @@ agents:
         .filter((c) => c.stageRunId === e2e.id)
         .map((c) => [c.kind, c.passed]),
     ).toEqual([['acceptance', true]]);
+  });
+
+  it('with only its two agents, of one CLI, codes out of quota with the other, then waits in place', async () => {
+    const limited = (): FakeOutcome => ({
+      status: 'failed',
+      error: '额度用尽或被限流',
+      errorKind: 'rate_limited',
+    });
+    h = await harness({
+      agents: SELF_DEV_AGENTS_YAML,
+      workflow: defaultSelfDevYaml(),
+      scripts: {
+        coder: limited,
+        // The same account's quota: claude-reviewer has none left to code with either.
+        reviewer: (ctx) =>
+          ctx.input.outputSchema === TASK_REPORT_JSON_SCHEMA ? limited() : reviewer(ctx),
+      },
+      // A wait long enough that nothing tries again during the test.
+      master: { rateLimitWait: { firstMs: 600_000, maxMs: 600_000, marginMs: 0 } },
+    });
+    const run = h.master.engine.createRun({
+      repo: 'demo',
+      template: 'self-dev',
+      goal: '添加 feature.txt',
+    });
+    const eventData = (type: string) =>
+      store()
+        .listEvents(run.id)
+        .filter((e) => e.type === type)
+        .map((e) => e.data);
+    await waitFor(() => eventData('task.rate_limited').length === 1, 'the wait');
+    const waiting = await h.waitStatus(run.id, 'queued');
+    // Assessed, then coding hit claude-coder's limit and went on with claude-reviewer, the only
+    // other agent, which hit its limit too.
+    expect(h.fake.calls.map((c) => c.model)).toEqual(['reviewer', 'coder', 'reviewer']);
+    expect(eventData('task.agent_switched').map((d) => [d.from, d.to, d.reason])).toEqual([
+      ['claude-coder', 'claude-reviewer', 'rate_limited'],
+    ]);
+    // Nobody is left to switch to: the Run waits in place, neither failed nor waiting for a human.
+    expect(eventData('task.rate_limited')).toMatchObject([{ agentId: 'claude-reviewer' }]);
+    expect(h.master.engine.rateLimited(waiting)).toMatchObject({
+      kind: 'rate_limited',
+      agentId: 'claude-reviewer',
+    });
+    expect(waiting.error).toBeNull();
+    expect(eventData('run.blocked')).toEqual([]);
+    const task = store().listRunTasks(run.id).at(-1) as Task;
+    expect([task.agentId, task.retries]).toEqual(['claude-reviewer', 0]);
   });
 
   it('still runs an old one from a data directory, whose E2E stage is a placeholder', async () => {
