@@ -1460,6 +1460,58 @@ describe('issues: scout', () => {
       );
       expect(`${scout.error}\n${waiting(t)?.reason}`).not.toMatch(/[一-鿿]/);
     });
+
+    it("tells a human once the agent's quota has held the automatic scout up 30 minutes, and once more when it is back", async () => {
+      const resetAt = Date.now() + 120 * MIN;
+      const t = await autoScouts((n) =>
+        n === 1 ? limited(new Date(resetAt).toISOString()) : nothing,
+      );
+      const first = await pollNewScout(t);
+      expect(first.status).toBe('rate_limited');
+      // Just out of quota: nothing told yet.
+      expect(events(t, 'agent.quota_exhausted')).toEqual([]);
+      elapse(t, 29 * MIN);
+      t.master.engine.checkQuotas();
+      expect(events(t, 'agent.quota_exhausted')).toEqual([]);
+
+      // 31 minutes since it ran out, the automatic scout still waiting for it: told, once.
+      elapse(t, 2 * MIN);
+      t.master.engine.checkQuotas();
+      const since = t.master.store.getScout(first.id).endedAt;
+      const told = {
+        agentId: 'scout',
+        since,
+        until: new Date(resetAt + MIN).toISOString(),
+        waitingRuns: 0,
+        waitingScouts: 1,
+      };
+      expect(events(t, 'agent.quota_exhausted')).toEqual([told]);
+      t.master.engine.checkQuotas();
+      expect(events(t, 'agent.quota_exhausted')).toEqual([told]);
+      expect(events(t, 'agent.quota_restored')).toEqual([]);
+
+      // A scout started by hand completes: the quota is back, told once more, and only once.
+      const manual = await scoutDone(t, (await t.master.issues.startScout('demo', 'manual')).id);
+      expect(manual.status).toBe('completed');
+      expect(events(t, 'agent.quota_restored')).toEqual([
+        { agentId: 'scout', since, restoredAt: manual.endedAt },
+      ]);
+      t.master.engine.checkQuotas();
+      expect(events(t, 'agent.quota_exhausted')).toHaveLength(1);
+      expect(events(t, 'agent.quota_restored')).toHaveLength(1);
+    });
+
+    it('tells nothing of a scout started by hand that hit the limit: no scout waits for the quota', async () => {
+      const t = await start(config({ auto: false }));
+      t.scripts.scout = limited(new Date(Date.now() + 120 * MIN).toISOString());
+      const manual = await scoutDone(t, (await t.master.issues.startScout('demo', 'manual')).id);
+      expect(manual.status).toBe('rate_limited');
+      elapse(t, 31 * MIN);
+      // Out of quota all the same.
+      expect(t.master.engine.quotas.limit('scout')).not.toBeNull();
+      t.master.engine.checkQuotas();
+      expect(events(t, 'agent.quota_exhausted')).toEqual([]);
+    });
   });
 
   describe("waiting for the API when the scout's agent cannot reach it", () => {

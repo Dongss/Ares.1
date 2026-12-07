@@ -2,6 +2,7 @@
 // dashboard's browser notifications. Pure; the dashboard imports this file.
 
 import {
+  AGENT_QUOTA_NOTIFY_AFTER_MS,
   AGENT_UNREACHABLE_NOTIFY_AFTER_MS,
   changeRequestTerms,
   SCOUT_FAILURE_NOTIFY_AFTER,
@@ -12,6 +13,11 @@ import type { BlockKind, ContainerProblemKind, EventRow, HostPlatform } from '..
 /** How long an agent's outage lasts before it is told, in minutes. */
 function outageMinutes(): number {
   return Math.round(AGENT_UNREACHABLE_NOTIFY_AFTER_MS / 60_000);
+}
+
+/** How long an agent stays out of quota with work waiting before it is told, in minutes. */
+function quotaMinutes(): number {
+  return Math.round(AGENT_QUOTA_NOTIFY_AFTER_MS / 60_000);
 }
 
 /**
@@ -119,6 +125,7 @@ export type NoticeKind =
   | 'iteration'
   | 'scout'
   | 'unreachable'
+  | 'quota'
   | 'github'
   | 'pull'
   | 'upgrade'
@@ -214,6 +221,16 @@ export const NOTICE_KINDS: Record<NoticeKind, { label: string; when: string }> =
       when: `An agent could not reach its API (the network or region refused, no connection, the connection dropped, the service overloaded) for over ${outageMinutes()} minutes, with the agent after the title, and the first line of the error and when it began in the body. Counted per agent from the first time it could not, its executions in Runs and its scouts alike; meanwhile Runs and scouts wait for it in place, using up no retry or attempt. Once its API answers again, "Agent reaches its API again" says how long it lasted. Each outage is notified only this pair of times, and one over within ${outageMinutes()} minutes not at all`,
     },
   },
+  quota: {
+    zh: {
+      label: 'Agent 额度用尽，工作在等',
+      when: `一个 Agent 额度用尽或被限流超过 ${quotaMinutes()} 分钟，而且有 Run 或自动侦察正因为它停下来原地等（没有别的 Agent 接手），标题写作「Agent <名字> 额度用尽，工作在等，预计 HH:mm 恢复」，正文写明从什么时候起用尽、有几个 Run 和侦察在等。按 Agent 算，Run 里的执行和侦察都算，从它第一次被限流算起；这期间 Run 和侦察都不消耗重试和重做次数。之后它有一次执行或侦察正常结束，再通知一次「Agent <名字> 额度已恢复」，写明用尽了多久。每次额度用尽只通知这一对；没有工作在等它，或不到 ${quotaMinutes()} 分钟就恢复的，两条都不发`,
+    },
+    en: {
+      label: 'Agent out of quota, work waiting',
+      when: `An agent has been out of quota or rate-limited for over ${quotaMinutes()} minutes while Runs or automatic scouts stopped to wait for it in place (no other agent took them over), titled "Agent <name> is out of quota and work is waiting; expected back at HH:mm", with since when and how many Runs and scouts wait in the body. Counted per agent from the first time it hit a limit, its executions in Runs and its scouts alike; meanwhile Runs and scouts use up no retry or attempt. Once one of its executions or scouts ends normally again, "Agent <name> has its quota back" says how long it lasted. Each time out of quota is notified only this pair of times, and not at all when no work waits for it or it is back within ${quotaMinutes()} minutes`,
+    },
+  },
   github: {
     zh: {
       label: 'GitHub 访问失败',
@@ -262,15 +279,15 @@ export interface Notice {
   body: string;
   /** The Run it is about, if any (a click opens it). */
   runId: string | null;
-  /** What it is about otherwise: the issues page or nothing in particular. */
-  about: 'run' | 'issues' | 'master';
+  /** What it is about otherwise: the Issues page, the Agents page, or nothing in particular. */
+  about: 'run' | 'issues' | 'agents' | 'master';
 }
 
 /**
  * The dashboard's page a notification leads to, as its hash route: the Run it is about, the
- * iteration's page for an event of an iteration that names it, the Issues page, or Home. A click
- * on the browser's notification opens it, and the webhook's notifications link to it
- * (`dashboardLink`). The routes are the dashboard's (web/src/lib/router.ts).
+ * iteration's page for an event of an iteration that names it, the Issues page, the Agents page,
+ * or Home. A click on the browser's notification opens it, and the webhook's notifications link
+ * to it (`dashboardLink`). The routes are the dashboard's (web/src/lib/router.ts).
  */
 export function noticePath(
   event: Pick<EventRow, 'type' | 'data'>,
@@ -281,7 +298,8 @@ export function noticePath(
   if (event.type.startsWith('iteration.') && typeof iterationId === 'string' && iterationId) {
     return `#/iterations/${encodeURIComponent(iterationId)}`;
   }
-  return notice.about === 'issues' ? '#/issues' : '#/';
+  if (notice.about === 'issues') return '#/issues';
+  return notice.about === 'agents' ? '#/agents' : '#/';
 }
 
 /**
@@ -672,6 +690,118 @@ function agentReachableNotice(event: EventRow): Notice {
 }
 
 /**
+ * 「14:05」 on the day of `ref`, else 「12-08 14:05」, in the local time of whoever is notified;
+ * null for no valid time.
+ */
+function clockTime(iso: string | null, ref: string): string | null {
+  const ms = iso === null ? Number.NaN : Date.parse(iso);
+  if (Number.isNaN(ms)) return null;
+  const d = new Date(ms);
+  const r = new Date(ref);
+  const clock = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const sameDay =
+    d.getFullYear() === r.getFullYear() &&
+    d.getMonth() === r.getMonth() &&
+    d.getDate() === r.getDate();
+  return sameDay ? clock : `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${clock}`;
+}
+
+/** A count read from an event's data: a whole number from 0 up, else 0. */
+const countOf = (value: unknown): number =>
+  typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : 0;
+
+/**
+ * 「有 2 个 Run、1 个侦察在等它」 / "2 Runs and 1 scout are waiting for it": a part that is 0 is
+ * left out; work in general when both are.
+ */
+function quotaWaitingText(runs: number, scouts: number): string {
+  const zh = [runs > 0 ? `${runs} 个 Run` : '', scouts > 0 ? `${scouts} 个侦察` : '']
+    .filter(Boolean)
+    .join('、');
+  const en = [
+    runs > 0 ? `${runs} ${runs === 1 ? 'Run' : 'Runs'}` : '',
+    scouts > 0 ? `${scouts} ${scouts === 1 ? 'scout' : 'scouts'}` : '',
+  ]
+    .filter(Boolean)
+    .join(' and ');
+  if (!zh) return t({ zh: '有工作在等它', en: 'work is waiting for it' });
+  return t({
+    zh: `有 ${zh}在等它`,
+    en: `${en} ${runs + scouts === 1 ? 'is' : 'are'} waiting for it`,
+  });
+}
+
+/**
+ * An agent has been out of quota long enough with work waiting for it (`agent.quota_exhausted`):
+ * titled with the agent and when its quota is expected back, since when and how much work waits
+ * in the body. Leads to the Agents page, which shows the agent's quota.
+ */
+function agentQuotaExhaustedNotice(event: EventRow): Notice {
+  const d = event.data;
+  const agent = text(d.agentId);
+  const name = agent ? ` ${agent}` : '';
+  const until = clockTime(text(d.until), event.ts);
+  const title = until
+    ? t({
+        zh: `Agent${name} 额度用尽，工作在等，预计 ${until} 恢复`,
+        en: `Agent${name} is out of quota and work is waiting; expected back at ${until}`,
+      })
+    : t({
+        zh: `Agent${name} 额度用尽，工作在等`,
+        en: `Agent${name} is out of quota and work is waiting`,
+      });
+  const since = localTime(text(d.since));
+  const waiting = quotaWaitingText(countOf(d.waitingRuns), countOf(d.waitingScouts));
+  const head = since
+    ? t({
+        zh: `从 ${since} 起额度用尽，${waiting}`,
+        en: `It has been out of quota since ${since}, and ${waiting}`,
+      })
+    : t({ zh: `额度用尽，${waiting}`, en: `It is out of quota, and ${waiting}` });
+  return {
+    kind: 'quota',
+    title,
+    body: t({
+      zh: `${head}，没有别的 Agent 接手。它们在原地等，不算出错，不消耗重试和重做次数，额度恢复后自动接着做`,
+      en: `${head}, with no other agent to take over. They wait in place, which is no error and uses up no retry or attempt, and go on by themselves once the quota is back`,
+    }),
+    runId: null,
+    about: 'agents',
+  };
+}
+
+/**
+ * The time out of quota a human was told of is over (`agent.quota_restored`): from when to when,
+ * and how long it lasted. Titled with the agent, as the notice of its start.
+ */
+function agentQuotaRestoredNotice(event: EventRow): Notice {
+  const d = event.data;
+  const agent = text(d.agentId);
+  const name = agent ? ` ${agent}` : '';
+  const sinceIso = text(d.since);
+  const atIso = text(d.restoredAt) ?? event.ts;
+  const since = localTime(sinceIso);
+  const at = localTime(atIso);
+  const lasted =
+    sinceIso && since && at
+      ? t({
+          zh: `从 ${since} 到 ${at}，额度用尽了 ${outageSpan(Date.parse(atIso) - Date.parse(sinceIso))}`,
+          en: `It was out of quota from ${since} to ${at}, for ${outageSpan(Date.parse(atIso) - Date.parse(sinceIso))}`,
+        })
+      : t({ zh: '它的额度又能用了', en: 'Its quota can be used again' });
+  return {
+    kind: 'quota',
+    title: t({ zh: `Agent${name} 额度已恢复`, en: `Agent${name} has its quota back` }),
+    body: t({
+      zh: `${lasted}；等着它的 Run 和侦察接着做`,
+      en: `${lasted}; the Runs and scouts waiting for it go on`,
+    }),
+    runId: null,
+    about: 'agents',
+  };
+}
+
+/**
  * A source address gave its `LOGIN_FAILURE_NOTIFY_AFTER`-th wrong access token in a row
  * (`api.login_failed`): titled with the address, and what to do if it was not the human. Never
  * the token given, which the event does not carry either.
@@ -707,6 +837,7 @@ function proposalsOnHostText(host: string): string {
  * iteration blocked by a step that failed or was dropped, failures of the Master's own
  * automation (GitHub or GitLab, a git remote of the local backlog, upgrades, a scout that keeps
  * failing), an agent that has not reached its API for long (and once more when it does again),
+ * an agent out of quota for long with work waiting for it (and once more when it is back),
  * a target branch that cannot take the new commits on its code host or git remote by itself, and
  * a source address that keeps giving wrong access tokens.
  * Finished Runs are not announced.
@@ -795,6 +926,13 @@ export function noticeFor(event: EventRow, goal: string | undefined): Notice | n
     case 'agent.reachable':
       // Recorded only for an outage that was told, once it is over.
       return agentReachableNotice(event);
+    case 'agent.quota_exhausted':
+      // Recorded once per time out of quota, once it has lasted with work waiting for it (see
+      // quotaEventDue).
+      return agentQuotaExhaustedNotice(event);
+    case 'agent.quota_restored':
+      // Recorded only for a time out of quota that was told, once it is over.
+      return agentQuotaRestoredNotice(event);
     case 'github.error': {
       // A git remote failing again in a row (the bridges' own errors never say so): told the
       // first time.

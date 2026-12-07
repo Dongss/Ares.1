@@ -840,6 +840,8 @@ export class Scouting {
         store.updateScout(scout.id, { status: 'completed', proposals, endedAt: nowIso() });
         // The API answered: the end of an outage of the agent a human was told of.
         this.deps.engine.outages.answered(scout.agentId, 'scout');
+        // And in full: the end of a time out of quota a human was told of.
+        this.deps.engine.quotas.answered(scout.agentId);
         if (dropped.length > 0) {
           store.event(null, 'scout.update_dropped', {
             scoutId: scout.id,
@@ -895,7 +897,9 @@ export class Scouting {
    * The scout's agent ran out of quota or was rate-limited. That passes on its own and says
    * nothing about the repo, so the scout has not failed and does not count toward the back-off;
    * the automatic scout waits for the quota instead (see scoutLimitWait). The CLI's reset time is
-   * in the `scout.rate_limited` event, which the wait reads it from (`scoutResetAt`).
+   * in the `scout.rate_limited` event, which the wait reads it from (`scoutResetAt`). A time out of
+   * quota that lasts with work waiting for it, across the agent's scouts and Runs, is told to a
+   * human once, and once more when it is over (the engine's `checkQuotas`).
    */
   private scoutRateLimited(
     scout: Scout,
@@ -922,6 +926,9 @@ export class Scouting {
         ...(resetAt === undefined ? {} : { retryAt: new Date(resetAt).toISOString() }),
       });
     });
+    // The automatic scout waits for the quota now: told once the agent has been out of it long
+    // enough.
+    this.deps.engine.checkQuotas();
   }
 
   /**

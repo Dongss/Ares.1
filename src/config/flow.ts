@@ -2036,6 +2036,112 @@ export function agentQuotaLimit(
 }
 
 /**
+ * How long an agent stays out of quota (`agentQuotaLimit`, from its `since`) with work waiting
+ * for it before a human is told, once (`agent.quota_exhausted`); once its quota is back they are
+ * told once more (`agent.quota_restored`). Runs and scouts wait for a quota by themselves, and the
+ * dashboard shows it; only work stopped for that long is worth a notification.
+ */
+export const AGENT_QUOTA_NOTIFY_AFTER_MS = 30 * 60_000;
+
+/** The events that tell a human of an agent out of quota holding work up: it lasts, it is over. */
+export type AgentQuotaEvent = 'agent.quota_exhausted' | 'agent.quota_restored';
+
+/**
+ * The work waiting for an agent's quota now: its queued Runs waiting in place for it (a Run's
+ * wait of kind `rate_limited`, as `recordedLimitWait` reads it back), and the repos whose
+ * automatic scout waits for it (`limitedScout` hit a limit of it and `scoutLimitWait` has not
+ * ended). Work another agent took over waits for none.
+ */
+export interface QuotaWaiting {
+  runs: number;
+  scouts: number;
+}
+
+/**
+ * Since when the agent was out of quota when a human was told and its end is not recorded yet:
+ * of its `agent.quota_exhausted` and `agent.quota_restored` events (`events`: the agent's, in the
+ * order they were recorded), the latest is `agent.quota_exhausted`, whose `since` this is. null
+ * otherwise. Only then can an attempt or a scout that completed make `agent.quota_restored` due
+ * (`quotaEventDue`).
+ */
+export function quotaTold(events: readonly Pick<EventRow, 'type' | 'data'>[]): string | null {
+  const latest = events.findLast(
+    (e) => e.type === 'agent.quota_exhausted' || e.type === 'agent.quota_restored',
+  );
+  if (latest?.type !== 'agent.quota_exhausted') return null;
+  return typeof latest.data.since === 'string' ? latest.data.since : null;
+}
+
+/**
+ * When `agent.quota_exhausted` is due for the agent's quota out now (`limit`, from
+ * agentQuotaLimit), as things stand (epoch ms): `notifyAfterMs` (AGENT_QUOTA_NOTIFY_AFTER_MS)
+ * after it ran out, while work waits for it (`waiting`) and none was recorded for this time out of
+ * quota (one with its `since`, or one whose end is not recorded yet: `quotaTold`). null when it
+ * will not be: the quota is not out, or nothing waits for it (another agent took the work over,
+ * or there was none), so no work stopped; a Run or a scout that starts waiting for it later looks
+ * again.
+ */
+export function quotaNotifyAt(
+  limit: AgentQuotaLimit | null,
+  events: readonly Pick<EventRow, 'type' | 'data'>[],
+  waiting: QuotaWaiting,
+  notifyAfterMs = AGENT_QUOTA_NOTIFY_AFTER_MS,
+): number | null {
+  if (!limit || waiting.runs + waiting.scouts <= 0 || quotaTold(events) !== null) return null;
+  const told = events.some(
+    (e) => e.type === 'agent.quota_exhausted' && e.data.since === limit.since,
+  );
+  const since = Date.parse(limit.since);
+  return told || Number.isNaN(since) ? null : since + notifyAfterMs;
+}
+
+/**
+ * The event the agent's quota is due at `now`, recorded once per time it ran out:
+ * - `agent.quota_exhausted` while it is out (`limit`), once it has been for `notifyAfterMs` with
+ *   work waiting for it (`quotaNotifyAt`): its Runs and scouts limited again meanwhile are the
+ *   same time out of quota, from the same `since`, and told no more;
+ * - `agent.quota_restored` once the time a human was told of is over: an attempt or a scout of
+ *   the agent completed after it ran out (`answeredAt`, from quotaAnsweredAt, after the `since`
+ *   of `quotaTold`), as agentQuotaLimit counts the quota back. A quota merely expected back by
+ *   now is not told: nothing has used it yet.
+ * `events`: the agent's `agent.quota_exhausted` and `agent.quota_restored`, in the order they
+ * were recorded. Read from the store each time, so that a Master restart records nothing twice.
+ * null: nothing is due.
+ */
+export function quotaEventDue(
+  limit: AgentQuotaLimit | null,
+  answeredAt: number,
+  events: readonly Pick<EventRow, 'type' | 'data'>[],
+  waiting: QuotaWaiting,
+  now: number,
+  notifyAfterMs = AGENT_QUOTA_NOTIFY_AFTER_MS,
+): AgentQuotaEvent | null {
+  const told = quotaTold(events);
+  if (told !== null) return answeredAt > Date.parse(told) ? 'agent.quota_restored' : null;
+  const at = quotaNotifyAt(limit, events, waiting, notifyAfterMs);
+  return at !== null && at <= now ? 'agent.quota_exhausted' : null;
+}
+
+/**
+ * When the agent's quota was back after the time it ran out `since` (ISO): the end of its first
+ * attempt or scout that completed after then (ISO); null while none has.
+ */
+export function quotaRestoredAt(
+  attempts: readonly Pick<Attempt, 'status' | 'startedAt' | 'endedAt'>[],
+  scouts: readonly Pick<Scout, 'status' | 'startedAt' | 'endedAt'>[],
+  since: string,
+): string | null {
+  const from = Date.parse(since);
+  let at = Number.POSITIVE_INFINITY;
+  for (const r of [...attempts, ...scouts]) {
+    if (r.status !== 'completed') continue;
+    const end = contactAt(r);
+    if (end > from && end < at) at = end;
+  }
+  return Number.isFinite(at) ? new Date(at).toISOString() : null;
+}
+
+/**
  * How long `<bin> --version` of a CLI may take when the Master checks whether it is on this
  * machine (`src/adapters/detect.ts`); past it, it counts as failed (`version_failed`).
  */

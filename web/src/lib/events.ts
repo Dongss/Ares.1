@@ -36,6 +36,25 @@ function count(n: number, zh: string, one: string, many: string): string {
   return t({ zh: `${n} ${zh}`, en: `${n} ${n === 1 ? one : many}` });
 }
 
+/**
+ * 「有 2 个 Run、1 个侦察在等它」 / "2 Runs and 1 scout are waiting for it", from an
+ * `agent.quota_exhausted`: a part that is 0 is left out; work in general when both are.
+ */
+function quotaWaiting(event: GlobalEvent): string {
+  const runs = Math.max(0, num(event.data.waitingRuns) ?? 0);
+  const scouts = Math.max(0, num(event.data.waitingScouts) ?? 0);
+  const parts = [
+    runs > 0 ? count(runs, '个 Run', 'Run', 'Runs') : '',
+    scouts > 0 ? count(scouts, '个侦察', 'scout', 'scouts') : '',
+  ].filter(Boolean);
+  if (parts.length === 0) return t({ zh: '有工作在等它', en: 'work is waiting for it' });
+  const all = parts.join(t({ zh: '、', en: ' and ' }));
+  return t({
+    zh: `有 ${all}在等它`,
+    en: `${all} ${runs + scouts === 1 ? 'is' : 'are'} waiting for it`,
+  });
+}
+
 /** "The remote origin" for "the remote origin", at the start of an English sentence. */
 const capitalize = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
@@ -1027,6 +1046,42 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
             en: `Agent ${agent} reaches its API again; the Runs and scouts waiting for it go on`,
           });
     }
+    case 'agent.quota_exhausted': {
+      // Recorded once per time out of quota, once it has lasted with work waiting for it.
+      const agent = str(d.agentId) ?? '?';
+      const since = str(d.since);
+      const until = str(d.until);
+      const head = since
+        ? t({
+            zh: `Agent ${agent} 从 ${formatTime(since, now)} 起额度用尽`,
+            en: `Agent ${agent} has been out of quota since ${formatTime(since, now)}`,
+          })
+        : t({ zh: `Agent ${agent} 额度用尽`, en: `Agent ${agent} is out of quota` });
+      const back = until
+        ? t({
+            zh: `，预计 ${formatTime(until, now)} 恢复`,
+            en: `, expected back at ${formatTime(until, now)}`,
+          })
+        : '';
+      return t({
+        zh: `${head}${back}，${quotaWaiting(event)}，已通知你；它们在原地等，不消耗重试和重做次数`,
+        en: `${head}${back}, and ${quotaWaiting(event)}, so you were told; they wait in place, using up no retry or attempt`,
+      });
+    }
+    case 'agent.quota_restored': {
+      const agent = str(d.agentId) ?? '?';
+      const since = str(d.since);
+      const at = str(d.restoredAt);
+      return since && at
+        ? t({
+            zh: `Agent ${agent} 额度已恢复：从 ${formatTime(since, now)} 到 ${formatTime(at, now)}，额度用尽了 ${formatSpan(since, at)}；等着它的 Run 和侦察接着做`,
+            en: `Agent ${agent} has its quota back: it was out of quota from ${formatTime(since, now)} to ${formatTime(at, now)}, for ${formatSpan(since, at)}; the Runs and scouts waiting for it go on`,
+          })
+        : t({
+            zh: `Agent ${agent} 额度已恢复；等着它的 Run 和侦察接着做`,
+            en: `Agent ${agent} has its quota back; the Runs and scouts waiting for it go on`,
+          });
+    }
     case 'agent.trialed':
       return trialText(event);
     case 'upgrade.started': {
@@ -1164,6 +1219,7 @@ export function globalEventTone(event: GlobalEvent): Tone {
     case 'scout.update_dropped':
     // Nothing of that agent goes on until it is over, though nothing fails meanwhile either.
     case 'agent.unreachable':
+    case 'agent.quota_exhausted':
       return 'attention';
     case 'config.reloaded':
       return (num(event.data.errors) ?? 0) > 0 ? 'attention' : 'neutral';
@@ -1221,6 +1277,8 @@ export function globalEventLink(event: GlobalEvent): EventLink | null {
   if (
     event.type === 'agent.unreachable' ||
     event.type === 'agent.reachable' ||
+    event.type === 'agent.quota_exhausted' ||
+    event.type === 'agent.quota_restored' ||
     event.type === 'agent.trialed' ||
     event.type === 'agents.changed'
   ) {

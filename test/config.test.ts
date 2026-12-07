@@ -18,6 +18,7 @@ import {
   saveAgent,
 } from '../src/config/edit-agents.js';
 import {
+  AGENT_QUOTA_NOTIFY_AFTER_MS,
   AGENT_UNREACHABLE_NOTIFY_AFTER_MS,
   agentOutage,
   agentQuotaLimit,
@@ -63,6 +64,10 @@ import {
   proposalRedoDueAt,
   proposalRestartable,
   quotaAnsweredAt,
+  quotaEventDue,
+  quotaNotifyAt,
+  quotaRestoredAt,
+  quotaTold,
   RATE_LIMIT_WAIT,
   REDO_BACKOFF_MAX_HOURS,
   rateLimitDelayMs,
@@ -5396,6 +5401,112 @@ describe('agentQuotaLimit', () => {
         [scout('s1', 'completed', 15), scout('s2', 'rate_limited', 25)],
       ),
     ).toBe(Date.parse(at(15)));
+  });
+});
+
+describe('telling a human of an agent out of quota with work waiting', () => {
+  const at = (minute: number) => new Date(Date.UTC(2026, 11, 2, 13, minute)).toISOString();
+  const limit = { since: at(10), until: at(100) };
+  const RUN = { runs: 1, scouts: 0 };
+  const SCOUT = { runs: 0, scouts: 1 };
+  const NONE = { runs: 0, scouts: 0 };
+  const exhausted = (since = at(10)) => ({
+    type: 'agent.quota_exhausted',
+    data: { agentId: 'coder', since, until: at(100), waitingRuns: 1, waitingScouts: 0 },
+  });
+  const restored = (since = at(10)) => ({
+    type: 'agent.quota_restored',
+    data: { agentId: 'coder', since, restoredAt: at(80) },
+  });
+  /** No attempt or scout completed yet. */
+  const NEVER = Number.NEGATIVE_INFINITY;
+
+  it('waits 30 minutes by default', () => {
+    expect(AGENT_QUOTA_NOTIFY_AFTER_MS).toBe(30 * 60_000);
+    expect(quotaNotifyAt(limit, [], RUN)).toBe(Date.parse(at(40)));
+  });
+
+  it('is due agent.quota_exhausted once out of quota that long with work waiting, once', () => {
+    expect(quotaEventDue(limit, NEVER, [], RUN, Date.parse(at(39)))).toBeNull();
+    expect(quotaEventDue(limit, NEVER, [], RUN, Date.parse(at(40)))).toBe('agent.quota_exhausted');
+    expect(quotaEventDue(limit, NEVER, [], SCOUT, Date.parse(at(70)))).toBe(
+      'agent.quota_exhausted',
+    );
+    // Told: limited again meanwhile is the same time out of quota, from the same since.
+    expect(quotaEventDue(limit, NEVER, [exhausted()], RUN, Date.parse(at(90)))).toBeNull();
+    expect(quotaNotifyAt(limit, [exhausted()], RUN)).toBeNull();
+    // Shortened, as tests do.
+    expect(quotaEventDue(limit, NEVER, [], RUN, Date.parse(at(10)), 0)).toBe(
+      'agent.quota_exhausted',
+    );
+  });
+
+  it('is not due while nothing waits for the quota, or none is out', () => {
+    // Another agent took the work over, or there was none: no work stopped.
+    expect(quotaEventDue(limit, NEVER, [], NONE, Date.parse(at(90)))).toBeNull();
+    expect(quotaNotifyAt(limit, [], NONE)).toBeNull();
+    expect(quotaEventDue(null, NEVER, [], RUN, Date.parse(at(90)))).toBeNull();
+    expect(quotaNotifyAt(null, [], RUN)).toBeNull();
+  });
+
+  it('is due agent.quota_restored once an attempt or scout completed after a told one, once', () => {
+    const told = [exhausted()];
+    // Expected back, but nothing used the quota yet: not told.
+    expect(quotaEventDue(null, NEVER, told, NONE, Date.parse(at(120)))).toBeNull();
+    // A completion from before it ran out tells nothing.
+    expect(quotaEventDue(null, Date.parse(at(5)), told, NONE, Date.parse(at(120)))).toBeNull();
+    expect(quotaEventDue(null, Date.parse(at(80)), told, NONE, Date.parse(at(120)))).toBe(
+      'agent.quota_restored',
+    );
+    // Whatever waits, the end comes first.
+    expect(quotaEventDue(limit, Date.parse(at(80)), told, RUN, Date.parse(at(120)))).toBe(
+      'agent.quota_restored',
+    );
+    const over = [exhausted(), restored()];
+    expect(quotaEventDue(null, Date.parse(at(80)), over, NONE, Date.parse(at(120)))).toBeNull();
+    // Out of quota again after: a new time, told on its own.
+    const again = { since: at(90), until: at(200) };
+    expect(quotaEventDue(again, Date.parse(at(80)), over, RUN, Date.parse(at(119)))).toBeNull();
+    expect(quotaEventDue(again, Date.parse(at(80)), over, RUN, Date.parse(at(120)))).toBe(
+      'agent.quota_exhausted',
+    );
+    expect(quotaNotifyAt(again, over, RUN)).toBe(Date.parse(at(120)));
+    // That time told already: nothing more.
+    expect(
+      quotaEventDue(
+        again,
+        Date.parse(at(80)),
+        [...over, exhausted(at(90))],
+        RUN,
+        Date.parse(at(150)),
+      ),
+    ).toBeNull();
+  });
+
+  it('quotaTold: the since of the latest agent.quota_exhausted not over yet', () => {
+    expect(quotaTold([])).toBeNull();
+    expect(quotaTold([exhausted()])).toBe(at(10));
+    expect(quotaTold([exhausted(), restored()])).toBeNull();
+    expect(quotaTold([exhausted(), restored(), exhausted(at(90))])).toBe(at(90));
+    // Other events say nothing.
+    expect(quotaTold([exhausted(), { type: 'agent.reachable', data: {} }])).toBe(at(10));
+  });
+
+  it('quotaRestoredAt: the end of the first attempt or scout that completed after', () => {
+    const record = <S extends string>(status: S, minute: number) => ({
+      status,
+      startedAt: at(minute - 1),
+      endedAt: at(minute),
+    });
+    expect(quotaRestoredAt([], [], at(10))).toBeNull();
+    expect(quotaRestoredAt([record('completed', 5), record('failed', 20)], [], at(10))).toBeNull();
+    expect(
+      quotaRestoredAt(
+        [record('completed', 5), record('completed', 40)],
+        [record('completed', 30), record('rate_limited', 25)],
+        at(10),
+      ),
+    ).toBe(at(30));
   });
 });
 

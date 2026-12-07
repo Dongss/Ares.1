@@ -1,22 +1,39 @@
 // Whether an agent is out of quota or rate-limited across its Runs and scouts, and when its quota
 // is expected back: for the engine, the scouts and the API to ask of an agent rather than of each
-// Run or scout waiting for it. The rule is in src/config/flow.ts (`agentQuotaLimit`); this reads
-// what it goes by from the store each time, nothing kept in memory, so a Master restart loses
-// nothing.
+// Run or scout waiting for it. And the two global events that tell a human of one that holds work
+// up: `agent.quota_exhausted` once it has been out AGENT_QUOTA_NOTIFY_AFTER_MS with Runs or scouts
+// waiting for it, `agent.quota_restored` once it is back. The rules are in src/config/flow.ts
+// (`agentQuotaLimit`, `quotaEventDue`); this reads what they go by from the store each time,
+// nothing kept in memory, so a Master restart loses nothing and records nothing twice.
 
 import {
+  AGENT_QUOTA_NOTIFY_AFTER_MS,
+  type AgentQuotaEvent,
   type AgentQuotaLimit,
   agentQuotaLimit,
   agentWaitEvent,
+  limitedScout,
+  type QuotaWaiting,
   quotaAnsweredAt,
+  quotaEventDue,
+  quotaNotifyAt,
+  quotaRestoredAt,
+  quotaTold,
+  scoutLimitWait,
 } from '../config/flow.js';
 import type { Store } from '../store/store.js';
+import type { EventRow, Repo } from '../store/types.js';
+
+/** Nothing waiting: an answer of the API can end a time out of quota, never begin to tell one. */
+const NOTHING_WAITING: QuotaWaiting = { runs: 0, scouts: 0 };
 
 export class AgentQuotas {
   constructor(
     private readonly store: Store,
     /** The engine's clock (tests set it). */
     private readonly now: () => number = Date.now,
+    /** How long work waits for a quota before it is told (tests shorten it). */
+    private readonly notifyAfterMs = AGENT_QUOTA_NOTIFY_AFTER_MS,
   ) {}
 
   /**
@@ -24,6 +41,94 @@ export class AgentQuotas {
    * expected back; null when it is not, as far as its latest attempts and scouts tell.
    */
   limit(agentId: string): AgentQuotaLimit | null {
+    return this.read(agentId).limit;
+  }
+
+  /**
+   * Record the event the quota of `agentId` is due (`quotaEventDue`), `waitingNow` telling the
+   * work waiting for it now (only asked when the agent is out of quota, or was told to be); call
+   * in a transaction. Returns when to look again (epoch ms): when `agent.quota_exhausted` will be
+   * due if nothing changes meanwhile; null when it will not be.
+   */
+  settle(agentId: string, waitingNow: () => QuotaWaiting): number | null {
+    // Neither out of quota nor told to be: nothing can be due, whatever waits.
+    if (quotaTold(this.events(agentId)) === null && !this.read(agentId).limit) return null;
+    const waiting = waitingNow();
+    // At most twice: the end of a time out of quota that was not recorded yet, then a new one.
+    for (let i = 0; i < 2; i++) {
+      if (!this.record(agentId, waiting)) break;
+    }
+    const { limit } = this.read(agentId);
+    const at = quotaNotifyAt(limit, this.events(agentId), waiting, this.notifyAfterMs);
+    return at !== null && at > this.now() ? at : null;
+  }
+
+  /**
+   * An attempt or a scout of `agentId` completed, as just recorded. Call in the transaction that
+   * recorded it, so that the event goes with it: `agent.quota_restored` when that ended a time out
+   * of quota a human was told of. Most completions end no such time, which its events tell without
+   * reading the records.
+   */
+  answered(agentId: string): void {
+    if (quotaTold(this.events(agentId)) === null) return;
+    this.record(agentId, NOTHING_WAITING);
+  }
+
+  /**
+   * How many registered repos' automatic scouts wait for the quota of `agentId` now: the repo
+   * scouts by itself (`autoScout`), its newest scout that counts (`limitedScout`) hit a limit of
+   * that agent, and the wait after it (`scoutLimitWait`, with the reset time its
+   * `scout.rate_limited` gives) has not ended.
+   */
+  waitingScouts(agentId: string, autoScout: (repo: Repo) => boolean): number {
+    const now = this.now();
+    let count = 0;
+    for (const repo of this.store.listRepos()) {
+      if (!autoScout(repo)) continue;
+      const scouts = this.store.listScouts({ repoId: repo.id, limit: 200 });
+      const limited = limitedScout(scouts);
+      if (limited?.status !== 'rate_limited' || limited.agentId !== agentId) continue;
+      const event = this.store
+        .listEventsOfType('scout.rate_limited', limited.startedAt)
+        .find((e) => e.data.scoutId === limited.id);
+      const retryAt = event?.data.retryAt;
+      const reset = typeof retryAt === 'string' ? Date.parse(retryAt) : Number.NaN;
+      const wait = scoutLimitWait(scouts, Number.isNaN(reset) ? undefined : reset);
+      if (wait && Date.parse(wait.until) > now) count++;
+    }
+    return count;
+  }
+
+  /** Record the event due, if any; whether one was. */
+  private record(agentId: string, waiting: QuotaWaiting): boolean {
+    const { attempts, scouts, limit, answeredAt } = this.read(agentId);
+    const events = this.events(agentId);
+    const due = quotaEventDue(limit, answeredAt, events, waiting, this.now(), this.notifyAfterMs);
+    if (due === 'agent.quota_exhausted' && limit) {
+      this.store.event(null, due, {
+        agentId,
+        since: limit.since,
+        until: limit.until,
+        waitingRuns: waiting.runs,
+        waitingScouts: waiting.scouts,
+      });
+      return true;
+    }
+    const since = quotaTold(events);
+    if (due === 'agent.quota_restored' && since !== null) {
+      this.store.event(null, due, {
+        agentId,
+        since,
+        // When it was over: the end of the first attempt or scout that completed after.
+        restoredAt: quotaRestoredAt(attempts, scouts, since),
+      });
+      return true;
+    }
+    return false;
+  }
+
+  /** The agent's records and its quota now, as agentQuotaLimit counts it. */
+  private read(agentId: string) {
     const { attempts, scouts } = this.store.agentApiRecords(agentId);
     // Only limits after the latest attempt or scout that completed count, and their events are
     // recorded after them.
@@ -35,6 +140,16 @@ export class AgentQuotas {
         .filter((e) => e.data.agentId === agentId),
       ...this.store.listEventsOfType('scout.rate_limited', from),
     ];
-    return agentQuotaLimit(attempts, scouts, events, this.now());
+    const limit = agentQuotaLimit(attempts, scouts, events, this.now());
+    return { attempts, scouts, answeredAt, limit };
+  }
+
+  /** The agent's `agent.quota_exhausted` and `agent.quota_restored` events, in recorded order. */
+  private events(agentId: string): EventRow[] {
+    const types: AgentQuotaEvent[] = ['agent.quota_exhausted', 'agent.quota_restored'];
+    return types
+      .flatMap((type) => this.store.listGlobalEventsOfType(type))
+      .filter((e) => e.data.agentId === agentId)
+      .sort((a, b) => a.id - b.id);
   }
 }

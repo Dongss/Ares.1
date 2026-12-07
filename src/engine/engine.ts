@@ -49,6 +49,7 @@ import {
   levelRank,
   outcomesInARow,
   plansStage,
+  type QuotaWaiting,
   RATE_LIMIT_WAIT,
   type RateLimitWait,
   REPO_SOURCE_DEFAULTS,
@@ -118,6 +119,7 @@ import {
   type HostPlatform,
   type ReplyEntry,
   type ReplyTimeoutEntry,
+  type Repo,
   type Run,
   type RunIssue,
   type RunPullRequest,
@@ -265,6 +267,11 @@ export interface EngineDeps {
    * a human; default `AGENT_UNREACHABLE_NOTIFY_AFTER_MS`.
    */
   agentUnreachableNotifyAfterMs?: number;
+  /**
+   * How long an agent stays out of quota with Runs or scouts waiting for it before
+   * `agent.quota_exhausted` tells a human; default `AGENT_QUOTA_NOTIFY_AFTER_MS`.
+   */
+  agentQuotaNotifyAfterMs?: number;
   /**
    * How often a Run blocked on uncommitted changes on its target branch looks again whether they
    * are gone; default `DIRTY_TARGET_CHECK_MS`.
@@ -809,6 +816,8 @@ export class Engine {
   private readonly limitWaits = new Map<string, RunLimitWait>();
   /** Wakes `kick` when the first wait in `limitWaits` ends. */
   private limitTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Wakes `checkQuotas` when `agent.quota_exhausted` is next due for an agent. */
+  private quotaTimer: ReturnType<typeof setTimeout> | undefined;
   /**
    * Queued Runs held back by a Run they overlap (`conflictWith`), by Run id: the Run each waits
    * for and the overlapping paths, as its latest `run.waiting_conflict` event recorded them, so
@@ -847,7 +856,9 @@ export class Engine {
   readonly outages: AgentOutages;
   /**
    * Whether an agent is out of quota or rate-limited across its Runs and scouts, and when its
-   * quota is expected back: read from the store each time.
+   * quota is expected back: read from the store each time. A time out of quota that holds work up
+   * is told once it lasts and once it is over: the engine checks it (`checkQuotas`) and records
+   * its attempts that completed there, and so do the scouts (src/backlog/scouting.ts).
    */
   readonly quotas: AgentQuotas;
 
@@ -858,7 +869,7 @@ export class Engine {
     this.limitWait = deps.rateLimitWait ?? RATE_LIMIT_WAIT;
     this.unreachableWait = deps.unreachableWait ?? UNREACHABLE_WAIT;
     this.outages = new AgentOutages(deps.store, deps.agentUnreachableNotifyAfterMs);
-    this.quotas = new AgentQuotas(deps.store, this.now);
+    this.quotas = new AgentQuotas(deps.store, this.now, deps.agentQuotaNotifyAfterMs);
   }
 
   private get cfg(): LoadedConfig {
@@ -905,6 +916,8 @@ export class Engine {
     }
     this.restoreLimitWaits();
     this.restoreConflictWaits();
+    // An agent may have stayed out of quota long enough meanwhile, with work waiting for it.
+    this.checkQuotas();
     // Discussions may have timed out while the Master was not running, and target branches may
     // have been cleaned up. Runs blocked on the environment try again in this Master's: it may
     // have been restarted on another node (after a version manager deleted the last one), or with
@@ -991,6 +1004,8 @@ export class Engine {
     this.envTimer = undefined;
     clearTimeout(this.limitTimer);
     this.limitTimer = undefined;
+    clearTimeout(this.quotaTimer);
+    this.quotaTimer = undefined;
     this.limitWaits.clear();
     this.conflictWaits.clear();
     this.outlasted.clear();
@@ -1207,6 +1222,67 @@ export class Engine {
       since: wait.since,
       error: wait.error,
     };
+  }
+
+  /**
+   * Tell a human of the agents whose quota has been out long enough with work waiting for it
+   * (`agent.quota_exhausted`, through `quotas`), and wake again when the next is due. Each time
+   * out of quota is told once, from the store, so a check too many (or one after a restart)
+   * records nothing twice. Called when a Run or a scout hits a limit, which may start work
+   * waiting, and when the engine starts; the end is told with the attempt or scout that
+   * completed. Agents of agents.yaml and those queued Runs wait for are looked at.
+   */
+  checkQuotas(): void {
+    clearTimeout(this.quotaTimer);
+    this.quotaTimer = undefined;
+    if (this.stopping) return;
+    const agents = new Set(this.cfg.agents.keys());
+    for (const wait of this.limitWaits.values()) agents.add(wait.agentId);
+    let wake: number | undefined;
+    for (const agentId of agents) {
+      const next = this.store.tx(() =>
+        this.quotas.settle(agentId, () => this.quotaWaiting(agentId)),
+      );
+      if (next !== null) wake = Math.min(wake ?? next, next);
+    }
+    if (wake !== undefined) {
+      const timer = setTimeout(
+        () => this.checkQuotas(),
+        Math.max(0, Math.min(wake - this.now(), MAX_TIMER_MS)),
+      );
+      timer.unref();
+      this.quotaTimer = timer;
+    }
+  }
+
+  /**
+   * The work waiting for the quota of `agentId` now: queued Runs waiting in place for it (the
+   * waits `rateLimited` shows, of kind `rate_limited`), and the repos whose automatic scout waits
+   * for it. A Run another agent took over, or one that left the queue, waits for it no more.
+   */
+  private quotaWaiting(agentId: string): QuotaWaiting {
+    const now = this.now();
+    let runs = 0;
+    for (const [runId, wait] of this.limitWaits) {
+      if (wait.kind !== 'rate_limited' || wait.agentId !== agentId || wait.until <= now) continue;
+      try {
+        if (this.store.getRun(runId).status === 'queued') runs++;
+      } catch (err) {
+        if (!(err instanceof NotFoundError)) throw err;
+      }
+    }
+    const scouts = this.quotas.waitingScouts(agentId, (repo) => this.scoutsByItself(repo));
+    return { runs, scouts };
+  }
+
+  /**
+   * Whether the repo's scout starts by itself: `scout.auto` of its entry under the source its
+   * requirements come from (`requirementSource`).
+   */
+  private scoutsByItself(repo: Pick<Repo, 'name'>): boolean {
+    const source = requirementSource(this.cfg.master, repo.name);
+    if (!source) return false;
+    return this.cfg.master[source]?.repos[repo.name]?.scout?.auto === true;
   }
 
   /**
@@ -4199,6 +4275,8 @@ export class Engine {
       // The API answered: the end of an outage of the agent a human was told of. One that hit a
       // limit or could not reach the API is told in waitForAgent, once its outcome says so.
       if (attemptApiContact(a) === 'answered') this.outages.answered(agent.id, 'run');
+      // Ran to the end: the quota is back, the end of a time out of quota a human was told of.
+      if (a.status === 'completed') this.quotas.answered(agent.id);
       return a;
     });
     this.checkAbort(opts.signal);
@@ -4379,7 +4457,8 @@ export class Engine {
    * long as it takes. The wait is in `limitWaits`, and its `task.rate_limited` or
    * `task.unreachable` event keeps it across a Master restart (`restoreLimitWaits`), with when the
    * series of waits began (`since`) and the CLI's error. An outage of the agent that lasts, across
-   * its Runs and scouts, is told to a human once, and once more when it is over (`outages`).
+   * its Runs and scouts, is told to a human once, and once more when it is over (`outages`); so is
+   * a time out of quota that lasts with work waiting for it (`quotas`, `checkQuotas`).
    */
   private waitForAgent(
     run: Run,
@@ -4429,6 +4508,8 @@ export class Engine {
       return { kind, agentId: attempt.agentId, until, since, error };
     });
     this.limitWaits.set(run.id, wait);
+    // One more Run waits for the quota: told once the agent has been out of it long enough.
+    if (kind === 'rate_limited') this.checkQuotas();
   }
 
   /**

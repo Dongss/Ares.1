@@ -75,7 +75,8 @@ src/
     outages.ts        agents' outages (they could not reach their API) across Runs and scouts, and
                       the agent.unreachable / agent.reachable events that tell a human of them
     quota.ts          whether an agent is out of quota across Runs and scouts, and when it is
-                      expected back, read from the store each time
+                      expected back, read from the store each time, and the agent.quota_exhausted /
+                      agent.quota_restored events that tell a human of one holding work up
   backlog/            where requirements come from, whatever the source (GitHub or local):
     scouting.ts       the AI scout's scheduling and runs, filing through a ProposalSource
     local.ts          the local backlog of repos without GitHub: polling, proposals, accepting,
@@ -216,7 +217,10 @@ test/
     of the API: `attemptApiContact` / `scoutApiContact`), and which of its events is due
     (`outageEventDue` after `AGENT_UNREACHABLE_NOTIFY_AFTER_MS`, `outageTold`), whether an agent
     is out of quota across its Runs and scouts, since when and until when (`agentQuotaLimit`, after
-    the latest attempt or scout that completed: `quotaAnsweredAt`),
+    the latest attempt or scout that completed: `quotaAnsweredAt`), and which of the events that
+    tell a human of it holding work up is due and when (`quotaEventDue` / `quotaNotifyAt` after
+    `AGENT_QUOTA_NOTIFY_AFTER_MS` with the work waiting, `QuotaWaiting`; `quotaTold` /
+    `quotaRestoredAt`),
     how often the Master looks at the clock, which gap between two looks is a sleep of the
     machine and which sleeps are one (`SLEEP_CHECK_MS` / `SLEEP_GAP_MS` / `SLEEP_MERGE_MS`),
     how long a CLI's `--version` may take when the Master checks for it (`CLI_VERSION_TIMEOUT_MS`),

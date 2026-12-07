@@ -200,6 +200,37 @@ describe('noticeFor automation', () => {
       href: '#/',
     });
   });
+
+  it('notifies an agent out of quota holding work up, and its end, leading to the Agents page', () => {
+    const since = '2026-11-18T23:00:00.000Z';
+    const exhausted = noticeFor(
+      ev(
+        'agent.quota_exhausted',
+        { agentId: 'claude', since, until: since, waitingRuns: 1, waitingScouts: 1 },
+        null,
+      ),
+      undefined,
+    );
+    expect(exhausted).toMatchObject({
+      title: expect.stringMatching(/^Agent claude 额度用尽，工作在等，预计 .*\d\d:\d\d 恢复$/),
+      body: expect.stringContaining('有 1 个 Run、1 个侦察在等它'),
+      href: href.agents,
+    });
+    expect(parseRoute(exhausted?.href ?? '')).toEqual({ name: 'agents' });
+    const restored = noticeFor(
+      ev(
+        'agent.quota_restored',
+        { agentId: 'claude', since, restoredAt: '2026-11-19T00:40:00.000Z' },
+        null,
+      ),
+      undefined,
+    );
+    expect(restored).toMatchObject({
+      title: 'Agent claude 额度已恢复',
+      body: expect.stringMatching(/，额度用尽了 1 小时 40 分钟；/),
+      href: href.agents,
+    });
+  });
 });
 
 describe('notifyState', () => {

@@ -6771,6 +6771,176 @@ stages:
       expect(h.fake.calls.map((c) => c.model)).toEqual(['coder']);
     });
   });
+
+  describe("telling a human when the agent's quota holds work up", () => {
+    /** The agent.quota_exhausted and agent.quota_restored events, oldest first. */
+    const quotaEvents = (t: Harness = h as Harness) =>
+      t.master.store
+        .listGlobalEvents({ limit: 500 })
+        .filter((e) => e.type === 'agent.quota_exhausted' || e.type === 'agent.quota_restored')
+        .reverse();
+    /** A Run waits ten minutes for each limit, so nothing tries again unless the test makes it. */
+    const LONG = { rateLimitWait: { firstMs: 600_000, maxMs: 600_000, marginMs: 0 } };
+
+    it('tells it once when out of quota that long with a Run waiting, then once more when it is back', async () => {
+      h = await harness({ workflow: WORKFLOW, master: { ...LONG, agentQuotaNotifyAfterMs: 100 } });
+      let quota = false;
+      h.scripts.coder = (ctx) => (quota ? writeFeature(ctx) : limited());
+      const run = h.run();
+      await waitFor(() => eventData(run.id, 'task.rate_limited').length === 1, 'the rate limit');
+      await h.waitStatus(run.id, 'queued');
+      // Told by the engine's own timer once the Run has waited long enough: 100 ms here, 30
+      // minutes by default.
+      await waitFor(() => quotaEvents().length === 1, 'the quota to be told');
+      const since = h.master.store.listRunAttempts(run.id)[0]?.endedAt;
+      const [told] = quotaEvents();
+      expect(told).toMatchObject({
+        runId: null,
+        type: 'agent.quota_exhausted',
+        data: {
+          agentId: 'coder',
+          since,
+          until: eventData(run.id, 'task.rate_limited')[0]?.retryAt,
+          waitingRuns: 1,
+          waitingScouts: 0,
+        },
+      });
+      expect(Date.parse(told?.ts ?? '') - Date.parse(since ?? '')).toBeGreaterThan(99);
+      expect(noticeFor(told as EventRow, undefined)).toMatchObject({
+        kind: 'quota',
+        title: expect.stringMatching(/^Agent coder 额度用尽，工作在等，预计 .*\d\d:\d\d 恢复$/),
+        runId: null,
+        about: 'agents',
+      });
+
+      // Limited again: the same time out of quota, not told again.
+      expect((await h.master.engine.pause(run.id)).status).toBe('paused');
+      h.master.engine.resume(run.id);
+      await waitFor(() => eventData(run.id, 'task.rate_limited').length === 2, 'the next limit');
+      await h.waitStatus(run.id, 'queued');
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(quotaEvents().map((e) => e.type)).toEqual(['agent.quota_exhausted']);
+
+      // The quota is back: told once more when an execution completes.
+      quota = true;
+      expect((await h.master.engine.pause(run.id)).status).toBe('paused');
+      h.master.engine.resume(run.id);
+      await h.waitStatus(run.id, 'completed');
+      const attempts = h.master.store.listRunAttempts(run.id);
+      expect(attempts.map((a) => a.outcome)).toEqual(['rate_limited', 'rate_limited', 'passed']);
+      const [, restored, ...more] = quotaEvents();
+      expect(more).toEqual([]);
+      expect(restored).toMatchObject({
+        runId: null,
+        type: 'agent.quota_restored',
+        data: { agentId: 'coder', since, restoredAt: attempts[2]?.endedAt },
+      });
+      expect(noticeFor(restored as EventRow, undefined)).toMatchObject({
+        kind: 'quota',
+        title: 'Agent coder 额度已恢复',
+        about: 'agents',
+      });
+    });
+
+    it('tells nothing while no work waits for the quota', async () => {
+      h = await harness({ workflow: WORKFLOW, master: { ...LONG, agentQuotaNotifyAfterMs: 100 } });
+      h.scripts.coder = () => limited();
+      const run = h.run();
+      await waitFor(() => eventData(run.id, 'task.rate_limited').length === 1, 'the rate limit');
+      await h.waitStatus(run.id, 'queued');
+      // Nothing waits for the agent any more: the work did not stop for it.
+      expect((await h.master.engine.cancel(run.id)).status).toBe('cancelled');
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      // Out of quota all the same, and long enough.
+      expect(h.master.engine.quotas.limit('coder')).not.toBeNull();
+      h.master.engine.checkQuotas();
+      expect(quotaEvents()).toEqual([]);
+    });
+
+    it('tells nothing of a quota back before work waited that long', async () => {
+      h = await harness({
+        workflow: WORKFLOW,
+        master: { rateLimitWait: { firstMs: 50, maxMs: 50, marginMs: 0 } },
+      });
+      let calls = 0;
+      h.scripts.coder = (ctx) => (++calls === 1 ? limited() : writeFeature(ctx));
+      const run = h.run();
+      await h.waitStatus(run.id, 'completed');
+      expect(calls).toBe(2);
+      expect(quotaEvents()).toEqual([]);
+    });
+
+    it('is the same time out of quota after a Master restart: told once, and once more when it is back', async () => {
+      const told = { ...LONG, agentQuotaNotifyAfterMs: 0 };
+      const first = await harness({ workflow: WORKFLOW, master: told });
+      h = first;
+      first.scripts.coder = () => limited();
+      const run = first.run();
+      await waitFor(() => eventData(run.id, 'task.rate_limited').length === 1, 'the rate limit');
+      await first.waitStatus(run.id, 'queued');
+      await waitFor(() => quotaEvents(first).length === 1, 'the quota to be told');
+      const since = first.master.store.listRunAttempts(run.id)[0]?.endedAt;
+      expect(quotaEvents(first).map((e) => [e.type, e.data.since])).toEqual([
+        ['agent.quota_exhausted', since],
+      ]);
+      await first.close();
+
+      let now = Date.now();
+      h = await harness({
+        workflow: WORKFLOW,
+        home: first.home,
+        repoDir: first.repoDir,
+        master: { ...told, now: () => now },
+      });
+      let quota = false;
+      h.scripts.coder = (ctx) => (quota ? writeFeature(ctx) : limited());
+      // The start looked again and found it told already.
+      expect(quotaEvents().map((e) => e.type)).toEqual(['agent.quota_exhausted']);
+      now = Date.parse(eventData(run.id, 'task.rate_limited')[0]?.retryAt as string) + 1000;
+      h.master.engine.kick();
+      await waitFor(
+        () => eventData(run.id, 'task.rate_limited').length === 2,
+        'the limit after the restart',
+      );
+      await h.waitStatus(run.id, 'queued');
+      // Still the time out of quota told before the restart: not told again.
+      expect(quotaEvents().map((e) => e.type)).toEqual(['agent.quota_exhausted']);
+
+      quota = true;
+      now = Date.parse(eventData(run.id, 'task.rate_limited')[1]?.retryAt as string) + 1000;
+      h.master.engine.kick();
+      await h.waitStatus(run.id, 'completed');
+      const attempts = h.master.store.listRunAttempts(run.id);
+      expect(quotaEvents().map((e) => [e.type, e.data.since, e.data.restoredAt])).toEqual([
+        ['agent.quota_exhausted', since, undefined],
+        ['agent.quota_restored', since, attempts[2]?.endedAt],
+      ]);
+    });
+
+    it('tells it when the Master starts, once the Run it left waiting has waited long enough', async () => {
+      const first = await harness({ workflow: WORKFLOW, master: { ...LONG } });
+      h = first;
+      first.scripts.coder = () => limited();
+      const run = first.run();
+      await waitFor(() => eventData(run.id, 'task.rate_limited').length === 1, 'the rate limit');
+      await first.waitStatus(run.id, 'queued');
+      // 30 minutes by default: not yet.
+      expect(quotaEvents(first)).toEqual([]);
+      await first.close();
+
+      // A minute later, with a minute's threshold: told as the new Master starts.
+      const now = Date.now() + 61_000;
+      h = await harness({
+        workflow: WORKFLOW,
+        home: first.home,
+        repoDir: first.repoDir,
+        master: { ...LONG, agentQuotaNotifyAfterMs: 60_000, now: () => now },
+      });
+      expect(quotaEvents().map((e) => [e.type, e.data.waitingRuns, e.data.waitingScouts])).toEqual([
+        ['agent.quota_exhausted', 1, 0],
+      ]);
+    });
+  });
 });
 
 describe('engine: agent API unreachable', () => {
