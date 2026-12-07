@@ -66,6 +66,7 @@ describe('agents out of quota', () => {
     expect(note).toContain('不用人处理');
     expect(note).toContain('不消耗重试和重做次数');
     expect(note).toContain('重置时间再加 1 分钟');
+    expect(note).toContain('on_rate_limit: switch_agent 的阶段先换到额度还在的 Agent 接着做');
   });
 
   it('reads in English with no Chinese left', () => {
@@ -91,6 +92,7 @@ describe('agents out of quota', () => {
     for (const type of [
       'attempt.finished',
       'task.rate_limited',
+      'task.agent_switched',
       'scout.completed',
       'scout.rate_limited',
       'config.reloaded',

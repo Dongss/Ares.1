@@ -66,8 +66,9 @@ agents:
       output: 15              # 这里的数字只是示例，按你账号的实际价格填写。Claude Code 自己报花费，不用配
     timeout_minutes: 60
 
-  # 另一家能以只读方式运行的 CLI（Codex CLI）：Claude 的额度用完时，出错换 Agent 能把需求评估、拆分任务
-  # 换给它接着做，侦察也可以用它（见 config.yaml 的 my-api）；编码、评审也能用（交叉评审的评审候选里就有它）
+  # 另一家能以只读方式运行的 CLI（Codex CLI）：Claude 的额度用完时，模板写了 on_rate_limit: switch_agent
+  # 就能把需求评估、拆分任务换给它接着做，侦察也可以用它（见 config.yaml 的 my-api）；编码、评审也能用
+  # （交叉评审的评审候选里就有它）
   codex-reviewer:
     cli: codex
     model: gpt-5.5            # 传给 codex exec --model；账号能用哪些模型，在 codex 里用 /model 查看

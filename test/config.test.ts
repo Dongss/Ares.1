@@ -22,6 +22,7 @@ import {
   agentOutage,
   agentQuotaLimit,
   attemptApiContact,
+  attemptLimitEvent,
   attemptsAllowed,
   authorDecides,
   backoffMs,
@@ -35,12 +36,14 @@ import {
   effectiveDependencies,
   gitRemoteNameProblem,
   holdsScout,
+  humanAskedToTry,
   ITERATION_OPEN_STATUSES,
   isAutoAcceptable,
   issueRunOverrides,
   iterationKind,
   iterationProgress,
   iterationStatusOf,
+  knownQuotaWait,
   leftoverRunTmpDirs,
   leftoverServiceContainers,
   leftoverTrialWorktrees,
@@ -3219,6 +3222,7 @@ stages:
       on_agent_error: 'human',
       on_budget_exceeded: 'abort',
       on_exhausted: 'fail',
+      on_rate_limit: 'wait',
     });
     const o = { stages: { a: { escalate: { max_retries: 1 } }, m: { gate: false } } };
     expect(effectiveStage(t, 'a', o).escalate.max_retries).toBe(1);
@@ -3227,6 +3231,30 @@ stages:
     expect(defaultRollbackTarget(t, 'a')).toBe('a');
     expect(defaultRollbackTarget(t, 'r')).toBe('a');
     expect(defaultRollbackTarget(t, 'm')).toBe('a');
+  });
+
+  it('resolves on_rate_limit like the other escalate settings; left out, it waits', () => {
+    const t: WorkflowTemplate = TemplateSchema.parse({
+      id: 't',
+      defaults: { escalate: { on_rate_limit: 'switch_agent' } },
+      stages: [
+        { id: 'a', agent: 'x' },
+        { id: 'b', agent: 'x', escalate: { on_rate_limit: 'wait' } },
+      ],
+    });
+    expect(effectiveStage(t, 'a', {}).escalate.on_rate_limit).toBe('switch_agent');
+    expect(effectiveStage(t, 'b', {}).escalate.on_rate_limit).toBe('wait');
+    const o = { stages: { b: { escalate: { on_rate_limit: 'switch_agent' as const } } } };
+    expect(effectiveStage(t, 'b', o).escalate.on_rate_limit).toBe('switch_agent');
+    const bare = TemplateSchema.parse({ id: 't', stages: [{ id: 'a', agent: 'x' }] });
+    expect(effectiveStage(bare, 'a', {}).escalate.on_rate_limit).toBe('wait');
+    expect(() =>
+      TemplateSchema.parse({
+        id: 't',
+        defaults: { escalate: { on_rate_limit: 'human' } },
+        stages: [{ id: 'a', agent: 'x' }],
+      }),
+    ).toThrow();
   });
 
   it('resolves rollback targets and verify commands', () => {
@@ -3411,6 +3439,38 @@ describe('chooseStageAgent', () => {
       expect(chooseStageAgent(['off', 'gone'], AGENTS, difficulty, all)).toBeUndefined();
       expect(chooseStageAgent([], AGENTS, difficulty, all)).toBeUndefined();
     }
+  });
+
+  it('passes over candidates out of quota, unless all of them are', () => {
+    const limited =
+      (...ids: string[]) =>
+      (id: string) =>
+        ids.includes(id);
+    expect(chooseStageAgent(LIST, AGENTS, 'low', all, limited('cheap'))).toEqual({
+      id: 'middle',
+      reason: 'fit',
+    });
+    expect(chooseStageAgent(LIST, AGENTS, undefined, all, limited('strong'))).toEqual({
+      id: 'middle',
+      reason: 'first',
+    });
+    expect(chooseStageAgent(LIST, AGENTS, 'high', all, limited('strong'))).toEqual({
+      id: 'middle',
+      reason: 'highest',
+    });
+    // Every usable one is: chosen as if none were.
+    const every = limited(...LIST);
+    expect(chooseStageAgent(LIST, AGENTS, 'low', all, every)).toEqual({
+      id: 'cheap',
+      reason: 'fit',
+    });
+    expect(
+      chooseStageAgent(LIST, AGENTS, 'low', (id) => id !== 'cheap', limited('strong', 'middle')),
+    ).toEqual({ id: 'middle', reason: 'fit' });
+    // One that cannot run the stage is no choice, with quota or not.
+    expect(
+      chooseStageAgent(LIST, AGENTS, 'low', (id) => id !== 'cheap', limited('strong')),
+    ).toEqual({ id: 'middle', reason: 'fit' });
   });
 });
 
@@ -5385,6 +5445,66 @@ describe('agentQuotaLimit', () => {
     ).toEqual({ since: at(10), until: at(15) });
   });
 
+  it('takes when the agent is back from the switch away from it after a limit (on_rate_limit: switch_agent)', () => {
+    const switched = (taskId: string, minute: number, retryMinute: number, more = {}) => ({
+      type: 'task.agent_switched',
+      ts: at(minute),
+      data: {
+        taskId,
+        from: 'coder',
+        to: 'coder2',
+        reason: 'rate_limited',
+        retryAt: at(retryMinute),
+        ...more,
+      },
+    });
+    expect(agentQuotaLimit([limited('t1', 10)], [], [switched('t1', 10, 60)], NOW)).toEqual({
+      since: at(10),
+      until: at(60),
+    });
+    // The first of its task's events from its end on, whichever kind.
+    expect(
+      agentQuotaLimit(
+        [limited('t1', 10), limited('t1', 22)],
+        [],
+        [taskLimit('t1', 10, 20), switched('t1', 22, 50)],
+        NOW,
+      ),
+    ).toEqual({ since: at(10), until: at(50) });
+    // A switch for an error, or for an agent that cannot run, tells nothing of the quota.
+    for (const reason of [undefined, 'unavailable']) {
+      expect(
+        agentQuotaLimit([limited('t1', 10)], [], [switched('t1', 10, 60, { reason })], NOW),
+      ).toBeNull();
+    }
+    // Nor do the events recorded with no attempt made: they only repeat a quota known already.
+    expect(
+      agentQuotaLimit(
+        [limited('t1', 10)],
+        [],
+        [switched('t1', 10, 60, { quotaKnown: true }), taskLimit('t1', 11, 70)],
+        NOW,
+      ),
+    ).toEqual({ since: at(10), until: at(70) });
+    const wait = taskLimit('t1', 10, 60);
+    const known = { ...wait, data: { ...wait.data, quotaKnown: true } };
+    expect(agentQuotaLimit([limited('t1', 10)], [], [known], NOW)).toBeNull();
+  });
+
+  it('attemptLimitEvent: the wait or the switch an attempt that hit a limit recorded', () => {
+    expect(attemptLimitEvent({ type: 'task.rate_limited', data: {} })).toBe(true);
+    expect(attemptLimitEvent({ type: 'task.rate_limited', data: { quotaKnown: true } })).toBe(
+      false,
+    );
+    const switched = (data: Record<string, unknown>) => ({ type: 'task.agent_switched', data });
+    expect(attemptLimitEvent(switched({ reason: 'rate_limited' }))).toBe(true);
+    expect(attemptLimitEvent(switched({ reason: 'rate_limited', quotaKnown: true }))).toBe(false);
+    expect(attemptLimitEvent(switched({ reason: 'unavailable' }))).toBe(false);
+    expect(attemptLimitEvent(switched({}))).toBe(false);
+    expect(attemptLimitEvent({ type: 'task.unreachable', data: {} })).toBe(false);
+    expect(attemptLimitEvent({ type: 'scout.rate_limited', data: {} })).toBe(false);
+  });
+
   it('quotaAnsweredAt: the end of the latest attempt or scout that completed', () => {
     expect(quotaAnsweredAt([], [])).toBe(Number.NEGATIVE_INFINITY);
     expect(quotaAnsweredAt([limited('t1', 10)], [scout('s1', 'failed', 12)])).toBe(
@@ -5533,6 +5653,47 @@ describe('recordedLimitWait', () => {
         recordedLimitWait(queued, [limited(data), status('queued')], attempts, now),
       ).toBeNull();
     }
+  });
+
+  it('gives back a wait for a quota known to be used up, with no attempt of the task made', () => {
+    const limit = { since, until: retryAt };
+    const known = { type: 'task.rate_limited', data: knownQuotaWait('task_2', 'coder', limit) };
+    const events = [status('running'), known, status('queued')];
+    const expected = { kind: 'rate_limited', agentId: 'coder', until: Date.parse(retryAt), since };
+    // The task never ran, or ran before and was sent back for rework.
+    expect(recordedLimitWait(queued, events, attempts, now)).toEqual({ ...expected, error: null });
+    expect(
+      recordedLimitWait(queued, events, [...attempts, attempt('task_2', 'rework')], now),
+    ).toEqual({ ...expected, error: null });
+    // Lifted as any wait: by a change of the Run's status, or once its time is past.
+    expect(
+      recordedLimitWait(queued, [...events, status('paused'), status('queued')], attempts, now),
+    ).toBeNull();
+    expect(recordedLimitWait(queued, events, attempts, Date.parse(retryAt))).toBeNull();
+    // Only a limit can be known so: an unreachable API is always tried.
+    const unknown = { type: 'task.unreachable', data: { ...known.data } };
+    expect(recordedLimitWait(queued, [unknown, status('queued')], attempts, now)).toBeNull();
+  });
+});
+
+describe('humanAskedToTry', () => {
+  const status = (s: string) => ({ type: 'run.status', data: { status: s } });
+  const other = (type: string) => ({ type, data: {} });
+
+  it('after a pause or a retry, until an attempt starts', () => {
+    expect(humanAskedToTry([])).toBe(false);
+    expect(humanAskedToTry([status('running'), other('attempt.started')])).toBe(false);
+    // Paused and resumed, before or after an attempt.
+    const paused = [status('paused'), status('queued'), other('run.resumed')];
+    expect(humanAskedToTry(paused)).toBe(true);
+    expect(humanAskedToTry([other('attempt.started'), ...paused, status('running')])).toBe(true);
+    expect(humanAskedToTry([...paused, status('running'), other('attempt.started')])).toBe(false);
+    // Retried after being blocked.
+    const retried = [status('blocked'), other('run.retry'), status('queued')];
+    expect(humanAskedToTry(retried)).toBe(true);
+    expect(humanAskedToTry([...retried, other('attempt.started')])).toBe(false);
+    // Resumed by the Master itself (an approval, a reply): no human asked to try the agent.
+    expect(humanAskedToTry([status('waiting_approval'), other('run.resumed')])).toBe(false);
   });
 });
 

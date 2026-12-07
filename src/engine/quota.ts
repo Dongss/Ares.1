@@ -8,6 +8,7 @@ import {
   type AgentQuotaLimit,
   agentQuotaLimit,
   agentWaitEvent,
+  attemptLimitEvent,
   quotaAnsweredAt,
 } from '../config/flow.js';
 import type { Store } from '../store/store.js';
@@ -32,9 +33,14 @@ export class AgentQuotas {
     const events = [
       ...this.store
         .listEventsOfType(agentWaitEvent('rate_limited'), from)
-        .filter((e) => e.data.agentId === agentId),
+        .filter((e) => e.data.agentId === agentId && attemptLimitEvent(e)),
+      // A task whose agent hit its limit and was handed to another one (`on_rate_limit:
+      // switch_agent`) records when the agent it left is expected back there.
+      ...this.store
+        .listEventsOfType('task.agent_switched', from)
+        .filter((e) => e.data.from === agentId && attemptLimitEvent(e)),
       ...this.store.listEventsOfType('scout.rate_limited', from),
-    ];
+    ].sort((x, y) => x.id - y.id);
     return agentQuotaLimit(attempts, scouts, events, this.now());
   }
 }
