@@ -31,6 +31,11 @@ defaults:
                                  # 评审的候选里没有 Claude，换过 Agent 也还是交叉评审。
                                  # 只写 agent 的阶段（这里的需求评估）在 agents.yaml 的所有已启用 Agent 里换。
                                  # 换过的 Agent 都出错，Run 结束、标为失败，从 issue 来的过一会儿自动重做
+    on_rate_limit: switch_agent  # Agent 额度用尽或被限流时，马上换一个额度还在、这个 Task 还没用过的 Agent 接着做
+                                 # （找法同上，只在候选里换，额度用尽的不换过去），工作目录里的改动和返工意见都保留，
+                                 # 不消耗重试次数。比如 Claude 的周额度用完，评审候选里的 codex-reviewer、cursor-grok
+                                 # 照样能做；没有可换的才原地等额度恢复。不写是 wait：一律原地等，不换 Agent。
+                                 # 不论写哪个，已知额度用尽的 Agent 在恢复前都不再启动它白试，新一轮挑候选也先跳过它
     on_budget_exceeded: abort    # 花费达到 budget_usd 后结束 Run、标为失败。cursor-agent 和 Codex 不报花费，
                                  # 要在 agents.yaml 里给 cursor-grok、codex-reviewer 配 price，它们的花费才算得进预算
     on_exhausted: fail           # 返工或回退用完后结束 Run、标为失败

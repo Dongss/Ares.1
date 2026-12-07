@@ -217,10 +217,12 @@ test/
     of the API: `attemptApiContact` / `scoutApiContact`), and which of its events is due
     (`outageEventDue` after `AGENT_UNREACHABLE_NOTIFY_AFTER_MS`, `outageTold`), whether an agent
     is out of quota across its Runs and scouts, since when and until when (`agentQuotaLimit`, after
-    the latest attempt or scout that completed: `quotaAnsweredAt`), and which of the events that
-    tell a human of it holding work up is due and when (`quotaEventDue` / `quotaNotifyAt` after
-    `AGENT_QUOTA_NOTIFY_AFTER_MS` with the work waiting, `QuotaWaiting`; `quotaTold` /
-    `quotaRestoredAt`),
+    the latest attempt or scout that completed: `quotaAnsweredAt`; the events that say when it is
+    expected back: `attemptLimitEvent`), which of the events that tell a human of it holding work
+    up is due and when (`quotaEventDue` / `quotaNotifyAt` after `AGENT_QUOTA_NOTIFY_AFTER_MS` with
+    the work waiting, `QuotaWaiting`; `quotaTold` / `quotaRestoredAt`), the wait a Run records
+    when its task's agent is known to be out of quota before it starts (`knownQuotaWait`), and
+    whether a human asked the Run to try its agent all the same (`humanAskedToTry`),
     how often the Master looks at the clock, which gap between two looks is a sleep of the
     machine and which sleeps are one (`SLEEP_CHECK_MS` / `SLEEP_GAP_MS` / `SLEEP_MERGE_MS`),
     how long a CLI's `--version` may take when the Master checks for it (`CLI_VERSION_TIMEOUT_MS`),

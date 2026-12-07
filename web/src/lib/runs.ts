@@ -849,7 +849,7 @@ const SELECTION_REASONS: readonly AgentSelection['reason'][] = [
  * not of that shape.
  */
 function agentSelectedText(data: EventRow['data']): string | null {
-  const { stageId, round, agentId, difficulty, reason, candidates } = data;
+  const { stageId, round, agentId, difficulty, reason, candidates, outOfQuota } = data;
   const why = SELECTION_REASONS.find((r) => r === reason);
   if (
     typeof stageId !== 'string' ||
@@ -861,6 +861,86 @@ function agentSelectedText(data: EventRow['data']): string | null {
   ) {
     return null;
   }
+  const text = agentChoiceText(stageId, round, agentId, difficulty, why, candidates);
+  if (text === null) return null;
+  const skipped =
+    Array.isArray(outOfQuota) && outOfQuota.every((c) => typeof c === 'string') ? outOfQuota : [];
+  if (skipped.length === 0) return text;
+  // Every candidate that could run the round was out of quota: chosen as if none were.
+  if (skipped.includes(agentId)) {
+    return `${text}${t({
+      zh: `（能用的候选 ${join(skipped)} 都额度用尽，仍按原来的规则挑）`,
+      en: ` (the usable candidates, ${join(skipped)}, are all out of quota, so the usual rules picked one all the same)`,
+    })}`;
+  }
+  return `${text}${t({
+    zh: `（跳过了额度用尽的 ${join(skipped)}）`,
+    en: ` (passing over ${join(skipped)}, out of quota)`,
+  })}`;
+}
+
+/**
+ * 「Agent coder 额度用尽，换到 Agent coder2 接着做……」: why a task went to another agent
+ * (`task.agent_switched`), by its `reason`: `rate_limited` (`on_rate_limit: switch_agent`; with
+ * when the agent left is expected back, and whether it was started at all), `unavailable` (the
+ * agent cannot run), or none, as a switch after errors records it (`on_agent_error:
+ * switch_agent`). null when the data is not of that shape.
+ */
+function agentSwitchedText(data: EventRow['data'], now: Date): string | null {
+  const { from, to, reason, retryAt, unavailable, quotaKnown } = data;
+  if (typeof from !== 'string' || typeof to !== 'string') return null;
+  if (reason === 'rate_limited') {
+    const back =
+      typeof retryAt === 'string'
+        ? t({
+            zh: `（${from} 预计 ${formatTime(retryAt, now)} 恢复）`,
+            en: ` (${from} is expected back at ${formatTime(retryAt, now)})`,
+          })
+        : '';
+    const text = t({
+      zh: `Agent ${from} 额度用尽，换到 Agent ${to} 接着做${back}`,
+      en: `Agent ${from} is out of quota, so Agent ${to} carries on${back}`,
+    });
+    const known =
+      quotaKnown === true
+        ? t({
+            zh: '：已知它额度用尽，没有启动它',
+            en: ': it was known to be out of quota, so it was not started',
+          })
+        : '';
+    return t({
+      zh: `${text}${known}。不算出错，不消耗重试和重做次数`,
+      en: `${text}${known}. This is not an error: no retry or redo is used up`,
+    });
+  }
+  if (reason === 'unavailable') {
+    const why =
+      unavailable === 'read_only_unsupported'
+        ? t({ zh: '它的 CLI 不支持只读', en: 'its CLI cannot run read-only' })
+        : t({
+            zh: '它不存在、未启用或没有对应的 Adapter',
+            en: 'it does not exist, is disabled or has no adapter',
+          });
+    return t({
+      zh: `Agent ${from} 无法执行（${why}），换到 Agent ${to} 接着做`,
+      en: `Agent ${from} cannot run (${why}), so Agent ${to} carries on`,
+    });
+  }
+  return t({
+    zh: `Agent ${from} 出错且重试用完，换到 Agent ${to} 接着做`,
+    en: `Agent ${from} kept failing after its retries, so Agent ${to} carries on`,
+  });
+}
+
+/** `agentSelectedText` before what it says of the candidates out of quota. */
+function agentChoiceText(
+  stageId: string,
+  round: number,
+  agentId: string,
+  difficulty: unknown,
+  why: AgentSelection['reason'],
+  candidates: string[],
+): string | null {
   const level = DIFFICULTIES.find((d) => d === difficulty);
   const list = join(candidates);
   const where = t({
@@ -1359,11 +1439,18 @@ export function eventText(
   const discarded = checkerDiscardText(event);
   if (discarded !== null) return discarded;
   if (event.type === 'task.rate_limited') {
-    const { agentId, retryAt } = event.data;
+    const { agentId, retryAt, quotaKnown } = event.data;
     if (typeof agentId === 'string' && typeof retryAt === 'string') {
-      return rateLimitText({ kind: 'rate_limited', agentId, retryAt }, now);
+      const text = rateLimitText({ kind: 'rate_limited', agentId, retryAt }, now);
+      if (quotaKnown !== true) return text;
+      // Waited before the agent started: its quota was known to be used up.
+      return t({
+        zh: `${text}：已知它额度用尽，没有启动它白试一次`,
+        en: `${text}: it is known to be out of quota, so it was not started only to hit the limit again`,
+      });
     }
   }
+  if (event.type === 'task.agent_switched') return agentSwitchedText(event.data, now);
   if (event.type === 'task.unreachable') {
     const { agentId, retryAt, since, delayMs } = event.data;
     if (typeof agentId === 'string' && typeof retryAt === 'string') {

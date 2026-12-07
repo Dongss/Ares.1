@@ -30,7 +30,7 @@
 - 命令阶段不提交，也不改 Run 的代码：命令跑完后（被暂停打断时也一样），工作目录会退回到这一阶段开始时的提交，命令留下的改动（生成的报告、截图等没被 git 忽略的文件）和命令自己做的 git commit 都会丢掉，不会被之后的 Agent 一起提交，也不会被合并；切到了别的分支时切回 Run 的分支。阶段通过与否照旧只看命令的退出码。真的丢掉了东西时记一条 `command.discarded_changes` 事件，数据和评审阶段的 `review.changes_discarded` 一样，只是用阶段（`stageId`）代替评审的执行（`attemptId`），见上面的「评审阶段不改代码」。被 git 忽略的文件（比如 `node_modules`、构建产物）不动。
 - 阶段没写命令、仓库也没登记检查命令时，没有要运行的命令，阶段直接通过（记一个 `stage.no_commands` 事件），和没有检查命令的编码阶段一样。
 - 运行到一半被暂停或 Master 重启时，恢复后这一阶段的命令全部重新运行。
-- 这里不调用 Agent，所以 `escalate` 里出错重试、换 Agent、预算的设置对它不起作用，`timeout_minutes` 也不用于命令。
+- 这里不调用 Agent，所以 `escalate` 里出错重试、换 Agent、额度用尽（`on_rate_limit`）、预算的设置对它不起作用，`timeout_minutes` 也不用于命令。
 
 ### 起服务再跑命令（`serve: true`）
 
@@ -205,7 +205,7 @@ Agent 最后回复的 JSON（字段名和枚举值在各种语言下都一样）
 
 ### 出错和费用
 
-- Agent 出错（CLI 报错、超时等）按 `escalate` 处理，和别的 Agent 阶段一样（见「Agent 出错时」）：重试、换 Agent（写了 `agent_candidates` 时只在候选里换），或者卡住等人。超时是 `timeout_minutes`；花费照常算进 Run 的花费，`budget_usd` 也照常在每次启动 Agent 之前检查。
+- Agent 出错（CLI 报错、超时等）按 `escalate` 处理，和别的 Agent 阶段一样（见「Agent 出错时」）：重试、换 Agent（写了 `agent_candidates` 时只在候选里换），或者卡住等人。额度用尽或被限流不算出错，按 `on_rate_limit` 处理：默认原地等额度恢复，写 `switch_agent` 就换到额度还在的 Agent 接着做（同样只在候选里换），没有可换的才等；Agent 已知额度用尽时不再启动它白试。超时是 `timeout_minutes`；花费照常算进 Run 的花费，`budget_usd` 也照常在每次启动 Agent 之前检查。
 - 验收要实际操作产品，比评审花得多、用时长。小改动不一定值得：可以只在需要的模板里加验收阶段，用 `agent_candidates` 按难度交给便宜的 Agent，或者用 `instructions` 说明哪些条目只要粗看。
 
 带注释的示例见 [`docs/examples/workflows/with-e2e.yaml`](../examples/workflows/with-e2e.yaml)：E2E 命令阶段之后、合并之前的验收阶段。
