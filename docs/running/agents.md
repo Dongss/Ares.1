@@ -31,6 +31,62 @@ Master 自己检查本机有没有每个 CLI，不用等第一个 Run 出错才�
   - `POST /api/clis/refresh` 等这次检查做完，返回同样格式的 `clis` 列表。它是写请求，和别的写请求一样要通过 Origin 检查，本机以外的请求要先登录（见「HTTP API 挡住网页发来的请求」和「人不在机器前：远程打开看板」）。
 - **看板**：「Agent」页顶部「本机的 CLI」一节列出每个 CLI 找没找到、路径（`~` 形式）、版本、能不能以只读方式运行；没找到时写明「安装它，或在 config.yaml 的 bins 里写路径，改了 bins 要重启 Master」，不能执行时提示加上执行权限。正在检查时页面每秒刷新一次，直到查完。下面的 Agent 列表里，CLI 没找到的 Agent 在状态下面标「CLI 没装」（文件在但不能执行的标「CLI 不能执行」），这样的 Agent 一运行就会出错。
 
+### 试跑 Agent
+
+在本机找到了 CLI，不代表这个 Agent 能用：CLI 可能没登录，账号可能没有这个模型的权限，额度可能用完了，网络也可能把它挡在 API 外面（曾经有个 Run 的 Agent 全被 HTTP 403 挡住，Run 失败了）。不想等开了 Run 才发现，就试跑一次：让这个 Agent 回答一个极小的任务，当场看它能不能用、不能用是哪种原因。
+
+**试跑会花钱**：它真的调用 Agent 的 API，和一次很短的执行一样按用量计费，一般几分钱。
+
+**怎么跑**：
+
+- 看板「Agent」页：`agents.yaml` 里每个启用的 Agent 在 id 下面有「试跑」按钮（停用的、无效的、已经不在 `agents.yaml` 里的没有）。点了之后按钮变成「试跑中…」，点不了，这一行下面显示「试跑中」，跑完换成结果（见下面的「结果」）；结果可以「关闭」。几个 Agent 可以同时试跑。
+- API：`POST /api/agents/:id/trial`，不带请求体。请求要等试跑结束、临时目录删掉才返回，最长 3 分钟多一点。它是写请求，和别的写请求一样要通过 Origin、Host 检查，本机以外的请求要先登录（见「HTTP API 挡住网页发来的请求」和「人不在机器前：远程打开看板」）。
+
+**怎么跑的**：
+
+- 在系统临时目录建一个空目录（`ares1-agent-trial-*`），CLI 在它里面的 `work` 空目录里运行，原始输出写在旁边。无论成功、失败、超时还是被结束，跑完都把整个目录删掉，不在数据目录留任何文件。
+- 提示词按 Master 的语言写，只让它用 `{"ok": true}` 这个 JSON 回答，不读写文件、不执行命令。用这个 Agent 的 `model`、`effort` 和 `args`。
+- 环境和 Agent 平时的一样，由 Master 准备：没有 GitHub、GitLab 凭据（见「Agent 拿不到 GitHub 和 GitLab 凭据」）；试跑不属于任何仓库，所以也没有任何仓库的环境变量和私密文件，PATH 里没有 `ares1-run`。
+- CLI 能以只读方式运行的（claude-code、codex，见上面的表）以只读方式运行；不能的（cursor-agent）用 `permission: safe`，不管这个 Agent 自己配的 `permission`。
+- 最多 3 分钟，不看 Agent 的 `timeout_minutes`；到时还没答完就结束它，算作 `timeout`。
+- 「本机装没装这些 CLI」已经查出这个 CLI 没找到或不能执行时，不启动进程，直接返回 `not_installed`，不花钱。还没查完、或者查到了的，照常启动。
+- CLI 正常跑完这一轮就算成功，不细究它答的内容。
+
+**结果**：`200`，返回体是 `{ ok, durationMs, costUsd?, model?, kind?, message? }`，失败的试跑也是 200：
+
+- `ok`：是否成功；`false` 时 `kind` 说明原因。
+- `durationMs`：从开始到结束用了多少毫秒。
+- `costUsd`：花了多少美元。优先用 CLI 自己报的；没报就按这个 Agent 的 `price` 和 token 用量估算；都没有就不返回这个字段，表示未知（不是免费），看板写「未知」。`not_installed` 没有调用 API，不花钱：直接返回的是 0，启动时才发现找不到可执行文件的不带这个字段，看板都显示 $0。
+- `model`：CLI 说它实际用的模型（比如别名背后的完整名字），没说就是 Agent 配的 `model`；没启动进程时没有。
+- `kind`：失败的种类，成功时没有，见下面。
+- `message`：CLI 的报错，或者出了什么问题，没有可说的时候没有。先把用户目录换成 `~`、把所有登记了的仓库的环境变量和私密文件的值遮住，再截到 500 个字以内（截掉的用 `…` 标出）。
+
+`kind` 的取值，以及看板给的建议：
+
+| `kind` | 意思 | 怎么处理 |
+|---|---|---|
+| `not_installed` | 没装 CLI：启动时找不到可执行文件（spawn `ENOENT`），或者 Master 检查本机的 CLI 时已经知道没找到、不能执行（这时不启动进程） | 安装这个 CLI，或者在 `config.yaml` 的 `bins` 里写对它的可执行文件（改了 `bins` 要重启 Master） |
+| `auth` | 没登录或没有权限：报错里有未登录、请登录、401、403、forbidden、unauthorized、invalid api key、token 过期一类的字样（中英文都认） | 在本机用这个 CLI 登录，或者检查 API key 和账号的权限 |
+| `rate_limited` | 额度用完或被限流：适配器报的，或者报错里写着（和 Run 里认限流的规则一样，见「Agent 出错时」） | 等额度恢复，或者换一个 Agent |
+| `unreachable` | 连不上 API：适配器报的，或者报错里是连接被拒、超时、DNS 失败、请求被网络拦下之类（同上） | 检查网络、代理，以及所在地区是否被拦 |
+| `timeout` | 3 分钟内没有答完 | 检查网络或模型名 |
+| `failed` | 其他错误，包括临时目录建不起来、CLI 启动不了，以及 Master 停止时被结束的 | 看 `message` 找原因 |
+
+几种字样同时出现时，依次看：超时、没装、适配器报的种类、报错里的限流和连不上、登录和权限，都不是就是 `failed`。所以额度用完时附带的 401、403 算 `rate_limited`；写明请求在到达 API 之前就被网络拦下的 403（比如 Claude Code 的「Request blocked before it reached Anthropic's API (HTTP 403)」）算 `unreachable`，不是账号的问题。
+
+**拒绝试跑**：下面几种情况不启动任何东西，返回 `{ "error": "<用 Master 的语言写的原因>" }`：
+
+- 404：`agents.yaml` 里没有这个 Agent。
+- 409：这个 Agent 已停用（启用后再试），或者它的配置有错误（改好后再试），或者 Master 没有它的 CLI 的适配器。
+- 409：同一个 Agent 已经在试跑，等这次跑完再试。别的 Agent 不受影响。
+- 409：Master 正在停止。
+
+**Master 停止时**：先不再接受新的试跑，结束正在跑的 CLI，等它们的临时目录删掉、事件记下之后才关数据库。被结束的试跑返回 `failed`，`message` 写明是 Master 停止了。
+
+**事件**：每次试跑（包括直接返回 `not_installed` 的，不包括被拒绝的）结束时记一条全局事件 `agent.trialed`，数据是 `{ agent, ok, kind, costUsd, durationMs }`：`kind` 成功时为 `null`，`costUsd` 未知时为 `null`。看板「事件」页按看板的语言写成「试跑 Agent claude-coder：成功，用时 12 秒，$0.03」「试跑 Agent codex-coder 失败：没有登录或没有权限……」，失败的标成橙色，链到「Agent」页。这条事件不发通知（不发系统通知、webhook，看板也不发浏览器通知）：是人在看板上点的，看板上马上就有结果。
+
+**花费和预算**：试跑是人主动发起的，和手动开的 Run 一样，不受任何仓库的 `daily_budget_usd` 限制，也不算进它的当天自动花费，不会让侦察、自动采纳和自动重做因此停下。但它的花费会算进统计页：从 `agent.trialed` 事件按结束的时间汇总，所选时间范围的总花费和每日花费里单独显示一项「试跑」（每日花费的柱子里有自己的颜色，明细表里有自己的一列）；不按仓库分，所以「按仓库」里没有它，选了某个仓库时不计。`GET /api/stats` 里是 `cost.trialsUsd`、`cost.unknownTrials`（启动了 CLI 却不知道花费的次数，没装的不算）和 `cost.byDay` 每项的 `trialsUsd`。
+
 ### Codex CLI
 
 Master 用 `codex exec` 非交互地运行它（按 codex-cli 0.172 的 `codex exec --help` 核对过）：
