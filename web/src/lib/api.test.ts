@@ -54,6 +54,78 @@ describe('setting where a repo gets its requirements', () => {
   });
 });
 
+describe('changing agents', () => {
+  const saved = { agents: [], uses: { templates: [], scouts: [] }, notice: null, warnings: [] };
+
+  it('POSTs a new agent, PUTs an entry and DELETEs one, by id', async () => {
+    const sent = answer(200, saved);
+    expect(await api.createAgent({ id: 'codex', cli: 'codex', model: 'gpt-5.5' })).toEqual(saved);
+    await api.updateAgent('my agent', { cli: 'codex', model: 'gpt-5.5', enabled: false });
+    await api.deleteAgent('my agent');
+    expect(sent.map((s) => [s.init.method, s.url])).toEqual([
+      ['POST', '/api/agents'],
+      ['PUT', '/api/agents/my%20agent'],
+      ['DELETE', '/api/agents/my%20agent'],
+    ]);
+    expect(JSON.parse(String(sent[0]?.init.body))).toEqual({
+      id: 'codex',
+      cli: 'codex',
+      model: 'gpt-5.5',
+    });
+    expect(JSON.parse(String(sent[1]?.init.body))).toEqual({
+      cli: 'codex',
+      model: 'gpt-5.5',
+      enabled: false,
+    });
+    expect(sent[2]?.init.body).toBeUndefined();
+  });
+
+  it('carries where an agent is used when deleting it is refused', async () => {
+    const uses = {
+      templates: [
+        { repo: null, file: 'dev.yaml', template: 'dev', stages: ['implement'] },
+        { repo: 'demo', file: 7, template: null, stages: [] },
+      ],
+      scouts: [
+        { repo: 'demo', source: 'backlog' },
+        { repo: 'x', source: 'svn' },
+      ],
+    };
+    answer(409, { error: '还在用', uses });
+    const err = await thrown(api.deleteAgent('coder'));
+    expect(err).toMatchObject({ message: '还在用', status: 409, problems: [] });
+    expect(err.uses).toEqual({
+      templates: [{ repo: null, file: 'dev.yaml', template: 'dev', stages: ['implement'] }],
+      scouts: [{ repo: 'demo', source: 'backlog' }],
+    });
+  });
+
+  it('has no uses on other answers', async () => {
+    answer(409, { error: '配置现在加载不了' });
+    expect((await thrown(api.deleteAgent('coder'))).uses).toBeNull();
+    answer(400, { error: '设置有问题', problems: ['a'], uses: { templates: [], scouts: [] } });
+    expect((await thrown(api.updateAgent('coder', { cli: 'x', model: 'y' }))).uses).toBeNull();
+  });
+});
+
+describe('trying an agent', () => {
+  it('POSTs no body to the agent by id and answers how the trial went', async () => {
+    const result = { ok: false, durationMs: 1200, kind: 'auth', message: '401 Unauthorized' };
+    const sent = answer(200, result);
+    expect(await api.trialAgent('my agent')).toEqual(result);
+    expect(sent.map((s) => [s.init.method, s.url])).toEqual([
+      ['POST', '/api/agents/my%20agent/trial'],
+    ]);
+    expect(sent[0]?.init.body).toBeUndefined();
+  });
+
+  it('throws the 409 of a trial under way with its reason', async () => {
+    answer(409, { error: 'Agent coder 正在试跑，等这次跑完再试' });
+    const err = await thrown(api.trialAgent('coder'));
+    expect(err).toMatchObject({ message: 'Agent coder 正在试跑，等这次跑完再试', status: 409 });
+  });
+});
+
 describe('logging in', () => {
   afterEach(() => loginSucceeded());
 

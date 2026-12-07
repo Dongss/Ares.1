@@ -40,10 +40,10 @@ import { errorMessage, parseJson, tail } from '../util.js';
 import {
   COMMAND_ENV,
   COMMAND_NOT_FOUND,
-  CONTAINER_HOME,
   type CommandContainer,
   type ContainerProblem,
   commandMissing,
+  containerCommandEnv,
   DOCKER_FAILED,
   dockerMissingText,
   dockerRunArgs,
@@ -56,8 +56,10 @@ import {
 
 /**
  * A container of the repo's image the service runs in instead of this machine's /bin/sh: the
- * image, the docker executable and the repo's variables of the commands' container
- * (`commandContainer`), with a name and labels of its own.
+ * image, the docker executable, the repo's variables and the Run's or the trial's temporary
+ * directory (mounted at its own path, the service's TMPDIR) of the commands' container
+ * (`commandContainer`), with a
+ * name and labels of its own.
  */
 export interface ServiceContainer extends Omit<CommandContainer, 'network'> {
   /**
@@ -721,8 +723,9 @@ function removeRecordIfUnchanged(path: string, text: string): void {
 /**
  * `docker run`'s arguments for a service in `container`, as the commands' containers are started
  * (`dockerRunArgs`), in the foreground: its name and labels, `cwd` mounted at its own path and the
- * working directory, its port `port` published on the same port of 127.0.0.1 only, the variables
- * of `envArgs`, and the start command with /bin/sh.
+ * working directory, the Run's temporary directory (`container.tmpDir`) mounted at its own path
+ * when it is set, its port `port` published on the same port of 127.0.0.1 only, the variables of
+ * `envArgs`, and the start command with /bin/sh.
  */
 function serviceRunArgs(
   container: ServiceContainer,
@@ -738,6 +741,7 @@ function serviceRunArgs(
       labels: container.labels,
       mount: dir,
       workdir: dir,
+      tmpDir: container.tmpDir,
       port,
       envArgs,
       image: container.image,
@@ -862,13 +866,15 @@ function pause(ms: number, early: Promise<unknown>, signal?: AbortSignal): Promi
  * record that cannot be written is told in the log, and the service goes on.
  *
  * With `container`, the command runs in a container of its image instead: `docker run --rm
- * --init --name <name> --label <name=value>… --user <uid>:<gid> -v <cwd>:<cwd> -w <cwd>
- * -p 127.0.0.1:<port>:<port> --env-file <file> <image> /bin/sh -c <command>`, the docker CLI
+ * --init --name <name> --label <name=value>… --user <uid>:<gid> -v <cwd>:<cwd>
+ * [-v <tmpDir>:<tmpDir>] -w <cwd> -p 127.0.0.1:<port>:<port> --env-file <file> <image> /bin/sh -c
+ * <command>`, the Run's temporary directory mounted only with `container.tmpDir`, the docker CLI
  * with `env` in that process group, in the foreground. The container listens on the same port as
  * the one published here, so `PORT` and `ARES1_SERVICE_URL` are the same inside and out, and
  * the readiness requests go to this machine's port. The service gets `container.env`, `PORT`,
- * `ARES1_SERVICE_URL`, the variables every command gets (`COMMAND_ENV`) and a HOME it can write
- * to, through an env-file (`writeEnvFile`) removed when it stops: no value is on docker's
+ * `ARES1_SERVICE_URL` and the variables every command in a container gets
+ * (`containerCommandEnv`: `COMMAND_ENV`, a HOME it can write to, TMPDIR with `container.tmpDir`),
+ * through an env-file (`writeEnvFile`) removed when it stops: no value is on docker's
  * command line. A container of the same name, left behind by a Master that did not get to remove
  * it, is removed first: `docker run` would exit 125 for the name, as if the image could not run.
  * However the service ends, its container is removed (`docker rm -f`) once its group is gone, and
@@ -965,7 +971,11 @@ export async function startService(opts: ServiceOptions): Promise<ServiceResult>
       return fail('aborted', null, '');
     }
     try {
-      envFile = writeEnvFile({ ...container.env, ...env, ...COMMAND_ENV, HOME: CONTAINER_HOME });
+      envFile = writeEnvFile({
+        ...container.env,
+        ...env,
+        ...containerCommandEnv(container.tmpDir),
+      });
     } catch (err) {
       const message = errorMessage(err);
       log(`${maskSecrets(message, secrets)}\n[not started]\n`);

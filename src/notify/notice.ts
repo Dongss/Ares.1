@@ -936,6 +936,9 @@ export function noticeFor(event: EventRow, goal: string | undefined): Notice | n
       // tokens in a row from one address reach the threshold.
       if (event.data.failures !== LOGIN_FAILURE_NOTIFY_AFTER) return null;
       return loginFailedNotice(event);
+    case 'agent.trialed':
+      // A human asked for it on the dashboard, which shows how it went as soon as it is over.
+      return null;
     default:
       // notify.webhook_failed and notify.system_failed among them: notifying of a failed
       // channel would send through the failing channel again, and fail again.

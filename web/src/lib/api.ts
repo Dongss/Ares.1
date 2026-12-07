@@ -1,8 +1,14 @@
 import type {
   AccessView,
   AgentEventRecord,
+  AgentInput,
   AgentOutageView,
+  AgentSaved,
+  AgentScoutUse,
   AgentSummary,
+  AgentTemplateUse,
+  AgentTrialResult,
+  AgentUses,
   AvailabilityView,
   BacklogStatus,
   CliInfo,
@@ -13,6 +19,7 @@ import type {
   IterationView,
   KeptWorkspace,
   LoginReason,
+  NewAgentInput,
   NotifyTestResult,
   ProposalAccepted,
   ProposalRestarted,
@@ -55,6 +62,8 @@ export interface ApiErrorDetails {
   retryAfterMs?: number | null;
   /** A 401's reason when it asks for a login (`LoginRequired`). */
   loginReason?: LoginReason | null;
+  /** A 409's templates and scouts that use the agent it would not delete (`AgentInUse`). */
+  uses?: AgentUses | null;
 }
 
 export class ApiError extends Error {
@@ -62,6 +71,8 @@ export class ApiError extends Error {
   readonly retryAfterMs: number | null;
   /** Why the API asks for a login, when this is a 401 that does; else null. */
   readonly loginReason: LoginReason | null;
+  /** Where the agent a 409 would not delete is used; null for other answers. */
+  readonly uses: AgentUses | null;
 
   constructor(
     message: string,
@@ -75,7 +86,37 @@ export class ApiError extends Error {
     super(message);
     this.retryAfterMs = details.retryAfterMs ?? null;
     this.loginReason = details.loginReason ?? null;
+    this.uses = details.uses ?? null;
   }
+}
+
+/** The `uses` of a 409's answer (`AgentInUse`), its templates and scouts as listed; else null. */
+function usesOf(status: number, data: unknown): AgentUses | null {
+  if (status !== 409 || !data || typeof data !== 'object' || !('uses' in data)) return null;
+  const { uses } = data as { uses: unknown };
+  if (!uses || typeof uses !== 'object') return null;
+  const { templates, scouts } = uses as { templates?: unknown; scouts?: unknown };
+  if (!Array.isArray(templates) || !Array.isArray(scouts)) return null;
+  const str = (v: unknown) => typeof v === 'string';
+  return {
+    templates: templates.filter(
+      (u): u is AgentTemplateUse =>
+        !!u &&
+        typeof u === 'object' &&
+        (u.repo === null || str(u.repo)) &&
+        str(u.file) &&
+        (u.template === null || str(u.template)) &&
+        Array.isArray(u.stages) &&
+        u.stages.every(str),
+    ),
+    scouts: scouts.filter(
+      (u): u is AgentScoutUse =>
+        !!u &&
+        typeof u === 'object' &&
+        str(u.repo) &&
+        ['github', 'gitlab', 'backlog'].includes(u.source),
+    ),
+  };
 }
 
 /** The `retryAfterMs` of a 429's answer (`LoginLocked`); null when it has none. */
@@ -146,6 +187,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     throw new ApiError(message, res.status, problemsOf(data), variablesOf(data), {
       retryAfterMs: retryAfterOf(res.status, data),
       loginReason,
+      uses: usesOf(res.status, data),
     });
   }
   return data as T;
@@ -202,6 +244,30 @@ export const api = {
   /** Looks again whether each CLI is on this machine; answers once the check has ended. */
   refreshClis: () => request<CliInfo[]>('POST', '/api/clis/refresh'),
   agents: () => request<AgentSummary[]>('GET', '/api/agents'),
+  /**
+   * A new agent in agents.yaml, put in use at once. A 400's ApiError carries the problems one by
+   * one; the answer, the agents as they are now and what to know.
+   */
+  createAgent: (input: NewAgentInput) => request<AgentSaved>('POST', '/api/agents', input),
+  /**
+   * The agent's whole entry in agents.yaml, rewritten: a field left out is removed from it, so
+   * that the schema's default applies. Disabling and enabling again are this with `enabled`.
+   */
+  updateAgent: (agentId: string, input: AgentInput) =>
+    request<AgentSaved>('PUT', `/api/agents/${id(agentId)}`, input),
+  /**
+   * The agent taken out of agents.yaml. Refused with a 409 while templates or scouts use it: its
+   * ApiError carries them (`uses`).
+   */
+  deleteAgent: (agentId: string) => request<AgentSaved>('DELETE', `/api/agents/${id(agentId)}`),
+  /**
+   * Tries the agent once: its CLI answers a tiny task in an empty temporary directory. Answers
+   * once the trial is over (at most `AGENT_TRIAL_TIMEOUT_MS`), a failed one too (`ok: false` and
+   * its `kind`); a 404 for an agent not in agents.yaml, a 409 when it is disabled or invalid,
+   * being tried already, or the Master is stopping.
+   */
+  trialAgent: (agentId: string) =>
+    request<AgentTrialResult>('POST', `/api/agents/${id(agentId)}/trial`),
   /** The agents' outages going on: they could not reach their API. */
   outages: () => request<AgentOutageView[]>('GET', '/api/outages'),
 

@@ -50,6 +50,8 @@ function stats(extra: Partial<StatsView> & { byDay?: StatsView['cost']['byDay'] 
       scoutsUsd: 0,
       unknownAttempts: 0,
       unknownScouts: 0,
+      trialsUsd: 0,
+      unknownTrials: 0,
       byDay,
       byRepo: [],
     },
@@ -138,8 +140,9 @@ describe('costBars', () => {
     const bars = costBars(
       stats({
         byDay: [
-          { day: '2026-11-14', runsUsd: 1.5, scoutsUsd: 0.25 },
-          { day: '2026-11-19', runsUsd: 2, scoutsUsd: 0 },
+          { day: '2026-11-14', runsUsd: 1.5, scoutsUsd: 0.25, trialsUsd: 0.5 },
+          { day: '2026-11-17', runsUsd: 0, scoutsUsd: 0, trialsUsd: 0.125 },
+          { day: '2026-11-19', runsUsd: 2, scoutsUsd: 0, trialsUsd: 0 },
         ],
       }),
     );
@@ -158,9 +161,12 @@ describe('costBars', () => {
       label: '11-14',
       runsUsd: 1.5,
       scoutsUsd: 0.25,
-      totalUsd: 1.75,
+      trialsUsd: 0.5,
+      totalUsd: 2.25,
     });
     expect(bars[0]?.totalUsd).toBe(0);
+    // A day with nothing but a trial.
+    expect(bars[4]).toMatchObject({ runsUsd: 0, scoutsUsd: 0, trialsUsd: 0.125, totalUsd: 0.125 });
     expect(bars[6]?.totalUsd).toBe(2);
   });
 
@@ -173,7 +179,7 @@ describe('costBars', () => {
     const all = stats({
       range: 'all',
       since: null,
-      byDay: [{ day: '2026-11-17', runsUsd: 1, scoutsUsd: 0 }],
+      byDay: [{ day: '2026-11-17', runsUsd: 1, scoutsUsd: 0, trialsUsd: 0 }],
     });
     expect(costBars(all).map((b) => b.label)).toEqual(['11-17', '11-18', '11-19']);
     expect(costBars(stats({ range: 'all', since: null })).map((b) => b.label)).toEqual(['11-19']);
@@ -194,9 +200,9 @@ describe('costBars', () => {
       range: 'all',
       since: null,
       byDay: [
-        { day: '2026-09-01', runsUsd: 1, scoutsUsd: 0 },
-        { day: '2026-11-13', runsUsd: 2, scoutsUsd: 0.5 },
-        { day: '2026-11-19', runsUsd: 3, scoutsUsd: 0 },
+        { day: '2026-09-01', runsUsd: 1, scoutsUsd: 0, trialsUsd: 0 },
+        { day: '2026-11-13', runsUsd: 2, scoutsUsd: 0.5, trialsUsd: 0.25 },
+        { day: '2026-11-19', runsUsd: 3, scoutsUsd: 0, trialsUsd: 0.25 },
       ],
     });
     const bars = costBars(s);
@@ -209,9 +215,10 @@ describe('costBars', () => {
       label: '11-13 – 11-19',
       runsUsd: 5,
       scoutsUsd: 0.5,
-      totalUsd: 5.5,
+      trialsUsd: 0.5,
+      totalUsd: 6,
     });
-    expect(bars.reduce((n, b) => n + b.totalUsd, 0)).toBe(6.5);
+    expect(bars.reduce((n, b) => n + b.totalUsd, 0)).toBe(7);
     expect(costBarsTitle(bars)).toBe('每周的花费');
     expect(costBarsTitle(costBars(stats()))).toBe('每天的花费');
     expect(costBarsTitle([])).toBe('每天的花费');
@@ -221,7 +228,7 @@ describe('costBars', () => {
     const s = stats({
       range: 'all',
       since: null,
-      byDay: [{ day: '2025-01-01', runsUsd: 1, scoutsUsd: 0 }],
+      byDay: [{ day: '2025-01-01', runsUsd: 1, scoutsUsd: 0, trialsUsd: 0 }],
     });
     const bars = costBars(s);
     expect(bars.length).toBeLessThanOrEqual(62);
@@ -269,6 +276,13 @@ describe('figures', () => {
     expect(unknownCostText({ ...cost, unknownAttempts: 2, unknownScouts: 1 })).toBe(
       '另有 3 次执行费用未知，未计入合计',
     );
+    // Trials without a known cost count too, even alone.
+    expect(unknownCostText({ ...cost, unknownTrials: 2 })).toBe(
+      '另有 2 次执行费用未知，未计入合计',
+    );
+    expect(
+      unknownCostText({ ...cost, unknownAttempts: 2, unknownScouts: 1, unknownTrials: 1 }),
+    ).toBe('另有 4 次执行费用未知，未计入合计');
   });
 
   it('shows shares of the total', () => {
@@ -325,6 +339,7 @@ describe('stats labels in English', () => {
       label: '',
       runsUsd: 0,
       scoutsUsd: 0,
+      trialsUsd: 0,
       totalUsd: 0,
     };
     expect(costBarsTitle([week])).toBe('Cost per week');
@@ -346,5 +361,22 @@ describe('stats labels in English', () => {
     expect(unknownCostText({ ...cost, unknownAttempts: 2, unknownScouts: 1 })).toBe(
       '3 more executions have an unknown cost, not included in the total',
     );
+    const trials = unknownCostText({ ...cost, unknownTrials: 1 });
+    expect(trials).toBe('1 more execution has an unknown cost, not included in the total');
+    expect(unknownCostText({ ...cost, unknownAttempts: 1, unknownTrials: 2 })).toBe(
+      '3 more executions have an unknown cost, not included in the total',
+    );
+    expect(trials).not.toMatch(/[一-鿿]/);
+  });
+
+  it('sums trials into the cost trend in English as well', () => {
+    setLang('en');
+    const bars = costBars(
+      stats({ byDay: [{ day: '2026-11-19', runsUsd: 0, scoutsUsd: 0, trialsUsd: 0.25 }] }),
+    );
+    expect(bars.at(-1)).toMatchObject({ trialsUsd: 0.25, totalUsd: 0.25 });
+    const title = costBarsTitle(bars);
+    expect(title).toBe('Cost per day');
+    expect(title).not.toMatch(/[一-鿿]/);
   });
 });

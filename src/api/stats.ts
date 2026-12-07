@@ -196,12 +196,31 @@ export function collectStats(
     attemptParams,
   );
 
+  // ---- Agents' trials: no repo's, so none when a repo is chosen ------------------------------
+  // Recorded as global events once over. A trial whose CLI is not installed started nothing and
+  // cost nothing; any other without a cost has an unknown one.
+  const trialFrom = `FROM events e
+     WHERE e.type = 'agent.trialed' AND e.run_id IS NULL AND e.ts >= ?`;
+  const trialCost = `json_extract(e.data, '$.costUsd')`;
+  const trials: Row = repo
+    ? {}
+    : get(
+        `SELECT SUM(${trialCost}) AS cost,
+           SUM(${trialCost} IS NULL
+             AND COALESCE(json_extract(e.data, '$.kind'), '') != 'not_installed') AS unknown
+         ${trialFrom}`,
+        [from],
+      );
+
   // ---- Cost by day (local) and by repo ------------------------------------------------------
-  const days = new Map<string, { day: string; runsUsd: number; scoutsUsd: number }>();
+  const days = new Map<
+    string,
+    { day: string; runsUsd: number; scoutsUsd: number; trialsUsd: number }
+  >();
   const dayRow = (day: string) => {
     let row = days.get(day);
     if (!row) {
-      row = { day, runsUsd: 0, scoutsUsd: 0 };
+      row = { day, runsUsd: 0, scoutsUsd: 0, trialsUsd: 0 };
       days.set(day, row);
     }
     return row;
@@ -217,6 +236,14 @@ export function collectStats(
     scoutParams,
   )) {
     dayRow(String(row.day)).scoutsUsd = usd(row.cost);
+  }
+  if (!repo) {
+    for (const row of all(
+      `SELECT date(e.ts, 'localtime') AS day, SUM(${trialCost}) AS cost ${trialFrom} GROUP BY 1`,
+      [from],
+    )) {
+      dayRow(String(row.day)).trialsUsd = usd(row.cost);
+    }
   }
 
   const repos = new Map<string, StatsView['cost']['byRepo'][number]>();
@@ -303,6 +330,8 @@ export function collectStats(
       scoutsUsd: usd(scouts.cost),
       unknownAttempts: num(attempts.unknown),
       unknownScouts: num(scouts.unknown),
+      trialsUsd: usd(trials.cost),
+      unknownTrials: num(trials.unknown),
       byDay: [...days.values()].sort((a, b) => a.day.localeCompare(b.day)),
       byRepo: [...repos.values()].sort((a, b) => a.repo.localeCompare(b.repo)),
     },

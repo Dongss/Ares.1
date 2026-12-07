@@ -9,7 +9,16 @@ import {
   zhRemote,
 } from '../../../src/notify/notice.js';
 import type { EventRow } from '../../../src/store/types.js';
-import { formatBytes, formatSpan, formatTime, shortSha, type Tone } from './format.js';
+import { AGENT_TRIAL_KIND, isAgentTrialKind } from './agent-trial.js';
+import {
+  formatBytes,
+  formatCost,
+  formatDuration,
+  formatSpan,
+  formatTime,
+  shortSha,
+  type Tone,
+} from './format.js';
 import { href } from './router.js';
 import { leftoverServiceKilledText } from './runs.js';
 
@@ -1018,6 +1027,8 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
             en: `Agent ${agent} reaches its API again; the Runs and scouts waiting for it go on`,
           });
     }
+    case 'agent.trialed':
+      return trialText(event);
     case 'upgrade.started': {
       if (d.reason === 'node_missing') {
         const from = str(d.from);
@@ -1081,6 +1092,48 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
   }
 }
 
+/** "Out of quota" for "out of quota" in the middle of a sentence; "CLI not installed" as it is. */
+const midSentence = (s: string) => (/^[A-Z][a-z]/.test(s) ? s[0]?.toLowerCase() + s.slice(1) : s);
+
+/**
+ * A trial run of an agent from the 「Agent」 page (`agent.trialed`): how it went, why it failed,
+ * how long it took and what it cost. One whose CLI is not installed started nothing, so it took
+ * no time worth saying and cost nothing.
+ */
+function trialText(event: GlobalEvent): string {
+  const d = event.data;
+  const agent = str(d.agent);
+  const zhWho = agent ? `Agent ${agent}` : 'Agent';
+  const enWho = agent ? `agent ${agent}` : 'an agent';
+  const kind = isAgentTrialKind(d.kind) ? d.kind : null;
+  const facts: string[] = [];
+  const duration = num(d.durationMs);
+  if (kind !== 'not_installed') {
+    if (duration !== null) {
+      facts.push(
+        t({ zh: `用时 ${formatDuration(duration)}`, en: `took ${formatDuration(duration)}` }),
+      );
+    }
+    const cost = num(d.costUsd);
+    facts.push(cost === null ? t({ zh: '费用未知', en: 'cost unknown' }) : formatCost(cost));
+  }
+  const sep = t({ zh: '，', en: ', ' });
+  const rest = facts.map((fact) => sep + fact).join('');
+  if (d.ok === true) {
+    return t({ zh: `试跑 ${zhWho}：成功${rest}`, en: `Tried ${enWho}: it worked${rest}` });
+  }
+  if (d.ok === false) {
+    const why = kind ? AGENT_TRIAL_KIND[kind].label : null;
+    return why
+      ? t({
+          zh: `试跑 ${zhWho} 失败：${why}${rest}`,
+          en: `Trying ${enWho} failed: ${midSentence(why)}${rest}`,
+        })
+      : t({ zh: `试跑 ${zhWho} 失败${rest}`, en: `Trying ${enWho} failed${rest}` });
+  }
+  return t({ zh: `试跑了 ${zhWho}${rest}`, en: `Tried ${enWho}${rest}` });
+}
+
 /** How many wrong access tokens in a row an `api.login_failed` says its address gave; else null. */
 function loginFailures(event: GlobalEvent): number | null {
   const n = num(event.data.failures);
@@ -1114,6 +1167,9 @@ export function globalEventTone(event: GlobalEvent): Tone {
       return 'attention';
     case 'config.reloaded':
       return (num(event.data.errors) ?? 0) > 0 ? 'attention' : 'neutral';
+    case 'agent.trialed':
+      // A human asked for it and saw how it went; a failure tells of an agent not usable now.
+      return event.data.ok === false ? 'attention' : 'neutral';
     case 'api.login_failed':
       // Somebody else may be trying tokens: worth a look from the first, red from as many in a
       // row as are notified.
@@ -1140,7 +1196,8 @@ export interface EventLink {
  * Where to see more about the event: an iteration on its own page; scouts, the issues they propose
  * and the local proposals on the Issues page (a failed one with every reason, one waiting to be
  * redone with when); a divergence handed to a Run, and an accepted, redone or restarted local
- * proposal, on that Run's page; an agent's outage on the Agents page, with its latest error.
+ * proposal, on that Run's page; an agent's outage on the Agents page, with its latest error, and
+ * its trial, where it can be tried again.
  */
 export function globalEventLink(event: GlobalEvent): EventLink | null {
   const iterationId = str(event.data.iterationId);
@@ -1164,6 +1221,7 @@ export function globalEventLink(event: GlobalEvent): EventLink | null {
   if (
     event.type === 'agent.unreachable' ||
     event.type === 'agent.reachable' ||
+    event.type === 'agent.trialed' ||
     event.type === 'agents.changed'
   ) {
     return { href: href.agents, label: t({ zh: '查看 Agent', en: 'See the agents' }) };

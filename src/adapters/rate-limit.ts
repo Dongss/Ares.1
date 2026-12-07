@@ -1,7 +1,9 @@
 // Recognizing the failures that pass on their own in a CLI's own error text, for CLIs that do not
 // report them as structured events: "out of quota / rate-limited" and "the API could not be
-// reached". Pure logic: shared by the adapters.
+// reached". Pure logic: shared by the adapters. Also what a trial run of an agent failed of,
+// which adds the login and permission errors a human has to fix.
 
+import type { AgentTrialKind } from '../api/types.js';
 import type { AgentResult } from './types.js';
 
 /**
@@ -126,6 +128,67 @@ export function failureFromText(
   const limit = rateLimitFromText(text);
   if (limit) return { errorKind: 'rate_limited', ...limit };
   return unreachableFromText(text) ? { errorKind: 'unreachable' } : {};
+}
+
+/**
+ * Login and permission errors besides `LOGIN_PATTERNS`, which only a trial run tells apart. Kept
+ * out of `LOGIN_PATTERNS` because a 403 or a "forbidden" there would make `unreachableFromText`
+ * miss Claude Code's "Request blocked before it reached Anthropic's API (HTTP 403) · the network
+ * … isn't allowed", which is the network, not the account.
+ */
+const AUTH_PATTERNS: RegExp[] = [
+  // A bare 403 only right after HTTP, status or API Error, as 401, so that line numbers or ids
+  // are not taken for it: "HTTP 403", "status code 403", "API Error: 403 {…}".
+  /(?:\bhttp(?:\/[\d.]+)?|status|\bapi[\s_-]?error)(?:[\s_-]?code)?[\s:=("']*403(?!\d)/i,
+  /\bforbidden\b/i,
+  // Anthropic's error type and its SDK's class for a 403.
+  /\bpermission_error\b/i,
+  /\bpermission[\s_-]?denied[\s_-]?error\b/i,
+  /\bunauthenticated\b/i,
+  /\bnot\s+authenticated\b/i,
+  // "Please run /login", "please run `codex login`", "Please log in", "please re-login".
+  /\bplease\s+(?:run\s+)?(?:\S+\s+){0,2}?[`'"]?\/?(?:re-?)?log[\s-]?in\b/i,
+  // "Run /login", not a URL's path ("https://example.com/login").
+  /(?<![\w/.-])\/login\b/i,
+  // "OAuth token has expired", "token expired", "expired access token".
+  /\btoken\s+(?:has\s+|is\s+)?expired\b/i,
+  /\bexpired\s+(?:[\w-]+\s+)?token\b/i,
+  // "未登录", "请先登录", "请重新登录", "登录已过期", "登录失效".
+  /未登录|请(?:先|重新)?登录|登录(?:状态)?(?:已)?(?:过期|失效)/,
+];
+
+/**
+ * Whether a CLI's error text says it is not logged in, or its account may not use the API or the
+ * model: an invalid API key, unauthorized, 401, 403, forbidden, an expired token, a request to
+ * log in, in English or in Chinese. A human has to log in again. A 403 or a "forbidden" with a
+ * refused network (`unreachableFromText`) is not one: that is the network, not the account. A
+ * quota or a rate limit may come with a 401 or 403 too; `trialFailureKind` takes those first.
+ * Only for the CLI's own error message of a failed run: an agent's reply may well talk about
+ * logins.
+ */
+export function authFromText(text: string | undefined): boolean {
+  if (!text?.trim()) return false;
+  if (LOGIN_PATTERNS.some((p) => p.test(text))) return true;
+  return !unreachableFromText(text) && AUTH_PATTERNS.some((p) => p.test(text));
+}
+
+/**
+ * Why a trial run of an agent failed, from its result; `undefined` when the CLI finished the
+ * task. In this order: it ran out of time; its executable does not exist; the kind the adapter
+ * reported (a rate limit, an unreachable API); the kind the error text tells (`failureFromText`);
+ * a login or permission error (`authFromText`); else `failed`.
+ */
+export function trialFailureKind(
+  result: Pick<AgentResult, 'status' | 'error' | 'errorKind' | 'notInstalled'>,
+): AgentTrialKind | undefined {
+  if (result.status === 'completed') return undefined;
+  if (result.status === 'timeout') return 'timeout';
+  if (result.notInstalled) return 'not_installed';
+  if (result.errorKind) return result.errorKind;
+  const fromText = failureFromText(result.error).errorKind;
+  if (fromText) return fromText;
+  if (authFromText(result.error)) return 'auth';
+  return 'failed';
 }
 
 /**

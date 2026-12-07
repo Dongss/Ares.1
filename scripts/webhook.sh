@@ -1,9 +1,9 @@
 # Sends a notification to the webhook of config.yaml (notify.webhook) when the Master is down and
 # cannot be started, so that it reaches a human away from this machine, or on a server without a
 # desktop, when the Master cannot send it itself. Sourced by keepalive.sh and self-upgrade.sh (see
-# docs/running.md); it only defines functions. Those scripts define ${home} (the Master's data
-# directory), ${name} (the notification title), log <message> and pick <zh> <en>, which webhook
-# uses.
+# docs/running/upgrade.md); it only defines functions. Those scripts define ${home} (the
+# Master's data directory), ${name} (the notification title), log <message> and pick <zh> <en>,
+# which webhook uses.
 #
 # The scripts do not read config.yaml: the Master writes the webhook's settings to
 # <home>/webhook.curl, a curl config file (src/notify/webhook.ts: webhookCurlConfig) only its

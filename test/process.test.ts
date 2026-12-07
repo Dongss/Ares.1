@@ -273,10 +273,30 @@ describe('runProcess', () => {
     expect(proc.pid).toBeUndefined();
     const outcome = await proc.done;
 
-    expect(outcome).toMatchObject({ exitCode: null, signal: null, ended: 'spawn_error' });
+    expect(outcome).toMatchObject({
+      exitCode: null,
+      signal: null,
+      ended: 'spawn_error',
+      spawnErrorCode: 'ENOENT',
+    });
     expect(outcome.spawnError).toContain('ENOENT');
     // Nothing to stop.
     await proc.stop();
+  });
+
+  it("reports the spawn error's code: EACCES for a file that cannot be executed", async () => {
+    const dir = tmp();
+    const bin = join(dir, 'not-executable');
+    writeFile(bin, '#!/bin/sh\necho hi\n');
+    const outcome = await runProcess({
+      bin,
+      args: [],
+      cwd: dir,
+      timeoutMs: 10_000,
+      logPath: join(dir, 'agent.log'),
+    }).done;
+
+    expect(outcome).toMatchObject({ ended: 'spawn_error', spawnErrorCode: 'EACCES' });
   });
 
   it('stop() SIGKILLs group members that ignore SIGTERM after the leader has exited', async () => {
@@ -528,6 +548,7 @@ describe('isReservedEnvName', () => {
       'ARES1_SERVICE_URL',
       'ARES1_ANYTHING',
       'ARES1_',
+      'TMPDIR',
       // where programs and logins are found
       'PATH',
       'HOME',
@@ -559,6 +580,8 @@ describe('isReservedEnvName', () => {
       '_PRIVATE',
       'port',
       'Path',
+      'tmpdir',
+      'TMP',
       'gh_token',
       'ares1_x',
       'GIT_CONFIG',
@@ -591,13 +614,28 @@ describe('prepareAgentEnv', () => {
   it("puts ares1-run's directory first in PATH when given one, and leaves PATH alone otherwise", () => {
     const dir = join(tmp(), 'agent-gh-config');
     const bin = join(tmp(), 'agent-run', 'run-1', 'bin');
-    const env = prepareAgentEnv(dir, { FOO: 'bar', PATH: '/repo/bin' }, bin);
+    const env = prepareAgentEnv(dir, { FOO: 'bar', PATH: '/repo/bin' }, { binDir: bin });
     expect(env.PATH).toBe(`${bin}${delimiter}${process.env.PATH}`);
     expect(env).toEqual({ ...agentEnv(process.env, dir, { FOO: 'bar' }), PATH: env.PATH });
     expect(prepareAgentEnv(dir, { FOO: 'bar' }).PATH).toBe(process.env.PATH);
     // No PATH to put it before: no empty entry, which shells take for the current directory.
-    expect(agentEnv({ HOME: '/Users/me' }, dir, {}, bin).PATH).toBe(bin);
-    expect(agentEnv({ PATH: '' }, dir, {}, bin).PATH).toBe(bin);
+    expect(agentEnv({ HOME: '/Users/me' }, dir, {}, { binDir: bin }).PATH).toBe(bin);
+    expect(agentEnv({ PATH: '' }, dir, {}, { binDir: bin }).PATH).toBe(bin);
+  });
+
+  it("sets TMPDIR to the Run's temporary directory when given one, over the repo's", () => {
+    const dir = join(tmp(), 'agent-gh-config');
+    const runTmp = join(tmp(), 'tmp', 'run-1');
+    const env = prepareAgentEnv(dir, { FOO: 'bar', TMPDIR: '/repo/tmp' }, { tmpDir: runTmp });
+    expect(env.TMPDIR).toBe(runTmp);
+    expect(env).toEqual({ ...agentEnv(process.env, dir, { FOO: 'bar' }), TMPDIR: runTmp });
+    // Both together, each where it goes.
+    const both = agentEnv({ PATH: '/bin' }, dir, {}, { binDir: '/run/bin', tmpDir: runTmp });
+    expect([both.PATH, both.TMPDIR]).toEqual([`/run/bin${delimiter}/bin`, runTmp]);
+    // Without one, the Master's own TMPDIR stays, or none, and the repo's never goes in.
+    const base = { PATH: '/bin', TMPDIR: '/var/folders/master/T/' };
+    expect(agentEnv(base, dir, { TMPDIR: '/repo/tmp' }).TMPDIR).toBe('/var/folders/master/T/');
+    expect(agentEnv({ PATH: '/bin' }, dir, { TMPDIR: '/repo/tmp' }).TMPDIR).toBeUndefined();
   });
 
   it('empties the gh config dir of whatever an earlier agent left there', () => {

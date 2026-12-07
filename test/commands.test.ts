@@ -822,6 +822,97 @@ describe('runCommand in a container', () => {
         { TOKEN: 'x', PATH: '/evil', HOME: '/home/x', GH_TOKEN: 'g', PORT: '1', ARES1_X: 'y' },
       ),
     ).toEqual({ image: 'node:24', bin: '/opt/docker', env: { TOKEN: 'x' } });
+    // The Run's temporary directory, made absolute; TMPDIR of the repo's is reserved.
+    const tmp = tmpDir('ares1-run-tmp-');
+    expect(
+      commandContainer({ image: 'node:24' }, {}, { TOKEN: 'x', TMPDIR: '/repo-tmp' }, tmp),
+    ).toEqual({ image: 'node:24', bin: 'docker', env: { TOKEN: 'x' }, tmpDir: tmp });
+    expect(commandContainer({ image: 'node:24' }, {}, {}, 'rel/tmp')?.tmpDir).toBe(
+      join(process.cwd(), 'rel/tmp'),
+    );
+    expect(commandContainer({ image: 'node:24' }, {}, {}, '')).not.toHaveProperty('tmpDir');
+  });
+
+  it("mounts the Run's temporary directory at its own path as the container's TMPDIR, the looks into the image too", async () => {
+    const dir = tmpDir();
+    const tmp = tmpDir('ares1-run-tmp-');
+    /** What each `docker run` mounted (`-v`). */
+    const mounts = (args: string[]) =>
+      args.flatMap((arg, i) => (args[i - 1] === '-v' ? [arg] : []));
+    const docker = fakeDocker();
+    const command = 'printf %s "$TMPDIR" > tmpdir.txt; touch "$TMPDIR/left"';
+    const result = await runCommand(
+      command,
+      dir,
+      opts(dir, { container: { ...container(docker, { TOKEN: 'x' }), tmpDir: tmp } }),
+    );
+    expect(result.passed).toBe(true);
+    const [run] = docker.runs();
+    if (!run?.envFile) throw new Error('no env-file');
+    expect(run.args).toEqual([
+      'run',
+      '--rm',
+      '--init',
+      '--name',
+      run.name,
+      '--user',
+      user,
+      '-v',
+      `${dir}:${dir}`,
+      '-v',
+      `${tmp}:${tmp}`,
+      '-w',
+      dir,
+      '--env-file',
+      run.envFile.path,
+      'node:24',
+      '/bin/sh',
+      '-c',
+      command,
+    ]);
+    expect(run.envFile.content.split('\n').filter(Boolean).sort()).toEqual(
+      ['CI=1', 'FORCE_COLOR=0', 'HOME=/tmp', 'NO_COLOR=1', `TMPDIR=${tmp}`, 'TOKEN=x'].sort(),
+    );
+    // What the command saw, and left where the Run's temporary directory is.
+    expect(readFileSync(join(dir, 'tmpdir.txt'), 'utf8')).toBe(tmp);
+    expect(existsSync(join(tmp, 'left'))).toBe(true);
+
+    // The probe after a 125 runs with the command's options: the same mounts and env-file.
+    const own = fakeDocker();
+    const exited = await runCommand(
+      'exit 125',
+      dir,
+      opts(dir, { container: { ...container(own), tmpDir: tmp } }),
+    );
+    expect(exited.environment).toBeUndefined();
+    const probed = own.runs();
+    expect(probed.map((r) => r.script)).toEqual(['exit 125', ':']);
+    for (const r of probed) expect(mounts(r.args)).toEqual([`${dir}:${dir}`, `${tmp}:${tmp}`]);
+    expect(probed[1]?.envFile?.content).toContain(`\nTMPDIR=${tmp}\n`);
+
+    // The look for a program the image lacks after a 127 mounts it as well.
+    const lacking = fakeDocker();
+    const missing = await runCommand(
+      'ares1-no-such-tool --check',
+      dir,
+      opts(dir, { container: { ...container(lacking), tmpDir: tmp } }),
+    );
+    expect(missing.environment).toEqual({ kind: 'program', missing: 'ares1-no-such-tool' });
+    const looked = lacking.runs();
+    expect(looked).toHaveLength(2);
+    for (const r of looked) expect(mounts(r.args)).toEqual([`${dir}:${dir}`, `${tmp}:${tmp}`]);
+
+    // Without it, the worktree alone and no TMPDIR: the image's own.
+    const alone = fakeDocker();
+    await runCommand(
+      'printf %s "$TMPDIR" > tmpdir.txt',
+      dir,
+      opts(dir, { container: container(alone) }),
+    );
+    const [plain] = alone.runs();
+    expect(mounts(plain?.args ?? [])).toEqual([`${dir}:${dir}`]);
+    expect(plain?.envFile?.content).not.toContain('TMPDIR');
+    expect(readFileSync(join(dir, 'tmpdir.txt'), 'utf8')).toBe('');
   });
 
   it('tells it in English', async () => {

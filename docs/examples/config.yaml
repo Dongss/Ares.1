@@ -17,7 +17,7 @@ port: 4870
 # - 本机以外的请求要用访问令牌登录（看板显示登录页，脚本带 Authorization: Bearer <令牌>）；没有令牌时启动会生成一个，
 #   存在数据目录的 secrets/api-token（权限 0600），Master 的输出里只写文件位置，不写令牌
 # - 填的是具体地址（不是 0.0.0.0 或 ::）时，Master 也在 127.0.0.1 上监听同一个端口，本机的脚本照常能连上
-# 明文 HTTP 在局域网上能被别人看到令牌，建议用 Tailscale、SSH 隧道或带 TLS 的反向代理，见 docs/running.md
+# 明文 HTTP 在局域网上能被别人看到令牌，建议用 Tailscale、SSH 隧道或带 TLS 的反向代理，见 docs/running/remote.md
 # listen: 0.0.0.0
 
 # 人在别的设备上打开看板用的地址（经 Tailscale、SSH 隧道或反向代理访问时的地址）。写了之后，webhook 通知带上直接打开
@@ -34,7 +34,7 @@ bins:
   # Master 自己用的 gh（GitHub）和 glab（GitLab）也可以在这里写路径，键是 gh、glab
   # gh: /opt/homebrew/bin/gh
   # glab: /opt/homebrew/bin/glab
-  # 登记了容器镜像的仓库，命令和服务经 docker 在镜像的容器里运行（见 docs/running.md 的「运行环境（容器镜像）」）；
+  # 登记了容器镜像的仓库，命令和服务经 docker 在镜像的容器里运行（见 docs/running/repos.md 的「运行环境（容器镜像）」）；
   # docker 不在 PATH 上时在这里写它的路径，键是 docker
   # docker: /usr/local/bin/docker
 
@@ -194,7 +194,7 @@ backlog:
       # 代码在内网的 git 服务器上、同事也往上推时：Master 每轮先从这个 git 远端拉取目标分支并快进，
       # 一轮最后把合并了 Run 的目标分支推送上去。用本机 git 的凭据（SSH 密钥、凭据助手），要输入密码时直接失败，
       # 所以要先配好免交互的凭据；两边分叉时只通知、不推送，要人手动合并。本机仓库没有这个远端时只停用这个仓库，
-      # 看板「配置」页写明原因。详见 docs/running.md 的「推送到 git 远端」
+      # 看板「配置」页写明原因。详见 docs/running/local-backlog.md 的「推送到 git 远端」
       # push: true             # 默认 false：只合进本地目标分支，不拉取也不推送
       # remote: origin         # 本机仓库的哪个 git 远端（git remote 列出的名字），默认 origin
 
@@ -204,7 +204,7 @@ notify:
   system: true                 # 默认 false
   # 人不在这台机器前也想收到（比如 Master 跑在没有桌面的服务器上）：把同样的通知 POST 到这个地址。
   # 不写 = 不发；和 system 互不影响。失败不重试，连续失败时在 Master 的输出和看板「事件」页记一次原因，
-  # 有通知发送成功后再失败时重新记。正文格式见 docs/running.md
+  # 有通知发送成功后再失败时重新记。正文格式见 docs/running/notify.md
   # webhook:
   #   url: https://ntfy.sh/<你的主题>   # 必填，只能是 http:// 或 https:// 开头；地址里不能带用户名和密码
   #   headers:                         # 可选：额外的请求头，比如鉴权
@@ -212,12 +212,12 @@ notify:
   #   format: text                     # json（默认，{ kind, title, body, text, runId, ... }）/ text（「标题\n正文」，适合 ntfy）
 
 # 自动升级：Master 的安装目录（稳定副本）落后于它的 git origin 时，等手上的工作做完后拉取、构建并重启，
-# 失败自动回退到旧版本。Master 要从稳定副本的构建（dist/cli.js）启动，见 docs/running.md
+# 失败自动回退到旧版本。Master 要从稳定副本的构建（dist/cli.js）启动，见 docs/running/upgrade.md
 upgrade:
   auto: false                  # 默认 false；只想用 Master 开发别的项目、不跟着上游更新时保持 false
 
 # 防止机器睡眠：工作开关开着时，Master 向系统申请「不要睡眠」，开关关掉或 Master 退出时放开。
 # macOS 起 caffeinate -i -s -w <Master 的 pid>，Linux 起 systemd-inhibit；其他平台、或者找不到这两个程序时
 # 不报错，在看板「事件」页记一条 master.keep_awake_unavailable。合盖或用电池时 macOS 不管有没有这个锁都会睡眠：
-# 要让 Master 晚上和周末也干活，就插上电、不合盖放着，或者跑在一台常开的机器上（见 docs/running.md 的「防止机器睡眠」）
+# 要让 Master 晚上和周末也干活，就插上电、不合盖放着，或者跑在一台常开的机器上（见 docs/running/upgrade.md 的「防止机器睡眠」）
 keep_awake: true               # 默认 true；false = 不申请，机器照系统的设置睡眠

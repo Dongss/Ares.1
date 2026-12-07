@@ -17,7 +17,9 @@
 // through pull requests (GitHub's) or merge requests (GitLab's) and what each is called, which
 // code host a Run goes with, what a repo's entry in a source of requirements takes for the fields
 // it leaves out, the defaults and limits of a repo's service settings, which names a repo's
-// environment variables may have (the reserved ones too) and where its secret files may go, how
+// environment variables may have (the reserved ones too) and where its secret files may go, what
+// an agent's entry in agents.yaml takes for the fields it leaves out, which ids a new agent may
+// have and which of an agent's settings its CLI cannot honor exactly, how
 // many Runs may execute across every repo
 // (`concurrency.max_runs`), and the rules of iterations: how many
 // children one plans at most, the kind auto-accept judges one by as a whole, which children a
@@ -247,6 +249,9 @@ const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set([
   'CI',
   'FORCE_COLOR',
   'NO_COLOR',
+  // Set by the Master to the Run's own temporary directory, or the trial's (agentEnv), removed
+  // with it.
+  'TMPDIR',
   // Where programs and the agent CLIs' logins are found.
   'PATH',
   'HOME',
@@ -261,7 +266,8 @@ const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set([
 /**
  * Whether a repo may not set the environment variable `name` for its commands and agents: the
  * Master sets it itself (PORT, ARES1_SERVICE_URL and every other ARES1_ one, CI, the color
- * switches), it finds programs and logins (PATH, HOME), or it keeps them from the code hosts'
+ * switches, TMPDIR: the Run's own temporary directory, which goes with the Run), it finds
+ * programs and logins (PATH, HOME), or it keeps them from the code hosts'
  * credentials (the token, askpass and gh config variables, GIT_TERMINAL_PROMPT, and git's
  * GIT_CONFIG_* config, which could bring back a credential helper). Case-sensitive, like the
  * environment.
@@ -864,6 +870,64 @@ export function plansStage(
  */
 export function templateSplits(template: Pick<WorkflowTemplate, 'stages'>): boolean {
   return template.stages.some((s) => plansStage(s, 'L'));
+}
+
+/** The levels of an agent's capability (`tier`) and cost (`cost`) in agents.yaml, low first. */
+export const AGENT_LEVELS = ['low', 'mid', 'high'] as const;
+export type AgentLevel = (typeof AGENT_LEVELS)[number];
+
+/**
+ * What an agent may do (`permission` in agents.yaml): `full` runs commands too, `safe` only edits
+ * files (Codex cannot tell the two apart: `agentSettingWarnings`).
+ */
+export const AGENT_PERMISSIONS = ['full', 'safe'] as const;
+export type AgentPermission = (typeof AGENT_PERMISSIONS)[number];
+
+/**
+ * What an agent's entry in agents.yaml takes for a field it leaves out: the schema fills these in,
+ * and the dashboard's form starts from them and leaves out of its request the fields that equal
+ * them. `tags` and `args` left out are empty; `effort`, the CLI's own default.
+ */
+export const AGENT_DEFAULTS = {
+  tier: 'mid',
+  cost: 'mid',
+  enabled: true,
+  permission: 'full',
+} as const satisfies {
+  tier: AgentLevel;
+  cost: AgentLevel;
+  enabled: boolean;
+  permission: AgentPermission;
+};
+
+/** What a new agent's id may be, as a stage's or a template's id. */
+export const AGENT_ID = /^[a-z][a-z0-9_-]*$/;
+
+/**
+ * Why `id` cannot be a new agent's id, or null when it can: the API's check (POST /api/agents)
+ * and the dashboard's form's.
+ */
+export function agentIdProblem(id: string): string | null {
+  if (AGENT_ID.test(id)) return null;
+  return t({
+    zh: 'Agent 的 id 要以小写字母开头，只能包含小写字母、数字、- 和 _',
+    en: "An agent's id starts with a lowercase letter and may only contain lowercase letters, digits, - and _",
+  });
+}
+
+/**
+ * Settings of a valid agent its CLI cannot honor exactly, in the language in use: loading
+ * agents.yaml warns of them, and the dashboard's form says them by the field. Codex has no "edits
+ * only" mode: its adapter runs `safe` in the same sandbox as `full`, without network access.
+ */
+export function agentSettingWarnings(agent: { cli: string; permission: string }): string[] {
+  if (agent.cli !== 'codex' || agent.permission !== 'safe') return [];
+  return [
+    t({
+      zh: 'Codex 没有「只改文件、不执行命令」的模式：permission: safe 时它在工作目录可写的沙箱里运行（不能联网），仍然能执行命令。只用它做需求评估、拆分任务和侦察（都以只读方式运行）时不受影响，可以去掉 permission: safe 消除这条警告',
+      en: 'Codex has no "edits only, no commands" mode: with permission: safe it runs in the workspace-write sandbox (no network access) and can still run commands. Agents used only to assess, plan and scout (which run read-only) are not affected; remove permission: safe to get rid of this warning',
+    }),
+  ];
 }
 
 const LEVEL_RANKS = { low: 0, mid: 1, high: 2 } as const;
@@ -1883,6 +1947,12 @@ export function outageTold(events: readonly Pick<EventRow, 'type'>[]): boolean {
 export const CLI_VERSION_TIMEOUT_MS = 10_000;
 
 /**
+ * How long a trial run of an agent (a tiny task in an empty temporary directory, to tell whether
+ * the agent can be used) may take; past it, it is stopped and counts as `timeout`.
+ */
+export const AGENT_TRIAL_TIMEOUT_MS = 3 * 60_000;
+
+/**
  * How often the Master looks at the clock to tell whether the machine slept. Its timers run on a
  * clock that stops while the machine sleeps, so a look due during a sleep comes only once the
  * machine is awake again, the wall clock having moved on by the whole sleep.
@@ -2119,7 +2189,8 @@ function trialRepoOf(name: string, prefix: string): string | null {
  * the entries of worktrees/, those named like a trial's (`TRIAL_WORKTREE_PREFIX`) but of no repo
  * trying its commands now (`trying`, repo ids). A trial deletes its worktree before it counts as
  * over, so a repo that is not trying has no worktree of its own left in use. A name the repo
- * cannot be read from is nobody's.
+ * cannot be read from is nobody's. The same rule picks the trials' leftover temporary directories
+ * among the entries of tmp/, named as their worktrees are.
  */
 export function leftoverTrialWorktrees(
   names: readonly string[],
@@ -2130,6 +2201,22 @@ export function leftoverTrialWorktrees(
     const repo = trialWorktreeRepo(name);
     return repo === null || !trying.has(repo);
   });
+}
+
+/**
+ * The temporary directories of Runs (`<home>/tmp/<Run id>`) left behind: of `names`, the entries
+ * of tmp/, those of no Run executing now (`executing`, Run ids). A Run that is not executing runs
+ * nothing that uses its directory, and makes it again before it does; one that stopped without
+ * removing it (a failed Run keeping its worktree, a paused one, a Master that crashed) would keep
+ * it for good. Those named like a trial's (`TRIAL_WORKTREE_PREFIX`) stay: they are the trials',
+ * which remove their own, and the trials' sweep those left behind. Anything else there is
+ * nobody's and goes too.
+ */
+export function leftoverRunTmpDirs(
+  names: readonly string[],
+  executing: ReadonlySet<string>,
+): string[] {
+  return names.filter((name) => !name.startsWith(TRIAL_WORKTREE_PREFIX) && !executing.has(name));
 }
 
 /**

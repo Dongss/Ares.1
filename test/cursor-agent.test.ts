@@ -282,5 +282,7 @@ describe('CursorAgentAdapter', () => {
       .result;
     expect(result.status).toBe('failed');
     expect(result.error).toMatch(/无法启动/);
+    expect(result.notInstalled).toBe(true);
+    expect(result).not.toHaveProperty('errorKind');
   });
 });

@@ -11,12 +11,13 @@ import {
 } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { connect } from 'node:net';
-import { dirname, join } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parse as parseYaml } from 'yaml';
 import { ClaudeCodeAdapter } from '../src/adapters/claude-code.js';
 import { CodexAdapter } from '../src/adapters/codex.js';
-import { FakeAdapter, type FakeContext } from '../src/adapters/fake.js';
+import { FakeAdapter, type FakeContext, type FakeOutcome } from '../src/adapters/fake.js';
 import { AGENT_GH_TOKEN, AGENT_GITLAB_TOKEN } from '../src/adapters/process.js';
 import { apiTokenFile, ensureApiToken, readApiToken } from '../src/api/auth.js';
 import { isLoopbackHostHeader, isLoopbackOrigin, isSameOrigin } from '../src/api/server.js';
@@ -31,6 +32,8 @@ import type {
   AgentRejected,
   AgentSaved,
   AgentSummary,
+  AgentTrialKind,
+  AgentTrialResult,
   AvailabilityView,
   BacklogRepoStatus,
   BacklogStatus,
@@ -63,6 +66,7 @@ import type {
   TokenRotated,
 } from '../src/api/types.js';
 import {
+  AGENT_TRIAL_TIMEOUT_MS,
   MAX_CONTAINER_IMAGE_LENGTH,
   repoEnvNameProblem,
   repoEnvValueProblem,
@@ -5637,7 +5641,9 @@ github:
         scoutsUsd: 0.3,
         unknownAttempts: 2,
         unknownScouts: 0,
-        byDay: [{ day: localDay(new Date()), runsUsd: 3.5, scoutsUsd: 0.3 }],
+        trialsUsd: 0,
+        unknownTrials: 0,
+        byDay: [{ day: localDay(new Date()), runsUsd: 3.5, scoutsUsd: 0.3, trialsUsd: 0 }],
         byRepo: [{ repoId: hh.repo.id, repo: 'demo', runsUsd: 3.5, scoutsUsd: 0.3 }],
       },
       tokens: { input: 900, output: 90, cached: 7000 },
@@ -5755,6 +5761,84 @@ github:
         ],
       },
     });
+  });
+
+  it("sums the agents' trials apart, by the day they ended, and none of them for a repo", async () => {
+    const hh = await harness();
+    h = hh;
+    const store = hh.master.store;
+    const DAY = 86_400_000;
+    /** An `agent.trialed` event that ended `daysAgo` days back. */
+    const trialed = (daysAgo: number, data: Record<string, unknown>) => {
+      const e = store.event(null, 'agent.trialed', {
+        agent: 'coder',
+        ok: true,
+        kind: null,
+        costUsd: null,
+        durationMs: 1000,
+        ...data,
+      });
+      store.db
+        .prepare('UPDATE events SET ts = ? WHERE id = ?')
+        .run(new Date(Date.now() - daysAgo * DAY).toISOString(), e.id);
+    };
+    trialed(0, { costUsd: 0.02 });
+    // The CLI ran but reported no cost, and the agent has no price: unknown.
+    trialed(0, { ok: false, kind: 'auth' });
+    // Not installed, whether the check of the CLIs or the spawn told it: nothing ran or cost.
+    trialed(0, { ok: false, kind: 'not_installed', costUsd: 0 });
+    trialed(0, { ok: false, kind: 'not_installed' });
+    // A day with nothing but a trial.
+    trialed(3, { costUsd: 0.05 });
+    // Out of the last 7 days, within 30.
+    trialed(10, { ok: false, kind: 'rate_limited', costUsd: 1 });
+    const today = localDay(new Date());
+    const threeDaysAgo = localDay(new Date(Date.now() - 3 * DAY));
+    const tenDaysAgo = localDay(new Date(Date.now() - 10 * DAY));
+    const stats = async (query: string) =>
+      (await call('GET', `/api/stats?${query}`)).json as StatsView;
+
+    expect((await stats('range=7d')).cost).toEqual({
+      runsUsd: 0,
+      scoutsUsd: 0,
+      unknownAttempts: 0,
+      unknownScouts: 0,
+      trialsUsd: 0.07,
+      unknownTrials: 1,
+      byDay: [
+        { day: threeDaysAgo, runsUsd: 0, scoutsUsd: 0, trialsUsd: 0.05 },
+        { day: today, runsUsd: 0, scoutsUsd: 0, trialsUsd: 0.02 },
+      ],
+      // A trial is no repo's.
+      byRepo: [],
+    } satisfies StatsView['cost']);
+    expect((await stats('range=today')).cost).toMatchObject({
+      trialsUsd: 0.02,
+      unknownTrials: 1,
+      byDay: [{ day: today, trialsUsd: 0.02 }],
+    });
+    for (const range of ['30d', 'all']) {
+      expect((await stats(`range=${range}`)).cost).toMatchObject({
+        trialsUsd: 1.07,
+        unknownTrials: 1,
+        byDay: [
+          { day: tenDaysAgo, trialsUsd: 1 },
+          { day: threeDaysAgo, trialsUsd: 0.05 },
+          { day: today, trialsUsd: 0.02 },
+        ],
+      });
+    }
+    // Nothing of them once a repo is chosen.
+    expect((await stats('range=all&repo=demo')).cost).toEqual({
+      runsUsd: 0,
+      scoutsUsd: 0,
+      unknownAttempts: 0,
+      unknownScouts: 0,
+      trialsUsd: 0,
+      unknownTrials: 0,
+      byDay: [],
+      byRepo: [],
+    } satisfies StatsView['cost']);
   });
 });
 
@@ -6116,6 +6200,15 @@ describe('trying a repo’s commands', () => {
       name.startsWith('trial-'),
     );
 
+  /** The entries of the Master's tmp/ named like a trial's; none while there is no tmp/. */
+  const trialTmpDirs = () => {
+    const root = (h as Harness).master.paths.tmpDir;
+    return existsSync(root) ? readdirSync(root).filter((name) => name.startsWith('trial-')) : [];
+  };
+
+  /** The temporary directory of the trial whose worktree is `dir`: named as it is, under tmp/. */
+  const tmpOf = (dir: string) => join((h as Harness).master.paths.tmpDir, basename(dir));
+
   /** The worktrees git knows of in `repo`, the main one included. */
   const worktrees = (repo: string) =>
     git(repo, 'worktree', 'list', '--porcelain')
@@ -6458,6 +6551,64 @@ describe('trying a repo’s commands', () => {
     }
     // The Master keeps its own.
     expect(process.env.GH_TOKEN).toBe('gho_master');
+  });
+
+  it('gives the commands and the service a temporary directory of their own under tmp/, deleted with the worktree', async () => {
+    const out = tmpDir('ares1-trial-tmp-');
+    const server = [
+      "require('http').createServer((req, res) => res.end('ok'))",
+      ".listen(Number(process.env.PORT), '127.0.0.1');",
+    ].join(' ');
+    h = await harness({
+      setupCommands: [
+        `echo "$TMPDIR" > ${out}/setup.tmp`,
+        `pwd > ${out}/setup.pwd`,
+        'echo left > "$TMPDIR/left.txt"',
+      ],
+      verifyCommands: [],
+    });
+    const { paths } = h.master;
+    await call('POST', '/api/repos/demo/trial', {
+      // What the setup commands left there is there for the verify commands.
+      verifyCommands: [`echo "$TMPDIR" > ${out}/verify.tmp`, 'test -f "$TMPDIR/left.txt"'],
+      serve: {
+        command: `echo "$TMPDIR" > ${out}/serve.tmp; exec ${JSON.stringify(process.execPath)} -e ${JSON.stringify(server)}`,
+      },
+    });
+    const over = await trialOver();
+    expect(over).toMatchObject({ status: 'passed', error: null, serviceResult: { ok: true } });
+    // Under the home's tmp/, named as the trial's worktree is: not in it.
+    const tmp = readFileSync(join(out, 'setup.tmp'), 'utf8').trim();
+    expect(dirname(tmp)).toBe(paths.tmpDir);
+    expect(basename(tmp)).toMatch(new RegExp(`^trial-${h.repo.id}-[0-9a-f]+$`));
+    expect(basename(readFileSync(join(out, 'setup.pwd'), 'utf8').trim())).toBe(basename(tmp));
+    // The same for every command and the service.
+    expect(readFileSync(join(out, 'verify.tmp'), 'utf8').trim()).toBe(tmp);
+    expect(readFileSync(join(out, 'serve.tmp'), 'utf8').trim()).toBe(tmp);
+    // Deleted with the worktree as the trial ended, whatever the commands left there.
+    expect(existsSync(tmp)).toBe(false);
+    expect(trialTmpDirs()).toEqual([]);
+    expect(trialDirs()).toEqual([]);
+  });
+
+  it('makes no temporary directory when there is nothing to run, or a program is missing', async () => {
+    h = await harness({ verifyCommands: [] });
+    const root = h.master.paths.tmpDir;
+    expect(existsSync(root)).toBe(false);
+    await call('POST', '/api/repos/demo/trial', {
+      setupCommands: [],
+      verifyCommands: [],
+      serve: null,
+    });
+    expect((await trialOver()).status).toBe('passed');
+    await call('POST', '/api/repos/demo/trial', {
+      verifyCommands: ['ares1-no-such-program --check'],
+    });
+    expect((await trialOver()).results).toMatchObject([
+      { missingProgram: 'ares1-no-such-program' },
+    ]);
+    // Not even tmp/ itself, which making one would have made.
+    expect(existsSync(root)).toBe(false);
   });
 
   it('tells the dashboard over SSE as it goes, recording no event', async () => {
@@ -6861,6 +7012,75 @@ describe('trying a repo’s commands', () => {
     await waitFor(() => worktrees(repoDir).length === 1, 'git to forget it');
   });
 
+  it('deletes the temporary directories of trials a Master left behind under tmp/, at start and with the leftover workspaces', async () => {
+    h = await harness({ verifyCommands: [] });
+    const root = h.master.paths.tmpDir;
+    const repoId = h.repo.id;
+    const own = `trial-${repoId}-dead01`;
+    // One of the repo, one not told by its name, one of a repo since removed, and a Run's.
+    writeFile(join(root, own, 'file.txt'), 'x\n');
+    writeFile(join(root, 'trial-junk', 'file.txt'), 'x\n');
+    writeFile(join(root, 'trial-repo-0000000000-beef', 'deep', 'file.txt'), 'x\n');
+    const runDir = join(root, 'run-0123456789');
+    writeFile(join(runDir, 'file.txt'), 'x\n');
+
+    // While the repo tries, those named after it stay: one of them is in use.
+    const gate = tmpDir('ares1-gate-');
+    await call('POST', '/api/repos/demo/trial', { verifyCommands: [waitForGate(gate)] });
+    await waitFor(
+      () => trialTmpDirs().length === 4 && trialDirs().length === 1,
+      "the trial's temporary directory and worktree",
+    );
+    const inUse = trialTmpDirs().find(
+      (name) => name.startsWith(`trial-${repoId}-`) && name !== own,
+    );
+    // Named as its worktree is.
+    expect(trialDirs()).toEqual([inUse]);
+    await h.master.trials.sweepLeftovers();
+    expect(trialTmpDirs().sort()).toEqual([inUse, own].sort());
+    // A Run's is the engine's to remove.
+    expect(existsSync(runDir)).toBe(true);
+    writeFile(join(gate, 'go'), '');
+    expect((await trialOver()).status).toBe('passed');
+    // Its own went as it ended; the sweep takes the one left.
+    expect(trialTmpDirs()).toEqual([own]);
+    await h.master.trials.sweepLeftovers();
+    expect(trialTmpDirs()).toEqual([]);
+    expect(existsSync(runDir)).toBe(true);
+
+    // A Master that stopped in a trial: the next one deletes its directory as it starts.
+    const left = join(root, `trial-${repoId}-dead02`);
+    writeFile(join(left, 'file.txt'), 'x\n');
+    const { home, repoDir } = h;
+    await h.close();
+    h = await harness({ home, repoDir });
+    await waitFor(() => !existsSync(left), 'the leftover temporary directory to go');
+  });
+
+  // Root removes it all the same.
+  it.skipIf(process.getuid?.() === 0)(
+    'goes on to the next leftover temporary directory when one cannot be removed, naming it',
+    async () => {
+      h = await harness({ verifyCommands: [] });
+      const root = h.master.paths.tmpDir;
+      const locked = join(root, 'trial-repo-locked-beef');
+      writeFile(join(locked, 'sub', 'file.txt'), 'x\n');
+      writeFile(join(root, 'trial-junk', 'file.txt'), 'x\n');
+      chmodSync(join(locked, 'sub'), 0o500);
+      try {
+        await expect(h.master.trials.sweepLeftovers()).rejects.toThrow(
+          `1 个目录没删掉，下次再试：\n${locked}: `,
+        );
+        expect(trialTmpDirs()).toEqual(['trial-repo-locked-beef']);
+      } finally {
+        chmodSync(join(locked, 'sub'), 0o700);
+      }
+      // The next sweep removes it.
+      await h.master.trials.sweepLeftovers();
+      expect(trialTmpDirs()).toEqual([]);
+    },
+  );
+
   it('goes on to the next leftover worktree when one cannot be removed, naming it', async () => {
     h = await harness({ verifyCommands: [] });
     const { worktreesDir } = h.master.paths;
@@ -7040,6 +7260,10 @@ describe('trying a repo’s commands', () => {
         dirs.add(dir);
         expect(dir).toMatch(new RegExp(`/trial-${(h as Harness).repo.id}-[0-9a-f]+$`));
         expect(args[args.indexOf('-v') + 1]).toBe(`${dir}:${dir}`);
+        // The trial's temporary directory too, at its own path, and the commands' TMPDIR there.
+        const tmp = tmpOf(dir);
+        expect(args[args.indexOf('-v', args.indexOf('-v') + 1) + 1]).toBe(`${tmp}:${tmp}`);
+        expect(run.envFile?.content).toContain(`TMPDIR=${tmp}\n`);
         expect(args[args.indexOf('--user') + 1]).toBe(
           `${process.getuid?.()}:${process.getgid?.()}`,
         );
@@ -7051,9 +7275,10 @@ describe('trying a repo’s commands', () => {
         // The docker CLI itself does not get the repo's variables.
         expect(run.byName).toEqual({});
       }
-      // One worktree for all of them, deleted since.
+      // One worktree for all of them, deleted since with the temporary directory.
       expect(dirs.size).toBe(1);
       expect(trialDirs()).toEqual([]);
+      expect(trialTmpDirs()).toEqual([]);
       expect(worktrees((h as Harness).repoDir)).toHaveLength(1);
       // What the container printed is masked; the log keeps the commands, not docker's arguments.
       expect(over.results[2]?.outputTail).toBe('token=***\n');
@@ -7227,6 +7452,13 @@ describe('trying a repo’s commands', () => {
       expect(service.name).toBe(name);
       expect(service.image).toBe(IMAGE);
       expect(service.args.slice(0, 3)).toEqual(['run', '--rm', '--init']);
+      // The trial's temporary directory mounted at its own path, the service's TMPDIR, as the
+      // commands'.
+      const tmp = tmpOf(dir);
+      const { args } = service;
+      expect(args[args.indexOf('-v', args.indexOf('-v') + 1) + 1]).toBe(`${tmp}:${tmp}`);
+      expect(service.envFile.content).toContain(`TMPDIR=${tmp}\n`);
+      expect(setup.envFile?.content).toContain(`TMPDIR=${tmp}\n`);
       // Published on the port it got, on 127.0.0.1 only, where it answered.
       expect(service.publish).toBe(`127.0.0.1:${port}:${port}`);
       const home = serviceContainerLabels((h as Harness).master.paths.home)['ares1.home'];
@@ -7254,6 +7486,7 @@ describe('trying a repo’s commands', () => {
       expect(over.serviceResult?.outputTail).toContain(`listening on ${port}`);
       expect(readFileSync(over.log as string, 'utf8')).not.toContain(SECRET);
       expect(trialDirs()).toEqual([]);
+      expect(existsSync(tmp)).toBe(false);
       expect(worktrees((h as Harness).repoDir)).toHaveLength(1);
       expect(serviceTexts(over)).toEqual([expect.stringContaining(`已就绪：${url}`)]);
     });
@@ -7714,6 +7947,257 @@ agents:
       'Agent coder is in use and cannot be deleted: stage implement of template dev (workflows/dev.yaml). Have these use another agent first, or only disable it (enabled: false)',
     );
     expect((refused.json as AgentInUse).error).not.toMatch(/[一-鿿]/);
+  });
+});
+
+describe('POST /api/agents/:id/trial', () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  const AGENTS = `${TEST_AGENTS_YAML}
+  off:
+    cli: fake
+    model: off
+    enabled: false
+`;
+  const trial = (agentId: string) => call('POST', `/api/agents/${agentId}/trial`);
+  const trialed = () =>
+    (h as Harness).master.store.listGlobalEventsOfType('agent.trialed').map((e) => e.data);
+  const lastCall = () => {
+    const input = (h as Harness).fake.calls.at(-1);
+    if (!input) throw new Error('the fake agent was never started');
+    return input;
+  };
+
+  /** A manual release for a fake script that waits. */
+  function gate() {
+    let open!: () => void;
+    const opened = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    return { open, opened };
+  }
+
+  it('runs a tiny task in an empty temporary directory, deleted after, and answers how it went', async () => {
+    h = await harness({ agents: AGENTS });
+    const seen: string[][] = [];
+    h.scripts.coder = (ctx) => {
+      seen.push(readdirSync(ctx.input.workdir));
+      ctx.input.onEvent?.({ type: 'model', model: 'coder-full-id' });
+      return { finalMessage: '{"ok": true}', structured: { ok: true }, costUsd: 0.02 };
+    };
+    const res = await trial('coder');
+    expect(res.status).toBe(200);
+    expect(res.json).toEqual({
+      ok: true,
+      durationMs: expect.any(Number),
+      costUsd: 0.02,
+      model: 'coder-full-id',
+    } satisfies AgentTrialResult);
+
+    const input = lastCall();
+    expect(input.permission).toBe('safe');
+    expect(input.readOnly).toBe(true);
+    expect(input.timeoutMs).toBe(AGENT_TRIAL_TIMEOUT_MS);
+    expect(input.prompt).toContain('{"ok": true}');
+    expect(seen).toEqual([[]]);
+    const dir = dirname(input.workdir);
+    expect(dirname(dir)).toBe(tmpdir());
+    expect(existsSync(dir)).toBe(false);
+
+    const recorded = { agent: 'coder', ok: true, kind: null, costUsd: 0.02 };
+    expect(trialed()).toEqual([{ ...recorded, durationMs: res.json.durationMs }]);
+    // A global event, on the Events page.
+    const events = (await call('GET', '/api/events')).json as EventRow[];
+    expect(events.find((e) => e.type === 'agent.trialed')).toMatchObject({
+      runId: null,
+      data: recorded,
+    });
+    // Its cost is on the statistics page, apart from Runs and scouts.
+    const stats = (await call('GET', '/api/stats?range=today')).json as StatsView;
+    expect(stats.cost).toMatchObject({ runsUsd: 0, scoutsUsd: 0, trialsUsd: 0.02 });
+  });
+
+  it('tells why a trial failed, its message without the home directory or secret values', async () => {
+    h = await harness({ agents: AGENTS });
+    const secret = 'demo-secret-value-1234';
+    writeRepoEnv(h.master.paths, h.repo.id, { DEMO_SECRET: secret });
+    const cases: [FakeOutcome, AgentTrialKind, string][] = [
+      [
+        {
+          status: 'failed',
+          error: `Invalid API key in ${homedir()}/.claude (${secret}) · Please run /login`,
+        },
+        'auth',
+        'Invalid API key in ~/.claude',
+      ],
+      [
+        { status: 'failed', error: 'You have hit your limit', errorKind: 'rate_limited' },
+        'rate_limited',
+        'You have hit your limit',
+      ],
+      [
+        { status: 'failed', error: 'Unable to connect to API', errorKind: 'unreachable' },
+        'unreachable',
+        'Unable to connect to API',
+      ],
+      [{ status: 'timeout' }, 'timeout', '3 分钟内没有答完'],
+      [
+        { status: 'failed', error: 'spawn claude ENOENT', notInstalled: true },
+        'not_installed',
+        'spawn claude ENOENT',
+      ],
+      [{ status: 'failed', error: 'something else broke' }, 'failed', 'something else broke'],
+    ];
+    for (const [outcome, kind, said] of cases) {
+      h.scripts.coder = () => outcome;
+      const res = await trial('coder');
+      expect(res.status).toBe(200);
+      const result = res.json as AgentTrialResult;
+      expect(result).toMatchObject({ ok: false, kind, model: 'coder' });
+      expect(result.message).toContain(said);
+      expect(result.message).not.toContain(secret);
+      expect(result.message).not.toContain(homedir());
+    }
+    expect(trialed().map((e) => [e.agent, e.ok, e.kind])).toEqual(
+      cases.map(([, kind]) => ['coder', false, kind]),
+    );
+  });
+
+  it('tells an agent whose CLI the check found missing as not installed, starting nothing', async () => {
+    const missing = join(tmpDir('ares1-bins-'), 'claude');
+    const fake = new FakeAdapter(() => done());
+    h = await harness({
+      agents: `${AGENTS}
+  claude:
+    cli: claude-code
+    model: sonnet
+`,
+      master: { adapters: [new ClaudeCodeAdapter(missing), fake] },
+    });
+    await waitFor(() => !(h as Harness).master.cliChecks.checking, 'the first check');
+    const res = await trial('claude');
+    expect(res.status).toBe(200);
+    expect(res.json).toMatchObject({ ok: false, kind: 'not_installed', costUsd: 0 });
+    expect((res.json as AgentTrialResult).message).toContain('在本机找不到 CLI claude-code');
+    expect(fake.calls).toEqual([]);
+    expect(trialed()).toEqual([
+      {
+        agent: 'claude',
+        ok: false,
+        kind: 'not_installed',
+        costUsd: 0,
+        durationMs: expect.any(Number),
+      },
+    ]);
+  });
+
+  it('refuses a second trial of an agent while one goes on (409), not one of another agent', async () => {
+    h = await harness({ agents: AGENTS });
+    const { open, opened } = gate();
+    h.scripts.coder = async () => {
+      await opened;
+      return { structured: { ok: true } };
+    };
+    const first = trial('coder');
+    await waitFor(() => (h as Harness).fake.calls.length === 1, 'the first trial to start');
+
+    const second = await trial('coder');
+    expect(second.status).toBe(409);
+    expect(second.json).toEqual({ error: 'Agent coder 正在试跑，等这次跑完再试' });
+    // Another agent is tried meanwhile.
+    h.scripts.coder2 = () => ({ structured: { ok: true } });
+    expect((await trial('coder2')).json).toMatchObject({ ok: true });
+
+    open();
+    expect(await first).toMatchObject({ status: 200, json: { ok: true } });
+    // Over: it can be tried again.
+    expect((await trial('coder')).json).toMatchObject({ ok: true });
+    expect(trialed().map((e) => e.agent)).toEqual(['coder2', 'coder', 'coder']);
+    expect(h.fake.calls).toHaveLength(3);
+  });
+
+  it('answers 404 for an agent not in agents.yaml and 409 for a disabled one, starting nothing', async () => {
+    h = await harness({ agents: AGENTS });
+    const missing = await trial('ghost');
+    expect(missing.status).toBe(404);
+    expect(missing.json).toEqual({ error: 'agents.yaml 里没有 Agent ghost' });
+    const off = await trial('off');
+    expect(off.status).toBe(409);
+    expect(off.json).toEqual({ error: 'Agent off 已停用，启用后才能试跑' });
+    expect(h.fake.calls).toEqual([]);
+    expect(trialed()).toEqual([]);
+  });
+
+  it('refuses in English when the Master is in English', async () => {
+    h = await harness({ agents: AGENTS, config: 'language: en\n' });
+    expect(await trial('ghost')).toMatchObject({
+      status: 404,
+      json: { error: 'agents.yaml has no agent ghost' },
+    });
+    const off = await trial('off');
+    expect(off).toMatchObject({
+      status: 409,
+      json: { error: 'Agent off is disabled; enable it to try it' },
+    });
+    h.scripts.coder = () => ({ status: 'timeout' });
+    const timedOut = (await trial('coder')).json as AgentTrialResult;
+    expect(timedOut).toMatchObject({ ok: false, kind: 'timeout' });
+    expect(timedOut.message).toBe('No answer within 3 minutes');
+  });
+
+  it('gives the agent no code host credentials and none of the repos’ variables', async () => {
+    h = await harness({ agents: AGENTS });
+    const secret = 'demo-secret-value-1234';
+    writeRepoEnv(h.master.paths, h.repo.id, { DEMO_SECRET: secret });
+    vi.stubEnv('GH_TOKEN', 'gho_master');
+    vi.stubEnv('GITHUB_TOKEN', 'ghp_master');
+    vi.stubEnv('GITLAB_TOKEN', 'glpat-master');
+    vi.stubEnv('GLAB_TOKEN', 'glpat-glab');
+    h.scripts.coder = () => ({ structured: { ok: true } });
+    expect((await trial('coder')).json).toMatchObject({ ok: true });
+    const env = lastCall().env ?? {};
+    expect(env.GH_TOKEN).toBe(AGENT_GH_TOKEN);
+    expect(env.GITHUB_TOKEN).toBeUndefined();
+    expect(env.GH_CONFIG_DIR).toBe(h.master.paths.agentGhConfigDir);
+    expect(env.GITLAB_TOKEN).toBe(AGENT_GITLAB_TOKEN);
+    expect(env.GLAB_TOKEN).toBeUndefined();
+    expect(env.DEMO_SECRET).toBeUndefined();
+    expect(Object.values(env)).not.toContain(secret);
+    // No bin directory of ares1-run in front.
+    expect(env.PATH).toBe(process.env.PATH);
+    // The Master keeps its own.
+    expect(process.env.GH_TOKEN).toBe('gho_master');
+  });
+
+  it('is stopped when the Master closes, recorded, and its directory deleted', async () => {
+    h = await harness({ agents: AGENTS });
+    const master = h.master;
+    // Never answers on its own: only stopping ends it.
+    h.scripts.coder = () => new Promise<FakeOutcome>(() => {});
+    const recorded: EventRow[] = [];
+    master.store.bus.on('event', (e) => {
+      if (e.type === 'agent.trialed') recorded.push(e);
+    });
+    const pending = trial('coder');
+    await waitFor(() => (h as Harness).fake.calls.length === 1, 'the trial to start');
+    const dir = dirname(lastCall().workdir);
+    expect(existsSync(dir)).toBe(true);
+
+    const started = Date.now();
+    await h.close();
+    h = undefined;
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(existsSync(dir)).toBe(false);
+    const res = await pending;
+    expect(res.status).toBe(200);
+    expect(res.json).toMatchObject({
+      ok: false,
+      kind: 'failed',
+      message: 'Master 停止了，试跑被中止',
+    });
+    expect(recorded.map((e) => e.data)).toMatchObject([
+      { agent: 'coder', ok: false, kind: 'failed' },
+    ]);
   });
 });
 

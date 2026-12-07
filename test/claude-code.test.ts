@@ -266,11 +266,27 @@ describe('ClaudeCodeAdapter', () => {
     expect(slow.status).toBe('timeout');
   });
 
-  it('fails cleanly when the CLI is not installed', async () => {
+  it('fails cleanly when the CLI is not installed, and says so in notInstalled', async () => {
     const { input } = setup();
     const result = await new ClaudeCodeAdapter('/nonexistent/claude').start(input('x')).result;
     expect(result.status).toBe('failed');
     expect(result.error).toMatch(/无法启动/);
+    expect(result.notInstalled).toBe(true);
+    expect(result).not.toHaveProperty('errorKind');
+  });
+
+  it('does not take an executable that cannot be started for one not installed', async () => {
+    const { adapter, input, dir } = setup();
+    const bin = join(dir, 'claude-not-executable');
+    writeFile(bin, FAKE_CLAUDE);
+    const result = await new ClaudeCodeAdapter(bin).start(input('x')).result;
+    expect(result.status).toBe('failed');
+    expect(result.error).toMatch(/EACCES/);
+    expect(result).not.toHaveProperty('notInstalled');
+
+    const crashed = await adapter.start(input('MODE=crash')).result;
+    expect(crashed.status).toBe('failed');
+    expect(crashed).not.toHaveProperty('notInstalled');
   });
 });
 

@@ -1,7 +1,15 @@
 import { z } from 'zod';
 import { DEFAULT_LANG, LANGUAGES, t } from '../i18n.js';
-import { isEffortArg } from './effort.js';
-import { gitRemoteNameProblem, PROPOSAL_SIZES, REPO_SOURCE_DEFAULTS, RISKS } from './flow.js';
+import { EFFORTS, isEffortArg } from './effort.js';
+import {
+  AGENT_DEFAULTS,
+  AGENT_LEVELS,
+  AGENT_PERMISSIONS,
+  gitRemoteNameProblem,
+  PROPOSAL_SIZES,
+  REPO_SOURCE_DEFAULTS,
+  RISKS,
+} from './flow.js';
 
 export { agentEffort } from './effort.js';
 
@@ -10,7 +18,7 @@ export { agentEffort } from './effort.js';
  * and cost (`cost`); a requirement's difficulty (`DIFFICULTIES`) uses the same three values, so a
  * stage's `agent_candidates` are matched to it by tier.
  */
-export const Level = z.enum(['low', 'mid', 'high']);
+export const Level = z.enum(AGENT_LEVELS);
 
 // ---------------------------------------------------------------------------
 // config.yaml
@@ -389,7 +397,7 @@ export type MasterConfig = z.infer<typeof MasterConfigSchema>;
  * Reasoning effort passed to the CLI (Claude Code: --effort; Codex: -c model_reasoning_effort,
  * which has the same names).
  */
-export const Effort = z.enum(['low', 'medium', 'high', 'xhigh', 'max']);
+export const Effort = z.enum(EFFORTS);
 export type Effort = z.infer<typeof Effort>;
 
 export const AgentSchema = z
@@ -399,15 +407,15 @@ export const AgentSchema = z
     model: z.string().min(1),
     /** Omitted = let the CLI use its own default. */
     effort: Effort.optional(),
-    tier: Level.default('mid'),
-    cost: Level.default('mid'),
+    tier: Level.default(AGENT_DEFAULTS.tier),
+    cost: Level.default(AGENT_DEFAULTS.cost),
     tags: z.array(z.string()).default([]),
-    enabled: z.boolean().default(true),
+    enabled: z.boolean().default(AGENT_DEFAULTS.enabled),
     /**
      * "full" = the agent may run commands (Claude Code's auto mode may still deny some);
      * "safe" = edits only, no commands (Codex cannot tell the two apart: loading warns).
      */
-    permission: z.enum(['full', 'safe']).default('full'),
+    permission: z.enum(AGENT_PERMISSIONS).default(AGENT_DEFAULTS.permission),
     /** Extra CLI arguments appended as-is. */
     args: z.array(z.string()).default([]),
     /** USD per million tokens, used when the CLI does not report cost. */

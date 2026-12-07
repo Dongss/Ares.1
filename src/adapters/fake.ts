@@ -85,6 +85,7 @@ export class FakeAdapter implements AgentAdapter {
         error: outcome.error,
         ...(outcome.errorKind ? { errorKind: outcome.errorKind } : {}),
         ...(outcome.retryAt ? { retryAt: outcome.retryAt } : {}),
+        ...(outcome.notInstalled ? { notInstalled: true as const } : {}),
         exitCode: outcome.exitCode ?? (outcome.status === 'failed' ? 1 : 0),
       };
       if (res.finalMessage) input.onEvent?.({ type: 'message', text: res.finalMessage });

@@ -87,6 +87,14 @@ export interface CommandContainer {
    * runs with the command's options.
    */
   network?: string;
+  /**
+   * The Run's temporary directory (`runTmpDir`), or a trial's, an absolute path: mounted at its
+   * own path besides the worktree, and the container's TMPDIR (`containerCommandEnv`), so that
+   * what the command leaves there goes with the Run or the trial, as on this machine. The looks
+   * into the image after a failure mount it too. Unset (the checks of a merge from the remote),
+   * the container keeps the image's own temporary directory and mounts the worktree alone.
+   */
+  tmpDir?: string;
 }
 
 export interface CommandOptions {
@@ -117,18 +125,26 @@ export function dockerBin(bins: Readonly<Record<string, string>>): string {
 /**
  * The container a repo's commands run in: its registered image (`Repo.container`) with the
  * docker executable of `bins` (`dockerBin`) and the repo's variables `vars`, reserved names left
- * out as they are of the agents' environment (`isReservedEnvName`). undefined for a repo without
- * an image, whose commands run in this machine's /bin/sh.
+ * out as they are of the agents' environment (`isReservedEnvName`), and the Run's temporary
+ * directory `tmpDir` when given (`CommandContainer.tmpDir`), made absolute. undefined for a repo
+ * without an image, whose commands run in this machine's /bin/sh.
  */
 export function commandContainer(
   container: RepoContainer | null | undefined,
   bins: Readonly<Record<string, string>>,
   vars: Readonly<Record<string, string>> = {},
+  tmpDir?: string,
 ): CommandContainer | undefined {
   if (!container) return undefined;
   // fromEntries defines each key, so a `__proto__` that got past validation stays a variable.
   const env = Object.fromEntries(Object.entries(vars).filter(([name]) => !isReservedEnvName(name)));
-  return { image: container.image, bin: dockerBin(bins), env };
+  return {
+    image: container.image,
+    bin: dockerBin(bins),
+    env,
+    // docker takes a relative path for the name of a volume, not a directory.
+    ...(tmpDir ? { tmpDir: resolvePath(tmpDir) } : {}),
+  };
 }
 
 /**
@@ -142,6 +158,16 @@ export const COMMAND_ENV = { CI: '1', FORCE_COLOR: '0', NO_COLOR: '1' } as const
  * machine's user (`--user`), whom the image does not know.
  */
 export const CONTAINER_HOME = '/tmp';
+
+/**
+ * The variables every command and service in a container gets besides its own, the Master's and
+ * no secret: `COMMAND_ENV`, a HOME it can write to (`CONTAINER_HOME`) and, with the Run's
+ * temporary directory `tmpDir` (`CommandContainer.tmpDir`), which is mounted at its own path,
+ * TMPDIR. Without it, TMPDIR is left to the image.
+ */
+export function containerCommandEnv(tmpDir?: string): Record<string, string> {
+  return { ...COMMAND_ENV, HOME: CONTAINER_HOME, ...(tmpDir ? { TMPDIR: tmpDir } : {}) };
+}
 
 /**
  * The longest line of an env-file written, in bytes: docker reads the file a line at a time and
@@ -318,11 +344,13 @@ export async function runCommand(
 
 /**
  * Run `command` in a container of `container.image` instead of this machine's shell:
- * `docker run --rm --init --name ares1-<id> --user <uid>:<gid> -v <cwd>:<cwd> -w <cwd>
- * [--network container:<network>] --env-file <file> <image> /bin/sh -c <command>`, the network
- * only with `container.network`. Only `cwd` is mounted, at its own path. The
+ * `docker run --rm --init --name ares1-<id> --user <uid>:<gid> -v <cwd>:<cwd>
+ * [-v <tmpDir>:<tmpDir>] -w <cwd> [--network container:<network>] --env-file <file> <image>
+ * /bin/sh -c <command>`, the network only with `container.network`. Only `cwd` is mounted, at its
+ * own path, and the Run's temporary directory with `container.tmpDir`. The
  * docker CLI runs with `opts.env`, in a process group of its own; the command gets
- * `container.env` and the variables every command gets (`COMMAND_ENV`, HOME), through an
+ * `container.env` and the variables every command in a container gets (`containerCommandEnv`:
+ * `COMMAND_ENV`, HOME, TMPDIR with `container.tmpDir`), through an
  * env-file of a directory of its own in the system's temporary directory, never the mounted one,
  * removed once the command is over: no value is on docker's command line, where any user of the
  * machine could read it. A value an env-file line cannot hold (a line break) is passed by name
@@ -358,7 +386,7 @@ async function runInContainer(
 
   let envFile: EnvFile;
   try {
-    envFile = writeEnvFile({ ...container.env, ...COMMAND_ENV, HOME: CONTAINER_HOME });
+    envFile = writeEnvFile({ ...container.env, ...containerCommandEnv(container.tmpDir) });
   } catch (err) {
     output.write(`\n${(err as Error).message}`);
     return result(null, false);
@@ -521,11 +549,13 @@ export function userArgs(): string[] {
  * `docker run`'s arguments up to the image, which they end with; what the container runs goes
  * after. A container removed once it ends (`--rm`), with an init process that reaps its children
  * and passes signals on (`--init`), named `name`, with `labels` (`--label name=value`), run as
- * this machine's user (`userArgs`), `mount` mounted at its own path, in `workdir`, on the network
- * of the container `network` when it is given (`--network container:<network>`), its port `port`
- * published on the same port of 127.0.0.1 only when it is given, its variables given by
- * `envArgs`. The Master's commands (`runCommand`), its services (`startService`) and the agents'
- * `ares1-run` (`src/verify/run-script.ts`) run their containers alike.
+ * this machine's user (`userArgs`), `mount` mounted at its own path, and so is the Run's temporary
+ * directory `tmpDir` when it is given (`CommandContainer.tmpDir`; `envArgs` then name it TMPDIR),
+ * in `workdir`, on the network of the container `network` when it is given (`--network
+ * container:<network>`), its port `port` published on the same port of 127.0.0.1 only when it is
+ * given, its variables given by `envArgs`. The Master's commands (`runCommand`), its services
+ * (`startService`) and the agents' `ares1-run` (`src/verify/run-script.ts`) run their containers
+ * alike.
  */
 export function dockerRunArgs(opts: {
   name: string;
@@ -534,6 +564,7 @@ export function dockerRunArgs(opts: {
   envArgs: readonly string[];
   image: string;
   labels?: Readonly<Record<string, string>>;
+  tmpDir?: string;
   network?: string;
   port?: number;
 }): string[] {
@@ -550,6 +581,7 @@ export function dockerRunArgs(opts: {
     ...userArgs(),
     '-v',
     `${opts.mount}:${opts.mount}`,
+    ...(opts.tmpDir ? ['-v', `${opts.tmpDir}:${opts.tmpDir}`] : []),
     '-w',
     opts.workdir,
     ...(opts.network ? ['--network', `container:${opts.network}`] : []),
@@ -561,13 +593,13 @@ export function dockerRunArgs(opts: {
 
 /**
  * `docker run` of `script` in a container of `container.image` named `ares1-<id>`, `cwd`
- * mounted at its own path and the working directory, with `envArgs`, on the network of the
- * container `container.network` when it is set; the docker CLI with `env`, in a process group of
- * its own. When it is killed (the timeout, `signal`), the container is removed by name
- * (`removeContainer`) before this returns.
+ * mounted at its own path and the working directory, `container.tmpDir` mounted at its own path
+ * too when it is set, with `envArgs`, on the network of the container `container.network` when it
+ * is set; the docker CLI with `env`, in a process group of its own. When it is killed (the
+ * timeout, `signal`), the container is removed by name (`removeContainer`) before this returns.
  */
 async function dockerRun(
-  container: Pick<CommandContainer, 'image' | 'bin' | 'network'>,
+  container: Pick<CommandContainer, 'image' | 'bin' | 'network' | 'tmpDir'>,
   script: string,
   cwd: string,
   env: NodeJS.ProcessEnv,
@@ -587,6 +619,7 @@ async function dockerRun(
       workdir: dir,
       envArgs: opts.envArgs ?? [],
       image: container.image,
+      tmpDir: container.tmpDir,
       network: container.network,
     }),
     '/bin/sh',
@@ -664,11 +697,12 @@ function shellWord(word: string): string {
  * both are there (the 127 came from inside the program, which the code can fix), when the
  * program cannot be told or is a relative path (a file of the worktree: the code's), or when the
  * probe could not tell. The probe's container gets none of the command's variables and joins no
- * other container's network (`container.network`): it only looks at the image. `opts.env` is the
+ * other container's network (`container.network`): it only looks at the image. It mounts what the
+ * command's does, the Run's temporary directory (`container.tmpDir`) too. `opts.env` is the
  * docker CLI's environment; the probe takes `opts.timeoutMs` at most and ends with `opts.signal`.
  */
 export async function missingInImage(
-  container: Pick<CommandContainer, 'image' | 'bin'>,
+  container: Pick<CommandContainer, 'image' | 'bin' | 'tmpDir'>,
   command: string,
   cwd: string,
   opts: { env: NodeJS.ProcessEnv; timeoutMs: number; signal?: AbortSignal },
@@ -678,7 +712,7 @@ export async function missingInImage(
   const script = program
     ? `command -v ${shellWord(program)} >/dev/null || exit ${PROBE_NOT_FOUND}`
     : ':';
-  const image = { image: container.image, bin: container.bin };
+  const image = { image: container.image, bin: container.bin, tmpDir: container.tmpDir };
   const probe = await dockerRun(image, script, cwd, opts.env, {
     timeoutMs: Math.min(PROBE_TIMEOUT_MS, opts.timeoutMs),
     signal: opts.signal,

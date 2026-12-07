@@ -45,8 +45,12 @@ export function StatsPage({ repos }: { repos: Repo[] }) {
     repos.map((r) => r.id),
   );
   const stats = useResource(() => api.stats(filter), statsHref(filter));
-  // Anything a Run or a scout records may change the figures.
-  useReloadOn(stats.reload, (e) => e.runId !== null || e.type.startsWith('scout.'), 1000);
+  // Anything a Run, a scout or an agent's trial records may change the figures.
+  useReloadOn(
+    stats.reload,
+    (e) => e.runId !== null || e.type.startsWith('scout.') || e.type === 'agent.trialed',
+    1000,
+  );
 
   return (
     <div className="stats">
@@ -63,8 +67,8 @@ export function StatsPage({ repos }: { repos: Repo[] }) {
           <Quality stats={stats.data} />
           <p className="hint">
             {t({
-              zh: '统计口径：Run 和 Task 按创建时间、Agent 执行和侦察按开始时间、审批按发起时间、卡住按卡住的时间落在范围内计算；完成的 Run 的用时和花费、每个 Run 的平均轮次和打回次数，按范围内创建的 Run 的全过程计算。',
-              en: 'What is counted: Runs and Tasks by when they were created, agent executions and scouts by when they started, approvals by when they were requested, and blocks by when they happened, within the range. Time and cost of completed Runs, and average rounds and send-backs per Run, cover the whole life of the Runs created within the range.',
+              zh: '统计口径：Run 和 Task 按创建时间、Agent 执行和侦察按开始时间、Agent 试跑按结束时间、审批按发起时间、卡住按卡住的时间落在范围内计算；完成的 Run 的用时和花费、每个 Run 的平均轮次和打回次数，按范围内创建的 Run 的全过程计算。试跑不属于任何仓库，选了仓库时不计入。',
+              en: 'What is counted: Runs and Tasks by when they were created, agent executions and scouts by when they started, agent trials by when they ended, approvals by when they were requested, and blocks by when they happened, within the range. Time and cost of completed Runs, and average rounds and send-backs per Run, cover the whole life of the Runs created within the range. Trials belong to no repo and are left out when a repo is chosen.',
             })}
           </p>
         </div>
@@ -225,6 +229,9 @@ const times = (n: number) => `${n} ${n === 1 ? 'time' : 'times'}`;
 /** Label of scouts in the cost tables and chart. */
 const scoutsLabel = () => t({ zh: '侦察', en: 'Scouts' });
 
+/** Label of agents' trial runs in the cost figures, the chart and its table. */
+const trialsLabel = () => t({ zh: '试跑', en: 'Trials' });
+
 function Overview({ stats }: { stats: StatsView }) {
   const { runs, scouts } = stats;
   return (
@@ -273,7 +280,10 @@ function Overview({ stats }: { stats: StatsView }) {
 
 function Cost({ stats }: { stats: StatsView }) {
   const { cost, runs } = stats;
-  const total = cost.runsUsd + cost.scoutsUsd;
+  const total = cost.runsUsd + cost.scoutsUsd + cost.trialsUsd;
+  // The agents' rows hold their executions in Runs and scouts, not trials: their shares are of
+  // those, so that they add up.
+  const agentsTotal = cost.runsUsd + cost.scoutsUsd;
   const perRun = average(runs.completed.costUsd, runs.completed.count);
   const unknown = unknownCostText(cost);
   return (
@@ -283,6 +293,9 @@ function Cost({ stats }: { stats: StatsView }) {
           <span>Run {formatCost(cost.runsUsd)}</span>
           <span>
             {scoutsLabel()} {formatCost(cost.scoutsUsd)}
+          </span>
+          <span>
+            {trialsLabel()} {formatCost(cost.trialsUsd)}
           </span>
         </Tile>
         <Tile
@@ -339,7 +352,7 @@ function Cost({ stats }: { stats: StatsView }) {
                         </div>
                       )}
                     </td>
-                    <td className="num">{share(a.costUsd, total)}</td>
+                    <td className="num">{share(a.costUsd, agentsTotal)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -378,7 +391,7 @@ function Cost({ stats }: { stats: StatsView }) {
   );
 }
 
-/** Cost per day (or per week / month on long ranges): Run and scout costs stacked. */
+/** Cost per day (or per week / month on long ranges): Run, scout and trial costs stacked. */
 function CostChart({ bars }: { bars: CostBar[] }) {
   const [active, setActive] = useState<number | null>(null);
   const max = niceCeil(Math.max(0, ...bars.map((b) => b.totalUsd)));
@@ -395,6 +408,10 @@ function CostChart({ bars }: { bars: CostBar[] }) {
           <span>
             <i className="key key-scouts" aria-hidden="true" />
             {scoutsLabel()}
+          </span>
+          <span>
+            <i className="key key-trials" aria-hidden="true" />
+            {trialsLabel()}
           </span>
         </span>
       </figcaption>
@@ -439,6 +456,7 @@ function CostChart({ bars }: { bars: CostBar[] }) {
                 <th>{t({ zh: '日期', en: 'Date' })}</th>
                 <th className="num">Run</th>
                 <th className="num">{scoutsLabel()}</th>
+                <th className="num">{trialsLabel()}</th>
                 <th className="num">{t({ zh: '合计', en: 'Total' })}</th>
               </tr>
             </thead>
@@ -448,6 +466,7 @@ function CostChart({ bars }: { bars: CostBar[] }) {
                   <td>{b.label}</td>
                   <td className="num">{formatCost(b.runsUsd)}</td>
                   <td className="num">{formatCost(b.scoutsUsd)}</td>
+                  <td className="num">{formatCost(b.trialsUsd)}</td>
                   <td className="num">{formatCost(b.totalUsd)}</td>
                 </tr>
               ))}
@@ -475,8 +494,8 @@ function ChartColumn(props: {
       type="button"
       className={props.active ? 'chart-col active' : 'chart-col'}
       aria-label={t({
-        zh: `${b.label}：合计 ${formatCost(b.totalUsd)}，Run ${formatCost(b.runsUsd)}，侦察 ${formatCost(b.scoutsUsd)}`,
-        en: `${b.label}: total ${formatCost(b.totalUsd)}, Runs ${formatCost(b.runsUsd)}, scouts ${formatCost(b.scoutsUsd)}`,
+        zh: `${b.label}：合计 ${formatCost(b.totalUsd)}，Run ${formatCost(b.runsUsd)}，侦察 ${formatCost(b.scoutsUsd)}，试跑 ${formatCost(b.trialsUsd)}`,
+        en: `${b.label}: total ${formatCost(b.totalUsd)}, Runs ${formatCost(b.runsUsd)}, scouts ${formatCost(b.scoutsUsd)}, trials ${formatCost(b.trialsUsd)}`,
       })}
       onMouseEnter={() => onActive(true)}
       onMouseLeave={() => onActive(false)}
@@ -486,6 +505,9 @@ function ChartColumn(props: {
       <span className="chart-bar">
         {b.totalUsd > 0 && (
           <span className="chart-stack" style={{ height: `${(b.totalUsd / max) * 100}%` }}>
+            {b.trialsUsd > 0 && (
+              <span className="seg seg-trials" style={{ flexGrow: b.trialsUsd }} />
+            )}
             {b.scoutsUsd > 0 && (
               <span className="seg seg-scouts" style={{ flexGrow: b.scoutsUsd }} />
             )}
@@ -506,6 +528,10 @@ function ChartColumn(props: {
           <span>
             <i className="key-line key-scouts" />
             {formatCost(b.scoutsUsd)} <span className="muted">{scoutsLabel()}</span>
+          </span>
+          <span>
+            <i className="key-line key-trials" />
+            {formatCost(b.trialsUsd)} <span className="muted">{trialsLabel()}</span>
           </span>
         </span>
       )}

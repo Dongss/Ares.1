@@ -1,6 +1,6 @@
 # Finds the node to run the Master with. Sourced by self-upgrade.sh and keepalive.sh (see
-# docs/running.md); it only defines functions. Those scripts define log <message> and
-# pick <zh> <en>, which use_node calls.
+# docs/running/upgrade.md); it only defines functions. Those scripts define log <message>
+# and pick <zh> <en>, which use_node calls.
 #
 # A version manager such as nvm deletes the node a Master was started with when that version is
 # uninstalled, and a path to it (given as an argument, or first in an inherited PATH) then leads

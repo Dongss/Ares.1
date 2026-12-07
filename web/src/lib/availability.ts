@@ -141,8 +141,8 @@ export function sleepTip(day: Availability): string | null {
 /** What keeps a machine asleep that no lock can, and what to do about it. */
 export function sleepAdvice(): string {
   return t({
-    zh: '合上盖子（没接外接显示器）或用电池时，macOS 不管 Master 有没有申请都会睡眠，软件绕不过去。要让 Master 晚上和周末也干活，把机器插上电、不合盖放着，或者把 Master 跑在一台常开的机器上（见 docs/running.md 的「防止机器睡眠」）。',
-    en: 'With the lid closed (and no external display) or on battery, macOS sleeps whether or not the Master asks it not to, and no software can get around that. For the Master to work at night and over the weekend, keep the machine plugged in with its lid open, or run the Master on a machine that is always on (see the section on keeping the machine awake in docs/running.md).',
+    zh: '合上盖子（没接外接显示器）或用电池时，macOS 不管 Master 有没有申请都会睡眠，软件绕不过去。要让 Master 晚上和周末也干活，把机器插上电、不合盖放着，或者把 Master 跑在一台常开的机器上（见 docs/running/upgrade.md 的「防止机器睡眠」）。',
+    en: 'With the lid closed (and no external display) or on battery, macOS sleeps whether or not the Master asks it not to, and no software can get around that. For the Master to work at night and over the weekend, keep the machine plugged in with its lid open, or run the Master on a machine that is always on (see the section on keeping the machine awake in docs/running/upgrade.md).',
   });
 }
 

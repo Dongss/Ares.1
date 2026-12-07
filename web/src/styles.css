@@ -2367,6 +2367,10 @@ button.flow-stage-body:hover:not(:disabled) {
 .seg-scouts {
   background: var(--series-2);
 }
+.key-trials,
+.seg-trials {
+  background: var(--series-3);
+}
 
 /* Time able to work: a thin bar split into its parts, the table below giving the figures. */
 .availability > :last-child {
@@ -2563,6 +2567,127 @@ button.flow-stage-body:hover:not(:disabled) {
 .agents-error {
   min-width: 220px;
   max-width: 360px;
+}
+.agents-toolbar {
+  margin: 0 0 12px;
+}
+/* An agent's id and the buttons under it (edit, disable or enable, delete) on a line each, the
+   table scrolling sideways in its box when that makes it too wide. */
+.agents-table td:first-child {
+  white-space: nowrap;
+}
+.agent-actions {
+  display: flex;
+  gap: 4px;
+  margin-top: 6px;
+}
+.agent-actions button {
+  padding: 2px 8px;
+  font-size: 12px;
+}
+.agent-actions .confirm {
+  gap: 4px;
+}
+/* The form adding an agent or rewriting one, as the forms in a repo's card. */
+.agent-form {
+  margin: 0 0 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-2);
+}
+.agents-page .agent-form h3 {
+  margin: 0 0 10px;
+}
+.agent-form .field {
+  display: block;
+  margin-bottom: 12px;
+}
+.agent-fields {
+  border: none;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+/* What the check found of the CLI chosen, right under its box. */
+.agent-cli-note {
+  margin: -4px 0 12px;
+}
+.agent-cli-note .hint {
+  margin: 4px 0 0;
+}
+/* Said in place of a box (cursor-agent's effort) or under one (Codex's safe). */
+.agent-field-note {
+  margin: 0 0 12px;
+}
+/* What the last change did, above the table. */
+.agent-outcome {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  margin: 0 0 12px;
+}
+.agent-outcome p,
+.agent-outcome ul {
+  margin: 0;
+}
+.agent-outcome-saved {
+  padding: 10px 14px;
+  border: 1px solid var(--success);
+  border-radius: 6px;
+  background: var(--success-bg);
+}
+.agent-outcome-saved ul {
+  padding-left: 20px;
+}
+/* An agent's trial, in a row of its own under the agent's: the agent's row loses its line so the
+   two read as one, and the box keeps to a readable width at the left of a table that may be wider
+   than the screen. */
+.table.agents-table tbody tr.has-trial td {
+  border-bottom: none;
+}
+.table.agents-table tbody tr.agent-trial-row td {
+  padding-top: 0;
+  white-space: normal;
+}
+.agent-trial {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  max-width: 760px;
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-2);
+  overflow-wrap: anywhere;
+}
+.agent-trial-ok {
+  border-color: var(--success);
+  background: var(--success-bg);
+}
+.agent-trial-failed {
+  border-color: var(--danger);
+  background: var(--danger-bg);
+}
+.agent-trial-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+.agent-trial-message {
+  max-width: 100%;
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: var(--code-bg);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: pre-wrap;
 }
 .agents-error-text {
   display: -webkit-box;
@@ -2877,6 +3002,23 @@ button.flow-stage-body:hover:not(:disabled) {
   .logout button,
   .access-rotate button {
     min-height: 40px;
+  }
+  /* The Agent page: its buttons (the table's too) and the form's boxes big enough to tap, the
+     form one box a row; 16px keeps phones from zooming in on a box when it gets the focus. The
+     table scrolls sideways in its own box. */
+  .agents-page button:not(.link),
+  .agent-form :is(input, select, textarea) {
+    min-height: 40px;
+  }
+  .agent-form :is(input, select, textarea) {
+    font-size: 16px;
+  }
+  .agent-form .source-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .agent-form,
+  .agent-outcome {
+    overflow-wrap: anywhere;
   }
   /* A part scrolled to lands below the taller top bar. */
   .stage,

@@ -229,10 +229,13 @@ describe('repo env validation', () => {
       'NO_COLOR',
       'PATH',
       'HOME',
+      'TMPDIR',
     ]) {
       expect(repoEnvProblem({ FOO: 'bar', [name]: 'value' }), name).toContain(name);
       expect(RepoEnvNameSchema.safeParse(name).success, name).toBe(false);
     }
+    // TMPDIR is the Run's own temporary directory, which the Master sets.
+    expect(repoEnvNameProblem('TMPDIR')).toContain('TMPDIR 是保留的');
   });
 
   it('refuses names that are not valid', () => {

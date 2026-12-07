@@ -83,6 +83,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
             zh: `无法启动 ${this.bin}：${outcome.spawnError}`,
             en: `Cannot start ${this.bin}: ${outcome.spawnError}`,
           }),
+          ...(outcome.spawnErrorCode === 'ENOENT' ? { notInstalled: true as const } : {}),
         };
       }
       if (outcome.ended === 'stopped') return { ...base, status: 'stopped' };
