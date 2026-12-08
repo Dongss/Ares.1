@@ -71,6 +71,7 @@ import {
 import type { UpgradeFailure } from '../upgrade/upgrader.js';
 import { executionSlot } from '../util.js';
 import {
+  codeBlock,
   FOOTER_MARKER,
   isRetriesExhaustedComment,
   isTrusted,
@@ -2282,13 +2283,6 @@ export function scoutPrompt(input: ScoutPromptInput): string {
       ];
   const runs = t({ zh: '## 最近的 Run', en: '## Recent Runs' });
   return `${sections.join('\n\n')}\n\n${upgradeSection(input.upgrade, source)}${runs}\n${input.runs}\n\n${existingHeading(source)}\n${input.issues}\n`;
-}
-
-/** `text` as a Markdown code block, fenced with more backticks than any run of them inside. */
-function codeBlock(text: string): string {
-  const longest = Math.max(2, ...(text.match(/`+/g) ?? []).map((run) => run.length));
-  const fence = '`'.repeat(longest + 1);
-  return `${fence}\n${text}\n${fence}`;
 }
 
 /**

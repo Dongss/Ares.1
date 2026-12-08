@@ -14,6 +14,7 @@ import type {
   Run,
   RunStatus,
   ScoutProposal,
+  TargetRepair,
   UntrustedAuthor,
 } from '../store/types.js';
 
@@ -734,16 +735,28 @@ export function proposalSections(
     .join('\n\n');
 }
 
+/** The line of a requirement issue's footer with its category, size and risk. */
+function kindLine(p: Pick<ScoutProposal, 'category' | 'size' | 'risk'>): string {
+  return t({
+    zh: `类别：${categoryText(p.category)} · 大小：${p.size} · 风险：${riskText(p.risk)}`,
+    en: `Category: ${categoryText(p.category)} · Size: ${p.size} · Risk: ${riskText(p.risk)}`,
+  });
+}
+
+/** `text` as a Markdown code block, fenced with more backticks than any run of them inside. */
+export function codeBlock(text: string): string {
+  const longest = Math.max(2, ...(text.match(/`+/g) ?? []).map((run) => run.length));
+  const fence = '`'.repeat(longest + 1);
+  return `${fence}\n${text}\n${fence}`;
+}
+
 export function proposalBody(p: ScoutProposal, scoutId: string, auto: boolean): string {
   return [
     proposalSections(p),
     '',
     FOOTER_MARKER,
     '---',
-    t({
-      zh: `类别：${categoryText(p.category)} · 大小：${p.size} · 风险：${riskText(p.risk)}`,
-      en: `Category: ${categoryText(p.category)} · Size: ${p.size} · Risk: ${riskText(p.risk)}`,
-    }),
+    kindLine(p),
     '',
     auto
       ? t({
@@ -819,6 +832,70 @@ export function parseDependsOn(body: string): number[] {
   const match = DEPENDS_ON_MARKER.exec(footerOf(body));
   const numbers = (match?.[1]?.match(/\d+/g) ?? []).map(Number).filter((n) => n > 0);
   return [...new Set(numbers)];
+}
+
+/** Which time broken a requirement to fix a repo's target branch is for. */
+export type TargetRepairRef = Pick<TargetRepair, 'brokenAt' | 'commit'>;
+
+/**
+ * In the footer of an issue the Master opened to fix a repo's target branch broken by itself:
+ * the time broken it is for (`brokenAt`, `targetBrokenStart` in src/config/flow.ts) and the
+ * commit the command failed on. Part of the protocol, the same in every language; the Master
+ * tells the repo's repair issues by it (`parseTargetRepair`), not by their title or labels.
+ */
+export function targetRepairMarker(ref: TargetRepairRef): string {
+  return `<!-- ares1:target-repair ${ref.brokenAt} ${ref.commit} -->`;
+}
+
+// Neither part holds whitespace or `>`: a time as nowIso writes it, a commit's sha.
+const TARGET_REPAIR_MARKER = /<!--\s*ares1:target-repair\s+([^\s>]+)\s+([^\s>]+?)\s*-->/;
+
+/**
+ * Which time broken an issue fixes the target branch for, by its hidden marker
+ * (`targetRepairMarker`) in the Master's footer; null for an issue without one, a marker outside
+ * the footer (in the text a human or an agent reads as the requirement) included.
+ */
+export function parseTargetRepair(body: string): TargetRepairRef | null {
+  const match = TARGET_REPAIR_MARKER.exec(footerOf(body));
+  const [, brokenAt, commit] = match ?? [];
+  return brokenAt && commit ? { brokenAt, commit } : null;
+}
+
+/**
+ * The body of the issue the Master opens to fix a repo's target branch broken by itself: what it
+ * asks for, like any proposal (`p`, from `targetRepairRequirement` in
+ * src/backlog/target-repair.ts), then in the footer its kind, a line for people on how it goes
+ * and the hidden marker the Master tells it by (`targetRepairMarker`). `auto`: accepted at once
+ * under the repo's auto-accept setting; else it waits for a human to accept it.
+ */
+export function targetRepairBody(
+  p: Pick<ScoutProposal, 'category' | 'size' | 'risk' | 'why' | 'evidence' | 'what' | 'acceptance'>,
+  ref: TargetRepairRef,
+  auto: boolean,
+): string {
+  const closes = t({
+    zh: `目标分支被别的方式修好时，${brandName()}会关掉它。`,
+    en: `If the target branch gets fixed another way, ${brandName()} closes it.`,
+  });
+  return [
+    proposalSections(p),
+    '',
+    FOOTER_MARKER,
+    '---',
+    kindLine(p),
+    '',
+    auto
+      ? t({
+          zh: `_${brandName()}发现目标分支本身坏了，开了这条修复需求，已按自动采纳的设置开工：它的 Run 不用等，排在这个仓库其他 Run 的前面。${closes}_`,
+          en: `_${brandName()} found the target branch broken by itself and opened this issue to fix it, started under the auto-accept setting: its Run does not wait, and goes before the repo's other Runs. ${closes}_`,
+        })
+      : t({
+          zh: `_${brandName()}发现目标分支本身坏了，开了这条修复需求。修好之前，这个仓库的其他 Run 都停下来等。采纳：加标签 \`${LABELS.ready}\`，它的 Run 排在这个仓库其他 Run 的前面；不做：关闭为 not planned，并留一句理由。${closes}_`,
+          en: `_${brandName()} found the target branch broken by itself and opened this issue to fix it. Until it is fixed, the repo's other Runs wait. To accept, add the label \`${LABELS.ready}\`: its Run goes before the repo's other Runs. To decline, close it as not planned with a one-line reason. ${closes}_`,
+        }),
+    '',
+    targetRepairMarker(ref),
+  ].join('\n');
 }
 
 /** 「#12、#13」, issue numbers as a list in the language in use. */
@@ -1004,10 +1081,7 @@ export function iterationChildBody(
     '---',
     childPlaceLine(at.iteration, at.dependsOn),
     '',
-    t({
-      zh: `类别：${categoryText(p.category)} · 大小：${p.size} · 风险：${riskText(p.risk)}`,
-      en: `Category: ${categoryText(p.category)} · Size: ${p.size} · Risk: ${riskText(p.risk)}`,
-    }),
+    kindLine(p),
     '',
     t({
       zh: `_由${brandName()}侦察规划（${scoutId}），是迭代 #${at.iteration} 的一步：随迭代一起采纳，依赖的子 issue 都以完成关闭后才开工。_`,

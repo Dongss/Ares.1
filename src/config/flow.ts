@@ -5,7 +5,9 @@
 // all; also the overrides of Runs from issues, which proposals are accepted
 // automatically, how long the automatic scout backs off and which Runs it waits for, after how
 // many failed scouts in a row a human is notified, whether a repo's target branch is broken by
-// itself, which Runs wait for it to be fixed and when a human let one through, and how a Run's
+// itself, which Runs wait for it to be fixed and when a human let one through, when the Master
+// files a requirement to fix it (one for each time broken) and the events that record filing and
+// closing one, and how a Run's
 // failed command is rechecked on its base commit (the recheck's
 // worktree, what tells one recheck from another, how much output is kept), how long a failed
 // Run of an issue or a local proposal waits before it is redone (and whether a step of an
@@ -52,6 +54,7 @@ import {
   type Scout,
   TARGET_BROKEN_PHASES,
   type TargetBrokenPhase,
+  type TargetRepair,
 } from '../store/types.js';
 import { cliTraits } from './clis.js';
 import type {
@@ -3032,6 +3035,212 @@ export function targetWaitLifted(events: readonly Pick<EventRow, 'type' | 'data'
   return events
     .slice(waited + 1)
     .some((e) => e.type === 'run.retry' || (e.type === 'run.status' && e.data.status === 'paused'));
+}
+
+/**
+ * The event recorded once the Master opened the requirement to fix a repo's target branch broken
+ * by itself, in the repo's source of requirements (`requirementSource`): an issue on GitHub or
+ * GitLab, a proposal in the local backlog. Global (no Run), its `data.repo` the repo's name. Its
+ * `brokenAt` says which time broken it is for, so that one time broken gets one requirement
+ * (`targetRepairDue`), across Master restarts too.
+ */
+export const TARGET_REPAIR_FILED_EVENT = 'repo.target_repair_filed';
+
+/**
+ * The event recorded once the Master closed a requirement to fix a repo's target branch, not yet
+ * done when the branch was found fixed another way (a human fixed it on the branch, say): the
+ * issue closed with a comment saying so, the proposal marked as no longer needed, its Run
+ * cancelled if it had one going. Global (no Run), its `data.repo` the repo's name.
+ */
+export const TARGET_REPAIR_CLOSED_EVENT = 'repo.target_repair_closed';
+
+/** An issue on GitHub or GitLab as the target repair events record it. */
+export interface TargetRepairIssue {
+  number: number;
+  url: string;
+}
+
+/**
+ * The data of `repo.target_repair_filed` (`TARGET_REPAIR_FILED_EVENT`): the time broken it is
+ * for (`brokenAt`, `targetBrokenStart`) and the commit, phase and command the requirement asks
+ * to fix, where it went (`source`), and whether it was accepted at once under the repo's
+ * auto-accept setting. Exactly one of `issue` (source github or gitlab) and `proposalId` (source
+ * backlog).
+ */
+export interface TargetRepairFiledEventData extends TargetRepair {
+  /** The repo's name. */
+  repo: string;
+  source: RequirementSource;
+  /** The issue opened on GitHub or GitLab. */
+  issue?: TargetRepairIssue;
+  /** The proposal added to the local backlog (`Proposal.id`). */
+  proposalId?: string;
+  /** Accepted at once, auto-accept being on for the repo; else it waits for a human. */
+  auto: boolean;
+}
+
+/**
+ * The data of `repo.target_repair_closed` (`TARGET_REPAIR_CLOSED_EVENT`): the time broken the
+ * requirement was for (`brokenAt`), the target branch's commit the command passed on again, and
+ * the requirement, by exactly one of `issue` and `proposalId` as `repo.target_repair_filed`
+ * recorded it.
+ */
+export interface TargetRepairClosedEventData {
+  /** The repo's name. */
+  repo: string;
+  brokenAt: string;
+  /** The target branch's commit the command passed on again (`repo.target_fixed`'s). */
+  commit: string;
+  issue?: TargetRepairIssue;
+  proposalId?: string;
+  /** The requirement's Run cancelled with it, when one was queued or going; absent for none. */
+  runId?: string;
+}
+
+const REQUIREMENT_SOURCES: readonly RequirementSource[] = ['github', 'gitlab', 'backlog'];
+
+/** An issue as the target repair events record it when its fields have their types, else null. */
+function targetRepairIssue(value: unknown): TargetRepairIssue | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const { number, url } = value as Record<string, unknown>;
+  if (typeof number !== 'number' || !Number.isInteger(number) || number <= 0) return null;
+  if (typeof url !== 'string') return null;
+  return { number, url };
+}
+
+/**
+ * Where a target repair event says its requirement is: `{ issue }` or `{ proposalId }`, exactly
+ * one of them with its type; null for both, neither or one of another type.
+ */
+function targetRepairPlace(
+  data: Record<string, unknown>,
+): { issue: TargetRepairIssue } | { proposalId: string } | null {
+  const { issue, proposalId } = data;
+  if (issue !== undefined && proposalId !== undefined) return null;
+  if (issue !== undefined) {
+    const parsed = targetRepairIssue(issue);
+    return parsed ? { issue: parsed } : null;
+  }
+  return typeof proposalId === 'string' && proposalId !== '' ? { proposalId } : null;
+}
+
+/**
+ * `data` of `repo.target_repair_filed` when every field is there with its type, else null: an
+ * issue for source github or gitlab, a proposal for source backlog, never both.
+ */
+export function targetRepairFiledData(
+  data: Record<string, unknown>,
+): TargetRepairFiledEventData | null {
+  const { repo, brokenAt, commit, phase, command, source, auto } = data;
+  if (typeof repo !== 'string' || typeof brokenAt !== 'string' || typeof commit !== 'string') {
+    return null;
+  }
+  if (typeof command !== 'string' || typeof auto !== 'boolean') return null;
+  const knownPhase = TARGET_BROKEN_PHASES.find((p) => p === phase);
+  const knownSource = REQUIREMENT_SOURCES.find((s) => s === source);
+  if (!knownPhase || !knownSource) return null;
+  const place = targetRepairPlace(data);
+  if (!place) return null;
+  // An issue on GitHub or GitLab, a proposal in the local backlog.
+  const onHost = knownSource !== 'backlog';
+  if ('issue' in place ? !onHost : onHost) return null;
+  return {
+    repo,
+    brokenAt,
+    commit,
+    phase: knownPhase,
+    command,
+    source: knownSource,
+    ...place,
+    auto,
+  };
+}
+
+/**
+ * `data` of `repo.target_repair_closed` when every field is there with its type, else null:
+ * exactly one of `issue` and `proposalId`, `runId` a string or left out.
+ */
+export function targetRepairClosedData(
+  data: Record<string, unknown>,
+): TargetRepairClosedEventData | null {
+  const { repo, brokenAt, commit, runId } = data;
+  if (typeof repo !== 'string' || typeof brokenAt !== 'string' || typeof commit !== 'string') {
+    return null;
+  }
+  if (runId !== undefined && typeof runId !== 'string') return null;
+  const place = targetRepairPlace(data);
+  if (!place) return null;
+  return { repo, brokenAt, commit, ...place, ...(runId === undefined ? {} : { runId }) };
+}
+
+/**
+ * The requirements filed to fix the target branch of the repo named `repo`: the data of its
+ * `repo.target_repair_filed` events, oldest first by event id, skipping those a field of which is
+ * missing or of another type.
+ */
+export function targetRepairsFiled(
+  events: readonly Pick<EventRow, 'id' | 'type' | 'data'>[],
+  repo: string,
+): TargetRepairFiledEventData[] {
+  return events
+    .filter((e) => e.type === TARGET_REPAIR_FILED_EVENT)
+    .sort((a, b) => a.id - b.id)
+    .map((e) => targetRepairFiledData(e.data))
+    .filter((d): d is TargetRepairFiledEventData => d?.repo === repo);
+}
+
+/**
+ * What a requirement to fix a repo's target branch goes by: the time broken it is for
+ * (`brokenAt`) and what is broken now, as `targetBranchHealth` says, with the end of the
+ * command's output.
+ */
+export interface TargetRepairBasis extends TargetRepair {
+  /**
+   * The end of the command's output as `repo.target_broken` keeps it: masked (`maskSecrets`)
+   * then cut (`targetBrokenTail`).
+   */
+  outputTail: string;
+}
+
+/**
+ * What a requirement to fix the target branch of the repo named `repo` would go by now: the time
+ * it has been broken since (`targetBrokenStart`), which tells this time broken from the next, and
+ * the commit, phase, command and output end of the current health (`targetBranchHealth`, the
+ * latest `repo.target_broken`). null while the branch is ok.
+ */
+export function targetRepairBasis(
+  events: readonly Pick<EventRow, 'id' | 'type' | 'data' | 'ts'>[],
+  repo: string,
+): TargetRepairBasis | null {
+  const health = targetBranchHealth(events, repo);
+  if (health.status !== 'broken') return null;
+  const brokenAt = targetBrokenStart(events, repo);
+  if (brokenAt === null) return null;
+  const { commit, phase, command, outputTail } = health;
+  return { brokenAt, commit, phase, command, outputTail };
+}
+
+/**
+ * The requirement to fix the target branch of the repo named `repo` that is due now, or null for
+ * none: one is due only while the branch is broken by itself (`targetRepairBasis`), the repo has
+ * no requirement to fix it still open (`repairOpen`: an issue with the hidden marker not closed, a
+ * proposal with `targetRepair` not done; the source tells), and none was filed yet for this time
+ * broken (no `repo.target_repair_filed` of the repo with its `brokenAt`). So a time broken gets
+ * one requirement at most: a `repo.target_broken` with `repeated: true` (another command found
+ * failing meanwhile) belongs to the same time and files none, and one a human closed is not
+ * filed again; the next time broken, after a `repo.target_fixed`, gets its own. Read from the
+ * store each time, so a Master restart files nothing twice.
+ */
+export function targetRepairDue(
+  events: readonly Pick<EventRow, 'id' | 'type' | 'data' | 'ts'>[],
+  repo: string,
+  repairOpen: boolean,
+): TargetRepairBasis | null {
+  if (repairOpen) return null;
+  const basis = targetRepairBasis(events, repo);
+  if (!basis) return null;
+  const filed = targetRepairsFiled(events, repo).some((d) => d.brokenAt === basis.brokenAt);
+  return filed ? null : basis;
 }
 
 /**

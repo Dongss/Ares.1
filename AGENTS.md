@@ -87,6 +87,8 @@ src/
     iterations.ts     iterations whatever the source: where their children stand, blocked or not,
                       turned down, a scout's change to the plan, cost and time, the summary once
                       done, the review suggestions the closing step goes through
+    target-repair.ts  the requirement to fix a repo's broken target branch, whatever the source:
+                      its title, kind and text in each language
   host/               the code host, whatever the platform, and the machine the Master runs on:
     code-host.ts      the platform-neutral code host interface (CodeHost) and its types
     factory.ts        the code host's client for the config, by platform: GhCli for GitHub, GlabCli
@@ -249,7 +251,11 @@ test/
     queued Runs start in, each repo's Runs that fix its target branch first (`startOrder`), and
     when a
     human let one through all the same, having paused or retried it since its latest
-    `run.waiting_target` (`targetWaitLifted`), and how a Run's failed command is rechecked on its
+    `run.waiting_target` (`targetWaitLifted`), when a requirement to fix it is due, one for each
+    time broken (`targetRepairDue` / `targetRepairBasis`), and the events that record filing and
+    closing one (`repo.target_repair_filed` / `repo.target_repair_closed`:
+    `targetRepairFiledData` / `targetRepairClosedData` / `targetRepairsFiled`), and how a Run's
+    failed command is rechecked on its
     base commit: the recheck's worktree, what tells one recheck from another, how much output is
     kept (`baselineRecheckWorktreeName` / `baselineRecheckKey` / `targetBrokenTail` /
     `TARGET_BROKEN_TAIL_MAX`), which template a repo's
@@ -288,6 +294,10 @@ test/
     scout's change to the plan, cost and time, the summary and the closing step's review
     suggestions: `src/backlog/iterations.ts`; the iteration protocol on GitHub (the
     `ares1:iteration` label, the hidden markers in a child's footer, the plan's task list):
+    `src/github/issues.ts`
+  - what the requirement to fix a broken target branch says, whatever the source:
+    `src/backlog/target-repair.ts`; the hidden marker that tells its issue on GitHub and GitLab
+    (`targetRepairMarker` / `parseTargetRepair`) and the issue's body (`targetRepairBody`):
     `src/github/issues.ts`
   - which comments on an issue are commands, whose count and which are still to be answered
     (`parseIssueCommand` / `commandsAfterMaster`), which commands a Run takes in what it is at
