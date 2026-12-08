@@ -170,6 +170,12 @@ export interface MasterOptions {
    */
   targetHealthCheckMs?: number;
   /**
+   * Whether a Run's setup or verify command that failed for its code runs again on the Run's base
+   * commit, to tell whether the target branch is broken by itself; default true (tests whose
+   * verify command checks for the Run's own work, which the target branch never has, turn it off).
+   */
+  recheckBaseline?: boolean;
+  /**
    * Language of the default config files written on first start (the CLI passes the system's);
    * omitted = the default. After that, config.yaml's `language` is the one in use.
    */
@@ -473,6 +479,7 @@ export class Master {
       agentQuotaNotifyAfterMs: opts.agentQuotaNotifyAfterMs,
       dirtyTargetCheckMs: opts.dirtyTargetCheckMs,
       targetHealthCheckMs: opts.targetHealthCheckMs,
+      recheckBaseline: opts.recheckBaseline,
       nodeMissing,
     });
     const installDir = opts.installDir ?? null;

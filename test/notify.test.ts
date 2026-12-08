@@ -1112,13 +1112,17 @@ describe('a target branch broken by itself', () => {
       ...data,
     });
   const fixed = (data: Record<string, unknown> = {}) =>
-    target('repo.target_fixed', { commit: 'fedcba9876543210', brokenAt, ...data }, fixedAt);
+    target(
+      'repo.target_fixed',
+      { commit: 'fedcba9876543210', brokenAt, waiting: 2, ...data },
+      fixedAt,
+    );
 
   it('is told with the repo, the commit, the command and a line of its output', () => {
     expect(noticeFor(broken(), undefined)).toEqual({
       kind: 'target',
       title: '目标分支坏了：demo',
-      body: 'demo 的目标分支在提交 abc12345 上本身就坏了：检查命令 `npm test` 在干净的工作目录里重跑也失败，不是 Run 的改动弄坏的，修好之前跑这条命令的 Run 都会同样失败。目标分支前进后，Master 会在新提交上再跑这条命令，通过了再通知你。输出里写着：Test Files  1 failed (1)',
+      body: 'demo 的目标分支在提交 abc12345 上本身就坏了：检查命令 `npm test` 在干净的工作目录里重跑也失败，不是 Run 的改动弄坏的。修好之前，这个仓库的 Run 停下来等它修好，不算失败，也不消耗重做次数。目标分支前进后，Master 会在新提交上再跑这条命令，通过了再通知你，等着的 Run 随后自动接着做。输出里写着：Test Files  1 failed (1)',
       runId: null,
       about: 'repos',
     });
@@ -1127,7 +1131,9 @@ describe('a target branch broken by itself', () => {
       noticeFor(broken({ phase: 'setup', command: 'npm ci', outputTail: 'a\nlast\n\n' }), undefined)
         ?.body,
     ).toMatch(/：准备命令 `npm ci` 在干净的.*。输出里写着：last$/);
-    expect(noticeFor(broken({ outputTail: '' }), undefined)?.body).toMatch(/通过了再通知你。$/);
+    expect(noticeFor(broken({ outputTail: '' }), undefined)?.body).toMatch(
+      /通过了再通知你，等着的 Run 随后自动接着做。$/,
+    );
     expect(noticeFor(broken({ outputTail: `${'x'.repeat(300)}\n` }), undefined)?.body).toMatch(
       new RegExp(`输出里写着：${'x'.repeat(200)}…$`),
     );
@@ -1147,17 +1153,23 @@ describe('a target branch broken by itself', () => {
     expect(noticeFor(broken({ command: 'npm run lint', repeated: true }), undefined)).toBeNull();
   });
 
-  it('is told once more when it is fixed, with how long it was broken', () => {
+  it('is told once more when it is fixed, with how long it was broken and the Runs that go on', () => {
     expect(noticeFor(fixed(), undefined)).toEqual({
       kind: 'target',
       title: '目标分支又好了：demo',
-      body: '从 2026-12-02 21:25 到 2026-12-02 23:46，目标分支坏了 2 小时 21 分钟；在新提交 fedcba98 上，弄坏它的那条命令又通过了，Run 不会再因为它失败',
+      body: '从 2026-12-02 21:25 到 2026-12-02 23:46，目标分支坏了 2 小时 21 分钟；在新提交 fedcba98 上，弄坏它的那条命令又通过了，等着它修好的 2 个 Run 自动接着做',
       runId: null,
       about: 'repos',
     });
-    expect(noticeFor(fixed({ brokenAt: undefined, commit: undefined }), undefined)?.body).toBe(
-      '在新提交上，弄坏它的那条命令又通过了，Run 不会再因为它失败',
+    expect(noticeFor(fixed({ waiting: 0 }), undefined)?.body).toMatch(
+      /又通过了，没有 Run 在等它修好$/,
     );
+    // An event recorded before Runs were counted, or a count of another type: no number.
+    for (const waiting of [undefined, -1, 1.5, '2']) {
+      expect(
+        noticeFor(fixed({ brokenAt: undefined, commit: undefined, waiting }), undefined)?.body,
+      ).toBe('在新提交上，弄坏它的那条命令又通过了，等着它修好的 Run 自动接着做');
+    }
   });
 
   it('leads to the Repos page', () => {
@@ -1171,11 +1183,11 @@ describe('a target branch broken by itself', () => {
     setLang('en');
     expect(noticeFor(broken(), undefined)).toMatchObject({
       title: 'Target branch broken: demo',
-      body: "The target branch of demo is broken by itself on commit abc12345: the verify command `npm test` fails as well when run again in a clean worktree, so no Run's changes broke it, and every Run that runs it fails alike until it is fixed. Once the branch moves on, the Master runs the command again on the new commit and tells you when it passes. Its output says: Test Files  1 failed (1)",
+      body: "The target branch of demo is broken by itself on commit abc12345: the verify command `npm test` fails as well when run again in a clean worktree, so no Run's changes broke it. Until it is fixed, the repo's Runs stop and wait for it, neither failing nor using up their redos. Once the branch moves on, the Master runs the command again on the new commit and tells you when it passes, and the waiting Runs then go on by themselves. Its output says: Test Files  1 failed (1)",
     });
     expect(noticeFor(fixed(), undefined)).toMatchObject({
       title: 'Target branch fixed: demo',
-      body: 'It was broken from 2026-12-02 21:25 to 2026-12-02 23:46, for 2 hours 21 minutes; the command that broke it passes again on its new commit fedcba98, so Runs no longer fail on it',
+      body: 'It was broken from 2026-12-02 21:25 to 2026-12-02 23:46, for 2 hours 21 minutes; the command that broke it passes again on its new commit fedcba98, and the 2 Runs that waited for the fix go on by themselves',
     });
     const texts = [
       noticeFor(broken(), undefined),
@@ -1183,11 +1195,19 @@ describe('a target branch broken by itself', () => {
       noticeFor(target('repo.target_broken', { repo: undefined }), undefined),
       noticeFor(fixed({ brokenAt: undefined }), undefined),
       noticeFor(fixed({ commit: undefined, repo: undefined }), undefined),
+      noticeFor(fixed({ waiting: 0 }), undefined),
+      noticeFor(fixed({ waiting: undefined }), undefined),
     ].map((n) => `${n?.title}\n${n?.body}`);
     texts.push(`${NOTICE_KINDS.target.label}\n${NOTICE_KINDS.target.when}`);
     for (const text of texts) expect(text).not.toMatch(/\p{Script=Han}/u);
-    expect(noticeFor(fixed({ brokenAt: undefined }), undefined)?.body).toBe(
-      'The command that broke it passes again on its new commit fedcba98, so Runs no longer fail on it',
+    expect(noticeFor(fixed({ brokenAt: undefined, waiting: 1 }), undefined)?.body).toBe(
+      'The command that broke it passes again on its new commit fedcba98, and the Run that waited for the fix goes on by itself',
+    );
+    expect(noticeFor(fixed({ waiting: 0 }), undefined)?.body).toMatch(
+      /passes again on its new commit fedcba98, and no Run was waiting for the fix$/,
+    );
+    expect(noticeFor(fixed({ waiting: undefined }), undefined)?.body).toMatch(
+      /, and the Runs that waited for the fix go on by themselves$/,
     );
   });
 

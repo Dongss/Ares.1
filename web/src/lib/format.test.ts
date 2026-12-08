@@ -98,6 +98,7 @@ describe('format helpers', () => {
       queuedMs: 0,
       conflictWaitMs: 0,
       stoppedMs: 0,
+      targetWaitMs: 0,
       approvalMs: 0,
       blockedMs: 0,
       pausedMs: 0,
@@ -120,6 +121,7 @@ describe('format helpers', () => {
         blockedMs: 40_000,
         approvalMs: 2 * MIN,
         stoppedMs: 5 * MIN,
+        targetWaitMs: 0,
         conflictWaitMs: 0,
         queuedMs: 12,
         agentMs: 90 * MIN + 400,
@@ -165,6 +167,25 @@ describe('format helpers', () => {
         const times = { ...none, totalMs: 30 * MIN, agentMs: 10 * MIN, conflictWaitMs: 20 * MIN };
         const texts = runTimePartTexts(times);
         expect(texts).toEqual(['Agent work 10m 0s', 'Waiting for an overlapping Run 20m 0s']);
+        for (const text of texts) expect(text).not.toMatch(/[一-鿿]/);
+      } finally {
+        setLang('zh');
+      }
+    });
+
+    it('shows the wait for the target branch to be fixed on its own, in either language', () => {
+      const times = { ...none, totalMs: 60 * MIN, agentMs: 10 * MIN, targetWaitMs: 50 * MIN };
+      expect(runTimePartTexts(times)).toEqual([
+        'Agent 执行 10 分 0 秒',
+        '等目标分支修好 50 分 0 秒',
+      ]);
+      setLang('en');
+      try {
+        const texts = runTimePartTexts(times);
+        expect(texts).toEqual([
+          'Agent work 10m 0s',
+          'Waiting for the target branch to be fixed 50m 0s',
+        ]);
         for (const text of texts) expect(text).not.toMatch(/[一-鿿]/);
       } finally {
         setLang('zh');

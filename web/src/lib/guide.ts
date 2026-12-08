@@ -1115,8 +1115,8 @@ function noticeHandling(kind: NoticeKind): string {
       });
     case 'target':
       return t({
-        zh: '点开是「仓库」页：这个仓库下面写着坏在哪个提交、哪条命令，可以展开看输出末尾，首页最上面也列着。在目标分支上修好这条命令（自己提交修复，或者写一个需求交给 Run 去修），目标分支前进后 Master 大约每分钟看一次，在新的头提交上再跑这条命令，通过了就通知「目标分支又好了」。修好之前，跑这条命令的 Run 照常返工或结束，会碰上同样的失败',
-        en: 'A click opens the Repos page: under the repo it says on which commit and by which command the branch is broken, with the end of the output to unfold, and the top of the Home page lists it too. Fix the command on the target branch (commit a fix yourself, or write a requirement for a Run to fix it); once the branch moves on, the Master, looking about every minute, runs the command again on the new head and notifies "Target branch fixed" when it passes. Until then, Runs that run the command still rework or end as they would, meeting the same failure',
+        zh: '点开是「仓库」页：这个仓库下面写着坏在哪个提交、哪条命令，可以展开看输出末尾，首页最上面也列着。在目标分支上修好这条命令（自己提交修复，或者写一个需求交给 Run 去修），目标分支前进后 Master 大约每分钟看一次，在新的头提交上再跑这条命令，通过了就通知「目标分支又好了」。修好之前，这个仓库的 Run 停下来排队等，修好后自动接着做；觉得目标分支其实没坏时，在 Run 详情页暂停再继续，让它先试一次',
+        en: 'A click opens the Repos page: under the repo it says on which commit and by which command the branch is broken, with the end of the output to unfold, and the top of the Home page lists it too. Fix the command on the target branch (commit a fix yourself, or write a requirement for a Run to fix it); once the branch moves on, the Master, looking about every minute, runs the command again on the new head and notifies "Target branch fixed" when it passes. Until then, the repo\'s Runs wait in the queue and go on by themselves once it is fixed; if you think the branch is not really broken, pause and resume a Run on its page to let it try once',
       });
     case 'upgrade':
       return t({

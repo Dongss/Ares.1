@@ -605,6 +605,12 @@ textarea:focus {
   margin: 0;
 }
 
+/* A queued Run waiting for its repo's target branch to be fixed: what fails, whose, since when. */
+.target-wait {
+  border-left: 3px solid var(--attention);
+  overflow-wrap: anywhere;
+}
+
 /* What keeps agents from running: the Home page's panel and the guide's check. */
 .agent-problems {
   margin-bottom: 20px;

@@ -13,7 +13,7 @@
 - [需求来源：本地提案池](running/local-backlog.md)：不用 GitHub 时的本地提案池：配置，推送到 git 远端，侦察怎么调度，人写需求，自动采纳，自动重做，迭代和 API。
 - [Agent：CLI、按难度选、出错和拆分任务](running/agents.md)：Agent 用的 CLI（本机装没装这些 CLI，没有能用的 Agent 时首页和说明页的提示，试跑 Agent，Codex CLI，在看板上和用 API 新增、修改、停用、删除 Agent），按难度选 Agent，Agent 出错时怎么办，额度用完时换另一家 Agent，拆分任务。
 - [评审、命令和验收阶段](running/stages.md)：评审阶段不改代码，命令阶段和起服务，验收阶段的写法、结果和默认模板的验收。
-- [Run：回退用完、并行、合并冲突和等人](running/runs.md)：返工或回退用完时，同时执行几个 Run，合并冲突，Run 什么时候停下来等人，目标分支本身坏了时（在基线提交上复核失败的命令，`repo.target_broken`、`repo.target_fixed` 事件，看板上的提示）。
+- [Run：回退用完、并行、合并冲突和等人](running/runs.md)：返工或回退用完时，同时执行几个 Run，合并冲突，Run 什么时候停下来等人，目标分支本身坏了时（在基线提交上复核失败的命令，`repo.target_broken`、`repo.target_fixed` 事件，看板上的提示），目标分支坏着时 Run 停下来等它修好（不失败、不消耗返工和重做次数，修好后自动接着做，`run.waiting_target` 事件，用时里的「等目标分支修好」）。
 - [通知：系统通知、webhook 和测试通知](running/notify.md)：哪些事会通知人，webhook，测试通知。
 - [远程访问](running/remote.md)：人不在机器前时远程打开看板：选一种连法，监听地址，访问令牌，登录和登出，限速，明文 HTTP 的风险。
 - [升级、保活和防止机器睡眠](running/upgrade.md)：稳定副本和自动升级，换 Node 版本，回退时的数据库，保活（launchd、systemd timer、cron），防止机器睡眠，手动升级。

@@ -5,7 +5,8 @@
 // all; also the overrides of Runs from issues, which proposals are accepted
 // automatically, how long the automatic scout backs off and which Runs it waits for, after how
 // many failed scouts in a row a human is notified, whether a repo's target branch is broken by
-// itself and how a Run's failed command is rechecked on its base commit (the recheck's
+// itself, which Runs wait for it to be fixed and when a human let one through, and how a Run's
+// failed command is rechecked on its base commit (the recheck's
 // worktree, what tells one recheck from another, how much output is kept), how long a failed
 // Run of an issue or a local proposal waits before it is redone (and whether a step of an
 // iteration still is), how long a Run or a scout waits for an agent that is out of quota or
@@ -2815,6 +2816,12 @@ export interface TargetFixedEventData {
    * time broken this ends (`targetBrokenStart`).
    */
   brokenAt: string;
+  /**
+   * How many queued Runs of the repo were waiting for the fix when it was recorded, which go on
+   * now (`waitsForTargetFix`, less those a human let through: `targetWaitLifted`); its
+   * notification says so. Absent on events recorded before Runs were counted.
+   */
+  waiting?: number;
 }
 
 /**
@@ -2910,6 +2917,91 @@ export function targetBrokenStart(
     else start ??= e.ts;
   }
   return start;
+}
+
+/**
+ * The event a Run records when it begins to wait for its repo's target branch to be fixed: queued
+ * and not started while the branch is broken (`waitsForTargetFix`), or back in the queue after
+ * its setup or a task's verify command failed and the recheck on its base commit found the target
+ * branch broken by itself. The Run's time from then until it leaves the queue is that wait's
+ * (`targetWaitSpans` in src/engine/times.ts), and what the dashboard says it waits for is read
+ * from it (`targetWaitData`), so that a Master restart loses nothing.
+ */
+export const TARGET_WAIT_EVENT = 'run.waiting_target';
+
+/** The data of `run.waiting_target` (`TARGET_WAIT_EVENT`). */
+export interface TargetWaitEventData {
+  /** The repo's name. */
+  repo: string;
+  /** The target branch's commit the command failed on, as `targetBranchHealth` says. */
+  commit: string;
+  phase: TargetBrokenPhase;
+  command: string;
+  /**
+   * When the target branch was found broken: the time of the `repo.target_broken` the Run waits
+   * on (`since` of the broken `TargetHealth`), which tells one breakage from the next.
+   */
+  since: string;
+  /**
+   * The task the Run stopped before and its stage round, only when a task's verify command
+   * failed: the Run starts again from that task once the branch is fixed. Both or neither.
+   */
+  taskId?: string;
+  stageRunId?: string;
+}
+
+/**
+ * `data` of `run.waiting_target` when every field is there with its type, else null: `repo`,
+ * `commit`, `phase`, `command` and `since` always, `taskId` and `stageRunId` both strings or
+ * both left out.
+ */
+export function targetWaitData(data: Record<string, unknown>): TargetWaitEventData | null {
+  const { repo, commit, phase, command, since, taskId, stageRunId } = data;
+  if (typeof repo !== 'string' || typeof commit !== 'string' || typeof command !== 'string') {
+    return null;
+  }
+  if (typeof since !== 'string') return null;
+  const known = TARGET_BROKEN_PHASES.find((p) => p === phase);
+  if (!known) return null;
+  const wait: TargetWaitEventData = { repo, commit, phase: known, command, since };
+  if (taskId === undefined && stageRunId === undefined) return wait;
+  if (typeof taskId !== 'string' || typeof stageRunId !== 'string') return null;
+  return { ...wait, taskId, stageRunId };
+}
+
+/**
+ * Whether a Run waits for its repo's target branch to be fixed rather than start: it is queued
+ * and the branch is broken by itself (`health`, from `targetBranchHealth`), so whatever it did
+ * would fail the same way, its Runs and redos spent for nothing. A Run that fixes the target
+ * branch (`fixesTarget`) never waits: the branch is fixed only by one getting through. No Run
+ * says so yet: `fixesTarget` is where that will be read from, not a field of `Run` nor a column
+ * of the store, and left out it means no, so every queued Run of a broken repo waits. A human
+ * lets one through all the same by pausing or retrying it (`targetWaitLifted`); the engine asks
+ * that separately.
+ */
+export function waitsForTargetFix(
+  run: Pick<Run, 'status'> & { fixesTarget?: boolean },
+  health: TargetHealth,
+): boolean {
+  return run.status === 'queued' && health.status === 'broken' && run.fixesTarget !== true;
+}
+
+/**
+ * Whether a human let the Run through its wait for the target branch to be fixed: after its
+ * latest `run.waiting_target`, it was paused (only a human does, and it runs again only once a
+ * human resumes it) or retried. It then no longer waits, though the branch is still broken, and is
+ * tried once, until it records another `run.waiting_target`: the recheck that found the branch
+ * broken may have been wrong (a network error, say), and with every Run of the repo waiting, none
+ * could merge and move the branch on to be rechecked. A pause or a retry before the Run's latest
+ * wait, or with no wait at all, lifts nothing. `events`: the Run's, oldest first; read from the
+ * store, so it holds across a restart.
+ */
+export function targetWaitLifted(events: readonly Pick<EventRow, 'type' | 'data'>[]): boolean {
+  const waited = events.findLastIndex((e) => e.type === TARGET_WAIT_EVENT);
+  if (waited < 0) return false;
+  return events
+    .slice(waited + 1)
+    .some((e) => e.type === 'run.retry' || (e.type === 'run.status' && e.data.status === 'paused'));
 }
 
 /**

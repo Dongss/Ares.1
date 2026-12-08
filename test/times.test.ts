@@ -12,6 +12,7 @@ import {
   runTimeParts,
   runTimes,
   sleepsOf,
+  targetWaitSpans,
   timeParts,
   workSwitchesOf,
 } from '../src/engine/times.js';
@@ -87,6 +88,7 @@ describe('runTimes', () => {
       queuedMs: (5 + 3 + 1 + 2) * MIN,
       conflictWaitMs: 0,
       stoppedMs: 0,
+      targetWaitMs: 0,
       approvalMs: 60 * MIN,
       blockedMs: 20 * MIN + 3 * MIN,
       pausedMs: 10 * MIN,
@@ -160,6 +162,7 @@ describe('runTimes', () => {
       queuedMs: 0,
       conflictWaitMs: 0,
       stoppedMs: 0,
+      targetWaitMs: 0,
       approvalMs: 0,
       blockedMs: 0,
       pausedMs: 0,
@@ -554,6 +557,255 @@ describe('runTimes', () => {
       expect(times.queuedMs + times.stoppedMs + times.conflictWaitMs).toBe(35 * MIN);
     });
   });
+
+  describe('waiting for the target branch to be fixed', () => {
+    const none = { attempts: [], approvals: [] };
+    const waiting = (min: number, data: Record<string, unknown> = {}) =>
+      event('run.waiting_target', min, {
+        repo: 'acme/app',
+        commit: 'c0ffee',
+        phase: 'setup',
+        command: 'npm ci',
+        since: at(min),
+        ...data,
+      });
+    const finished = { createdAt: at(0), finishedAt: at(50) };
+    const sum = (times: ReturnType<typeof runTimes>) =>
+      times.queuedMs + times.stoppedMs + times.targetWaitMs + times.conflictWaitMs + times.sleptMs;
+
+    it('tells the wait after a failed setup apart from the queue, until the Run starts again', () => {
+      // Its setup failed on the broken branch at 5: back in the queue (the wait is recorded just
+      // before the requeue) until the branch is fixed and the Run starts again at 40.
+      const events = [
+        status('running', 0),
+        waiting(5),
+        status('queued', 5),
+        status('running', 40),
+        status('completed', 50),
+      ];
+      expect(runTimes(finished, { ...none, events })).toMatchObject({
+        queuedMs: 0,
+        targetWaitMs: 35 * MIN,
+        conflictWaitMs: 0,
+      });
+    });
+
+    it('counts a wait that began in the queue from when it was recorded', () => {
+      // Queued from 0, held back from 10 on as its repo's target branch is broken.
+      const events = [waiting(10), status('running', 30), status('completed', 50)];
+      expect(runTimes(finished, { ...none, events })).toMatchObject({
+        queuedMs: 10 * MIN,
+        targetWaitMs: 20 * MIN,
+      });
+    });
+
+    it('ends the wait when the Run leaves the queue, and does not count a wait not over', () => {
+      // Paused while waiting at 15, resumed into the queue at 25 waiting for nothing.
+      const events = [
+        status('running', 0),
+        waiting(5),
+        status('queued', 5),
+        status('paused', 15),
+        status('queued', 25),
+        status('running', 30),
+        status('completed', 50),
+      ];
+      expect(runTimes(finished, { ...none, events })).toMatchObject({
+        queuedMs: 5 * MIN,
+        targetWaitMs: 10 * MIN,
+        pausedMs: 10 * MIN,
+      });
+      const still = [status('running', 0), waiting(5), status('queued', 5)];
+      expect(runTimes(created, { ...none, events: still })).toMatchObject({
+        queuedMs: 0,
+        targetWaitMs: 0,
+      });
+    });
+
+    it('takes the sleeps out first, then the time stopped, which counts as stopped', () => {
+      const events = [
+        status('running', 0),
+        waiting(5),
+        status('queued', 5),
+        status('running', 40),
+        status('completed', 50),
+      ];
+      // Work switched off from 10 to 20, the machine asleep from 15 to 25.
+      const times = runTimes(finished, {
+        ...none,
+        events,
+        workSwitches: [
+          { ts: at(10), on: false },
+          { ts: at(20), on: true },
+        ],
+        sleeps: [{ from: at(15), to: at(25) }],
+      });
+      expect(times).toMatchObject({
+        queuedMs: 0,
+        stoppedMs: 5 * MIN,
+        targetWaitMs: 20 * MIN,
+        sleptMs: 10 * MIN,
+      });
+      expect(sum(times)).toBe(35 * MIN);
+    });
+
+    it('counts the time also spent waiting for an overlapping Run as the target wait only', () => {
+      // Waiting for run-a from 5, and for the target branch too from 15: both until 40.
+      const conflictFirst = [
+        status('running', 0),
+        event('run.waiting_conflict', 5, { blockedBy: 'run-a', paths: ['src/a.ts'] }),
+        status('queued', 5),
+        waiting(15, { phase: 'verify', command: 'npm test' }),
+        status('running', 40),
+        status('completed', 50),
+      ];
+      const times = runTimes(finished, { ...none, events: conflictFirst });
+      expect(times).toMatchObject({
+        queuedMs: 0,
+        conflictWaitMs: 10 * MIN,
+        targetWaitMs: 25 * MIN,
+      });
+      expect(sum(times)).toBe(35 * MIN);
+      // Waiting for the target branch from 5, passed by for run-a in the queue from 20: none of
+      // it counts as waiting for run-a.
+      const targetFirst = [
+        status('running', 0),
+        waiting(5),
+        status('queued', 5),
+        event('run.waiting_conflict', 20, { blockedBy: 'run-a', paths: ['src/a.ts'] }),
+        status('running', 40),
+        status('completed', 50),
+      ];
+      expect(runTimes(finished, { ...none, events: targetFirst })).toMatchObject({
+        queuedMs: 0,
+        conflictWaitMs: 0,
+        targetWaitMs: 35 * MIN,
+      });
+    });
+
+    it('splits the queue with work switched off, a sleep and both waits, counting none twice', () => {
+      // Queued from 5 to 45: waiting for run-a from 10, for the target branch from 20; work off
+      // from 15 to 25, the machine asleep from 22 to 30.
+      const events = [
+        status('running', 0),
+        status('queued', 5),
+        event('run.waiting_conflict', 10, { blockedBy: 'run-a', paths: ['src/a.ts'] }),
+        waiting(20),
+        status('running', 45),
+        status('completed', 50),
+      ];
+      const times = runTimes(finished, {
+        ...none,
+        events,
+        workSwitches: [
+          { ts: at(15), on: false },
+          { ts: at(25), on: true },
+        ],
+        sleeps: [{ from: at(22), to: at(30) }],
+      });
+      expect(times).toMatchObject({
+        queuedMs: 5 * MIN,
+        // Off from 15 to 22 awake.
+        stoppedMs: 7 * MIN,
+        // From 30 to 45: from 20 to 22 work was off, from 22 to 30 the machine asleep.
+        targetWaitMs: 15 * MIN,
+        // From 10 to 15, before the wait for the target branch and before work was off.
+        conflictWaitMs: 5 * MIN,
+        sleptMs: 8 * MIN,
+      });
+      expect(sum(times)).toBe(40 * MIN);
+    });
+
+    it('takes no time from the queue for a wait whose data cannot be read', () => {
+      const events = [
+        status('running', 0),
+        waiting(5, { since: undefined }),
+        status('queued', 5),
+        status('running', 40),
+        status('completed', 50),
+      ];
+      expect(runTimes(finished, { ...none, events })).toMatchObject({
+        queuedMs: 35 * MIN,
+        targetWaitMs: 0,
+      });
+    });
+  });
+});
+
+describe('targetWaitSpans', () => {
+  let id = 0;
+  const event = (type: string, min: number, data: Record<string, unknown> = {}) => ({
+    id: ++id,
+    type,
+    ts: at(min),
+    data,
+  });
+  const broken = {
+    repo: 'acme/app',
+    commit: 'c0ffee',
+    phase: 'setup',
+    command: 'npm ci',
+    since: at(1),
+  };
+
+  it('gives each wait and what it waited on, until the Run leaves the queue or waits anew', () => {
+    const first = event('run.waiting_target', 2, broken);
+    const queued = event('run.status', 2, { status: 'queued' });
+    // Broken again on another commit while it waits.
+    const second = event('run.waiting_target', 9, { ...broken, commit: 'dead02', since: at(8) });
+    const running = event('run.status', 12, { status: 'running' });
+    // A task's verify command failed on the broken branch: the Run stopped before the task.
+    const third = event('run.waiting_target', 20, {
+      ...broken,
+      phase: 'verify',
+      command: 'npm test',
+      taskId: 'task-1',
+      stageRunId: 'sr-1',
+    });
+    const requeued = event('run.status', 20, { status: 'queued' });
+    expect(targetWaitSpans([requeued, third, running, second, queued, first])).toEqual([
+      { ...broken, phase: 'setup', fromId: first.id, from: at(2), toId: second.id, to: at(9) },
+      {
+        ...broken,
+        commit: 'dead02',
+        since: at(8),
+        fromId: second.id,
+        from: at(9),
+        toId: running.id,
+        to: at(12),
+      },
+      // Still waiting.
+      {
+        ...broken,
+        phase: 'verify',
+        command: 'npm test',
+        taskId: 'task-1',
+        stageRunId: 'sr-1',
+        fromId: third.id,
+        from: at(20),
+        toId: Number.POSITIVE_INFINITY,
+        to: null,
+      },
+    ]);
+  });
+
+  it('starts no wait from an event whose data cannot be read, but ends the one before', () => {
+    const events = [
+      event('run.waiting_target', 1, broken),
+      event('run.waiting_target', 2, { ...broken, phase: 'deploy' }),
+      event('run.waiting_target', 3, { ...broken, taskId: 'task-1' }),
+      event('run.status', 4, { status: 'running' }),
+    ];
+    expect(targetWaitSpans(events).map((w) => [w.from, w.to])).toEqual([[at(1), at(2)]]);
+  });
+
+  it('is none without such an event', () => {
+    const events = [
+      event('run.waiting_conflict', 1, { blockedBy: 'run-a' }),
+      event('run.status', 2, { status: 'running' }),
+    ];
+    expect(targetWaitSpans(events)).toEqual([]);
+  });
 });
 
 describe('conflictWaitSpans', () => {
@@ -836,6 +1088,7 @@ describe('time texts', () => {
       blockedMs: 4,
       approvalMs: 3,
       stoppedMs: 6,
+      targetWaitMs: 9,
       conflictWaitMs: 7,
       queuedMs: 2,
       agentMs: 1,
@@ -847,6 +1100,7 @@ describe('time texts', () => {
       ['排队', 2],
       ['错开等待', 7],
       ['停工', 6],
+      ['等目标分支修好', 9],
       ['等审批', 3],
       ['卡住等人', 4],
       ['暂停', 5],
@@ -862,6 +1116,7 @@ describe('grouped time parts', () => {
     queuedMs: 20,
     conflictWaitMs: 7000000,
     stoppedMs: 600000,
+    targetWaitMs: 900000000,
     approvalMs: 300,
     blockedMs: 4000,
     pausedMs: 50000,
@@ -877,14 +1132,20 @@ describe('grouped time parts', () => {
   });
 
   it('lists the agents, the queue, the waiting for a human and the machine asleep, in order', () => {
-    // Waiting for an overlapping Run is waiting in the queue, for another Run; the machine asleep
-    // is neither the queue nor waiting for a human.
+    // Waiting for an overlapping Run is waiting in the queue, for another Run; waiting for the
+    // target branch to be fixed is waiting for a human, not the queue; the machine asleep is
+    // neither the queue nor waiting for a human.
     expect(groupedTimeParts(times)).toEqual([
       ['Agent 执行', 1],
       ['排队', 20 + 7000000],
-      ['等人', 600000 + 300 + 4000 + 50000],
+      ['等人', 600000 + 900000000 + 300 + 4000 + 50000],
       ['机器睡眠', 80000000],
     ]);
+  });
+
+  it('puts the wait for the target branch to be fixed with the waits for a human', () => {
+    expect(RUN_TIME_PART_GROUP.targetWaitMs).toBe('human');
+    expect(runTimePartLabels().targetWaitMs).toBe('等目标分支修好');
   });
 
   it('names the agents, the queue and the machine asleep as their parts are named', () => {
@@ -897,10 +1158,12 @@ describe('grouped time parts', () => {
   it('adds up to the parts of the time', () => {
     const sum = (list: [string, number][]) => list.reduce((s, [, ms]) => s + ms, 0);
     expect(sum(groupedTimeParts(times))).toBe(sum(runTimeParts(times)));
-    // A human group is waiting for work to be switched on, approvals, replies to a block and
-    // resumes.
+    // A human group is waiting for work to be switched on, the target branch to be fixed,
+    // approvals, replies to a block and resumes.
     const human = groupedTimeParts(times).find(([label]) => label === '等人')?.[1];
-    expect(human).toBe(times.stoppedMs + times.approvalMs + times.blockedMs + times.pausedMs);
+    expect(human).toBe(
+      times.stoppedMs + times.targetWaitMs + times.approvalMs + times.blockedMs + times.pausedMs,
+    );
   });
 });
 
@@ -915,6 +1178,7 @@ describe('time texts in English', () => {
       queuedMs: 3 * MIN,
       conflictWaitMs: 4 * MIN,
       stoppedMs: 50 * MIN,
+      targetWaitMs: 30 * MIN,
       approvalMs: 2 * MIN,
       blockedMs: 0,
       pausedMs: 0,
@@ -925,13 +1189,14 @@ describe('time texts in English', () => {
       'Queued 3 min',
       'Waiting for an overlapping Run 4 min',
       'Work switched off 50 min',
+      'Waiting for the target branch to be fixed 30 min',
       'Awaiting approval 2 min',
       'Machine asleep 600 min',
     ]);
     expect(timeParts(groupedTimeParts(times))).toEqual([
       'Agent work 40 min',
       'Queued 7 min',
-      'Waiting for a human 52 min',
+      'Waiting for a human 82 min',
       'Machine asleep 600 min',
     ]);
     expect(groupedTimeParts(times).map(([label]) => label)).toEqual([
@@ -946,6 +1211,7 @@ describe('time texts in English', () => {
     setLang('en');
     const labels = Object.values(runTimePartLabels());
     expect(labels).toContain('Work switched off');
+    expect(labels).toContain('Waiting for the target branch to be fixed');
     expect(labels).toContain('Machine asleep');
     for (const label of labels) expect(label).not.toMatch(/[一-鿿]/);
   });

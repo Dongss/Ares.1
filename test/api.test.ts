@@ -63,6 +63,7 @@ import type {
   SessionView,
   StageServiceView,
   StatsView,
+  TargetWait,
   TokenRotated,
 } from '../src/api/types.js';
 import {
@@ -1648,6 +1649,59 @@ describe('HTTP API', () => {
     expect(await waiting(second.id)).toBeNull();
     const after: RunSummary[] = (await call('GET', '/api/runs')).json;
     expect(after.map((r) => r.waitingForConflict)).toEqual([null, null]);
+  });
+
+  it("reports a queued Run waiting for its repo's target branch to be fixed, and on what", async () => {
+    h = await harness();
+    const t = h;
+    const { store, engine } = t.master;
+    const broken = store.event(null, 'repo.target_broken', {
+      repo: 'demo',
+      commit: 'abc1234def',
+      phase: 'verify',
+      command: 'npm test',
+      outputTail: '1 failing',
+    });
+    const run = t.run('目标');
+    await waitFor(
+      () => store.listEvents(run.id).some((e) => e.type === 'run.waiting_target'),
+      'the Run to wait for main',
+    );
+    const wait: TargetWait = {
+      repo: 'demo',
+      commit: 'abc1234def',
+      phase: 'verify',
+      command: 'npm test',
+      since: broken.ts,
+    };
+    const detail = await call('GET', `/api/runs/${run.id}`);
+    expect(detail.json.run.status).toBe('queued');
+    expect(detail.json).toMatchObject({
+      waitingForTarget: wait,
+      rateLimited: null,
+      waitingForMaxRuns: false,
+      waitingForConflict: null,
+    });
+    // The Run list says the same, for the Home page's card.
+    const list: RunSummary[] = (await call('GET', '/api/runs')).json;
+    expect(list.find((r) => r.id === run.id)?.waitingForTarget).toEqual(wait);
+
+    // Paused, it waits for the human, not for main.
+    expect((await call('POST', `/api/runs/${run.id}/pause`)).json.status).toBe('paused');
+    expect((await call('GET', `/api/runs/${run.id}`)).json.waitingForTarget).toBeNull();
+    await engine.cancel(run.id);
+
+    // Once main is fixed, a new Run waits no more and gets through.
+    store.event(null, 'repo.target_fixed', {
+      repo: 'demo',
+      commit: 'fed4321cba',
+      brokenAt: broken.ts,
+    });
+    const next = t.run('下一个');
+    await t.waitStatus(next.id, 'waiting_approval');
+    expect((await call('GET', `/api/runs/${next.id}`)).json.waitingForTarget).toBeNull();
+    const listed: RunSummary[] = (await call('GET', '/api/runs')).json;
+    expect(listed.map((r) => r.waitingForTarget)).toEqual([null, null]);
   });
 
   it('tells a raw log deleted past retention from a missing one, and keeps the events', async () => {

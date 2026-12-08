@@ -255,11 +255,11 @@ export const NOTICE_KINDS: Record<NoticeKind, { label: string; when: string }> =
   target: {
     zh: {
       label: '目标分支坏了',
-      when: 'Run 的准备命令或检查命令失败后，Master 在 Run 出发的基线提交上另建干净的工作目录重跑，同样失败，说明目标分支本身就坏了，不是 Run 的改动弄坏的，标题后面写着仓库名，正文写明哪个提交、准备命令还是检查命令、哪条命令和输出里的一行。之后目标分支前进到这条命令又通过的提交上时，再通知一次「目标分支又好了」，写明坏了多久。每次坏只通知这一对：修好之前，同一个仓库又有别的命令在目标分支上失败，只记在「事件」页，不再通知',
+      when: 'Run 的准备命令或检查命令失败后，Master 在 Run 出发的基线提交上另建干净的工作目录重跑，同样失败，说明目标分支本身就坏了，不是 Run 的改动弄坏的，标题后面写着仓库名，正文写明哪个提交、准备命令还是检查命令、哪条命令和输出里的一行；这个仓库的 Run 随后停下来等它修好。之后目标分支前进到这条命令又通过的提交上时，再通知一次「目标分支又好了」，写明坏了多久、几个等着的 Run 接着做。每次坏只通知这一对：修好之前，同一个仓库又有别的命令在目标分支上失败，只记在「事件」页，不再通知',
     },
     en: {
       label: 'Target branch broken',
-      when: 'A setup or verify command that failed in a Run failed as well when run again on the Run\'s base commit in a clean worktree, so the target branch is broken by itself and no Run\'s changes broke it, with the repo after the title, and the commit, whether a setup or a verify command, the command and a line of its output in the body. Once the branch moves on to a commit the command passes on, "Target branch fixed" says how long it was broken. Each time it breaks is notified only this pair of times: other commands of the repo found failing on the target branch before it is fixed are only recorded on the Events page',
+      when: "A setup or verify command that failed in a Run failed as well when run again on the Run's base commit in a clean worktree, so the target branch is broken by itself and no Run's changes broke it, with the repo after the title, and the commit, whether a setup or a verify command, the command and a line of its output in the body; the repo's Runs then stop and wait for it to be fixed. Once the branch moves on to a commit the command passes on, \"Target branch fixed\" says how long it was broken and how many waiting Runs go on. Each time it breaks is notified only this pair of times: other commands of the repo found failing on the target branch before it is fixed are only recorded on the Events page",
     },
   },
   upgrade: {
@@ -891,8 +891,8 @@ function targetBrokenNotice(event: EventRow): Notice {
     kind: 'target',
     title: titleOf('target', repo ?? undefined),
     body: t({
-      zh: `${branch}${on}本身就坏了：${zhWhat}在干净的工作目录里重跑也失败，不是 Run 的改动弄坏的，修好之前跑这条命令的 Run 都会同样失败。目标分支前进后，Master 会在新提交上再跑这条命令，通过了再通知你。${said}`,
-      en: `${branch} is broken by itself${on}: ${enWhat} fails as well when run again in a clean worktree, so no Run's changes broke it, and every Run that runs it fails alike until it is fixed. Once the branch moves on, the Master runs the command again on the new commit and tells you when it passes.${said}`,
+      zh: `${branch}${on}本身就坏了：${zhWhat}在干净的工作目录里重跑也失败，不是 Run 的改动弄坏的。修好之前，这个仓库的 Run 停下来等它修好，不算失败，也不消耗重做次数。目标分支前进后，Master 会在新提交上再跑这条命令，通过了再通知你，等着的 Run 随后自动接着做。${said}`,
+      en: `${branch} is broken by itself${on}: ${enWhat} fails as well when run again in a clean worktree, so no Run's changes broke it. Until it is fixed, the repo's Runs stop and wait for it, neither failing nor using up their redos. Once the branch moves on, the Master runs the command again on the new commit and tells you when it passes, and the waiting Runs then go on by themselves.${said}`,
     }),
     runId: null,
     about: 'repos',
@@ -900,9 +900,33 @@ function targetBrokenNotice(event: EventRow): Notice {
 }
 
 /**
+ * What becomes of the Runs that waited for a target branch to be fixed, by how many were waiting
+ * when it was (`waiting` of `repo.target_fixed`; not a count on events recorded before Runs were
+ * counted): a clause that follows the command passing again.
+ */
+function targetWaitersText(waiting: unknown): string {
+  if (typeof waiting !== 'number' || !Number.isInteger(waiting) || waiting < 0) {
+    return t({
+      zh: '，等着它修好的 Run 自动接着做',
+      en: ', and the Runs that waited for the fix go on by themselves',
+    });
+  }
+  if (waiting === 0) {
+    return t({ zh: '，没有 Run 在等它修好', en: ', and no Run was waiting for the fix' });
+  }
+  return t({
+    zh: `，等着它修好的 ${waiting} 个 Run 自动接着做`,
+    en:
+      waiting === 1
+        ? ', and the Run that waited for the fix goes on by itself'
+        : `, and the ${waiting} Runs that waited for the fix go on by themselves`,
+  });
+}
+
+/**
  * A repo's target branch broken by itself was found fixed (`repo.target_fixed`): on which commit
- * the command passes again, and from when to when it was broken, how long. Titled with the repo,
- * as the notice of its breaking.
+ * the command passes again, from when to when it was broken, how long, and how many Runs that
+ * waited for it go on. Titled with the repo, as the notice of its breaking.
  */
 function targetFixedNotice(event: EventRow): Notice {
   const d = event.data;
@@ -914,10 +938,10 @@ function targetFixedNotice(event: EventRow): Notice {
   const sha = commit ? shortCommit(commit) : null;
   const zhOn = sha ? `在新提交 ${sha} 上` : '在新提交上';
   const enOn = sha ? `on its new commit ${sha}` : 'on a new commit';
-  const passes = t({
-    zh: `${zhOn}，弄坏它的那条命令又通过了，Run 不会再因为它失败`,
-    en: `the command that broke it passes again ${enOn}, so Runs no longer fail on it`,
-  });
+  const passes = `${t({
+    zh: `${zhOn}，弄坏它的那条命令又通过了`,
+    en: `the command that broke it passes again ${enOn}`,
+  })}${targetWaitersText(d.waiting)}`;
   const body =
     sinceIso && since && at
       ? t({

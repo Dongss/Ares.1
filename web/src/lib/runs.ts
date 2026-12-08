@@ -5,6 +5,7 @@ import type {
   RunDetail,
   RunSummary,
   StageServiceView,
+  TargetWait,
 } from '../../../src/api/types.js';
 import { brandTitle } from '../../../src/brand.js';
 import {
@@ -16,6 +17,8 @@ import {
   runPlatform as runPlatformOf,
   runRawLogsExpired,
   sizeMeanings,
+  TARGET_WAIT_EVENT,
+  targetWaitData,
   UNREACHABLE_WAIT,
 } from '../../../src/config/flow.js';
 import type { StageDef } from '../../../src/config/schema.js';
@@ -50,6 +53,7 @@ import {
   blockKindText,
   containerProblemKind,
   formatMinutes,
+  formatSpan,
   formatTime,
   missingCommandText,
   RUN_STATUS,
@@ -58,6 +62,7 @@ import {
   type Tone,
 } from './format.js';
 import { platformName } from './issues.js';
+import { targetPhaseLabel } from './target-health.js';
 
 export interface HomeGroups {
   /** Waiting for a human: approvals and blocked Runs, oldest first. */
@@ -784,6 +789,81 @@ export function conflictWaitText(wait: ConflictWait): string {
 }
 
 /**
+ * 「在等目标分支修好：提交 abc12345 上的检查命令 `npm test` 本身就失败」: why a queued Run waits
+ * when `waitingForTarget` (or its `run.waiting_target` event says): its repo's target branch is
+ * broken by itself, on this commit, by this setup or verify command.
+ */
+export function targetWaitText(wait: Pick<TargetWait, 'commit' | 'phase' | 'command'>): string {
+  const phase = targetPhaseLabel(wait.phase);
+  const commit = shortSha(wait.commit);
+  return t({
+    zh: `在等目标分支修好：提交 ${commit} 上的${phase} \`${wait.command}\` 本身就失败`,
+    en: `Waiting for the target branch to be fixed: the ${phase} \`${wait.command}\` fails by itself on commit ${commit}`,
+  });
+}
+
+/**
+ * 「demo 的目标分支从 12-07 09:30 起坏着，已经 1 小时 5 分」: whose target branch a Run waits for
+ * (`waitingForTarget`) and since when it has been broken.
+ */
+export function targetWaitSince(
+  wait: Pick<TargetWait, 'repo' | 'since'>,
+  now = new Date(),
+): string {
+  const since = formatTime(wait.since, now);
+  const lasted = formatSpan(wait.since, null, now.getTime());
+  return t({
+    zh: `${wait.repo} 的目标分支从 ${since} 起坏着，已经 ${lasted}`,
+    en: `The target branch of ${wait.repo} has been broken since ${since}, for ${lasted} now`,
+  });
+}
+
+/**
+ * What a Run waiting for its repo's target branch to be fixed (`waitingForTarget`) means, and the
+ * ways out of it: it goes on by itself once the branch is found fixed; pausing and resuming lets
+ * it through once, without waiting, in case the branch was found broken wrongly; cancelling works
+ * as for any Run.
+ */
+export function targetWaitNote(): string {
+  return t({
+    zh: '这个仓库的目标分支本身就坏了，不是哪个 Run 的改动弄坏的；现在开工，这个 Run 也会碰上同样的失败，白白用掉重试和重做次数。所以它在队列里等，不占名额，不算失败，也不消耗重试和重做次数。目标分支前进后（合并、拉取到新提交），Master 在新的头提交上再跑这条命令，通过就记为修好，这个 Run 自动接着做；之前因检查命令停在某个 Task 前的，先合入目标分支的最新代码，再从这个 Task 接着做。',
+    en: "This repo's target branch is broken by itself, not by any Run's changes; started now, this Run would meet the same failure and use up its retries and redos for nothing. So it waits in the queue, taking no place: this is not a failure, and no retry or redo is used up. Once the target branch moves on (a merge, new commits pulled), the Master runs the command again on its new head and records the branch fixed when it passes, and this Run goes on by itself; one stopped before a Task by a verify command first merges in the target branch's latest code, then carries on from that Task.",
+  });
+}
+
+/**
+ * The ways out of a wait for the target branch to be fixed: pausing and resuming lets the Run
+ * through once (`targetWaitLifted`), in case the recheck that found the branch broken was wrong;
+ * cancelling works as for any Run.
+ */
+export function targetWaitWayOut(): string {
+  return t({
+    zh: '觉得目标分支其实没坏（比如复核碰上了一时的网络错误）：暂停再继续，可以让这个 Run 不等、先试一次；又碰上同样的失败，它会回来接着等。不想做了就终止，照常生效。',
+    en: 'If you think the target branch is not really broken (the recheck may have met a passing network error, say), pause and resume the Run: it is let through to try once without waiting, and comes back to wait if it meets the same failure again. To stop it, cancel it as any Run.',
+  });
+}
+
+/**
+ * The words of a `run.waiting_target` event, from its data (`targetWaitData`): what the Run waits
+ * for, and that it goes on by itself; a Run stopped before a task (`taskId`) by a verify command
+ * merges in the target branch's latest code first. null when its data cannot be read.
+ */
+function targetWaitEventText(data: Record<string, unknown>): string | null {
+  const wait = targetWaitData(data);
+  if (!wait) return null;
+  const text = targetWaitText(wait);
+  return wait.taskId
+    ? t({
+        zh: `${text}。这个 Run 停在这个 Task 前，不返工，不算失败，不消耗返工、重试和重做次数；目标分支修好后自动接着做：先合入目标分支的最新代码，再从这个 Task 接着做`,
+        en: `${text}. This Run stops before this Task, with no rework: this is not a failure, and no rework, retry or redo is used up. It goes on by itself once the target branch is fixed: it first merges in the target branch's latest code, then carries on from this Task`,
+      })
+    : t({
+        zh: `${text}。这个 Run 在队列里等，不占名额，不算失败，不消耗重试和重做次数；目标分支修好后自动接着做`,
+        en: `${text}. This Run waits in the queue, taking no place: this is not a failure, and no retry or redo is used up. It goes on by itself once the target branch is fixed`,
+      });
+}
+
+/**
  * 「执行中 2 / 上限 3」: how many Runs execute across all repos (`executing`) against config.yaml's
  * `concurrency.max_runs`; `allRepos` when the list shows one repo only, so the count is not
  * taken for that repo's.
@@ -1490,6 +1570,10 @@ export function eventText(
         en: `${wait}. This Run waits in the queue, taking no place, and goes on once that one has merged or ended, without being assessed again`,
       });
     }
+  }
+  if (event.type === TARGET_WAIT_EVENT) {
+    const text = targetWaitEventText(event.data);
+    if (text !== null) return text;
   }
   if (event.type === 'run.blocked' && event.data.kind === 'environment') {
     const { missing, image } = event.data;
