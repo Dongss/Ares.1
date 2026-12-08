@@ -8788,6 +8788,7 @@ describe('issues: texts', () => {
       queuedMs: 0,
       conflictWaitMs: 0,
       stoppedMs: 0,
+      targetWaitMs: 0,
       approvalMs: 0,
       blockedMs: 0,
       pausedMs: 0,
@@ -8862,6 +8863,13 @@ describe('issues: texts', () => {
       '用时 916 分钟（其中 Agent 执行 10 分钟、排队 6 分钟、等人 900 分钟）',
     );
     expect(stopped.comment).not.toContain('停工');
+    // Waiting for the target branch to be fixed is waiting for a human too, not slow agents.
+    const targetWait = issueUpdate(completed, {
+      ...ctx,
+      times: { ...none, totalMs: 60 * min, agentMs: 10 * min, targetWaitMs: 50 * min },
+    });
+    expect(targetWait.comment).toContain('用时 60 分钟（其中 Agent 执行 10 分钟、等人 50 分钟）');
+    expect(targetWait.comment).not.toContain('等目标分支修好');
     // The machine asleep is a group of its own: neither the queue nor waiting for a human.
     const slept = issueUpdate(completed, {
       ...ctx,
@@ -8946,6 +8954,7 @@ describe('issues: texts', () => {
         queuedMs: 0,
         conflictWaitMs: 0,
         stoppedMs: 0,
+        targetWaitMs: 0,
         approvalMs: 0,
         blockedMs: 0,
         pausedMs: 0,

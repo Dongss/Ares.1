@@ -1,13 +1,16 @@
 // How long a Run took, and how much of that the agents worked, the Run waited in the queue (for
-// any Run ahead of it, or for one it overlaps), it waited for a human, or the machine slept. Used
-// for the scout's digest, the issue's closing comment and the Run's page on the dashboard, so that
-// time spent queued behind other Runs, with work switched off, paused, waiting for an approval or
-// a reply, or with the machine asleep is not read as slow agents. The machine's sleeps (the global
-// `master.slept` events) are taken out of every other part first: while it slept, nothing waited
-// for a Run, a human or an agent, it was all stopped. By the same records, how much of a stretch
-// of time the Master as a whole could work (`availability`), for the stats and home pages. Pure
-// (type imports and src/i18n.ts only): the dashboard imports it.
+// any Run ahead of it, or for one it overlaps), it waited for a human (to switch work on, approve,
+// reply, resume, or fix its repo's target branch), or the machine slept. Used for the scout's
+// digest, the issue's closing comment and the Run's page on the dashboard, so that time spent
+// queued behind other Runs, with work switched off, waiting for the target branch to be fixed,
+// paused, waiting for an approval or a reply, or with the machine asleep is not read as slow
+// agents. The machine's sleeps (the global `master.slept` events) are taken out of every other
+// part first: while it slept, nothing waited for a Run, a human or an agent, it was all stopped.
+// By the same records, how much of a stretch of time the Master as a whole could work
+// (`availability`), for the stats and home pages. Pure (type imports, src/i18n.ts and
+// src/config/flow.ts only): the dashboard imports it.
 
+import { TARGET_WAIT_EVENT, type TargetWaitEventData, targetWaitData } from '../config/flow.js';
 import { t } from '../i18n.js';
 import type { Approval, Attempt, EventRow, Run, RunStatus } from '../store/types.js';
 
@@ -31,15 +34,22 @@ export interface RunTimes {
    * The part of those stretches in the queue spent waiting for a Run it overlaps
    * (`conflictWaitSpans`): the Run was assessed and expected to change the same place as a Run of
    * its execution slot not yet merged, so it waited for that one rather than conflict with it at
-   * the merge.
+   * the merge. Comes last: none of it is in the parts told apart before it.
    */
   conflictWaitMs: number;
   /**
    * The part of those stretches in the queue while work was switched off: the Run waited for a
    * human to switch it on, not for the queue. Comes first after the sleeps: none of it counts as
-   * waiting for a Run it overlaps either.
+   * waiting for the target branch to be fixed or for a Run it overlaps either.
    */
   stoppedMs: number;
+  /**
+   * The part of those stretches in the queue spent waiting for the repo's target branch to be
+   * fixed (`targetWaitSpans`): it was broken by itself, so the Run waited rather than fail the
+   * same way. Told apart after the time stopped and before the wait for a Run it overlaps: while
+   * both, the Run waited for the branch, which no Run ahead of it could get past either.
+   */
+  targetWaitMs: number;
   /** Approvals that were decided, each from asked to decided. */
   approvalMs: number;
   /**
@@ -89,7 +99,7 @@ export interface SleepSpan {
   to: string;
 }
 
-/** A Run's event, as `runTimes` and `conflictWaitSpans` read it. */
+/** A Run's event, as `runTimes`, `conflictWaitSpans` and `targetWaitSpans` read it. */
 type RunEvent = Pick<EventRow, 'id' | 'ts' | 'type' | 'data'>;
 
 /**
@@ -119,7 +129,8 @@ export interface ConflictWaitSpan {
  * event other than `queued`; a Run going back to the queue after its assessment records the wait
  * just before it is queued) or waits for another Run (its next `run.waiting_conflict`). The engine
  * reads the same spans back after a restart, to tell which Runs a queued Run has outlasted, and
- * `runTimes` counts their time in the queue as `conflictWaitMs`: one rule for both.
+ * `runTimes` counts their time in the queue as `conflictWaitMs` (outside the waits for the target
+ * branch to be fixed): one rule for both.
  */
 export function conflictWaitSpans(events: readonly RunEvent[]): ConflictWaitSpan[] {
   const waits: ConflictWaitSpan[] = [];
@@ -139,6 +150,49 @@ export function conflictWaitSpans(events: readonly RunEvent[]): ConflictWaitSpan
               from: e.ts,
             }
           : null;
+    } else if (current && e.type === 'run.status' && e.data.status !== 'queued') {
+      waits.push({ ...current, toId: e.id, to: e.ts });
+      current = null;
+    }
+  }
+  if (current) waits.push({ ...current, toId: Number.POSITIVE_INFINITY, to: null });
+  return waits;
+}
+
+/**
+ * A wait for the repo's target branch to be fixed that a Run's events recorded: what the Run
+ * waited on, as its `run.waiting_target` event recorded it (`targetWaitData`), and how long.
+ */
+export interface TargetWaitSpan extends TargetWaitEventData {
+  /** The id and the time of the `run.waiting_target` event the wait began with. */
+  fromId: number;
+  from: string;
+  /**
+   * The id and the time of the event the wait ended with; Infinity and null while the Run is
+   * still in it.
+   */
+  toId: number;
+  to: string | null;
+}
+
+/**
+ * The waits for the repo's target branch to be fixed that a Run's events recorded, oldest first.
+ * Each begins with its `run.waiting_target` event and lasts until the Run leaves the queue (its
+ * next `run.status` event other than `queued`; a Run going back to the queue after a command
+ * failed on the broken branch records the wait just before it is queued) or records another such
+ * wait (its next `run.waiting_target`, for a later breakage, say). An event whose data cannot be
+ * read ends the wait before it and begins none. What `runTimes` counts as `targetWaitMs`, and
+ * what tells what a queued Run still waits on (the last span, while `to` is null): one rule for
+ * both, read from the store, so a restart loses nothing.
+ */
+export function targetWaitSpans(events: readonly RunEvent[]): TargetWaitSpan[] {
+  const waits: TargetWaitSpan[] = [];
+  let current: Omit<TargetWaitSpan, 'toId' | 'to'> | null = null;
+  for (const e of [...events].sort((a, b) => a.id - b.id)) {
+    if (e.type === TARGET_WAIT_EVENT) {
+      if (current) waits.push({ ...current, toId: e.id, to: e.ts });
+      const data = targetWaitData(e.data);
+      current = data ? { ...data, fromId: e.id, from: e.ts } : null;
     } else if (current && e.type === 'run.status' && e.data.status !== 'queued') {
       waits.push({ ...current, toId: e.id, to: e.ts });
       current = null;
@@ -212,22 +266,45 @@ function switchedOffMs(
 }
 
 /**
- * How much of the time in the queue from `from` to `to` the Run waited for a Run it overlaps,
- * counted by `length`: the part within its waits (`waits`), less what passed with work switched
- * off, which counts as stopped.
+ * The stretches of a Run's waits (conflict or target), merged; one not over yet lasts on and on,
+ * so that it covers whatever stretch in the queue it is counted within.
  */
-function conflictWaitedMs(
+function waitStretches(waits: readonly { from: string; to: string | null }[]): Stretch[] {
+  return merged(
+    waits.map((w) => ({
+      from: Date.parse(w.from),
+      to: w.to === null ? Number.POSITIVE_INFINITY : Date.parse(w.to),
+    })),
+  );
+}
+
+/** How much of the time from `from` to `to` within `stretches` (merged) counts by `length`. */
+function insideMs(from: number, to: number, stretches: readonly Stretch[], length: Length): number {
+  let ms = 0;
+  for (const s of stretches) {
+    if (s.from >= to) break;
+    ms += length(Math.max(from, s.from), Math.min(to, s.to));
+  }
+  return ms;
+}
+
+/**
+ * How much of the time in the queue from `from` to `to` the Run spent in waits of one kind,
+ * counted by `length`: the part within their stretches (`waits`, merged), less what passed with
+ * work switched off, which counts as stopped. A wait recorded just before the Run went back to
+ * the queue counts from the requeue on.
+ */
+function waitedMs(
   from: number,
   to: number,
-  waits: readonly ConflictWaitSpan[],
+  waits: readonly Stretch[],
   switches: readonly WorkSwitch[],
   length: Length,
 ): number {
   let waited = 0;
   for (const w of waits) {
-    // A wait recorded just before the Run went back to the queue counts from the requeue on.
-    const start = Math.max(Date.parse(w.from), from);
-    const end = w.to === null ? to : Math.min(Date.parse(w.to), to);
+    const start = Math.max(w.from, from);
+    const end = Math.min(w.to, to);
     const part = length(start, end);
     if (part > 0) waited += part - Math.min(part, switchedOffMs(start, end, switches, length));
   }
@@ -268,13 +345,20 @@ export function runTimes(
   // status change into it, so the next status change (a retry, a reply to the discussion,
   // termination) ends it. Of each stretch in the queue, the sleeps are left out first; of the time
   // awake, what passed with work switched off is told apart next: a paused or running Run is not
-  // held up by the switch, so only queueing is. Of the rest, what passed within a wait for a Run
-  // it overlaps (`conflictWaitSpans`) is told apart too.
+  // held up by the switch, so only queueing is. Of the rest, what passed within a wait for the
+  // target branch to be fixed (`targetWaitSpans`) is told apart, and then what passed within a
+  // wait for a Run it overlaps (`conflictWaitSpans`) outside those: no time is in two parts.
   const switches = records.workSwitches ?? [];
   const events = [...records.events].sort((a, b) => a.id - b.id);
-  const waits = conflictWaitSpans(events);
+  const targetWaits = waitStretches(targetWaitSpans(events));
+  const conflictWaits = waitStretches(conflictWaitSpans(events));
+  // The time awake outside the waits for the target branch: what a wait for a Run it overlaps
+  // may still have.
+  const outsideTargetWaits: Length = (from, to) =>
+    awake(from, to) - insideMs(from, to, targetWaits, awake);
   let queuedMs = 0;
   let conflictWaitMs = 0;
+  let targetWaitMs = 0;
   let stoppedMs = 0;
   let pausedMs = 0;
   let blockedMs = 0;
@@ -292,13 +376,18 @@ export function runTimes(
         const to = Date.parse(e.ts);
         const queued = awake(from, to);
         const stopped = Math.min(queued, switchedOffMs(from, to, switches, awake));
-        const waited = Math.min(
+        const forTarget = Math.min(
           queued - stopped,
-          conflictWaitedMs(from, to, waits, switches, awake),
+          waitedMs(from, to, targetWaits, switches, awake),
+        );
+        const forConflict = Math.min(
+          queued - stopped - forTarget,
+          waitedMs(from, to, conflictWaits, switches, outsideTargetWaits),
         );
         stoppedMs += stopped;
-        conflictWaitMs += waited;
-        queuedMs += queued - stopped - waited;
+        targetWaitMs += forTarget;
+        conflictWaitMs += forConflict;
+        queuedMs += queued - stopped - forTarget - forConflict;
       } else if (status === 'paused') pausedMs += awakeBetween(since, e.ts);
       const next = e.data.status;
       status = typeof next === 'string' ? (next as RunStatus) : null;
@@ -318,6 +407,7 @@ export function runTimes(
     queuedMs,
     conflictWaitMs,
     stoppedMs,
+    targetWaitMs,
     approvalMs,
     blockedMs,
     pausedMs,
@@ -458,6 +548,7 @@ export function runTimePartLabels(): Record<RunTimePart, string> {
       queuedMs: '排队',
       conflictWaitMs: '错开等待',
       stoppedMs: '停工',
+      targetWaitMs: '等目标分支修好',
       approvalMs: '等审批',
       blockedMs: '卡住等人',
       pausedMs: '暂停',
@@ -468,6 +559,7 @@ export function runTimePartLabels(): Record<RunTimePart, string> {
       queuedMs: 'Queued',
       conflictWaitMs: 'Waiting for an overlapping Run',
       stoppedMs: 'Work switched off',
+      targetWaitMs: 'Waiting for the target branch to be fixed',
       approvalMs: 'Awaiting approval',
       blockedMs: 'Stuck, waiting for a human',
       pausedMs: 'Paused',
@@ -485,7 +577,8 @@ export function runTimeParts(times: RunTimes): [label: string, ms: number][] {
 /**
  * The coarser groups a Run's time is told in on the issue's closing comment: the agents' work,
  * the queue (waiting for other Runs, whether any ahead of it or one it overlaps), everything
- * spent waiting for a human, and the machine asleep, when nothing could go on, which is neither.
+ * spent waiting for a human (the target branch to be fixed among it), and the machine asleep,
+ * when nothing could go on, which is neither.
  */
 export type RunTimeGroup = 'agent' | 'queue' | 'human' | 'asleep';
 
@@ -500,6 +593,9 @@ export const RUN_TIME_PART_GROUP: Record<RunTimePart, RunTimeGroup> = {
   conflictWaitMs: 'queue',
   // Waiting for a human to switch work on again.
   stoppedMs: 'human',
+  // Waiting for someone else to fix the target branch: not for a Run ahead of it, which could not
+  // get past the broken branch either, and not slow agents, which were not even started.
+  targetWaitMs: 'human',
   approvalMs: 'human',
   blockedMs: 'human',
   pausedMs: 'human',

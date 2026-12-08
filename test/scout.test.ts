@@ -1482,7 +1482,7 @@ describe('scoutPrompt', () => {
   it('counts the time with work switched off as waiting for a human, not the queue', () => {
     const clue = prompt.split('\n').find((l) => l.startsWith('1. '));
     expect(clue).toContain(
-      '用时里「停工」「等审批」「卡住等人」「暂停」的部分是在等人处理，「排队」的部分是在等别的 Run 做完（也包括等升级、Master 没运行的时候）',
+      '用时里「停工」「等目标分支修好」「等审批」「卡住等人」「暂停」的部分是在等人处理，「排队」的部分是在等别的 Run 做完（也包括等升级、Master 没运行的时候）',
     );
   });
 
@@ -1923,7 +1923,7 @@ describe('scout in English', () => {
     );
     const clue = prompt.split('\n').find((l) => l.startsWith('1. '));
     expect(clue).toContain(
-      '"Work switched off", "Awaiting approval", "Stuck, waiting for a human" and "Paused" are time spent waiting for a human; "Queued" is time spent waiting for other Runs to finish (including while an upgrade is pending or the Master is not running)',
+      '"Work switched off", "Waiting for the target branch to be fixed", "Awaiting approval", "Stuck, waiting for a human" and "Paused" are time spent waiting for a human; "Queued" is time spent waiting for other Runs to finish (including while an upgrade is pending or the Master is not running)',
     );
     const polish = prompt.split('\n').find((l) => l.startsWith('4. '));
     expect(polish).toContain(

@@ -107,10 +107,14 @@ import {
   stageAgentIds,
   TARGET_BROKEN_TAIL_MAX,
   TARGET_HEALTH_EVENTS,
+  TARGET_WAIT_EVENT,
+  type TargetHealth,
   TRIAL_SERVICE_CONTAINER_PREFIX,
   TRIAL_WORKTREE_PREFIX,
   targetBranchHealth,
   targetBrokenTail,
+  targetWaitData,
+  targetWaitLifted,
   templateSplits,
   touchesOverlap,
   trialServiceContainerName,
@@ -119,6 +123,7 @@ import {
   UNREACHABLE_WAIT,
   unmetDependencies,
   waitsForMaxRuns,
+  waitsForTargetFix,
 } from '../src/config/flow.js';
 import {
   backlogConfigKey,
@@ -4566,6 +4571,124 @@ describe('targetBranchHealth', () => {
         status: 'broken',
       });
     }
+  });
+});
+
+describe('waiting for the target branch to be fixed', () => {
+  const ok: TargetHealth = { status: 'ok' };
+  const broken: TargetHealth = {
+    status: 'broken',
+    commit: 'c0ffee',
+    phase: 'setup',
+    command: 'npm ci',
+    outputTail: 'npm ERR! missing script',
+    since: '2026-12-01T10:00:00.000Z',
+  };
+
+  it('holds a queued Run back while its target branch is broken', () => {
+    const queued = { status: 'queued' as const };
+    expect(waitsForTargetFix(queued, broken)).toBe(true);
+    expect(waitsForTargetFix(queued, ok)).toBe(false);
+  });
+
+  it('holds back only a queued Run', () => {
+    for (const status of [
+      'running',
+      'paused',
+      'blocked',
+      'waiting_approval',
+      'completed',
+      'failed',
+      'cancelled',
+    ] as const) {
+      expect(waitsForTargetFix({ status }, broken), status).toBe(false);
+    }
+  });
+
+  it('never holds back a Run that fixes the target branch; any other waits', () => {
+    expect(waitsForTargetFix({ status: 'queued', fixesTarget: true }, broken)).toBe(false);
+    expect(waitsForTargetFix({ status: 'queued', fixesTarget: false }, broken)).toBe(true);
+    expect(waitsForTargetFix({ status: 'queued', fixesTarget: undefined }, broken)).toBe(true);
+    expect(waitsForTargetFix({ status: 'queued', fixesTarget: true }, ok)).toBe(false);
+  });
+
+  describe('targetWaitData', () => {
+    const data = {
+      repo: 'acme/app',
+      commit: 'c0ffee',
+      phase: 'verify',
+      command: 'npm test',
+      since: '2026-12-01T10:00:00.000Z',
+    };
+
+    it('reads the event of a wait, with the task it stopped before or without', () => {
+      expect(TARGET_WAIT_EVENT).toBe('run.waiting_target');
+      expect(targetWaitData(data)).toEqual(data);
+      const task = { ...data, taskId: 'task-1', stageRunId: 'sr-1' };
+      expect(targetWaitData(task)).toEqual(task);
+      // Fields it does not know are left behind.
+      expect(targetWaitData({ ...data, outputTail: 'FAIL' })).toEqual(data);
+    });
+
+    it('is null when a field is missing or of another type', () => {
+      for (const changed of [
+        { repo: undefined },
+        { commit: 42 },
+        { phase: 'deploy' },
+        { phase: undefined },
+        { command: null },
+        { since: undefined },
+        { since: 1 },
+        // The task and its stage round come together.
+        { taskId: 'task-1' },
+        { stageRunId: 'sr-1' },
+        { taskId: 'task-1', stageRunId: 2 },
+        { taskId: null, stageRunId: 'sr-1' },
+      ]) {
+        expect(targetWaitData({ ...data, ...changed }), JSON.stringify(changed)).toBeNull();
+      }
+    });
+  });
+
+  describe('targetWaitLifted', () => {
+    const status = (s: string) => ({ type: 'run.status', data: { status: s } });
+    const other = (type: string) => ({ type, data: {} });
+    const waited = [other(TARGET_WAIT_EVENT), status('queued')];
+    const paused = [status('paused'), status('queued'), other('run.resumed')];
+    const retried = [status('blocked'), other('run.retry'), status('queued')];
+
+    it('after a pause or a retry once the Run waited', () => {
+      expect(targetWaitLifted([...waited, ...paused])).toBe(true);
+      expect(targetWaitLifted([...waited, ...retried])).toBe(true);
+      // Still lifted while the Run goes on, until it records another wait.
+      const going = [...waited, ...paused, status('running'), other('attempt.started')];
+      expect(targetWaitLifted(going)).toBe(true);
+      expect(targetWaitLifted([...going, ...waited])).toBe(false);
+      expect(targetWaitLifted([...going, ...waited, ...retried])).toBe(true);
+    });
+
+    it('not without a wait, nor for a pause or a retry before the latest wait', () => {
+      expect(targetWaitLifted([])).toBe(false);
+      expect(targetWaitLifted(paused)).toBe(false);
+      expect(targetWaitLifted(retried)).toBe(false);
+      expect(targetWaitLifted(waited)).toBe(false);
+      expect(targetWaitLifted([...paused, ...waited])).toBe(false);
+      expect(targetWaitLifted([...retried, ...waited])).toBe(false);
+      // Moved on by the Master itself (started, an approval, a resume): no human let it through.
+      expect(
+        targetWaitLifted([
+          ...waited,
+          status('running'),
+          status('waiting_approval'),
+          status('queued'),
+          other('run.resumed'),
+        ]),
+      ).toBe(false);
+      // Only a wait for the target branch: a pause after a wait for a quota lifts nothing here.
+      expect(targetWaitLifted([other('task.rate_limited'), status('queued'), ...paused])).toBe(
+        false,
+      );
+    });
   });
 });
 
