@@ -7,6 +7,7 @@ import type {
   RateLimitedWait,
   RunDetail,
   StageServiceView,
+  TargetWait,
 } from '../../../src/api/types.js';
 import {
   changeRequestTerms,
@@ -92,11 +93,16 @@ import {
   serviceLogText,
   serviceNote,
   sizeText,
+  targetWaitNote,
+  targetWaitSince,
+  targetWaitText,
+  targetWaitWayOut,
   unreachableBackoffText,
   untrustedIssueText,
   waitingForPr,
   workspaceLines,
 } from '../lib/runs.js';
+import { targetHealthOutdatedBy } from '../lib/target-health.js';
 
 type Tab = 'progress' | 'diff' | 'events';
 const tabs = (): { id: Tab; label: string }[] => [
@@ -119,13 +125,17 @@ export function RunDetailPage(props: {
   // While it waits for a Run expected to change the same places, that Run merging or ending
   // (an event of that Run) ends the wait, even when this one then waits for room.
   const conflictWith = detail.data?.waitingForConflict?.runId ?? null;
+  // A queued Run waits for its repo's target branch to be fixed, or begins to, on the repos'
+  // target health events, which are no Run's (its own run.waiting_target is one of its events).
+  const queued = detail.data?.run.status === 'queued';
   useReloadOn(
     detail.reload,
     (e) =>
       e.runId === id ||
       e.data.failedRunId === id ||
       (conflictWith !== null && e.runId === conflictWith) ||
-      (waitsForMaxRuns && (e.type === 'run.status' || e.type === 'config.reloaded')),
+      (waitsForMaxRuns && (e.type === 'run.status' || e.type === 'config.reloaded')) ||
+      (queued && targetHealthOutdatedBy(e.type)),
   );
   // A Run with a pull request: its events tell whether and why it went back for more work. Others
   // load none.
@@ -478,6 +488,9 @@ function RunActions(props: {
       {run.status === 'queued' && props.detail.rateLimited && (
         <AgentWaitPanel wait={props.detail.rateLimited} />
       )}
+      {run.status === 'queued' && props.detail.waitingForTarget && (
+        <TargetWaitPanel wait={props.detail.waitingForTarget} />
+      )}
       {run.status === 'queued' && props.detail.waitingForConflict && (
         <ConflictWaitPanel wait={props.detail.waitingForConflict} />
       )}
@@ -606,6 +619,26 @@ function ConflictWaitPanel({ wait }: { wait: ConflictWait }) {
           en: "Both Runs' assessments expect to change the same places, and working on them at once would most likely make the one that merges later conflict and rework. So this Run, already assessed, waits in the queue, taking no place and needing no human. It goes on once that Run has merged or ended, without being assessed again; meanwhile queued Runs behind it that conflict with nothing start first. Runs only wait like this with concurrency.per_repo above 1.",
         })}
       </p>
+    </div>
+  );
+}
+
+/**
+ * A queued Run that does not start while its repo's target branch is broken by itself
+ * (`RunDetail.waitingForTarget`): the commit and the command that fail, whose target branch and
+ * since when, leading to the Repos page, what the wait means and the ways out of it.
+ */
+function TargetWaitPanel({ wait }: { wait: TargetWait }) {
+  // How long the branch has been broken goes on counting between events.
+  useTick(30_000);
+  return (
+    <div className="panel target-wait">
+      <h2>{targetWaitText(wait)}</h2>
+      <p>
+        <a href={href.repos}>{targetWaitSince(wait)}</a>
+      </p>
+      <p>{targetWaitNote()}</p>
+      <p className="hint">{targetWaitWayOut()}</p>
     </div>
   );
 }

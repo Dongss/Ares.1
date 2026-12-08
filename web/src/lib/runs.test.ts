@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import type { RunSummary } from '../../../src/api/types.js';
+import type { RunSummary, TargetWait } from '../../../src/api/types.js';
 import { setLang } from '../../../src/i18n.js';
 import {
   type AssessmentEntry,
@@ -47,6 +47,10 @@ import {
   serviceNote,
   sizeText,
   splitPatch,
+  targetWaitNote,
+  targetWaitSince,
+  targetWaitText,
+  targetWaitWayOut,
   unreachableBackoffText,
   untrustedIssueText,
   waitingForPr,
@@ -63,6 +67,7 @@ function run(id: string, status: RunSummary['status'], extra: Partial<RunSummary
     rateLimited: null,
     waitingForMaxRuns: false,
     waitingForConflict: null,
+    waitingForTarget: null,
     goal: id,
     overrides: {},
     status,
@@ -785,6 +790,77 @@ describe('waiting for a Run expected to change the same places', () => {
     expect(text).not.toMatch(/[一-鿿]/);
     const { before, after } = conflictWaitParts({ runId: 'run-1', paths: many });
     expect(`${before}${after}`).not.toMatch(/[一-鿿]/);
+  });
+});
+
+describe("waiting for the repo's target branch to be fixed", () => {
+  afterEach(() => setLang('zh'));
+  const now = new Date(2026, 11, 2, 14, 0, 0);
+  const since = new Date(2026, 11, 2, 13, 25, 0).toISOString();
+  const wait: TargetWait = {
+    repo: 'demo',
+    commit: 'abc1234def5678',
+    phase: 'verify',
+    command: 'npm test',
+    since,
+  };
+  const event = (data: Record<string, unknown>) => ({ type: 'run.waiting_target', data });
+
+  it('names the commit and the setup or verify command that fail by themselves', () => {
+    expect(targetWaitText(wait)).toBe(
+      '在等目标分支修好：提交 abc1234d 上的检查命令 `npm test` 本身就失败',
+    );
+    expect(targetWaitText({ ...wait, phase: 'setup', command: 'npm ci' })).toBe(
+      '在等目标分支修好：提交 abc1234d 上的准备命令 `npm ci` 本身就失败',
+    );
+  });
+
+  it('says whose target branch is broken, since when and for how long', () => {
+    expect(targetWaitSince(wait, now)).toBe('demo 的目标分支从 13:25:00 起坏着，已经 35 分 0 秒');
+  });
+
+  it('says the Run goes on by itself, and the ways out of the wait', () => {
+    expect(targetWaitNote()).toContain('不算失败，也不消耗重试和重做次数');
+    expect(targetWaitNote()).toContain('先合入目标分支的最新代码');
+    expect(targetWaitWayOut()).toContain('暂停再继续，可以让这个 Run 不等、先试一次');
+    expect(targetWaitWayOut()).toContain('终止');
+  });
+
+  it('words run.waiting_target events from their data, and no others', () => {
+    expect(eventText(event({ ...wait }))).toBe(
+      '在等目标分支修好：提交 abc1234d 上的检查命令 `npm test` 本身就失败。这个 Run 在队列里等，不占名额，不算失败，不消耗重试和重做次数；目标分支修好后自动接着做',
+    );
+    // Stopped before a task by its verify command: the target branch's latest code first.
+    expect(eventText(event({ ...wait, taskId: 'task-1', stageRunId: 'sr-1' }))).toBe(
+      '在等目标分支修好：提交 abc1234d 上的检查命令 `npm test` 本身就失败。这个 Run 停在这个 Task 前，不返工，不算失败，不消耗返工、重试和重做次数；目标分支修好后自动接着做：先合入目标分支的最新代码，再从这个 Task 接着做',
+    );
+    expect(eventText(event({ ...wait, phase: 'other' }))).toBeNull();
+    expect(eventText(event({ ...wait, command: undefined }))).toBeNull();
+    expect(eventText(event({ ...wait, taskId: 'task-1' }))).toBeNull();
+    expect(eventText({ type: 'run.waiting', data: { ...wait } })).toBeNull();
+  });
+
+  it('in English', () => {
+    setLang('en');
+    const texts = [
+      targetWaitText(wait),
+      targetWaitText({ ...wait, phase: 'setup', command: 'npm ci' }),
+      targetWaitSince(wait, now),
+      targetWaitNote(),
+      targetWaitWayOut(),
+      eventText(event({ ...wait })),
+      eventText(event({ ...wait, taskId: 'task-1', stageRunId: 'sr-1' })),
+    ];
+    expect(texts.slice(0, 3)).toEqual([
+      'Waiting for the target branch to be fixed: the verify command `npm test` fails by itself on commit abc1234d',
+      'Waiting for the target branch to be fixed: the setup command `npm ci` fails by itself on commit abc1234d',
+      'The target branch of demo has been broken since 13:25:00, for 35m 0s now',
+    ]);
+    expect(texts[5]).toBe(
+      'Waiting for the target branch to be fixed: the verify command `npm test` fails by itself on commit abc1234d. This Run waits in the queue, taking no place: this is not a failure, and no retry or redo is used up. It goes on by itself once the target branch is fixed',
+    );
+    expect(texts[6]).toContain("first merges in the target branch's latest code");
+    for (const text of texts) expect(text).not.toMatch(/[一-鿿]/);
   });
 });
 

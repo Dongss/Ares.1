@@ -28,6 +28,7 @@ function run(
     rateLimited: null,
     waitingForMaxRuns: false,
     waitingForConflict: null,
+    waitingForTarget: null,
     goal: id,
     overrides: {},
     status,

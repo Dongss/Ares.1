@@ -1683,6 +1683,7 @@ export function createApi(deps: ApiDeps): Hono {
       rateLimited: engine.rateLimited(run),
       waitingForMaxRuns: engine.waitingForMaxRuns(run),
       waitingForConflict: engine.waitingForConflict(run),
+      waitingForTarget: engine.waitingForTarget(run),
       redoAt: redoAt === null ? null : new Date(redoAt).toISOString(),
     } satisfies RunDetail);
   });
@@ -2154,5 +2155,6 @@ function summarizeRun(store: Store, engine: Engine, run: ReturnType<Store['getRu
     rateLimited: engine.rateLimited(run),
     waitingForMaxRuns: engine.waitingForMaxRuns(run),
     waitingForConflict: engine.waitingForConflict(run),
+    waitingForTarget: engine.waitingForTarget(run),
   };
 }

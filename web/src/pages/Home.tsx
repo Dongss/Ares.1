@@ -63,6 +63,7 @@ import {
   rateLimitText,
   runPlatform,
   runStatusBadge,
+  targetWaitText,
   waitingForPr,
 } from '../lib/runs.js';
 import {
@@ -378,7 +379,12 @@ function OpenIterations({ repoId }: { repoId: string | null }) {
 function queueExtra(run: RunSummary, rank: number | undefined, maxRuns: number | null): ReactNode {
   if (rank === undefined) return null;
   const place = t({ zh: `第 ${rank} 个执行`, en: `#${rank} in line` });
-  if (!run.rateLimited && !run.waitingForMaxRuns && !run.waitingForConflict) {
+  if (
+    !run.rateLimited &&
+    !run.waitingForMaxRuns &&
+    !run.waitingForConflict &&
+    !run.waitingForTarget
+  ) {
     return <div className="run-card-note">{place}</div>;
   }
   // Text only: the card is a link, and the Run waited for is linked from the Run's page.
@@ -387,6 +393,9 @@ function queueExtra(run: RunSummary, rank: number | undefined, maxRuns: number |
       <div className="run-card-note-title">{place}</div>
       {run.rateLimited && (
         <div className="run-card-note-detail">{rateLimitText(run.rateLimited)}</div>
+      )}
+      {run.waitingForTarget && (
+        <div className="run-card-note-detail">{targetWaitText(run.waitingForTarget)}</div>
       )}
       {run.waitingForConflict && (
         <div className="run-card-note-detail">{conflictWaitText(run.waitingForConflict)}</div>

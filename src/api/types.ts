@@ -2,7 +2,7 @@
 // Type declarations only: the dashboard imports this file, so it must not pull in Node modules.
 
 import type { AgentEvent } from '../adapters/types.js';
-import type { TargetHealth } from '../config/flow.js';
+import type { TargetBrokenPhase, TargetHealth } from '../config/flow.js';
 import type {
   AgentConfig,
   AgentEntry,
@@ -423,6 +423,8 @@ export type RunSummary = Omit<Run, 'template'> & {
   waitingForMaxRuns: boolean;
   /** As on GET /api/runs/:id: the Run waits for a Run expected to change the same paths. */
   waitingForConflict: ConflictWait | null;
+  /** As on GET /api/runs/:id: the Run waits for its repo's target branch to be fixed. */
+  waitingForTarget: TargetWait | null;
 };
 
 /** GET /api/runs/:id */
@@ -488,6 +490,16 @@ export interface RunDetail {
    * wait for one.
    */
   waitingForConflict: ConflictWait | null;
+  /**
+   * The Run is queued and does not start because its repo's target branch is broken by itself
+   * (`waitsForTargetFix` in src/config/flow.ts): whatever it did would fail the same way, its
+   * retries and redos spent for nothing. It goes on by itself once the branch is found fixed
+   * (`repo.target_fixed`), from the task it stopped before when a task's verify command found the
+   * branch broken. A human lets it through once by pausing and resuming it (`targetWaitLifted`);
+   * cancelling works as for any Run. null when it does not wait for it, nor while it waits for its
+   * agent (`rateLimited`). Read from the events, so it holds across a Master restart.
+   */
+  waitingForTarget: TargetWait | null;
   /**
    * The Run failed and its issue is redone as a new Run, at this time at the earliest (ISO;
    * `redoDueAt`): the wait after a failure doubles with each attempt. Later when today's
@@ -580,6 +592,23 @@ export interface RateLimitedWait {
 export interface ConflictWait {
   runId: string;
   paths: string[];
+}
+
+/**
+ * What a queued Run waits on while its repo's target branch is broken by itself, as the repo's
+ * latest `repo.target_broken` says (`targetBranchHealth` in src/config/flow.ts).
+ */
+export interface TargetWait {
+  /** The repo's name. */
+  repo: string;
+  /** The target branch's commit the command failed on, with none of any Run's changes. */
+  commit: string;
+  /** Whether a setup command or a task's verify command failed there. */
+  phase: TargetBrokenPhase;
+  /** The command that failed. */
+  command: string;
+  /** When the target branch was found broken (ISO): the time of that `repo.target_broken`. */
+  since: string;
 }
 
 /** Where a Run's worktree and branch are and whether they are still there. */
