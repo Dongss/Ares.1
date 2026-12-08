@@ -72,6 +72,7 @@ import {
   repoEnvValueProblem,
   SCOUT_FAILURE_NOTIFY_AFTER,
   SCOUT_GOAL_MAX,
+  type TargetHealth,
   trialServiceContainerName,
 } from '../src/config/flow.js';
 import {
@@ -7871,6 +7872,51 @@ describe('GET /api/repos/:id/remotes', () => {
     expect(en.status).toBe(409);
     // git's own output, if any, follows the colon, in whatever language git speaks here.
     expect(en.json.error).toMatch(/^Could not read the git remotes of repo gone: /);
+  });
+});
+
+describe("a repo's targetHealth", () => {
+  it('is ok without events, broken after repo.target_broken, ok again after repo.target_fixed', async () => {
+    h = await harness();
+    const { store } = h.master;
+    const other = initRepo();
+    expect((await call('POST', '/api/repos', { name: 'other', path: other })).status).toBe(201);
+    const health = async () =>
+      Object.fromEntries(
+        ((await call('GET', '/api/repos')).json as RepoView[]).map((r) => [r.name, r.targetHealth]),
+      );
+    expect(await health()).toEqual({ demo: { status: 'ok' }, other: { status: 'ok' } });
+
+    const broken = store.event(null, 'repo.target_broken', {
+      repo: 'demo',
+      commit: 'abc1234def',
+      phase: 'verify',
+      command: 'npm test',
+      outputTail: '1 failing',
+    });
+    expect(await health()).toEqual({
+      demo: {
+        status: 'broken',
+        commit: 'abc1234def',
+        phase: 'verify',
+        command: 'npm test',
+        outputTail: '1 failing',
+        since: broken.ts,
+      },
+      // Another repo's event leaves it alone.
+      other: { status: 'ok' },
+    } satisfies Record<string, TargetHealth>);
+    // Every answer that is a RepoView has it too.
+    const patched = await call('PATCH', `/api/repos/${h.repo.id}`, { verifyCommands: ['true'] });
+    expect(patched.status).toBe(200);
+    expect((patched.json as RepoView).targetHealth).toMatchObject({ status: 'broken' });
+
+    store.event(null, 'repo.target_fixed', {
+      repo: 'demo',
+      commit: 'fed4321cba',
+      brokenAt: broken.ts,
+    });
+    expect(await health()).toEqual({ demo: { status: 'ok' }, other: { status: 'ok' } });
   });
 });
 

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { setLang } from '../../../src/i18n.js';
 import type { EventRow } from '../../../src/store/types.js';
 import {
+  globalEventDetail,
   globalEventLink,
   globalEventText,
   globalEventTone,
@@ -282,6 +283,24 @@ const SAMPLES: [string, Record<string, unknown>][] = [
   [
     'agent.quota_restored',
     { agentId: 'claude', since: '2026-11-23T10:00:00Z', restoredAt: '2026-11-23T15:03:00Z' },
+  ],
+  [
+    'repo.target_broken',
+    {
+      repo: 'demo',
+      commit: 'abcdef1234567890',
+      phase: 'verify',
+      command: 'npm test',
+      outputTail: '1 failing',
+    },
+  ],
+  [
+    'repo.target_broken',
+    { repo: 'demo', commit: 'abcdef1234567890', phase: 'setup', command: 'npm ci', outputTail: '' },
+  ],
+  [
+    'repo.target_fixed',
+    { repo: 'demo', commit: '1234567890abcdef', brokenAt: '2026-11-23T10:00:00Z' },
   ],
   ['agent.trialed', { agent: 'coder', ok: true, kind: null, costUsd: 0.0123, durationMs: 12_400 }],
   ['agent.trialed', { agent: 'coder', ok: true, kind: null, costUsd: null, durationMs: 9000 }],
@@ -1027,6 +1046,56 @@ describe('globalEventText', () => {
     expect(text('agent.quota_restored', over)).toBe(
       `Agent claude has its quota back: it was out of quota from ${from} to ${to}, for 5h 3m; the Runs and scouts waiting for it go on`,
     );
+  });
+
+  it("says a repo's target branch broke by itself, where and how, and when it was fixed", () => {
+    const broken = {
+      repo: 'demo',
+      commit: 'abcdef1234567890',
+      phase: 'verify',
+      command: 'npm test',
+      outputTail: '\n1 failing\n',
+    };
+    const brokenAt = '2026-11-23T10:00:00Z';
+    const fixed = { repo: 'demo', commit: '1234567890abcdef', brokenAt };
+    // With its time, the fixed event says how long the branch was broken.
+    const fixedAt = { type: 'repo.target_fixed', data: fixed, ts: '2026-11-23T11:21:00Z' };
+    const from = formatTime(brokenAt, NOW);
+    expect(text('repo.target_broken', broken)).toBe(
+      'demo 的目标分支本身就坏了：Run 的检查命令 `npm test` 失败后，在它的提交 abcdef12 上另建干净的工作目录重新跑，同样失败，不是 Run 的改动弄坏的；目标分支前进后 Master 会在新提交上再跑这条命令，通过就记为修好',
+    );
+    expect(text('repo.target_broken', { ...broken, phase: 'setup', command: 'npm ci' })).toContain(
+      'Run 的准备命令 `npm ci` 失败后',
+    );
+    expect(globalEventText(fixedAt, NOW)).toBe(
+      `demo 的目标分支修好了：之前本身就失败的命令在新提交 12345678 上通过了；从 ${from} 起坏了 1 小时 21 分`,
+    );
+    expect(text('repo.target_fixed', fixed)).toBe(
+      `demo 的目标分支修好了：之前本身就失败的命令在新提交 12345678 上通过了；从 ${from} 起坏着`,
+    );
+    expect(text('repo.target_fixed', { repo: 'demo' })).toBe(
+      'demo 的目标分支修好了：之前本身就失败的命令在新提交上通过了',
+    );
+    // Broken is worth a look, fixed good news; both lead to the Repos page, the output folded.
+    expect(globalEventTone(ev('repo.target_broken', broken))).toBe('attention');
+    expect(globalEventTone(ev('repo.target_fixed', fixed))).toBe('success');
+    const repos = { href: '#/repos', label: '查看仓库' };
+    expect(globalEventLink(ev('repo.target_broken', broken))).toEqual(repos);
+    expect(globalEventLink(ev('repo.target_fixed', fixed))).toEqual(repos);
+    expect(globalEventDetail(ev('repo.target_broken', broken))).toBe('1 failing');
+    expect(globalEventDetail(ev('repo.target_broken', { ...broken, outputTail: 5 }))).toBe('');
+    expect(globalEventDetail(ev('repo.target_fixed', fixed))).toBe('');
+    setLang('en');
+    expect(text('repo.target_broken', broken)).toBe(
+      "The target branch of demo is broken by itself: after the verify command `npm test` failed in a Run, it failed as well when run again on its commit abcdef12 in a clean worktree, so no Run's changes broke it; once the branch moves on, the Master runs the command again on the new commit and records the branch fixed when it passes",
+    );
+    expect(text('repo.target_broken', { repo: 'demo', phase: 'setup' })).toBe(
+      "The target branch of demo is broken by itself: after a setup command failed in a Run, it failed as well when run again in a clean worktree, so no Run's changes broke it; once the branch moves on, the Master runs the command again on the new commit and records the branch fixed when it passes",
+    );
+    expect(globalEventText(fixedAt, NOW)).toBe(
+      `The target branch of demo is fixed: the command that failed on it by itself passes on its new commit 12345678; it had been broken since ${from}, for 1h 21m`,
+    );
+    expect(globalEventLink(ev('repo.target_fixed', fixed))?.label).toBe('See the repos');
   });
 
   it("says how an agent's trial went, how long it took and what it cost", () => {

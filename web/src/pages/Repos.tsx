@@ -21,7 +21,15 @@ import {
   useRepoDetection,
   useTrial,
 } from '../components/RepoForms.js';
-import { Badge, ConfirmButton, Empty, ErrorBox, TemplateProblems } from '../components/ui.js';
+import {
+  Badge,
+  Collapsible,
+  ConfirmButton,
+  Empty,
+  ErrorBox,
+  Pre,
+  TemplateProblems,
+} from '../components/ui.js';
 import { api } from '../lib/api.js';
 import {
   repoSourceInfo,
@@ -31,7 +39,7 @@ import {
 } from '../lib/config.js';
 import { containerLabel } from '../lib/container.js';
 import { parseLines, shortSha } from '../lib/format.js';
-import { useAction } from '../lib/hooks.js';
+import { useAction, useTick } from '../lib/hooks.js';
 import { onboardEntryHint } from '../lib/onboard.js';
 import {
   detectedBox,
@@ -46,6 +54,14 @@ import {
   serveLabel,
 } from '../lib/repos.js';
 import { href } from '../lib/router.js';
+import {
+  type BrokenTarget,
+  targetBrokenNote,
+  targetBrokenSince,
+  targetBrokenTitle,
+  targetBrokenWhat,
+  targetOutputLabel,
+} from '../lib/target-health.js';
 
 /** `config`: the configuration in use (reloaded by the app), for the templates repos keep. */
 export function ReposPage(props: {
@@ -125,6 +141,7 @@ function RepoCard(props: {
         <code className="muted">{repo.path}</code>
         {noVerify && <Badge tone="attention">{noVerifyBadge()}</Badge>}
       </div>
+      {repo.targetHealth.status === 'broken' && <TargetBroken health={repo.targetHealth} />}
       <dl className="meta">
         <div>
           <dt>{t({ zh: '目标分支', en: 'Target branch' })}</dt>
@@ -226,6 +243,28 @@ function RepoCard(props: {
       </div>
       <ErrorBox>{action.error}</ErrorBox>
     </section>
+  );
+}
+
+/**
+ * The repo's target branch broken by itself: on which commit, which command of setup or verify,
+ * since when, what that means, and the end of the command's output, folded.
+ */
+function TargetBroken({ health }: { health: BrokenTarget }) {
+  // How long it has lasted goes on counting between events.
+  useTick(30_000);
+  return (
+    <div className="target-broken" role="status">
+      <div className="target-broken-title">{targetBrokenTitle()}</div>
+      <div>{targetBrokenWhat(health)}</div>
+      <div className="target-broken-since">{targetBrokenSince(health)}</div>
+      <p className="hint">{targetBrokenNote()}</p>
+      {health.outputTail.trim() !== '' && (
+        <Collapsible title={targetOutputLabel()}>
+          <Pre>{health.outputTail}</Pre>
+        </Collapsible>
+      )}
+    </div>
   );
 }
 

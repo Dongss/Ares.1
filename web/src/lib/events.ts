@@ -22,12 +22,14 @@ import {
 import { fallbackAgentText } from './issues.js';
 import { href } from './router.js';
 import { leftoverServiceKilledText } from './runs.js';
+import { targetPhaseLabel } from './target-health.js';
 
 // The Events page: events the Master records outside any Run (restarts, pruned logs, a restored
 // database, upgrades, configuration reloads, errors of GitHub, GitLab and the local backlog's git
 // remotes, failed notifications, scouts, wrong access tokens...).
 
-type GlobalEvent = Pick<EventRow, 'type' | 'data'>;
+/** An event's type and data; its time too where a text says how long something lasted. */
+type GlobalEvent = Pick<EventRow, 'type' | 'data'> & Partial<Pick<EventRow, 'ts'>>;
 
 const str = (v: unknown): string | null => (typeof v === 'string' && v !== '' ? v : null);
 const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
@@ -1101,6 +1103,51 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
     }
     case 'agent.trialed':
       return trialText(event);
+    case 'repo.target_broken': {
+      // Recorded once a Run's failing command failed again on its base commit, in a clean
+      // worktree: the branch is broken whatever the Run changed.
+      const commit = str(d.commit);
+      const command = str(d.command);
+      const phase = d.phase === 'setup' || d.phase === 'verify' ? d.phase : null;
+      const label = targetPhaseLabel(phase);
+      const on = commit
+        ? t({ zh: `在它的提交 ${shortSha(commit)} 上`, en: ` on its commit ${shortSha(commit)}` })
+        : t({ zh: '在它上面', en: '' });
+      // Spaced off the Chinese word that follows when it ends with the command.
+      const zhWhat = command ? `${label} \`${command}\` ` : phase ? label : '一条命令';
+      const enWhat = command ? `the ${label} \`${command}\`` : `a ${label}`;
+      return t({
+        zh: `${branchOf(event)}本身就坏了：Run 的${zhWhat}失败后，${on}另建干净的工作目录重新跑，同样失败，不是 Run 的改动弄坏的；目标分支前进后 Master 会在新提交上再跑这条命令，通过就记为修好`,
+        en: `${capitalize(branchOf(event))} is broken by itself: after ${enWhat} failed in a Run, it failed as well when run again${on} in a clean worktree, so no Run's changes broke it; once the branch moves on, the Master runs the command again on the new commit and records the branch fixed when it passes`,
+      });
+    }
+    case 'repo.target_fixed': {
+      const commit = str(d.commit);
+      const brokenAt = str(d.brokenAt);
+      const at = str(event.ts);
+      const on = commit
+        ? t({
+            zh: `在新提交 ${shortSha(commit)} 上`,
+            en: ` on its new commit ${shortSha(commit)}`,
+          })
+        : t({ zh: '在新提交上', en: ' on a new commit' });
+      const lasted =
+        brokenAt && Number.isFinite(Date.parse(brokenAt))
+          ? at && Number.isFinite(Date.parse(at))
+            ? t({
+                zh: `；从 ${formatTime(brokenAt, now)} 起坏了 ${formatSpan(brokenAt, at)}`,
+                en: `; it had been broken since ${formatTime(brokenAt, now)}, for ${formatSpan(brokenAt, at)}`,
+              })
+            : t({
+                zh: `；从 ${formatTime(brokenAt, now)} 起坏着`,
+                en: `; it had been broken since ${formatTime(brokenAt, now)}`,
+              })
+          : '';
+      return t({
+        zh: `${branchOf(event)}修好了：之前本身就失败的命令${on}通过了${lasted}`,
+        en: `${capitalize(branchOf(event))} is fixed: the command that failed on it by itself passes${on}${lasted}`,
+      });
+    }
     case 'upgrade.started': {
       if (d.reason === 'node_missing') {
         const from = str(d.from);
@@ -1237,7 +1284,11 @@ export function globalEventTone(event: GlobalEvent): Tone {
     // Nothing of that agent goes on until it is over, though nothing fails meanwhile either.
     case 'agent.unreachable':
     case 'agent.quota_exhausted':
+    // Every Run that runs the command fails alike until somebody fixes the branch.
+    case 'repo.target_broken':
       return 'attention';
+    case 'repo.target_fixed':
+      return 'success';
     case 'config.reloaded':
       return (num(event.data.errors) ?? 0) > 0 ? 'attention' : 'neutral';
     case 'agent.trialed':
@@ -1259,6 +1310,18 @@ export function globalEventTone(event: GlobalEvent): Tone {
   }
 }
 
+/**
+ * The output the Events page shows folded under the event's text, trimmed: its `detail`, or the
+ * end of the output of the command that broke a repo's target branch (`repo.target_broken`'s
+ * `outputTail`); '' when there is none.
+ */
+export function globalEventDetail(event: GlobalEvent): string {
+  const detail = str(event.data.detail)?.trim();
+  if (detail) return detail;
+  if (event.type === 'repo.target_broken') return str(event.data.outputTail)?.trim() ?? '';
+  return '';
+}
+
 /** A link from an event to where to see more about it. */
 export interface EventLink {
   href: string;
@@ -1270,7 +1333,8 @@ export interface EventLink {
  * and the local proposals on the Issues page (a failed one with every reason, one waiting to be
  * redone with when); a divergence handed to a Run, and an accepted, redone or restarted local
  * proposal, on that Run's page; an agent's outage on the Agents page, with its latest error, and
- * its trial, where it can be tried again.
+ * its trial, where it can be tried again; a repo's target branch broken or fixed on the Repos
+ * page, which says whether it is broken still.
  */
 export function globalEventLink(event: GlobalEvent): EventLink | null {
   const iterationId = str(event.data.iterationId);
@@ -1300,6 +1364,9 @@ export function globalEventLink(event: GlobalEvent): EventLink | null {
     event.type === 'agents.changed'
   ) {
     return { href: href.agents, label: t({ zh: '查看 Agent', en: 'See the agents' }) };
+  }
+  if (event.type === 'repo.target_broken' || event.type === 'repo.target_fixed') {
+    return { href: href.repos, label: t({ zh: '查看仓库', en: 'See the repos' }) };
   }
   if (
     event.type.startsWith('scout.') ||

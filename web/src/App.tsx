@@ -15,6 +15,7 @@ import { href, type Route, useRoute } from './lib/router.js';
 import { attentionCount, pageTitle } from './lib/runs.js';
 import { markLoginNeeded, useLoginNeeded } from './lib/session.js';
 import { stopStream, useConnected } from './lib/stream.js';
+import { targetHealthOutdatedBy } from './lib/target-health.js';
 import { AgentsPage } from './pages/Agents.js';
 import { ConfigPage } from './pages/Config.js';
 import { EventsPage } from './pages/Events.js';
@@ -96,7 +97,8 @@ function Dashboard(props: {
     config.reload,
     (e) => e.type === 'config.reloaded' || e.type === 'config.reload_failed',
   );
-  useReloadOn(repos.reload, () => false);
+  // The Home and Repos pages say which repos' target branches are broken by themselves.
+  useReloadOn(repos.reload, (e) => targetHealthOutdatedBy(e.type));
   useReloadOn(session.reload, () => false);
 
   const masterLang = config.data?.language;

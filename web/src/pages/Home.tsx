@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import type { AgentOutageView, ConfigView, RunSummary } from '../../../src/api/types.js';
+import type { AgentOutageView, ConfigView, RepoView, RunSummary } from '../../../src/api/types.js';
 import { ITERATION_OPEN_STATUSES } from '../../../src/config/flow.js';
 import { t } from '../../../src/i18n.js';
 import type { HostPlatform, Repo } from '../../../src/store/types.js';
@@ -65,6 +65,13 @@ import {
   runStatusBadge,
   waitingForPr,
 } from '../lib/runs.js';
+import {
+  brokenRepoLine,
+  brokenRepos,
+  brokenReposNote,
+  brokenReposTitle,
+  targetBrokenSince,
+} from '../lib/target-health.js';
 
 export function HomePage({
   runs,
@@ -73,7 +80,8 @@ export function HomePage({
   config,
 }: {
   runs: RunSummary[];
-  repos: Repo[];
+  /** With whether each one's target branch is broken by itself, reloaded on its events. */
+  repos: RepoView[];
   /** config.yaml's `concurrency.max_runs`; null = no limit, or the configuration is not loaded. */
   maxRuns: number | null;
   /** Where repos' requirements come from, for the code host of a Run of no issue. */
@@ -100,6 +108,7 @@ export function HomePage({
     return (
       <div className="home">
         <AgentProblemsPanel />
+        <TargetBrokenPanel repos={repos} />
         <OutagesPanel />
         <QuotasPanel />
         <SleepPanel />
@@ -153,6 +162,7 @@ export function HomePage({
   return (
     <div className="home">
       <AgentProblemsPanel />
+      <TargetBrokenPanel repos={repos} />
       <OutagesPanel />
       <QuotasPanel />
       <SleepPanel />
@@ -187,6 +197,31 @@ export function HomePage({
         ))
       )}
     </div>
+  );
+}
+
+/**
+ * The repos whose target branch is broken by itself now, each with the commit and the command
+ * that fails on it, since when, leading to the Repos page; nothing when every one's is ok.
+ */
+function TargetBrokenPanel({ repos }: { repos: readonly RepoView[] }) {
+  const broken = brokenRepos(repos);
+  // How long each has lasted goes on counting between events.
+  useTick(30_000, broken.length > 0);
+  if (broken.length === 0) return null;
+  return (
+    <section className="panel panel-attention targets-broken" aria-live="polite">
+      <h2>{brokenReposTitle(broken.length)}</h2>
+      <ul className="target-broken-list">
+        {broken.map((repo) => (
+          <li key={repo.repoId} className="target-broken-row">
+            <a href={href.repos}>{brokenRepoLine(repo)}</a>
+            <span className="hint"> {targetBrokenSince(repo.health)}</span>
+          </li>
+        ))}
+      </ul>
+      <p className="hint">{brokenReposNote()}</p>
+    </section>
   );
 }
 

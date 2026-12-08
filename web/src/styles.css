@@ -587,6 +587,24 @@ textarea:focus {
   margin: 0;
 }
 
+/* The Home page's repos whose target branch is broken by itself: one row each. */
+.targets-broken {
+  margin-bottom: 20px;
+  border-left: 3px solid var(--attention);
+}
+.target-broken-list {
+  margin: 0 0 8px;
+  padding: 0;
+  list-style: none;
+}
+.target-broken-row {
+  padding: 4px 0;
+  overflow-wrap: anywhere;
+}
+.targets-broken p.hint {
+  margin: 0;
+}
+
 /* What keeps agents from running: the Home page's panel and the guide's check. */
 .agent-problems {
   margin-bottom: 20px;
@@ -1397,6 +1415,33 @@ textarea:focus {
 }
 .repo-head h2 {
   margin: 0;
+}
+/* Under a repo whose target branch is broken by itself: the commit, the command, since when. */
+.target-broken {
+  margin: 10px 0 4px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border-left: 3px solid var(--attention);
+  background: var(--attention-bg);
+  color: var(--attention);
+  overflow-wrap: anywhere;
+}
+.target-broken-title {
+  font-weight: 600;
+}
+.target-broken-since {
+  margin-top: 2px;
+}
+.target-broken .hint {
+  margin: 6px 0 0;
+}
+.target-broken .collapsible-head,
+.target-broken .chevron {
+  color: inherit;
+}
+.target-broken .pre {
+  max-height: 320px;
+  color: var(--text);
 }
 /* The edit form's detect button, what it read and why it suggests what it does. */
 .detect {

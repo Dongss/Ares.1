@@ -5,6 +5,7 @@ import { Badge, Collapsible, Empty, ErrorBox, Pre } from '../components/ui.js';
 import { api } from '../lib/api.js';
 import {
   type EventPages,
+  globalEventDetail,
   globalEventLink,
   globalEventText,
   globalEventTone,
@@ -95,7 +96,7 @@ function EventLine({ event }: { event: EventRow }) {
   const tone = globalEventTone(event);
   const link = globalEventLink(event);
   const data = Object.keys(event.data).length > 0 ? JSON.stringify(event.data) : '';
-  const detail = typeof event.data.detail === 'string' ? event.data.detail.trim() : '';
+  const detail = globalEventDetail(event);
   return (
     <tr className={`event-${tone}`}>
       <td className="muted" title={event.ts}>

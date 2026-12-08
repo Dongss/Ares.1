@@ -2,6 +2,7 @@
 // Type declarations only: the dashboard imports this file, so it must not pull in Node modules.
 
 import type { AgentEvent } from '../adapters/types.js';
+import type { TargetHealth } from '../config/flow.js';
 import type {
   AgentConfig,
   AgentEntry,
@@ -124,9 +125,14 @@ export interface RepoFile {
  * A repo as GET /api/repos lists it, and as POST, PATCH /api/repos/:id, PUT /api/repos/:id/env
  * and PUT /api/repos/:id/files answer: the registration (its service and container image
  * included), the names of its environment variables and the paths of its secret files, each
- * sorted. Their values and contents stay with the Master.
+ * sorted, and whether its target branch is broken by itself now (`targetBranchHealth` of the
+ * repo's name). Their values and contents stay with the Master.
  */
-export type RepoView = Repo & { env: RepoEnvVar[]; files: RepoFile[] };
+export type RepoView = Repo & {
+  env: RepoEnvVar[];
+  files: RepoFile[];
+  targetHealth: TargetHealth;
+};
 
 /**
  * Body of PUT /api/repos/:id/env, the repo's variables as a whole: a string sets the value,

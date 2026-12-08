@@ -38,6 +38,8 @@ import {
   serveReadyPathValid,
   serveReadyTimeoutValid,
   sourcePollMinutes,
+  TARGET_HEALTH_EVENTS,
+  targetBranchHealth,
 } from '../config/flow.js';
 import type { HomePaths, LoadedConfig } from '../config/load.js';
 import {
@@ -1231,10 +1233,18 @@ export function createApi(deps: ApiDeps): Hono {
 
   // ---- repos ---------------------------------------------------------------
   /**
-   * A repo with the names of its environment variables and the paths of its secret files,
-   * sorted; never their values or contents.
+   * Every repo's `repo.target_broken` and `repo.target_fixed` (`TARGET_HEALTH_EVENTS`): read once
+   * per request, whatever the number of repos it shows.
    */
-  const repoView = (repo: Repo): RepoView => ({
+  const targetHealthEvents = (): EventRow[] =>
+    TARGET_HEALTH_EVENTS.flatMap((type) => store.listEventsOfType(type, ''));
+
+  /**
+   * A repo with the names of its environment variables and the paths of its secret files,
+   * sorted, never their values or contents; and whether its target branch is broken by itself
+   * now (`targetBranchHealth` of its name, by `events`).
+   */
+  const repoView = (repo: Repo, events = targetHealthEvents()): RepoView => ({
     ...repo,
     env: Object.keys(readRepoEnv(deps.paths, repo.id))
       .sort()
@@ -1242,9 +1252,13 @@ export function createApi(deps: ApiDeps): Hono {
     files: Object.keys(readRepoFiles(deps.paths, repo.id))
       .sort()
       .map((path) => ({ path })),
+    targetHealth: targetBranchHealth(events, repo.name),
   });
 
-  app.get('/api/repos', (c) => c.json(store.listRepos().map(repoView) satisfies RepoView[]));
+  app.get('/api/repos', (c) => {
+    const events = targetHealthEvents();
+    return c.json(store.listRepos().map((repo) => repoView(repo, events)) satisfies RepoView[]);
+  });
 
   // Names and paths of the registrations cloning or making their repo now: a second one with the
   // same name or path would clone in vain or into the same directory.
