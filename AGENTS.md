@@ -245,7 +245,9 @@ test/
     repo's target branch is broken by itself, by its `repo.target_broken` / `repo.target_fixed`
     events (`targetBranchHealth`), and since when it has been broken the whole time
     (`targetBrokenStart`), which queued Runs wait for it to be fixed rather than start:
-    every queued Run of a broken repo but one that fixes it (`waitsForTargetFix`), and when a
+    every queued Run of a broken repo but one that fixes it (`waitsForTargetFix`), the order
+    queued Runs start in, each repo's Runs that fix its target branch first (`startOrder`), and
+    when a
     human let one through all the same, having paused or retried it since its latest
     `run.waiting_target` (`targetWaitLifted`), and how a Run's failed command is rechecked on its
     base commit: the recheck's worktree, what tells one recheck from another, how much output is

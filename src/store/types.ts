@@ -188,6 +188,14 @@ export interface Run {
    */
   mergeRemote: string | null;
   /**
+   * The Run fixes its repo's target branch, broken by itself: created from the requirement the
+   * Master opened for the breakage. It never waits for the branch to be fixed (it is how the
+   * branch gets fixed), starts before the repo's other queued Runs, and a failing command of its
+   * own is not rechecked on the target branch: it is reworked like any other. False for every
+   * other Run, those created before it was recorded included.
+   */
+  fixesTarget: boolean;
+  /**
    * The pull request on GitHub the Run's work goes through, in repos with `deliver: pr`: opened
    * once the merge stage's checks passed, and the merge stage passes when it is merged. Null until
    * one is opened, and for the Runs of every other repo. A redo of the issue is a new Run, which
@@ -560,6 +568,32 @@ export interface Proposal {
    * that the proposals a human changed can be told with one query, whatever events are kept.
    */
   editedAt: string | null;
+  /**
+   * The breakage of the repo's target branch the proposal is to fix, when the Master opened it
+   * because the branch broke by itself; null for every other proposal, those recorded before
+   * included. Its Runs fix the target branch (`Run.fixesTarget`).
+   */
+  targetRepair: TargetRepair | null;
+}
+
+/** Which of a Run's commands failed on the target branch: its setup or a task's verify command. */
+export const TARGET_BROKEN_PHASES = ['setup', 'verify'] as const;
+export type TargetBrokenPhase = (typeof TARGET_BROKEN_PHASES)[number];
+
+/**
+ * One time a repo's target branch was broken by itself, as a requirement to fix it records it:
+ * enough to tell that time from the next, and what to fix.
+ */
+export interface TargetRepair {
+  /**
+   * When the target branch was found broken: the time of the first `repo.target_broken` of that
+   * time broken (`targetBrokenStart`), which tells one time from the next.
+   */
+  brokenAt: string;
+  /** The target branch's commit the command failed on. */
+  commit: string;
+  phase: TargetBrokenPhase;
+  command: string;
 }
 
 /** A GitHub issue the Master created or follows. */

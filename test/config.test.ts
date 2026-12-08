@@ -105,6 +105,7 @@ import {
   sourcePollMinutes,
   splitUnfinishedRuns,
   stageAgentIds,
+  startOrder,
   TARGET_BROKEN_TAIL_MAX,
   TARGET_HEALTH_EVENTS,
   TARGET_WAIT_EVENT,
@@ -4623,7 +4624,7 @@ describe('waiting for the target branch to be fixed', () => {
   };
 
   it('holds a queued Run back while its target branch is broken', () => {
-    const queued = { status: 'queued' as const };
+    const queued = { status: 'queued' as const, fixesTarget: false };
     expect(waitsForTargetFix(queued, broken)).toBe(true);
     expect(waitsForTargetFix(queued, ok)).toBe(false);
   });
@@ -4638,15 +4639,67 @@ describe('waiting for the target branch to be fixed', () => {
       'failed',
       'cancelled',
     ] as const) {
-      expect(waitsForTargetFix({ status }, broken), status).toBe(false);
+      expect(waitsForTargetFix({ status, fixesTarget: false }, broken), status).toBe(false);
     }
   });
 
   it('never holds back a Run that fixes the target branch; any other waits', () => {
     expect(waitsForTargetFix({ status: 'queued', fixesTarget: true }, broken)).toBe(false);
     expect(waitsForTargetFix({ status: 'queued', fixesTarget: false }, broken)).toBe(true);
-    expect(waitsForTargetFix({ status: 'queued', fixesTarget: undefined }, broken)).toBe(true);
     expect(waitsForTargetFix({ status: 'queued', fixesTarget: true }, ok)).toBe(false);
+  });
+
+  describe('startOrder', () => {
+    let n = 0;
+    const run = (id: string, repoId: string, queuePos: number | null, fixesTarget = false) => ({
+      id,
+      repoId,
+      queuePos,
+      fixesTarget,
+      createdAt: `2026-12-01T10:00:0${n++}.000Z`,
+    });
+    const ids = (runs: readonly { id: string }[]) => runs.map((r) => r.id);
+
+    it('keeps queue order when no Run fixes a target branch', () => {
+      const runs = [run('c', 'r1', 3), run('a', 'r1', 1), run('b', 'r2', 2)];
+      expect(ids(startOrder(runs))).toEqual(['a', 'b', 'c']);
+    });
+
+    it('breaks ties of the queue position by age', () => {
+      const older = run('older', 'r1', 1);
+      const newer = run('newer', 'r1', 1);
+      expect(ids(startOrder([newer, older]))).toEqual(['older', 'newer']);
+    });
+
+    it("puts a repo's Runs fixing its target branch before its other Runs, in their places", () => {
+      const runs = [
+        run('a1', 'a', 1),
+        run('b1', 'b', 2),
+        run('a2', 'a', 3),
+        run('b2', 'b', 4),
+        run('fixA', 'a', 5, true),
+        run('a3', 'a', 6),
+      ];
+      // Repo b keeps its places; repo a fills its own, the fixing Run first.
+      expect(ids(startOrder(runs))).toEqual(['fixA', 'b1', 'a1', 'b2', 'a2', 'a3']);
+    });
+
+    it('keeps queue order among the fixing Runs and among the others', () => {
+      const runs = [
+        run('a1', 'a', 1),
+        run('fix2', 'a', 4, true),
+        run('a2', 'a', 2),
+        run('fix1', 'a', 3, true),
+      ];
+      expect(ids(startOrder(runs))).toEqual(['fix1', 'fix2', 'a1', 'a2']);
+    });
+
+    it('does not reorder the array it is given', () => {
+      const runs = [run('a1', 'a', 2), run('fix', 'a', 1, true)];
+      startOrder(runs);
+      expect(ids(runs)).toEqual(['a1', 'fix']);
+      expect(startOrder([])).toEqual([]);
+    });
   });
 
   describe('targetWaitData', () => {

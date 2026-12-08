@@ -17,6 +17,7 @@ import {
   runPlatform as runPlatformOf,
   runRawLogsExpired,
   sizeMeanings,
+  startOrder,
   TARGET_WAIT_EVENT,
   targetWaitData,
   UNREACHABLE_WAIT,
@@ -68,7 +69,7 @@ export interface HomeGroups {
   /** Waiting for a human: approvals and blocked Runs, oldest first. */
   attention: RunSummary[];
   running: RunSummary[];
-  /** In execution order. */
+  /** In the order they start (`startOrder`): each repo's Runs fixing its target branch first. */
   queued: RunSummary[];
   paused: RunSummary[];
   /** Most recently finished first. */
@@ -91,7 +92,7 @@ export function groupRuns(
   return {
     attention: pick('waiting_approval', 'blocked').sort(byTime('updatedAt', 1)),
     running: pick('running'),
-    queued: pick('queued').sort((a, b) => (a.queuePos ?? 0) - (b.queuePos ?? 0)),
+    queued: startOrder(pick('queued')),
     paused: pick('paused').sort(byTime('updatedAt', -1)),
     finished: pick('completed', 'failed', 'cancelled', 'dropped')
       .sort(byTime('finishedAt', -1))

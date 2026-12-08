@@ -5040,6 +5040,133 @@ stages:
     expect(starts(t, run)).toBe(0);
     expect(t.fake.calls).toEqual([]);
   });
+
+  describe('a Run that fixes the target branch', () => {
+    /** A queued Run of the repo that fixes its target branch, as the Master creates one. */
+    const fixRun = (t: Harness, goal = '修复目标分支') =>
+      t.master.engine.createRun({ repo: 'demo', template: 'dev', goal, fixesTarget: true });
+
+    it('starts before the Runs waiting for main, reworks its own failing check without a recheck, and its merge has main found fixed at once', async () => {
+      const log = join(tmpDir(), 'checks.log');
+      const command = logged(log, CHECK);
+      h = await rechecking({ verifyCommands: [command] });
+      const t = h;
+      const { engine, store } = t.master;
+      const broken = recordBroken(t, commitOnMain(t.repoDir, 'broken', 'main is broken\n'));
+      // Both queued before any starts: the other Run is ahead in the queue.
+      engine.hold(true);
+      const other = t.run('别的需求');
+      const fix = fixRun(t);
+      expect(fix.fixesTarget).toBe(true);
+      expect(store.getRun(fix.id).fixesTarget).toBe(true);
+      expect(eventsOf(t, fix, 'run.created')).toEqual([
+        { repo: 'demo', template: 'dev', fixesTarget: true },
+      ]);
+      expect(engine.waitingForTarget(store.getRun(other.id))).toEqual(waitOn(broken));
+      expect(engine.waitingForTarget(store.getRun(fix.id))).toBeNull();
+
+      // The fixing Run's coder leaves main broken in its first attempt, and fixes it in its
+      // second; the other Run's adds its feature.
+      const attempts = new Map<string, number>();
+      t.scripts.coder = (ctx) => {
+        const { workdir } = ctx.input;
+        if (workdir !== store.getRun(fix.id).worktreePath) {
+          writeFile(join(workdir, 'feature.txt'), 'ok\n');
+          return done();
+        }
+        const n = (attempts.get(workdir) ?? 0) + 1;
+        attempts.set(workdir, n);
+        if (n === 1) writeFile(join(workdir, 'notes.txt'), 'looked at it\n');
+        else rmSync(join(workdir, 'broken'), { force: true });
+        return done();
+      };
+      engine.hold(false);
+
+      // It starts at once and never waits; the other Run waits for the fix.
+      const waiting = await t.waitStatus(fix.id, 'waiting_approval');
+      expect(targetWaits(t, fix)).toEqual([]);
+      expect(statuses(t, fix)).toEqual(['running', 'waiting_approval']);
+      expect(store.getRun(other.id).status).toBe('queued');
+      expect(starts(t, other)).toBe(0);
+      expect(targetWaits(t, other).map((e) => e.data)).toEqual([waitOn(broken)]);
+      // Its own check failed as main fails it: sent back like any rework, not rechecked on
+      // main, no breakage recorded again, and it did not go back to the queue to wait.
+      expect(outcomes(t, fix)).toEqual(['rework', 'passed']);
+      expect(eventsOf(t, fix, 'task.rework')).toHaveLength(1);
+      expect(rechecksLogged(log)).toEqual([]);
+      expect(brokenEvents(t)).toHaveLength(1);
+      expect(fixedEvents(t)).toEqual([]);
+      expect(health(t)).toMatchObject({ status: 'broken', commit: broken.data.commit });
+      expect(existsSync(join(waiting.worktreePath ?? '', 'broken'))).toBe(false);
+
+      // Merged: main is rechecked at once, not at the next check a minute later, found fixed,
+      // and the Run waiting for it goes on with the fix.
+      engine.approve(fix.id);
+      await t.waitStatus(fix.id, 'completed');
+      await waitFor(() => fixedEvents(t).length > 0, 'repo.target_fixed');
+      const head = git(t.repoDir, 'rev-parse', 'main');
+      expect(fixedEvents(t).map((e) => e.data)).toEqual([
+        { repo: 'demo', commit: head, brokenAt: broken.ts, waiting: 1 },
+      ]);
+      expect(health(t)).toEqual({ status: 'ok' });
+      const after = await t.waitStatus(other.id, 'waiting_approval');
+      expect(after.baseCommit).toBe(head);
+      expect(outcomes(t, other)).toEqual(['passed']);
+      expect(targetWaits(t, other)).toHaveLength(1);
+      expect(leftovers(t)).toEqual([]);
+    });
+
+    it("starts before the repo's Runs ahead of it in the queue", async () => {
+      h = await harness({ config: 'concurrency: { per_repo: 1 }\n' });
+      const t = h;
+      const { engine, store } = t.master;
+      engine.hold(true);
+      const a = t.run('第一个');
+      const b = t.run('第二个');
+      const fix = fixRun(t);
+      engine.hold(false);
+
+      // The only room of the repo goes to the fixing Run, the others keep their order.
+      expect(store.getRun(fix.id).status).toBe('running');
+      expect(store.getRun(a.id).status).toBe('queued');
+      expect(store.getRun(b.id).status).toBe('queued');
+      for (const run of [fix, a, b]) await t.waitStatus(run.id, 'waiting_approval');
+      const started = (run: Run) =>
+        store.listEvents(run.id).find((e) => e.type === 'run.status' && e.data.status === 'running')
+          ?.id ?? Number.POSITIVE_INFINITY;
+      expect(started(fix)).toBeLessThan(started(a));
+      expect(started(a)).toBeLessThan(started(b));
+    });
+
+    it('fails as any Run when its own setup command fails, neither rechecked nor waiting', async () => {
+      const log = join(tmpDir(), 'checks.log');
+      const command = logged(log, CHECK);
+      h = await rechecking({ setupCommands: [command] });
+      const t = h;
+      const { engine, store } = t.master;
+      const head = commitOnMain(t.repoDir, 'broken', 'main is broken\n');
+      t.master.store.event(null, 'repo.target_broken', {
+        repo: 'demo',
+        commit: head,
+        phase: 'setup',
+        command,
+        outputTail: 'main is broken\n',
+      });
+      const fix = fixRun(t);
+
+      const failed = await t.waitStatus(fix.id, 'failed');
+      expect(failed.error).toContain(command);
+      expect(failed.baseCommit).toBe(head);
+      expect(targetWaits(t, fix)).toEqual([]);
+      expect(statuses(t, fix)).toEqual(['running', 'failed']);
+      // Only the Run's own setup ran it: no recheck on main.
+      await engine.targetChecksIdle();
+      expect(rechecksLogged(log)).toEqual([]);
+      expect(brokenEvents(t)).toHaveLength(1);
+      expect(t.fake.calls).toEqual([]);
+      expect(store.getRun(fix.id).fixesTarget).toBe(true);
+    });
+  });
 });
 
 describe('engine: a program missing from the environment', () => {

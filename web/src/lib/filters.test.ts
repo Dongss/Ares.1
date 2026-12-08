@@ -41,6 +41,7 @@ function run(
     headCommit: null,
     issue: null,
     mergeRemote: null,
+    fixesTarget: false,
     pr: null,
     issueSynced: null,
     discussion: [],
@@ -158,6 +159,23 @@ describe('queue rank across repositories', () => {
     expect(queued?.runs.map((item) => item.id)).toEqual(['a']);
     expect(queued?.runs.map((item) => ranks.get(item.id))).toEqual([2]);
     expect(ranks.get('b')).toBe(1);
+  });
+
+  it("ranks a Run fixing its repo's target branch before the repo's other Runs, as they start", () => {
+    const runs = [
+      run('a1', 'queued', 'repo-a', { queuePos: 1 }),
+      run('b1', 'queued', 'repo-b', { queuePos: 2 }),
+      run('a2', 'queued', 'repo-a', { queuePos: 3 }),
+      run('fix', 'queued', 'repo-a', { queuePos: 4, fixesTarget: true }),
+    ];
+    const ranks = queueRanks(runs);
+    expect(['fix', 'b1', 'a1', 'a2'].map((id) => ranks.get(id))).toEqual([1, 2, 3, 4]);
+    // The repository filter shows the repo's Runs in that order, ranks kept.
+    const queued = homeSections(runs, { status: 'all', repoId: 'repo-a' }).find(
+      (section) => section.id === 'queued',
+    );
+    expect(queued?.runs.map((item) => item.id)).toEqual(['fix', 'a1', 'a2']);
+    expect(queued?.runs.map((item) => ranks.get(item.id))).toEqual([1, 3, 4]);
   });
 });
 

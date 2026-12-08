@@ -65,10 +65,10 @@ import {
   runPlatform,
   serviceContainerName,
   stageAgentIds,
+  startOrder,
   TARGET_HEALTH_EVENTS,
   TARGET_WAIT_EVENT,
   type TargetBrokenEventData,
-  type TargetBrokenPhase,
   type TargetFixedEventData,
   type TargetHealth,
   type TargetWaitEventData,
@@ -142,6 +142,7 @@ import {
   type RunPullRequest,
   type RunStatus,
   type StageRun,
+  type TargetBrokenPhase,
   type Task,
 } from '../store/types.js';
 import { errorMessage, executionSlot, newId, nowIso } from '../util.js';
@@ -412,6 +413,11 @@ export interface CreateRunInput {
    * first agent task starts the merge in the worktree and leaves conflicts to the agent.
    */
   mergeRemote?: string;
+  /**
+   * Only for the Master itself: the Run fixes its repo's target branch, broken by itself
+   * (`Run.fixesTarget`), created from the requirement the Master opened for the breakage.
+   */
+  fixesTarget?: boolean;
 }
 
 /**
@@ -1178,7 +1184,8 @@ export class Engine {
   }
 
   /**
-   * While the work switch is on, start queued Runs in queue order: each one whose execution slot
+   * While the work switch is on, start queued Runs in queue order, each repo's Runs that fix its
+   * target branch before its others (`startOrder`): each one whose execution slot
    * (`slotOf`) has fewer than `concurrency.per_repo` Runs executing, while fewer than
    * `concurrency.max_runs` execute in all slots together (`roomUnderMaxRuns`), the ones started
    * in this round included. Both count the same Runs: every one in `active`, those waiting to
@@ -1192,8 +1199,9 @@ export class Engine {
    * waits for kicks again once past its merge stage, and when it ends; from then on that Run no
    * longer holds it back (`outlasted`). Before any of that, whatever room there is, a Run whose
    * repo's target branch is broken by itself is passed by until the branch is fixed or a human
-   * lets it through (`waitsForTarget`): it would fail the same way. The wait is recorded once
-   * (`run.waiting_target`), and recording `repo.target_fixed` kicks again.
+   * lets it through (`waitsForTarget`): it would fail the same way; not one that fixes the branch.
+   * The wait is recorded once (`run.waiting_target`), and recording `repo.target_fixed` kicks
+   * again.
    */
   kick(): void {
     clearTimeout(this.limitTimer);
@@ -1203,7 +1211,8 @@ export class Engine {
     // and a reload of config.yaml for higher limits.
     if (this.stopping || this.holding || !this.store.working) return;
     const { per_repo: perRepo, max_runs: maxRuns } = this.cfg.master.concurrency;
-    const queued = this.store.queuedRuns();
+    // Each repo's Runs that fix its target branch first.
+    const queued = startOrder(this.store.queuedRuns());
     // A Run that left the queue meanwhile (paused, cancelled) waits no more.
     const ids = new Set(queued.map((r) => r.id));
     for (const id of this.limitWaits.keys()) if (!ids.has(id)) this.limitWaits.delete(id);
@@ -1694,12 +1703,14 @@ export class Engine {
         overrides,
         issue: input.issue ?? null,
         mergeRemote: input.mergeRemote ?? null,
+        fixesTarget: input.fixesTarget ?? false,
       });
       this.store.event(r.id, 'run.created', {
         repo: repo.name,
         template: template.id,
         ...(input.issue ? { issue: input.issue.number } : {}),
         ...(input.mergeRemote ? { mergeRemote: input.mergeRemote } : {}),
+        ...(input.fixesTarget ? { fixesTarget: true } : {}),
       });
       if (input.confirmGoal !== undefined) {
         // Blocked before it ever runs: no agent reads the goal until a human confirmed it.
@@ -2830,7 +2841,8 @@ export class Engine {
    * command that fails for the environment blocks the Run (`environment`) without recording the
    * worktree, so that going on starts over here. One that fails otherwise is rechecked on the
    * base commit first (`recheckBaseline`): when the target branch fails it by itself, the Run goes
-   * back to the queue to wait for the fix (`waitForTargetAfterSetup`), else it fails. Creating the
+   * back to the queue to wait for the fix (`waitForTargetAfterSetup`), else it fails; a Run that
+   * fixes the target branch (`fixesTarget`) fails without a recheck. Creating the
    * worktree holds the repo's merge lock (`withMergeLock`); the setup commands run in the Run's
    * own worktree without it.
    */
@@ -2878,13 +2890,16 @@ export class Engine {
       if (failed && missing) return this.blockOnEnvironment(run, failed.command, missing, 'setup');
       if (failed) {
         // Whether the target branch fails it by itself. A pause or cancel takes over at once;
-        // the recheck goes on and records what it found all the same.
-        const recheck = this.recheckBaseline(run, 'setup', base, failed.command);
-        await untilAborted(recheck, signal);
-        this.checkAbort(signal);
-        if ((await recheck) === 'broken') {
-          const workspace = { path, branch, base };
-          return this.waitForTargetAfterSetup(run, repo, workspace, failed.command, signal);
+        // the recheck goes on and records what it found all the same. Not for a Run that fixes
+        // the target branch: it would wait for itself.
+        if (!run.fixesTarget) {
+          const recheck = this.recheckBaseline(run, 'setup', base, failed.command);
+          await untilAborted(recheck, signal);
+          this.checkAbort(signal);
+          if ((await recheck) === 'broken') {
+            const workspace = { path, branch, base };
+            return this.waitForTargetAfterSetup(run, repo, workspace, failed.command, signal);
+          }
         }
         // Mostly passing or due to the environment (a registry down, a flaky install): end the
         // Run instead of waiting for a human, so that a Run from an issue is redone in a fresh
@@ -3920,7 +3935,8 @@ export class Engine {
    * these checks run again (`resumeVerify`). One that fails otherwise is rechecked first on the
    * target commit the work is based on (`recheckBaseline`, `targetBaseline`): when the target
    * branch fails it by itself, the Run waits for the fix before this task
-   * (`waitForTargetBeforeTask`) rather than spend a rework; else the task is sent back.
+   * (`waitForTargetBeforeTask`) rather than spend a rework; else the task is sent back. A Run
+   * that fixes the target branch (`fixesTarget`) has the task sent back without a recheck.
    */
   private async verifyTask(
     run: Run,
@@ -3967,8 +3983,9 @@ export class Engine {
       if (missing) return this.blockOnEnvironment(run, failed.command, missing, 'verify', sr.id);
       // Whether the target branch fails it by itself, on the target commit the work is based on
       // now. A pause or cancel takes over at once; the recheck goes on and records what it found
-      // all the same.
-      const baseline = this.targetBaseline(run, merge);
+      // all the same. Not for a Run that fixes the target branch: making the command pass is its
+      // work, and waiting for the fix it would wait for itself.
+      const baseline = run.fixesTarget ? null : this.targetBaseline(run, merge);
       if (baseline) {
         const recheck = this.recheckBaseline(run, 'verify', baseline, failed.command);
         await untilAborted(recheck, signal);
@@ -5500,8 +5517,14 @@ export class Engine {
   private passStage(run: Run, sr: StageRun): void {
     this.store.updateStageRun(sr.id, { status: 'passed', endedAt: nowIso() });
     this.store.event(run.id, 'stage.passed', { stageId: sr.stageId, round: sr.round });
+    if (sr.stageId !== mergeStageId(run)) return;
     // Past its merge: the Runs waiting for it have outlasted it.
-    if (sr.stageId === mergeStageId(run)) this.outlast(run.id);
+    this.outlast(run.id);
+    // Its work is in the target branch: a branch broken by itself is rechecked at once rather
+    // than at the next check, so that the fix a Run merged lets the Runs waiting for it go on.
+    // The check starts once this call is over, after the transaction it may be in.
+    const repo = this.store.findRepo(run.repoId);
+    if (repo && this.targetHealth(repo.name).status === 'broken') void this.checkTargetHealth();
   }
 
   private async advance(run: Run, sr: StageRun, signal: AbortSignal): Promise<void> {

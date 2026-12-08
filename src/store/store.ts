@@ -75,10 +75,11 @@ const JSON_COLUMNS: Partial<Record<Table, readonly string[]>> = {
   runs: ['template', 'overrides', 'blocked', 'issue', 'discussion'],
   attempts: ['structured'],
   scouts: ['proposals', 'gaps'],
-  proposals: ['evidence', 'acceptance', 'depends_on', 'failures'],
+  proposals: ['evidence', 'acceptance', 'depends_on', 'failures', 'target_repair'],
   iterations: ['criteria', 'out_of_scope', 'children', 'notes'],
 };
 const BOOL_COLUMNS: Partial<Record<Table, readonly string[]>> = {
+  runs: ['fixes_target'],
   check_results: ['passed'],
   proposals: ['auto'],
   iterations: ['auto', 'summary_posted'],
@@ -688,10 +689,15 @@ export class Store {
 
   // ---- runs ----------------------------------------------------------------
 
+  /**
+   * A new queued Run, at the end of the queue. Without `fixesTarget` it does not fix its repo's
+   * target branch.
+   */
   createRun(
     input: Pick<Run, 'repoId' | 'templateId' | 'template' | 'goal' | 'overrides'> & {
       issue?: RunIssue | null;
       mergeRemote?: string | null;
+      fixesTarget?: boolean;
     },
   ): Run {
     const now = nowIso();
@@ -699,6 +705,7 @@ export class Store {
       ...input,
       issue: input.issue ?? null,
       mergeRemote: input.mergeRemote ?? null,
+      fixesTarget: input.fixesTarget ?? false,
       pr: null,
       issueSynced: null,
       discussion: [],
@@ -953,7 +960,10 @@ export class Store {
     );
   }
 
-  /** Queued Runs in the order they execute, as `nextQueuedRun` picks them. */
+  /**
+   * Queued Runs by queue position, as `nextQueuedRun` picks them. The order they start in is
+   * `startOrder`'s (src/config/flow.ts), which puts the Runs fixing a target branch first.
+   */
   queuedRuns(): Run[] {
     return this.many<Run>(
       'runs',
@@ -1471,11 +1481,11 @@ export class Store {
    * A new pending proposal. Takes only the proposal's own fields, so a ScoutProposal can be
    * passed as it is: its `issue`, `local` and `error` are not columns. Without `iterationId` it
    * belongs to no iteration, without `dependsOn` it depends on nothing, without `author` a scout
-   * wrote it.
+   * wrote it, without `targetRepair` it fixes no breakage of the target branch.
    */
   createProposal(
     input: Pick<Proposal, ProposalInputKey> &
-      Partial<Pick<Proposal, 'iterationId' | 'dependsOn' | 'author'>>,
+      Partial<Pick<Proposal, 'iterationId' | 'dependsOn' | 'author' | 'targetRepair'>>,
   ): Proposal {
     const proposal: Proposal = {
       id: newId('proposal'),
@@ -1502,6 +1512,7 @@ export class Store {
       createdAt: nowIso(),
       decidedAt: null,
       editedAt: null,
+      targetRepair: input.targetRepair ?? null,
     };
     this.insert('proposals', proposal);
     return proposal;

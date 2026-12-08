@@ -80,6 +80,7 @@ function run(id: string, status: RunSummary['status'], extra: Partial<RunSummary
     headCommit: null,
     issue: null,
     mergeRemote: null,
+    fixesTarget: false,
     pr: null,
     issueSynced: null,
     discussion: [],
@@ -113,6 +114,16 @@ describe('groupRuns', () => {
     expect(ids(groups.queued)).toEqual(['q1', 'q2']);
     expect(ids(groups.paused)).toEqual(['p']);
     expect(ids(groups.finished)).toEqual(['new', 'old']);
+  });
+
+  it("queues a Run fixing its repo's target branch before the repo's other Runs", () => {
+    const groups = groupRuns([
+      run('q1', 'queued', { queuePos: 1 }),
+      run('other', 'queued', { queuePos: 2, repoId: 'repo-2' }),
+      run('q2', 'queued', { queuePos: 3 }),
+      run('fix', 'queued', { queuePos: 4, fixesTarget: true }),
+    ]);
+    expect(groups.queued.map((r) => r.id)).toEqual(['fix', 'other', 'q1', 'q2']);
   });
 
   it('limits the finished list', () => {

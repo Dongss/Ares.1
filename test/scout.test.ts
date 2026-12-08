@@ -2323,6 +2323,7 @@ const localProposal = (id: string, title: string, extra: Partial<Proposal> = {})
   createdAt: '2026-11-20T00:00:00.000Z',
   decidedAt: null,
   editedAt: null,
+  targetRepair: null,
   ...extra,
 });
 

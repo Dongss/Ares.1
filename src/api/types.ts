@@ -2,7 +2,7 @@
 // Type declarations only: the dashboard imports this file, so it must not pull in Node modules.
 
 import type { AgentEvent } from '../adapters/types.js';
-import type { TargetBrokenPhase, TargetHealth } from '../config/flow.js';
+import type { TargetHealth } from '../config/flow.js';
 import type {
   AgentConfig,
   AgentEntry,
@@ -36,6 +36,7 @@ import type {
   Run,
   RunStatus,
   StageRun,
+  TargetBrokenPhase,
   Task,
 } from '../store/types.js';
 

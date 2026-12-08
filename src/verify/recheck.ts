@@ -16,7 +16,6 @@ import { agentEnv, prepareAgentEnv } from '../adapters/process.js';
 import {
   baselineRecheckKey,
   baselineRecheckWorktreeName,
-  type TargetBrokenPhase,
   targetBrokenTail,
 } from '../config/flow.js';
 import type { HomePaths, LoadedConfig } from '../config/load.js';
@@ -24,7 +23,7 @@ import { readRepoSecrets } from '../config/repo-env.js';
 import { maskSecrets } from '../github/redact.js';
 import { t } from '../i18n.js';
 import type { Store } from '../store/store.js';
-import type { Repo } from '../store/types.js';
+import type { Repo, TargetBrokenPhase } from '../store/types.js';
 import { errorMessage } from '../util.js';
 import { addDetachedWorktree, dropWorktree, writeRepoFiles } from '../workspace/git.js';
 import {

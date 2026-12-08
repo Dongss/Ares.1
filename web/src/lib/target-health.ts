@@ -1,10 +1,7 @@
 import type { RepoView } from '../../../src/api/types.js';
-import {
-  TARGET_HEALTH_EVENTS,
-  type TargetBrokenPhase,
-  type TargetHealth,
-} from '../../../src/config/flow.js';
+import { TARGET_HEALTH_EVENTS, type TargetHealth } from '../../../src/config/flow.js';
 import { t } from '../../../src/i18n.js';
+import type { TargetBrokenPhase } from '../../../src/store/types.js';
 import { formatSpan, formatTime, shortSha } from './format.js';
 
 // A repo's target branch broken by itself (`targetBranchHealth`, the API's `targetHealth`): what

@@ -50,6 +50,8 @@ import {
   type RequirementSize,
   type Run,
   type Scout,
+  TARGET_BROKEN_PHASES,
+  type TargetBrokenPhase,
 } from '../store/types.js';
 import { cliTraits } from './clis.js';
 import type {
@@ -2784,10 +2786,6 @@ export function leftoverServiceContainers(
 export const TARGET_HEALTH_EVENTS = ['repo.target_broken', 'repo.target_fixed'] as const;
 export type TargetHealthEvent = (typeof TARGET_HEALTH_EVENTS)[number];
 
-/** Which of a Run's commands failed on the target branch: its setup or a task's verify command. */
-export const TARGET_BROKEN_PHASES = ['setup', 'verify'] as const;
-export type TargetBrokenPhase = (typeof TARGET_BROKEN_PHASES)[number];
-
 /** The data of `repo.target_broken`. */
 export interface TargetBrokenEventData {
   /** The repo's name. */
@@ -2973,17 +2971,49 @@ export function targetWaitData(data: Record<string, unknown>): TargetWaitEventDa
  * Whether a Run waits for its repo's target branch to be fixed rather than start: it is queued
  * and the branch is broken by itself (`health`, from `targetBranchHealth`), so whatever it did
  * would fail the same way, its Runs and redos spent for nothing. A Run that fixes the target
- * branch (`fixesTarget`) never waits: the branch is fixed only by one getting through. No Run
- * says so yet: `fixesTarget` is where that will be read from, not a field of `Run` nor a column
- * of the store, and left out it means no, so every queued Run of a broken repo waits. A human
- * lets one through all the same by pausing or retrying it (`targetWaitLifted`); the engine asks
- * that separately.
+ * branch (`fixesTarget`: created from the requirement the Master opened for the breakage) never
+ * waits: the branch is fixed only by one getting through. A human lets any other through all the
+ * same by pausing or retrying it (`targetWaitLifted`); the engine asks that separately.
  */
 export function waitsForTargetFix(
-  run: Pick<Run, 'status'> & { fixesTarget?: boolean },
+  run: Pick<Run, 'status' | 'fixesTarget'>,
   health: TargetHealth,
 ): boolean {
-  return run.status === 'queued' && health.status === 'broken' && run.fixesTarget !== true;
+  return run.status === 'queued' && health.status === 'broken' && !run.fixesTarget;
+}
+
+/**
+ * The order queued Runs start in: by queue position (`queuePos`, smaller first; then the older),
+ * except that within each repo its Runs that fix its target branch (`fixesTarget`) go before its
+ * other Runs. A repo's Runs keep the places they have among the other repos' Runs, and fill them
+ * fixing Runs first, each kind in queue order: the repo's other Runs cannot get the fix
+ * anywhere else, while another repo's Runs have nothing to wait for. The engine starts queued
+ * Runs in this order (`kick`) and the dashboard numbers the queue by it, so both agree.
+ */
+export function startOrder<
+  R extends Pick<Run, 'repoId' | 'queuePos' | 'fixesTarget' | 'createdAt'>,
+>(runs: readonly R[]): R[] {
+  const byQueue = [...runs].sort(
+    (a, b) => (a.queuePos ?? 0) - (b.queuePos ?? 0) || a.createdAt.localeCompare(b.createdAt),
+  );
+  const repos = new Map<string, R[]>();
+  for (const run of byQueue) {
+    const mine = repos.get(run.repoId);
+    if (mine) mine.push(run);
+    else repos.set(run.repoId, [run]);
+  }
+  for (const [repoId, mine] of repos) {
+    repos.set(repoId, [
+      ...mine.filter((r) => r.fixesTarget),
+      ...mine.filter((r) => !r.fixesTarget),
+    ]);
+  }
+  const next = new Map<string, number>();
+  return byQueue.map((run) => {
+    const at = next.get(run.repoId) ?? 0;
+    next.set(run.repoId, at + 1);
+    return repos.get(run.repoId)?.[at] ?? run;
+  });
 }
 
 /**

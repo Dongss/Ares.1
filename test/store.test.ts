@@ -208,6 +208,80 @@ describe('store', () => {
     expect(readdirSync(dir).filter((f) => f.includes('.bak-v17-'))).toHaveLength(1);
   });
 
+  it('migrates a v18 database: no Run fixes a target branch, no proposal repairs one', () => {
+    const dir = tmpDir('ares1-db-');
+    const file = join(dir, 'ares1.db');
+    const old = new DatabaseSync(file);
+    for (const m of MIGRATIONS.slice(0, 18)) old.exec(m);
+    old.exec('PRAGMA user_version = 18');
+    old.exec(`
+      INSERT INTO repos (id, name, path, target_branch, created_at) VALUES ('r', 'r', '/r', 'main', 't');
+      INSERT INTO runs (id, repo_id, template_id, template, goal, status, created_at, updated_at)
+        VALUES ('run', 'r', 't', '{}', 'g', 'queued', 't', 't');
+      INSERT INTO proposals (id, repo_id, scout_id, title, category, size, risk, why, what, created_at)
+        VALUES ('old', 'r', 's', 'a', 'feature', 'M', 'low', 'w', 'x', 't');
+    `);
+    old.close();
+
+    const store = new Store(file);
+    expect(
+      (store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version,
+    ).toBe(MIGRATIONS.length);
+    expect(store.getRun('run')).toMatchObject({ goal: 'g', status: 'queued', fixesTarget: false });
+    expect(store.getProposal('old')).toMatchObject({ title: 'a', targetRepair: null });
+    store.close();
+    expect(readdirSync(dir).filter((f) => f.includes('.bak-v18-'))).toHaveLength(1);
+  });
+
+  it('keeps whether a Run fixes its target branch, and the breakage a proposal repairs', () => {
+    const store = new Store(':memory:');
+    const { repo, mk } = seed(store);
+    const plain = mk('plain');
+    expect(plain.fixesTarget).toBe(false);
+    expect(store.getRun(plain.id).fixesTarget).toBe(false);
+    const fix = store.createRun({
+      repoId: repo.id,
+      templateId: 't',
+      template,
+      goal: 'fix',
+      overrides: {},
+      fixesTarget: true,
+    });
+    expect(fix.fixesTarget).toBe(true);
+    expect(store.getRun(fix.id)).toEqual(fix);
+    expect(store.queuedRuns().map((r) => [r.id, r.fixesTarget])).toEqual([
+      [plain.id, false],
+      [fix.id, true],
+    ]);
+    expect(store.updateRun(fix.id, { fixesTarget: false }).fixesTarget).toBe(false);
+
+    const base = {
+      repoId: repo.id,
+      scoutId: null,
+      title: 'p',
+      category: 'bug' as const,
+      size: 'S' as const,
+      risk: 'low' as const,
+      why: 'w',
+      evidence: [],
+      what: 'x',
+      acceptance: [],
+    };
+    const ordinary = store.createProposal(base);
+    expect(ordinary.targetRepair).toBeNull();
+    expect(store.getProposal(ordinary.id).targetRepair).toBeNull();
+    const targetRepair = {
+      brokenAt: '2026-12-01T10:00:00.000Z',
+      commit: 'c0ffee12',
+      phase: 'verify' as const,
+      command: 'npm test',
+    };
+    const repair = store.createProposal({ ...base, title: 'fix', targetRepair });
+    expect(repair.targetRepair).toEqual(targetRepair);
+    expect(store.getProposal(repair.id)).toEqual(repair);
+    expect(store.updateProposal(repair.id, { targetRepair: null }).targetRepair).toBeNull();
+  });
+
   it("keeps a repo's container image in its own column: written, read back and removed", () => {
     const store = new Store(':memory:');
     const { repo } = seed(store);
@@ -779,6 +853,7 @@ describe('proposals of the local backlog', () => {
       createdAt: a.createdAt,
       decidedAt: null,
       editedAt: null,
+      targetRepair: null,
     });
     expect(Object.keys(store.getProposal(a.id)).sort()).toEqual(Object.keys(a).sort());
     // JSON and boolean columns come back as they went in.

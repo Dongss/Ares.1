@@ -294,4 +294,12 @@ export const MIGRATIONS: readonly string[] = [
   `
   ALTER TABLE repos ADD COLUMN container_image TEXT;
   `,
+  // v19: Runs that fix their repo's target branch, broken by itself: they never wait for the fix
+  // and start before the repo's other queued Runs (0 for every other Run, those recorded before
+  // included). And the breakage a local proposal is to fix, as JSON (brokenAt, commit, phase,
+  // command); null for every other proposal, those recorded before included.
+  `
+  ALTER TABLE runs ADD COLUMN fixes_target INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE proposals ADD COLUMN target_repair TEXT;
+  `,
 ];

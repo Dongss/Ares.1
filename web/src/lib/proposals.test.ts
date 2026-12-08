@@ -82,6 +82,7 @@ function proposal(over: Partial<ProposalView> & Pick<ProposalView, 'id'>): Propo
     createdAt: '2026-11-25T08:00:00.000Z',
     decidedAt: null,
     editedAt: null,
+    targetRepair: null,
     runStatus: null,
     redoAt: null,
     maxAttempts: 3,
