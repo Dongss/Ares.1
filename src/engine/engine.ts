@@ -66,14 +66,18 @@ import {
   serviceContainerName,
   stageAgentIds,
   TARGET_HEALTH_EVENTS,
+  TARGET_WAIT_EVENT,
   type TargetBrokenEventData,
   type TargetBrokenPhase,
   type TargetFixedEventData,
   type TargetHealth,
+  type TargetWaitEventData,
   targetBranchHealth,
   targetBrokenTail,
+  targetWaitLifted,
   UNREACHABLE_WAIT,
   waitsForMaxRuns,
+  waitsForTargetFix,
 } from '../config/flow.js';
 import {
   findTemplate,
@@ -261,7 +265,7 @@ import {
   taskPrompt,
 } from './prompts.js';
 import { AgentQuotas } from './quota.js';
-import { conflictWaitSpans } from './times.js';
+import { conflictWaitSpans, targetWaitSpans } from './times.js';
 
 export interface EngineDeps {
   store: Store;
@@ -300,6 +304,12 @@ export interface EngineDeps {
    * `TARGET_HEALTH_CHECK_MS`.
    */
   targetHealthCheckMs?: number;
+  /**
+   * Whether a Run's setup or verify command that failed for its code runs again on the Run's base
+   * commit, to tell whether the target branch is broken by itself (`recheckBaseline`); default
+   * true. Off, no Run finds the branch broken, and none waits for it to be fixed.
+   */
+  recheckBaseline?: boolean;
   /**
    * Whether the node the Master runs on is gone (deleted by a version manager); checked before
    * setup and verify commands run. Default: never.
@@ -430,6 +440,12 @@ interface Active {
   slot: string;
   controller: AbortController;
   done: Promise<void>;
+}
+
+/** A registered repo's name and whether its target branch is broken by itself now. */
+interface RepoTargetHealth {
+  name: string;
+  health: TargetHealth;
 }
 
 /**
@@ -1165,7 +1181,10 @@ export class Engine {
    * past its merge (`conflictWith`) is passed by as well, so that later Runs that overlap nothing
    * start first; it is recorded once per Run it waits for (`run.waiting_conflict`). The Run it
    * waits for kicks again once past its merge stage, and when it ends; from then on that Run no
-   * longer holds it back (`outlasted`).
+   * longer holds it back (`outlasted`). Before any of that, whatever room there is, a Run whose
+   * repo's target branch is broken by itself is passed by until the branch is fixed or a human
+   * lets it through (`waitsForTarget`): it would fail the same way. The wait is recorded once
+   * (`run.waiting_target`), and recording `repo.target_fixed` kicks again.
    */
   kick(): void {
     clearTimeout(this.limitTimer);
@@ -1183,10 +1202,22 @@ export class Engine {
     const now = this.now();
     let wake: number | undefined;
     const slots = new Map<string, string>();
+    // Each repo's target branch health, from the health events read once a round.
+    let healthEvents: EventRow[] | undefined;
+    const healths = new Map<string, RepoTargetHealth | null>();
+    const healthOf = (repoId: string): RepoTargetHealth | null => {
+      if (!healths.has(repoId)) {
+        healthEvents ??= this.targetHealthEvents();
+        const repo = this.store.findRepo(repoId);
+        const health = repo && {
+          name: repo.name,
+          health: this.targetHealth(repo.name, healthEvents),
+        };
+        healths.set(repoId, health ?? null);
+      }
+      return healths.get(repoId) ?? null;
+    };
     for (const run of queued) {
-      // The total is reached: nothing more starts until an executing Run ends (or the limit is
-      // raised), which kicks again; a lower limit stops none of those executing.
-      if (!roomUnderMaxRuns(this.active.size, maxRuns)) break;
       // Started meanwhile by a kick from a listener of an earlier launch's status event.
       if (this.active.has(run.id)) continue;
       const until = this.limitWaits.get(run.id)?.until;
@@ -1194,6 +1225,11 @@ export class Engine {
         wake = Math.min(wake ?? until, until);
         continue;
       }
+      if (this.waitsForTarget(run, healthOf(run.repoId))) continue;
+      // The total is reached: nothing more starts until an executing Run ends (or the limit is
+      // raised), which kicks again; a lower limit stops none of those executing. The Runs after
+      // this one are still looked at, so that those waiting for their target branch record it.
+      if (!roomUnderMaxRuns(this.active.size, maxRuns)) continue;
       let slot = slots.get(run.repoId);
       if (slot === undefined) {
         slot = this.slotOf(run);
@@ -1380,6 +1416,8 @@ export class Engine {
    * many Runs execute across every repo, and it is not waiting for its agent's quota or API.
    */
   waitingForMaxRuns(run: Run): boolean {
+    // It waits for its target branch first: room would not start it.
+    if (this.waitingForTarget(run)) return false;
     return waitsForMaxRuns(
       run,
       this.rateLimited(run) !== null,
@@ -1395,8 +1433,61 @@ export class Engine {
    * execution slot and in the total, like any queued Run).
    */
   waitingForConflict(run: Run): ConflictBlock | null {
-    if (run.status !== 'queued') return null;
+    // One waiting for its target branch is passed by for that first (`kick`).
+    if (run.status !== 'queued' || this.waitingForTarget(run)) return null;
     return this.conflictWith(run, this.slotOf(run));
+  }
+
+  /**
+   * A queued Run that `kick` passes by for its repo's target branch to be fixed (`targetWaitOf`):
+   * the repo, the commit the branch was found broken on, the phase and the command that broke it,
+   * and since when. null when it does not wait for it (any more): the branch is not broken, a
+   * human let the Run through (`targetWaitLifted`), or it is not queued; nor while it waits for
+   * its agent's quota or API (`rateLimited`), which `kick` looks at first.
+   */
+  waitingForTarget(run: Run): TargetWaitEventData | null {
+    if (run.status !== 'queued' || this.rateLimited(run) !== null) return null;
+    const repo = this.store.findRepo(run.repoId);
+    if (!repo) return null;
+    return this.targetWaitOf(run, { name: repo.name, health: this.targetHealth(repo.name) });
+  }
+
+  /**
+   * What the queued Run waits on while its repo's target branch is broken by itself
+   * (`waitsForTargetFix`) and no human let it through since it began to wait
+   * (`targetWaitLifted`): the repo, and the commit, phase, command and time of the breakage, as
+   * `repo` says the branch is now. null when it does not wait for it. `events`: the Run's, read
+   * here when left out and needed. The one rule of `kick` and `waitingForTarget`.
+   */
+  private targetWaitOf(
+    run: Run,
+    repo: RepoTargetHealth | null,
+    events?: readonly EventRow[],
+  ): TargetWaitEventData | null {
+    if (repo?.health.status !== 'broken' || !waitsForTargetFix(run, repo.health)) return null;
+    if (targetWaitLifted(events ?? this.store.listEvents(run.id))) return null;
+    const { commit, phase, command, since } = repo.health;
+    return { repo: repo.name, commit, phase, command, since };
+  }
+
+  /**
+   * Whether `kick` passes the queued Run by for its repo's target branch to be fixed
+   * (`targetWaitOf`, `repo` the repo's health this round). The wait is recorded
+   * (`run.waiting_target`) when it begins: once per Run and breakage, as the Run's own events
+   * tell (`targetWaitSpans`: its latest wait has not ended and is for the same breakage), so that
+   * a Master that restarted records it no second time.
+   */
+  private waitsForTarget(run: Run, repo: RepoTargetHealth | null): boolean {
+    // Only a broken branch makes a Run wait: the Run's events are read only then.
+    if (repo?.health.status !== 'broken') return false;
+    const events = this.store.listEvents(run.id);
+    const wait = this.targetWaitOf(run, repo, events);
+    if (!wait) return false;
+    const last = targetWaitSpans(events).at(-1);
+    if (!last || last.to !== null || last.since !== wait.since) {
+      this.store.event(run.id, TARGET_WAIT_EVENT, { ...wait });
+    }
+    return true;
   }
 
   /**
@@ -2858,7 +2949,7 @@ export class Engine {
    * went on from the broken one (`fixedSince`). Not rechecked when the repo is known broken on
    * that commit by that command already (`targetBranchHealth`), so that a Master that restarted
    * does not recheck it. The Run goes on as it would without it. Never rejects: what goes wrong
-   * is only warned of.
+   * is only warned of. Nothing at all when rechecks are turned off (`recheckBaseline` of the deps).
    */
   private recheckBaseline(
     run: Pick<Run, 'id' | 'repoId'>,
@@ -2866,6 +2957,7 @@ export class Engine {
     commit: string,
     command: string,
   ): void {
+    if (this.deps.recheckBaseline === false) return;
     const check = this.recheckBaselineNow(run.repoId, phase, commit, command)
       .catch((err: unknown) => {
         console.warn(
@@ -2933,6 +3025,9 @@ export class Engine {
     });
     // From now on, whether the branch moves on to a commit that fixes it.
     this.scheduleTargetHealthCheck();
+    // The queued Runs of the repo record their wait for the fix now (`waitsForTarget`), not only
+    // once something else moves the queue.
+    this.kick();
   }
 
   /**
@@ -3022,14 +3117,15 @@ export class Engine {
    * (read by `checkTargetHealth` before it rechecked), passed on `commit`, the branch's new head.
    * Not recorded when the repo's health changed meanwhile: found fixed already, or broken
    * otherwise since (a Run's recheck recorded another `repo.target_broken`), of which the recheck
-   * says nothing. Whether it was recorded.
+   * says nothing. Whether it was recorded. Once it is, the queue moves again: the Runs of the repo
+   * that waited for the fix (`waitsForTarget`) go on.
    */
   private recordTargetFixed(
     repo: Repo,
     commit: string,
     broken: Extract<TargetHealth, { status: 'broken' }>,
   ): boolean {
-    return this.store.tx(() => {
+    const recorded = this.store.tx(() => {
       const now = this.targetHealth(repo.name);
       if (
         now.status !== 'broken' ||
@@ -3044,6 +3140,9 @@ export class Engine {
       this.store.event(null, 'repo.target_fixed', { ...data });
       return true;
     });
+    // Outside the transaction: the Runs that start see the fix committed.
+    if (recorded) this.kick();
+    return recorded;
   }
 
   /** Check again in `TARGET_HEALTH_CHECK_MS` while some repo's target branch is broken. */

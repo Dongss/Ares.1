@@ -823,6 +823,10 @@ export async function harness(opts: HarnessOptions = {}): Promise<Harness> {
     // `app.request` makes requests with no connection: from this machine unless a test gives
     // the address, as `app.request(path, init, { incoming: { socket: { remoteAddress } } })`.
     remoteAddress: (c) => socketAddress(c) ?? '127.0.0.1',
+    // The default verify command checks for the work a Run adds, which main never has: a recheck
+    // on the base commit would find main broken by itself after any rework, and every Run queued
+    // after it would wait for a fix. The tests of a target branch broken by itself turn it on.
+    recheckBaseline: false,
     ...opts.master,
   });
   const repoDir = opts.repoDir ?? initRepo();
