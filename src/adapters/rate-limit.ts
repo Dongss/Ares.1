@@ -19,6 +19,8 @@ const LIMIT_PATTERNS: RegExp[] = [
   /\bresource[\s_-]?exhausted\b/i,
   /\bresource\s+has\s+been\s+exhausted\b/i,
   /\bhit\s+your\s+limit\b/i,
+  // Gemini's: "You have exhausted your capacity on this model.", "… your daily quota …".
+  /\bexhausted\s+your\s+(?:\w+\s+){0,2}?(?:capacity|quota)\b/i,
   // A bare 429 only next to the words HTTP, status or code, so that line numbers, ids or 4290
   // are not taken for it: "HTTP 429", "HTTP/1.1 429", "status code 429", "statusCode":429.
   /(?:\bhttp(?:\/[\d.]+)?|status|\bcode)(?:[\s_-]?(?:code|error))?[\s:=("']*429(?!\d)/i,
@@ -84,6 +86,10 @@ const UNREACHABLE_PATTERNS: RegExp[] = [
   /\bapi[\s_-]*connection(?:[\s_-]*timeout)?[\s_-]*error\b/i,
   // Claude's API overloaded (HTTP 529): "overloaded_error", "Repeated 529 Overloaded errors".
   /\boverloaded[\s_-]?errors?\b/i,
+  // Gemini's API overloaded or down (HTTP 503): "The model is overloaded. Please try again
+  // later.", "(Status: UNAVAILABLE)", "status": "UNAVAILABLE" (gRPC's name, in capitals only).
+  /\bmodel\s+is\s+overloaded\b/i,
+  /\b[Ss]tatus["']?\s*[:=]\s*["']?UNAVAILABLE\b/,
   // 529, 502, 503 or 504 only right after HTTP, status or API Error, as 429 above, so that line
   // numbers, ids or 5290 are not taken for it: "HTTP 503", "unexpected status 503 Service
   // Unavailable", "API Error: 529 {…}", "statusCode":502.
@@ -195,7 +201,8 @@ export function trialFailureKind(
  * The reset time written in an error text, in epoch milliseconds. In this order: Claude's old
  * "…limit reached|<epoch>", an ISO time, epoch seconds (10 digits) or milliseconds (13 digits)
  * shortly after the word reset or retry, then Codex's "try again in 2 hours 5 minutes" and
- * "try again at 3:15 PM" (or "at Nov 25th, 2026 3:15 PM", in local time).
+ * "try again at 3:15 PM" (or "at Nov 25th, 2026 3:15 PM", in local time), and Gemini's "reset
+ * after 2h9m22s" and "Please retry in 19.5s".
  */
 function resetFromText(text: string, now: number): number | undefined {
   const piped = /limit\s+reached\s*\|\s*(\d{10}|\d{13})(?!\d)/i.exec(text);
@@ -213,13 +220,16 @@ function resetFromText(text: string, now: number): number | undefined {
 }
 
 const DURATION_PART =
-  /(\d+)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])/gi;
+  /(\d+(?:\.\d+)?)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])/gi;
 const UNIT_MS: Record<string, number> = { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1000 };
 
-/** "try again in 2 days 3 hours 5 minutes", "retry in 90s": that long after `now`. */
+/**
+ * "try again in 2 days 3 hours 5 minutes", "retry in 90s", Gemini's "reset after 2h9m22s" and
+ * "retry in 19.5s": that long after `now`.
+ */
 function relativeReset(text: string, now: number): number | undefined {
   const m =
-    /\b(?:try\s+again|retry|resets?)\s+in\s+((?:\d+\s*[a-z]+(?:\s*,\s*|\s+and\s+|\s+)?)+)/i.exec(
+    /\b(?:try\s+again|retry|resets?)\s+(?:in|after)\s+((?:\d+(?:\.\d+)?\s*[a-z]+(?:\s*,\s*|\s+and\s+|\s+)?)+)/i.exec(
       text,
     );
   if (!m?.[1]) return undefined;
@@ -227,7 +237,7 @@ function relativeReset(text: string, now: number): number | undefined {
   for (const [, n, unit] of m[1].matchAll(DURATION_PART)) {
     ms += Number(n) * (UNIT_MS[(unit as string)[0]?.toLowerCase() ?? ''] ?? 0);
   }
-  return ms > 0 ? now + ms : undefined;
+  return ms > 0 ? now + Math.round(ms) : undefined;
 }
 
 /**

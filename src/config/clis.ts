@@ -72,6 +72,21 @@ export const CLI_TRAITS = {
         en: 'Codex has no "edits only, no commands" mode: with permission: safe it runs in the workspace-write sandbox (no network access) and can still run commands. Agents used only to assess, plan and scout (which run read-only) are not affected; remove permission: safe to get rid of this warning',
       }),
   },
+  gemini: {
+    bin: 'gemini',
+    // Plan mode only lets the model read, but in a run without a terminal the CLI lets the model
+    // approve its own plan to leave it, and then approves every tool: no read-only it enforces.
+    readOnly: false,
+    effort: 'none',
+    reportsCost: false,
+    // auto_edit approves edits only, but the model can leave it the same way, through plan mode.
+    strictSafe: false,
+    safeWarning: () =>
+      t({
+        zh: 'Gemini CLI 的 permission: safe 用 auto_edit 模式：只自动批准改文件，没有终端时不执行要批准的命令。但它可以先进入计划模式、再自己批准计划退出，退出后换成自动批准一切的 yolo 模式，照样能执行命令；~/.gemini 里你自己的策略和设置自动批准的命令也照样生效。所以 safe 不能保证它不执行命令',
+        en: 'Gemini CLI runs permission: safe in its auto_edit mode, which approves file edits only and, without a terminal, runs no command that needs an approval. But it can enter plan mode and approve its own plan to leave it, which switches it to yolo mode, where every tool is approved, commands included; commands your own policies and settings in ~/.gemini approve run as well. So safe does not guarantee that it runs no commands',
+      }),
+  },
 } satisfies Record<string, CliTraits>;
 
 /** A CLI described in `CLI_TRAITS`. */

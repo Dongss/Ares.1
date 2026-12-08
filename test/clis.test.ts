@@ -66,6 +66,16 @@ describe('CLI traits', () => {
     });
   });
 
+  it('describes Gemini CLI: no read-only, no effort, no cost, safe not strict', () => {
+    expect(cliTraits('gemini')).toMatchObject({
+      bin: 'gemini',
+      readOnly: false,
+      effort: 'none',
+      reportsCost: false,
+      strictSafe: false,
+    });
+  });
+
   it('knows no CLI by a key of the prototype, nor an unknown one', () => {
     expect(cliTraits('constructor')).toBeUndefined();
     expect(cliTraits('toString')).toBeUndefined();
@@ -102,10 +112,19 @@ describe('effort by CLI', () => {
     );
     expect(hasChinese(problem ?? '')).toBe(false);
   });
+
+  it('refuses the field for Gemini CLI, which takes no effort at all', () => {
+    expect(effortInModelName('gemini')).toBe(false);
+    expect(effortFieldProblem('gemini')).toBe('gemini 不能配置 effort，请去掉 effort 字段');
+    setLang('en');
+    const problem = effortFieldProblem('gemini');
+    expect(problem).toBe('gemini does not take an effort: remove the effort field');
+    expect(hasChinese(problem ?? '')).toBe(false);
+  });
 });
 
 describe('permission: safe by CLI', () => {
-  it('warns only of Codex', () => {
+  it('warns of Codex, not of the CLIs with an edits-only mode', () => {
     for (const cli of ['claude-code', 'cursor-agent', 'aider']) {
       expect(agentSettingWarnings({ cli, permission: 'safe' })).toEqual([]);
     }
@@ -113,6 +132,20 @@ describe('permission: safe by CLI', () => {
     const [warning, ...rest] = agentSettingWarnings({ cli: 'codex', permission: 'safe' });
     expect(rest).toEqual([]);
     expect(warning).toMatch(/^Codex 没有「只改文件、不执行命令」的模式/);
+  });
+
+  it('warns of Gemini CLI, whose auto_edit mode it can leave by itself', () => {
+    expect(agentSettingWarnings({ cli: 'gemini', permission: 'full' })).toEqual([]);
+    const [warning, ...rest] = agentSettingWarnings({ cli: 'gemini', permission: 'safe' });
+    expect(rest).toEqual([]);
+    expect(warning).toMatch(/^Gemini CLI 的 permission: safe 用 auto_edit 模式/);
+    expect(warning).toContain('yolo');
+
+    setLang('en');
+    const [en] = agentSettingWarnings({ cli: 'gemini', permission: 'safe' });
+    expect(en).toMatch(/^Gemini CLI runs permission: safe in its auto_edit mode/);
+    expect(en).toContain('yolo');
+    expect(hasChinese(en ?? '')).toBe(false);
   });
 
   it('warns in the language in use', () => {

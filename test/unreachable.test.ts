@@ -53,6 +53,29 @@ describe('unreachableFromText', () => {
     }
   });
 
+  it("recognizes Gemini CLI's errors when its API cannot be reached or is overloaded", () => {
+    for (const text of [
+      '[API Error: exception TypeError: fetch failed sending request]',
+      '[API Error: request to https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse failed, reason: connect ECONNREFUSED 142.250.72.10:443]',
+      'request to https://oauth2.googleapis.com/token failed, reason: getaddrinfo ENOTFOUND oauth2.googleapis.com',
+      '[API Error: The model is overloaded. Please try again later.]',
+      '[API Error: The service is currently unavailable. (Status: UNAVAILABLE)]',
+      '{"error":{"code":503,"message":"The service is currently unavailable.","status":"UNAVAILABLE"}}',
+    ]) {
+      expect(unreachableFromText(text), text).toBe(true);
+    }
+  });
+
+  it('takes UNAVAILABLE for a status only in capitals, after the word status', () => {
+    for (const text of [
+      'Feature status: unavailable',
+      'The UNAVAILABLE flag is set',
+      'The model is overloading the parser',
+    ]) {
+      expect(unreachableFromText(text), text).toBe(false);
+    }
+  });
+
   it('reads 5xx codes the ways they are written, case-insensitively', () => {
     for (const text of [
       'HTTP 503',

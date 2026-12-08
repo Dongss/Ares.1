@@ -30,6 +30,10 @@ describe('rateLimitFromText', () => {
       'status: 429',
       '{"statusCode":429,"message":"slow down"}',
       'API error code 429',
+      // Gemini CLI's.
+      '[API Error: You have exhausted your capacity on this model.]',
+      '[API Error: You have exhausted your daily quota on this model.]',
+      '[API Error: Resource has been exhausted (e.g. check quota). (Status: RESOURCE_EXHAUSTED)]',
     ]) {
       expect(rateLimitFromText(text, NOW), text).toBeDefined();
     }
@@ -61,6 +65,7 @@ describe('rateLimitFromText', () => {
       'Error at line 429',
       'at Object.<anonymous> (/src/code/file.js:429:12)',
       'HTTP 500 Internal Server Error',
+      'The retries exhausted your patience',
     ]) {
       expect(rateLimitFromText(text, NOW), String(text)).toBeUndefined();
     }
@@ -130,6 +135,27 @@ describe('rateLimitFromText', () => {
     // No number, or no unit it knows: no reset time.
     expect(rateLimitFromText(`${limit} try again in less than a minute.`, NOW)).toEqual({});
     expect(rateLimitFromText('usage limit reached, try again in 2 weeks', NOW)).toEqual({});
+  });
+
+  it('reads Gemini\'s "reset after <duration>" and "retry in <seconds>", with decimals', () => {
+    expect(
+      rateLimitFromText(
+        '[API Error: You have exhausted your capacity on this model. Your quota will reset after 2h9m22s.]',
+        NOW,
+      ),
+    ).toEqual({ retryAt: new Date(NOW + ((2 * 60 + 9) * 60 + 22) * 1000).toISOString() });
+    expect(
+      rateLimitFromText(
+        'You exceeded your current quota, please check your plan and billing details. Please retry in 19.5s.',
+        NOW,
+      ),
+    ).toEqual({ retryAt: new Date(NOW + 19_500).toISOString() });
+    expect(
+      rateLimitFromText('Resource has been exhausted.\nSuggested retry after 60s.', NOW),
+    ).toEqual({ retryAt: new Date(NOW + 60_000).toISOString() });
+    // Milliseconds are no unit it knows; Retry-After is a header, not "retry after".
+    expect(rateLimitFromText('RESOURCE_EXHAUSTED. Please retry in 547.3ms.', NOW)).toEqual({});
+    expect(rateLimitFromText('HTTP 429, Retry-After: 30s', NOW)).toEqual({});
   });
 
   it('reads Codex\'s "try again at <time>" in local time, the next time the clock shows it', () => {
