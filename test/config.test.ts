@@ -26,7 +26,10 @@ import {
   attemptLimitEvent,
   attemptsAllowed,
   authorDecides,
+  BASELINE_RECHECK_WORD,
   backoffMs,
+  baselineRecheckKey,
+  baselineRecheckWorktreeName,
   budgetPauses,
   childReady,
   chooseStageAgent,
@@ -102,8 +105,12 @@ import {
   sourcePollMinutes,
   splitUnfinishedRuns,
   stageAgentIds,
+  TARGET_BROKEN_TAIL_MAX,
+  TARGET_HEALTH_EVENTS,
   TRIAL_SERVICE_CONTAINER_PREFIX,
   TRIAL_WORKTREE_PREFIX,
+  targetBranchHealth,
+  targetBrokenTail,
   templateSplits,
   touchesOverlap,
   trialServiceContainerName,
@@ -4451,6 +4458,159 @@ describe("Runs' temporary directories", () => {
     // The trials' go with their own sweep, whatever is executing.
     expect(leftoverRunTmpDirs(['trial-repo-aaaaaaaaaa-01'], new Set())).toEqual([]);
     expect(leftoverRunTmpDirs([], new Set(['run-0123456789']))).toEqual([]);
+  });
+});
+
+describe('targetBranchHealth', () => {
+  let nextId = 1;
+  const broken = (data: Record<string, unknown>, ts = '2026-12-01T10:00:00.000Z') => ({
+    id: nextId++,
+    type: 'repo.target_broken',
+    ts,
+    data: {
+      repo: 'acme/app',
+      commit: 'c0ffee',
+      phase: 'verify',
+      command: 'npm test',
+      outputTail: 'FAIL test/a.test.ts',
+      ...data,
+    },
+  });
+  const fixed = (data: Record<string, unknown>, ts = '2026-12-01T11:00:00.000Z') => ({
+    id: nextId++,
+    type: 'repo.target_fixed',
+    ts,
+    data: { repo: 'acme/app', commit: 'beef01', brokenAt: '2026-12-01T10:00:00.000Z', ...data },
+  });
+
+  it('reads the two events it is told by', () => {
+    expect([...TARGET_HEALTH_EVENTS]).toEqual(['repo.target_broken', 'repo.target_fixed']);
+  });
+
+  it('is ok with no events', () => {
+    expect(targetBranchHealth([], 'acme/app')).toEqual({ status: 'ok' });
+  });
+
+  it('is broken after repo.target_broken, with its fields and its time', () => {
+    const e = broken({ phase: 'setup', command: 'npm ci' }, '2026-12-02T08:30:00.000Z');
+    expect(targetBranchHealth([e], 'acme/app')).toEqual({
+      status: 'broken',
+      commit: 'c0ffee',
+      phase: 'setup',
+      command: 'npm ci',
+      outputTail: 'FAIL test/a.test.ts',
+      since: '2026-12-02T08:30:00.000Z',
+    });
+  });
+
+  it('is ok once repo.target_fixed follows, broken again when it breaks once more', () => {
+    const first = broken({});
+    const back = fixed({});
+    expect(targetBranchHealth([first, back], 'acme/app')).toEqual({ status: 'ok' });
+    const again = broken({ commit: 'dead02' }, '2026-12-01T12:00:00.000Z');
+    expect(targetBranchHealth([first, back, again], 'acme/app')).toMatchObject({
+      status: 'broken',
+      commit: 'dead02',
+      since: '2026-12-01T12:00:00.000Z',
+    });
+  });
+
+  it('goes by event id, whatever order the events come in', () => {
+    const first = broken({});
+    const back = fixed({});
+    expect(targetBranchHealth([back, first], 'acme/app')).toEqual({ status: 'ok' });
+    const again = broken({ commit: 'dead02' });
+    expect(targetBranchHealth([again, back, first], 'acme/app')).toMatchObject({
+      status: 'broken',
+      commit: 'dead02',
+    });
+  });
+
+  it("is not told by another repo's events, nor by other events", () => {
+    const other = broken({ repo: 'acme/other' });
+    expect(targetBranchHealth([other], 'acme/app')).toEqual({ status: 'ok' });
+    const mine = broken({});
+    const otherFixed = fixed({ repo: 'acme/other' });
+    expect(targetBranchHealth([mine, otherFixed], 'acme/app')).toMatchObject({
+      status: 'broken',
+      commit: 'c0ffee',
+    });
+    expect(targetBranchHealth([other], 'acme/other')).toMatchObject({ status: 'broken' });
+    const unrelated = { id: nextId++, type: 'repo.trial', ts: mine.ts, data: { repo: 'acme/app' } };
+    expect(targetBranchHealth([mine, unrelated], 'acme/app')).toMatchObject({
+      status: 'broken',
+    });
+  });
+
+  it('skips events a field of which is missing or of another type', () => {
+    const good = broken({});
+    for (const data of [
+      { commit: undefined },
+      { commit: 42 },
+      { phase: 'deploy' },
+      { phase: undefined },
+      { command: null },
+      { outputTail: undefined },
+      { repo: undefined },
+    ]) {
+      expect(targetBranchHealth([broken(data)], 'acme/app')).toEqual({ status: 'ok' });
+      // A broken event that is skipped does not hide the one before it.
+      expect(targetBranchHealth([good, broken(data)], 'acme/app')).toMatchObject({
+        status: 'broken',
+        commit: 'c0ffee',
+      });
+    }
+    for (const data of [{ commit: undefined }, { brokenAt: 7 }, { repo: 1 }]) {
+      // A fixed event that is skipped leaves the branch broken.
+      expect(targetBranchHealth([good, fixed(data)], 'acme/app')).toMatchObject({
+        status: 'broken',
+      });
+    }
+  });
+});
+
+describe('baseline rechecks', () => {
+  it("names the worktree like a trial's, which the sweeps read and pick", () => {
+    const name = baselineRecheckWorktreeName('repo-0123456789', 'beef');
+    expect(name).toBe(`trial-repo-0123456789-${BASELINE_RECHECK_WORD}beef`);
+    expect(trialWorktreeRepo(name)).toBe('repo-0123456789');
+    // Never the name of a trial of the same repo.
+    expect(name).not.toBe(trialWorktreeName('repo-0123456789', 'beef'));
+    // Left over once the repo is neither trying nor rechecking; kept while it is.
+    expect(leftoverTrialWorktrees([name], new Set())).toEqual([name]);
+    expect(leftoverTrialWorktrees([name], new Set(['repo-0123456789']))).toEqual([]);
+    // Its temporary directory under tmp/ goes with the trials' sweep, never the Runs'.
+    expect(leftoverRunTmpDirs([name, 'run-0123456789'], new Set())).toEqual(['run-0123456789']);
+  });
+
+  it('tells rechecks apart by repo, commit, phase and command', () => {
+    const key = baselineRecheckKey('repo-a', 'c0ffee', 'verify', 'npm test');
+    expect(baselineRecheckKey('repo-a', 'c0ffee', 'verify', 'npm test')).toBe(key);
+    const others = [
+      baselineRecheckKey('repo-b', 'c0ffee', 'verify', 'npm test'),
+      baselineRecheckKey('repo-a', 'beef01', 'verify', 'npm test'),
+      baselineRecheckKey('repo-a', 'c0ffee', 'setup', 'npm test'),
+      baselineRecheckKey('repo-a', 'c0ffee', 'verify', 'npm run lint'),
+    ];
+    expect(new Set([key, ...others]).size).toBe(5);
+    // Separators inside the parts do not make two keys alike.
+    expect(baselineRecheckKey('a', 'b', 'verify', 'c d')).not.toBe(
+      baselineRecheckKey('a b', '', 'verify', 'c d'),
+    );
+  });
+
+  it("keeps the end of a failing command's output", () => {
+    expect(targetBrokenTail('short')).toBe('short');
+    const exact = 'x'.repeat(TARGET_BROKEN_TAIL_MAX);
+    expect(targetBrokenTail(exact)).toBe(exact);
+    const long = `${'a'.repeat(5000)}ERROR: the end`;
+    const cut = targetBrokenTail(long);
+    expect(cut.length).toBe(TARGET_BROKEN_TAIL_MAX);
+    expect(cut.startsWith('…')).toBe(true);
+    expect(cut.endsWith('ERROR: the end')).toBe(true);
+    expect(targetBrokenTail('0123456789', 5)).toBe('…6789');
+    // A cut between the halves of a surrogate pair drops the lone half.
+    expect(targetBrokenTail('a😀bcd', 5)).toBe('…bcd');
   });
 });
 

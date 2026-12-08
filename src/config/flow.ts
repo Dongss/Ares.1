@@ -4,10 +4,13 @@
 // which stage rounds are split into tasks and whether a template can split an L requirement at
 // all; also the overrides of Runs from issues, which proposals are accepted
 // automatically, how long the automatic scout backs off and which Runs it waits for, after how
-// many failed scouts in a row a human is notified, how long a failed Run of an issue or a local
-// proposal waits before it is redone (and whether a step of an iteration still is), how long a
-// Run or a scout waits for an agent that is out of quota or rate-limited, which agent a repo's
-// scout runs with when one is (its fallback agents), and how long a Run
+// many failed scouts in a row a human is notified, whether a repo's target branch is broken by
+// itself and how a Run's failed command is rechecked on its base commit (the recheck's
+// worktree, what tells one recheck from another, how much output is kept), how long a failed
+// Run of an issue or a local proposal waits before it is redone (and whether a step of an
+// iteration still is), how long a Run or a scout waits for an agent that is out of quota or
+// rate-limited, which agent a repo's scout runs with when one is (its fallback agents), and how
+// long a Run
 // waits for an agent that could not reach its API, when a human is told of an agent's outage (it
 // could not reach its API) and of its end, whether an agent is out of quota across its Runs and
 // scouts and when the quota is expected back, how often the Master looks at the clock to tell that
@@ -2768,6 +2771,166 @@ export function leftoverServiceContainers(
     const repo = trialRepoOf(name, TRIAL_SERVICE_CONTAINER_PREFIX);
     return repo === null || !trying.has(repo);
   });
+}
+
+/**
+ * The events that record whether a repo's target branch is broken by itself: a setup or verify
+ * command that failed in a Run failed as well on the Run's base commit, with none of the Run's
+ * changes (`repo.target_broken`), and the command passed again on a later commit of the target
+ * branch (`repo.target_fixed`). Global events (no Run), their `data.repo` the repo's name. What
+ * `targetBranchHealth` reads, and what the dashboard reloads the repos' health on.
+ */
+export const TARGET_HEALTH_EVENTS = ['repo.target_broken', 'repo.target_fixed'] as const;
+export type TargetHealthEvent = (typeof TARGET_HEALTH_EVENTS)[number];
+
+/** Which of a Run's commands failed on the target branch: its setup or a task's verify command. */
+export const TARGET_BROKEN_PHASES = ['setup', 'verify'] as const;
+export type TargetBrokenPhase = (typeof TARGET_BROKEN_PHASES)[number];
+
+/** The data of `repo.target_broken`. */
+export interface TargetBrokenEventData {
+  /** The repo's name. */
+  repo: string;
+  /** The target branch's commit the command failed on. */
+  commit: string;
+  phase: TargetBrokenPhase;
+  command: string;
+  /** The end of the command's output, masked (`maskSecrets`) and then cut (`targetBrokenTail`). */
+  outputTail: string;
+}
+
+/** The data of `repo.target_fixed`. */
+export interface TargetFixedEventData {
+  /** The repo's name. */
+  repo: string;
+  /** The target branch's commit the command passed on again. */
+  commit: string;
+  /** When the target branch was found broken: the time of the `repo.target_broken` this ends. */
+  brokenAt: string;
+}
+
+/**
+ * Whether a repo's target branch is broken by itself now (`targetBranchHealth`): ok, or broken
+ * on `commit` by the command `command` of `phase` since `since` (the time `repo.target_broken`
+ * was recorded), the end of its output `outputTail`.
+ */
+export type TargetHealth =
+  | { status: 'ok' }
+  | {
+      status: 'broken';
+      commit: string;
+      phase: TargetBrokenPhase;
+      command: string;
+      outputTail: string;
+      since: string;
+    };
+
+/** `data` of `repo.target_broken` when every field is there with its type, else null. */
+function targetBrokenData(data: Record<string, unknown>): TargetBrokenEventData | null {
+  const { repo, commit, phase, command, outputTail } = data;
+  if (typeof repo !== 'string' || typeof commit !== 'string' || typeof command !== 'string') {
+    return null;
+  }
+  if (typeof outputTail !== 'string') return null;
+  const known = TARGET_BROKEN_PHASES.find((p) => p === phase);
+  if (!known) return null;
+  return { repo, commit, phase: known, command, outputTail };
+}
+
+/** `data` of `repo.target_fixed` when every field is there with its type, else null. */
+function targetFixedData(data: Record<string, unknown>): TargetFixedEventData | null {
+  const { repo, commit, brokenAt } = data;
+  if (typeof repo !== 'string' || typeof commit !== 'string' || typeof brokenAt !== 'string') {
+    return null;
+  }
+  return { repo, commit, brokenAt };
+}
+
+/**
+ * Whether the target branch of the repo named `repo` is broken by itself now: by the latest of
+ * its `repo.target_broken` and `repo.target_fixed` (`TARGET_HEALTH_EVENTS` whose `data.repo` is
+ * `repo`), latest by event id, the order the store recorded them in, whatever order `events`
+ * come in. `repo.target_broken` makes it broken, with that event's commit, phase, command and
+ * output, since its time (`ts`); `repo.target_fixed`, or none of them, ok. An event a field of
+ * which is missing or of another type is skipped, as if it were not there. Read from the store
+ * each time, so a Master restart loses nothing; the engine and the dashboard both go by it.
+ */
+export function targetBranchHealth(
+  events: readonly Pick<EventRow, 'id' | 'type' | 'data' | 'ts'>[],
+  repo: string,
+): TargetHealth {
+  let latest: { id: number; health: TargetHealth } | undefined;
+  for (const e of events) {
+    if (latest && e.id <= latest.id) continue;
+    let health: TargetHealth | undefined;
+    if (e.type === 'repo.target_broken') {
+      const data = targetBrokenData(e.data);
+      if (data?.repo === repo) {
+        const { commit, phase, command, outputTail } = data;
+        health = { status: 'broken', commit, phase, command, outputTail, since: e.ts };
+      }
+    } else if (e.type === 'repo.target_fixed') {
+      if (targetFixedData(e.data)?.repo === repo) health = { status: 'ok' };
+    }
+    if (health) latest = { id: e.id, health };
+  }
+  return latest?.health ?? { status: 'ok' };
+}
+
+/**
+ * The longest `outputTail` of `repo.target_broken` (`targetBrokenTail`), in characters: the end
+ * of a failing command's output is where its error is, and an event is kept for good.
+ */
+export const TARGET_BROKEN_TAIL_MAX = 2000;
+
+/**
+ * The end of a command's output kept in `repo.target_broken`: `output` as it is when it is no
+ * longer than `max` (TARGET_BROKEN_TAIL_MAX), else its last characters after `…`, `max` in all.
+ * The same in every language, as event data is. Mask the output (`maskSecrets`) before cutting
+ * it, or part of a value is left.
+ */
+export function targetBrokenTail(output: string, max = TARGET_BROKEN_TAIL_MAX): string {
+  if (output.length <= max) return output;
+  if (max <= 0) return '';
+  let kept = output.slice(output.length - (max - 1));
+  // Cut between the halves of a surrogate pair: the lone low half goes too.
+  const first = kept.charCodeAt(0);
+  if (first >= 0xdc00 && first <= 0xdfff) kept = kept.slice(1);
+  return `…${kept}`;
+}
+
+/**
+ * The word that starts the random part of the name of a baseline recheck's worktree
+ * (`baselineRecheckWorktreeName`), telling it from a trial's of the same repo.
+ */
+export const BASELINE_RECHECK_WORD = 'recheck';
+
+/**
+ * The directory name under worktrees/ of a baseline recheck of the repo `repoId`: a Run's setup
+ * or verify command run again on the Run's base commit, in a clean worktree, to tell whether the
+ * target branch is broken by itself. Its temporary directory under tmp/ is named the same.
+ * Named like a trial's (`trialWorktreeName`, with `recheck` before the random `suffix`, a word
+ * without `-`), so that `trialWorktreeRepo` reads the repo from it, the trials' sweep
+ * (`leftoverTrialWorktrees`) removes those a Master left behind, and `leftoverRunTmpDirs` leaves
+ * its temporary directory to that sweep; and never like a trial's of the same repo. A repo
+ * rechecking now counts among those trying for that sweep, which would take its worktree too.
+ */
+export function baselineRecheckWorktreeName(repoId: string, suffix: string): string {
+  return trialWorktreeName(repoId, `${BASELINE_RECHECK_WORD}${suffix}`);
+}
+
+/**
+ * What tells one baseline recheck from another: the repo (its id), the commit, the phase and the
+ * command. The same key is rechecked once, its result kept, and Runs failing alike meanwhile
+ * share the recheck under way.
+ */
+export function baselineRecheckKey(
+  repoId: string,
+  commit: string,
+  phase: TargetBrokenPhase,
+  command: string,
+): string {
+  return JSON.stringify([repoId, commit, phase, command]);
 }
 
 function stripUndefined<T extends object>(obj: T | undefined): Partial<T> {
