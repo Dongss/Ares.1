@@ -34,7 +34,7 @@ import {
   replyTimeoutHours,
   repoDeliversByPr,
   rollbackTarget,
-  TARGET_HEALTH_EVENTS,
+  TARGET_REPAIR_DUE_EVENTS,
   TARGET_REPAIR_FILED_EVENT,
   type TargetRepairBasis,
   type TargetRepairFiledEventData,
@@ -1284,14 +1284,11 @@ export class IssueBridge {
 
   /**
    * The events whether a repo's issue to fix its target branch is due goes by
-   * (`targetRepairDue`): every repo's `repo.target_broken` and `repo.target_fixed`, and the
-   * requirements filed to fix them.
+   * (`TARGET_REPAIR_DUE_EVENTS`), every repo's.
    */
   private targetRepairEvents(): EventRow[] {
     const store = this.deps.store;
-    return [...TARGET_HEALTH_EVENTS, TARGET_REPAIR_FILED_EVENT].flatMap((type) =>
-      store.listEventsOfType(type, ''),
-    );
+    return TARGET_REPAIR_DUE_EVENTS.flatMap((type) => store.listEventsOfType(type, ''));
   }
 
   /**

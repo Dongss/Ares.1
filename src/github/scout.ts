@@ -1773,11 +1773,20 @@ export type ProposalIteration = Pick<Iteration, 'id' | 'title' | 'status' | 'chi
 
 /**
  * Where a local proposal came from, the first thing its line in the scout's list says: written by
- * a human, proposed by a scout and edited by a human since, or proposed by a scout as it stands.
- * The first two show where the human wants to go (see humanProposalsText).
+ * a human, proposed by a scout and edited by a human since, proposed by a scout as it stands, or
+ * opened by the Master to fix the target branch (edited by a human or not). The first two show
+ * where the human wants to go (see humanProposalsText).
  */
 function proposalSourcePart(p: Pick<Proposal, 'author' | 'editedAt'>): string {
   if (p.author === 'human') return t({ zh: '人写的', en: 'written by a human' });
+  if (p.author === 'master') {
+    return p.editedAt
+      ? t({
+          zh: 'Master 为修复目标分支建的，被人改过',
+          en: 'opened by the Master to fix the target branch, edited by a human',
+        })
+      : t({ zh: 'Master 为修复目标分支建的', en: 'opened by the Master to fix the target branch' });
+  }
   return p.editedAt
     ? t({ zh: '侦察提的，被人改过', en: 'proposed by a scout, edited by a human' })
     : t({ zh: '侦察提的', en: 'proposed by a scout' });
@@ -1882,10 +1891,10 @@ function failedProposalLine(p: Proposal, iteration: ProposalIteration | undefine
  * those given up after their Runs failed every attempt, with why each attempt failed. Pending and
  * accepted proposals carry their next steps (see nextSteps), so that the scout proposes the next
  * step of a large capability once the one before it is done. Each line says first where its
- * proposal came from (`proposalSourcePart`): written by a human, a scout's edited by a human, or a
- * scout's, since the human's ones show where the human wants to go. `proposals` are newest first;
- * each was written by a scout of the Master or by a human on its dashboard, and decided there, so
- * all of them are trusted. `iterations` are the repo's: the steps of the one under way are left
+ * proposal came from (`proposalSourcePart`): written by a human, a scout's edited by a human, a
+ * scout's, or the Master's own to fix the target branch, since the human's ones show where the
+ * human wants to go. `proposals` are newest first; each was written by a scout of the Master, by
+ * the Master itself or by a human on its dashboard, and decided there, so all of them are trusted. `iterations` are the repo's: the steps of the one under way are left
  * out, as the iteration's own digest lists them (`iterationDigest`); the steps of one rejected as
  * a whole make one entry, the iteration a scout planned with the titles of its steps (those a
  * human wrote or edited saying so) and the reason; the steps of one that ended are listed as the

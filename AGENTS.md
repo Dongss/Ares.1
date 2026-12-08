@@ -252,7 +252,9 @@ test/
     when a
     human let one through all the same, having paused or retried it since its latest
     `run.waiting_target` (`targetWaitLifted`), when a requirement to fix it is due, one for each
-    time broken (`targetRepairDue` / `targetRepairBasis`), and the events that record filing and
+    time broken (`targetRepairDue` / `targetRepairBasis`, by `TARGET_REPAIR_DUE_EVENTS`), whether
+    a local proposal to fix it is still open (`targetRepairProposalOpen`), and the events that
+    record filing and
     closing one (`repo.target_repair_filed` / `repo.target_repair_closed`:
     `targetRepairFiledData` / `targetRepairClosedData` / `targetRepairsFiled`), and how a Run's
     failed command is rechecked on its

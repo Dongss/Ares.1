@@ -486,12 +486,13 @@ export type ProposalRedo = 'pending' | 'exhausted';
 
 /**
  * Who wrote a local proposal: scout, a scout proposed it (every proposal recorded before humans
- * could write one included); human, a human wrote it (POST /api/proposals). A human's proposal
- * left pending is the human's to start: auto-accept does not take it, and it does not hold the
- * automatic scout back (`authorDecides` in src/config/flow.ts). Part of the API, the same in
- * every language.
+ * could write one included); human, a human wrote it (POST /api/proposals); master, the Master
+ * opened it by itself to fix the repo's target branch broken by itself (`targetRepair` set). A
+ * human's proposal left pending is the human's to start: auto-accept does not take it, and it
+ * does not hold the automatic scout back (`authorDecides` in src/config/flow.ts). Part of the
+ * API, the same in every language.
  */
-export const PROPOSAL_AUTHORS = ['scout', 'human'] as const;
+export const PROPOSAL_AUTHORS = ['scout', 'human', 'master'] as const;
 export type ProposalAuthor = (typeof PROPOSAL_AUTHORS)[number];
 
 /**

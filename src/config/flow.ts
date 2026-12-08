@@ -3221,6 +3221,13 @@ export function targetRepairBasis(
 }
 
 /**
+ * The types of the events whether a requirement to fix a repo's target branch is due goes by
+ * (`targetRepairDue`): its health (`repo.target_broken`, `repo.target_fixed`) and the
+ * requirements filed to fix it (`repo.target_repair_filed`).
+ */
+export const TARGET_REPAIR_DUE_EVENTS = [...TARGET_HEALTH_EVENTS, TARGET_REPAIR_FILED_EVENT];
+
+/**
  * The requirement to fix the target branch of the repo named `repo` that is due now, or null for
  * none: one is due only while the branch is broken by itself (`targetRepairBasis`), the repo has
  * no requirement to fix it still open (`repairOpen`: an issue with the hidden marker not closed, a
@@ -3241,6 +3248,26 @@ export function targetRepairDue(
   if (!basis) return null;
   const filed = targetRepairsFiled(events, repo).some((d) => d.brokenAt === basis.brokenAt);
   return filed ? null : basis;
+}
+
+/**
+ * Whether a proposal of the local backlog is a requirement to fix its repo's target branch
+ * (`targetRepair` set) that is still open, so that the repo gets no other (`targetRepairDue`'s
+ * `repairOpen`): pending, waiting for a human or for auto-accept; or accepted and not over, its
+ * latest Run (`run`, null for none) not finished, or failed with a redo to come (the failure not
+ * recorded yet, or recorded with attempts left). It is over once its Run completed, a human
+ * rejected it, its Runs failed until the attempts were used up (failed), a human terminated its
+ * Run or its assessment dropped it.
+ */
+export function targetRepairProposalOpen(
+  p: Pick<Proposal, 'targetRepair' | 'status' | 'redo'>,
+  run: Pick<Run, 'status'> | null,
+): boolean {
+  if (p.targetRepair === null) return false;
+  if (p.status === 'pending') return true;
+  if (p.status !== 'accepted') return false;
+  if (!run || !FINISHED_RUN_STATUSES.includes(run.status)) return true;
+  return run.status === 'failed' && p.redo !== 'exhausted';
 }
 
 /**

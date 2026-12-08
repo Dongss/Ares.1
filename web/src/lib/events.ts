@@ -728,7 +728,14 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
           });
     }
     case 'proposal.created': {
-      // Only a human's requirement is recorded so; a scout's proposals are told by scout.completed.
+      // A human's requirement, or the Master's own to fix the target branch; a scout's proposals
+      // are told by scout.completed.
+      if (d.author === 'master') {
+        return t({
+          zh: `${repoOf(event)} 的目标分支坏了，Master 在本地提案里建了一条修复它的提案`,
+          en: `The target branch of ${repoOf(event)} is broken; the Master added a proposal to fix it to the local backlog`,
+        });
+      }
       const written = t({
         zh: `有人给 ${repoOf(event)} 写了一条需求`,
         en: `A human wrote a requirement for ${repoOf(event)}`,
@@ -762,15 +769,26 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
     case 'proposal.accepted': {
       const runId = str(d.runId);
       const auto = event.type === 'proposal.auto_accepted';
+      const repair = d.targetRepair === true;
       const accepted = auto
-        ? t({
-            zh: `自动采纳了 ${repoOf(event)} 的一条本地提案`,
-            en: `Accepted a local proposal of ${repoOf(event)} automatically`,
-          })
-        : t({
-            zh: `采纳了 ${repoOf(event)} 的一条本地提案`,
-            en: `Accepted a local proposal of ${repoOf(event)}`,
-          });
+        ? repair
+          ? t({
+              zh: `自动采纳了 ${repoOf(event)} 修复目标分支的本地提案（不占当天的自动采纳额度）`,
+              en: `Accepted the local proposal to fix the target branch of ${repoOf(event)} automatically (not counted toward today's auto-accept limit)`,
+            })
+          : t({
+              zh: `自动采纳了 ${repoOf(event)} 的一条本地提案`,
+              en: `Accepted a local proposal of ${repoOf(event)} automatically`,
+            })
+        : repair
+          ? t({
+              zh: `采纳了 ${repoOf(event)} 修复目标分支的本地提案`,
+              en: `Accepted the local proposal to fix the target branch of ${repoOf(event)}`,
+            })
+          : t({
+              zh: `采纳了 ${repoOf(event)} 的一条本地提案`,
+              en: `Accepted a local proposal of ${repoOf(event)}`,
+            });
       return runId
         ? t({
             zh: `${accepted}，用它的正文建了 Run ${runId}`,

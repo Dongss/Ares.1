@@ -43,12 +43,21 @@ export function spentToday(store: Store, repoId: string): number {
   return scouts + runs + local;
 }
 
-/** Proposals of the repo accepted without a human today. */
+/**
+ * Proposals of the repo accepted without a human today, toward `auto_accept.max_per_day`. A
+ * requirement to fix the repo's target branch accepted without a human is recorded with
+ * `targetRepair: true` in its event (`proposal.auto_accepted` of the local backlog) and is not
+ * counted: it is accepted whatever that limit, so as not to keep the repo standing still, and
+ * leaves the day's count to the other proposals.
+ */
 export function autoAcceptedToday(store: Store, repoName: string): number {
   const since = startOfToday();
   return AUTO_ACCEPTED_EVENTS.reduce(
     (n, type) =>
-      n + store.listEventsOfType(type, since).filter((e) => e.data.repo === repoName).length,
+      n +
+      store
+        .listEventsOfType(type, since)
+        .filter((e) => e.data.repo === repoName && e.data.targetRepair !== true).length,
     0,
   );
 }

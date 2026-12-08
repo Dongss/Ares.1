@@ -3,8 +3,9 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ConfigView } from '../src/api/types.js';
 import type { ProposalSource } from '../src/backlog/scouting.js';
-import { REDO_BACKOFF_MAX_HOURS } from '../src/config/flow.js';
+import { REDO_BACKOFF_MAX_HOURS, startOrder } from '../src/config/flow.js';
 import { backlogConfigKey } from '../src/config/load.js';
+import { writeRepoEnv } from '../src/config/repo-env.js';
 import type { BacklogRepoConfig } from '../src/config/schema.js';
 import { InvalidInputError, InvalidStateError } from '../src/engine/engine.js';
 import { type IterationUpdate, type PlannedIteration, proposalGoal } from '../src/github/scout.js';
@@ -1358,6 +1359,277 @@ describe('local backlog: redo after a failure', () => {
     expect(given).toContain(`  Attempt 2 (Run ${second.id}, failed in the "Coding" stage): `);
 
     const text = [second.goal, waiting, refused, given].join('\n');
+    expect(text).not.toMatch(/[一-鿿]/);
+  });
+});
+
+describe('local backlog: the proposal to fix a target branch broken by itself', () => {
+  const CHECK = 'grep -q ok feature.txt';
+
+  /** Records main broken by itself on its head, as a Run's recheck finding it would. */
+  const breakMain = (t: Harness, data: Record<string, unknown> = {}) =>
+    t.master.store.event(null, 'repo.target_broken', {
+      repo: 'demo',
+      commit: git(t.repoDir, 'rev-parse', 'main'),
+      phase: 'verify',
+      command: CHECK,
+      outputTail: 'grep: feature.txt: No such file or directory\n',
+      ...data,
+    });
+  const filed = (t: Harness) => eventData(t, 'repo.target_repair_filed');
+  /** The repo's proposals to fix its target branch, oldest first. */
+  const repairs = (t: Harness) => proposalsOf(t).filter((p) => p.targetRepair !== null);
+  const onlyRepair = (t: Harness): Proposal => {
+    const all = repairs(t);
+    expect(all).toHaveLength(1);
+    const [p] = all;
+    if (!p) throw new Error('no proposal to fix main');
+    return p;
+  };
+
+  /** Today's automatic spending is $5 already: a scout cost that much. */
+  const spendToday = (t: Harness) => {
+    const store = t.master.store;
+    const scout = store.createScout({
+      repoId: t.repo.id,
+      issuesRepo: '',
+      trigger: 'auto',
+      agentId: 'scout',
+      model: 'scout',
+      logPath: '',
+    });
+    store.updateScout(scout.id, {
+      status: 'completed',
+      costUsd: 5,
+      endedAt: new Date().toISOString(),
+    });
+  };
+
+  it('files one proposal for a time broken, told by its targetRepair and masked, across polls, another failing command and a restart', async () => {
+    const t = await start(config({ maxRisk: 'none' }));
+    t.scripts.scout = () => ({ structured: { gaps: [], proposals: [] } });
+    const secret = 'sk-local-1a2b3c4d5e';
+    writeRepoEnv(t.master.paths, t.repo.id, { TOKEN: secret });
+    // As the event keeps it: masked and cut already; the value set since is masked when filed.
+    const tail = 'FAIL src/a.test.ts\nTOKEN=*** was refused\n';
+    const broken = breakMain(t, { outputTail: `${tail}retrying with ${secret}\n` });
+    const commit = String(broken.data.commit);
+    // Right away, not at the next poll.
+    await waitFor(() => repairs(t).length === 1, 'the proposal to fix main');
+    await t.master.backlog.poll();
+    await t.master.backlog.poll();
+
+    const p = onlyRepair(t);
+    expect(p).toMatchObject({
+      author: 'master',
+      scoutId: null,
+      status: 'pending',
+      title: `修复目标分支：${CHECK} 在 ${commit.slice(0, 8)} 上失败`,
+      category: 'bug',
+      size: 'S',
+      risk: 'low',
+      targetRepair: { brokenAt: broken.ts, commit, phase: 'verify', command: CHECK },
+    });
+    expect(p.evidence).toContain(`坏了的提交：${commit}（目标分支 main）`);
+    expect(p.what).toContain(`让检查命令 \`${CHECK}\` 在目标分支 main 上重新通过`);
+    expect(p.what).toContain(tail);
+    expect(p.what).toContain('retrying with ***');
+    expect(p.what).toContain('只修复让这条命令在目标分支上通过所需的改动');
+    expect(JSON.stringify(p)).not.toContain(secret);
+    expect(filed(t)).toEqual([
+      {
+        repo: 'demo',
+        brokenAt: broken.ts,
+        commit,
+        phase: 'verify',
+        command: CHECK,
+        source: 'backlog',
+        proposalId: p.id,
+        auto: false,
+      },
+    ]);
+    expect(eventData(t, 'proposal.created')).toEqual([
+      { repo: 'demo', proposalId: p.id, author: 'master', targetRepair: true },
+    ]);
+    // Waiting for a human: auto-accept is off.
+    expect(t.master.store.listRuns()).toEqual([]);
+    expect(gh.calls).toEqual([]);
+
+    // Another command found failing meanwhile: the same time broken.
+    breakMain(t, { command: 'npm run lint', repeated: true });
+    await t.master.backlog.poll();
+    expect(repairs(t)).toHaveLength(1);
+
+    // The scout is told where it came from.
+    await scoutByHand(t);
+    expect(lastScoutPrompt(t)).toContain(`- ${p.id} ${p.title}（Master 为修复目标分支建的）`);
+
+    // A new Master files none again.
+    await t.close();
+    const again = await harness({
+      agents: AGENTS,
+      config: config({ maxRisk: 'none' }),
+      github: gh,
+      home: t.home,
+      repoDir: t.repoDir,
+    });
+    h = again;
+    await again.master.backlog.poll();
+    expect(repairs(again)).toHaveLength(1);
+    expect(filed(again)).toHaveLength(1);
+
+    // A human accepts it on the dashboard: its Run fixes the target branch.
+    const accepted = again.master.backlog.accept(p.id);
+    expect(accepted).toMatchObject({ status: 'accepted', auto: false });
+    expect(again.master.store.getRun(accepted.runId ?? '')).toMatchObject({ fixesTarget: true });
+    expect(eventData(again, 'proposal.accepted')).toEqual([
+      { repo: 'demo', proposalId: p.id, runId: accepted.runId, targetRepair: true },
+    ]);
+  });
+
+  it('files none while the work switch is off, and files it once it is on', async () => {
+    const t = await start();
+    t.master.store.setWorking(false);
+    breakMain(t);
+    await t.master.backlog.poll();
+    expect(repairs(t)).toEqual([]);
+    expect(filed(t)).toEqual([]);
+
+    t.master.store.setWorking(true);
+    await waitFor(() => filed(t).length === 1, 'the proposal filed once work is on');
+    const p = onlyRepair(t);
+    expect(p).toMatchObject({ status: 'accepted', auto: true });
+    expect(t.master.store.getRun(p.runId ?? '')).toMatchObject({ fixesTarget: true });
+  });
+
+  it('accepts it at once under auto-accept, past max_per_day and counting nothing; its Run goes first, and its merge fixes main', async () => {
+    const t = await start(config({ maxRisk: 'low', maxPerDay: 1 }));
+    const { store, engine } = t.master;
+    // Today's auto-accept is used up already.
+    store.event(null, 'proposal.auto_accepted', {
+      repo: 'demo',
+      proposalId: 'proposal-earlier',
+      runId: 'run-earlier',
+    });
+    // A scout's proposal within auto-accept, left by it for tomorrow.
+    const scouts = store.createProposal({
+      ...proposal('低风险的', 'low'),
+      category: 'improvement',
+      repoId: t.repo.id,
+      scoutId: null,
+    });
+    engine.hold(true);
+    const other = t.run();
+    const broken = breakMain(t);
+    await t.master.backlog.poll();
+
+    const p = onlyRepair(t);
+    expect(p).toMatchObject({ status: 'accepted', auto: true });
+    expect(store.getProposal(scouts.id).status).toBe('pending');
+    expect(filed(t)).toEqual([expect.objectContaining({ proposalId: p.id, auto: true })]);
+    const fix = store.getRun(p.runId ?? '');
+    expect(fix.fixesTarget).toBe(true);
+    expect(eventData(t, 'proposal.auto_accepted')).toEqual([
+      expect.objectContaining({ proposalId: 'proposal-earlier' }),
+      { repo: 'demo', proposalId: p.id, runId: fix.id, targetRepair: true },
+    ]);
+    expect(demoStatus(t)?.autoAccept).toMatchObject({ maxPerDay: 1, usedToday: 1 });
+    // Queued after the other Run, it starts before it.
+    expect(startOrder(store.queuedRuns()).map((r) => r.id)).toEqual([fix.id, other.id]);
+
+    engine.hold(false);
+    await t.waitStatus(fix.id, 'completed');
+    // Its merge makes the command pass on main again: main is fixed, the other Run goes on.
+    await waitFor(
+      () => store.listEventsOfType('repo.target_fixed', '').length === 1,
+      'repo.target_fixed',
+    );
+    await waitFor(() => store.getRun(other.id).status !== 'queued', 'the other Run to go on');
+    expect(store.listEventsOfType('repo.target_broken', '').map((e) => e.ts)).toEqual([broken.ts]);
+    // Done: nothing more is filed.
+    await t.master.backlog.poll();
+    expect(repairs(t)).toHaveLength(1);
+  });
+
+  it('accepts one waiting for a human once auto-accept is turned on, still counting nothing', async () => {
+    const t = await start(config({ maxRisk: 'none', maxPerDay: 1 }));
+    const store = t.master.store;
+    store.event(null, 'proposal.auto_accepted', {
+      repo: 'demo',
+      proposalId: 'proposal-earlier',
+      runId: 'run-earlier',
+    });
+    breakMain(t);
+    await t.master.backlog.poll();
+    expect(onlyRepair(t).status).toBe('pending');
+    expect(store.listRuns()).toEqual([]);
+
+    writeFile(join(t.home, 'config.yaml'), config({ maxRisk: 'low', maxPerDay: 1 }));
+    t.master.configWatcher.reload();
+    await t.master.backlog.poll();
+    const p = onlyRepair(t);
+    expect(p).toMatchObject({ status: 'accepted', auto: true });
+    expect(store.getRun(p.runId ?? '')).toMatchObject({ fixesTarget: true });
+    expect(demoStatus(t)?.autoAccept.usedToday).toBe(1);
+    // Filed once, as waiting for a human.
+    expect(filed(t)).toEqual([expect.objectContaining({ auto: false })]);
+  });
+
+  it("leaves it to a human over today's budget, auto-accept or not", async () => {
+    const t = await start(config({ maxRisk: 'high', budget: 1 }));
+    spendToday(t);
+    breakMain(t);
+    await t.master.backlog.poll();
+    await t.master.backlog.poll();
+    expect(onlyRepair(t).status).toBe('pending');
+    expect(filed(t)).toEqual([expect.objectContaining({ auto: false })]);
+    expect(t.master.store.listRuns()).toEqual([]);
+  });
+
+  it('redoes a failed Run, and starts it over by hand, as Runs that still fix the target branch', async () => {
+    gh = new FakeGitHub();
+    h = await harness({
+      agents: AGENTS,
+      config: config({ maxRisk: 'low', maxAttempts: 2 }),
+      github: gh,
+      workflow: REDO_WORKFLOW,
+    });
+    const t = h;
+    t.scripts.coder = coderFailingOn([1, 2]);
+    const store = t.master.store;
+    breakMain(t);
+    await t.master.backlog.poll();
+    const p = onlyRepair(t);
+    const first = await t.waitStatus(p.runId ?? '', 'failed');
+    expect(first.fixesTarget).toBe(true);
+    await t.master.backlog.poll();
+    expect(store.getProposal(p.id)).toMatchObject({ status: 'accepted', redo: 'pending' });
+    elapseRedoWait(t);
+    await t.master.backlog.poll();
+    const second = store.getRun(store.getProposal(p.id).runId ?? '');
+    expect(second).toMatchObject({ fixesTarget: true });
+    expect(second.id).not.toBe(first.id);
+    await t.waitStatus(second.id, 'failed');
+    await t.master.backlog.poll();
+    expect(store.getProposal(p.id).status).toBe('failed');
+    // Given up for this time broken: none filed again, it is a human's to start over.
+    expect(repairs(t)).toHaveLength(1);
+
+    const restarted = await t.master.backlog.restart(p.id);
+    expect(store.getRun(restarted.runId ?? '')).toMatchObject({ fixesTarget: true });
+  });
+
+  it('speaks English without Chinese left', async () => {
+    const t = await start(`language: en\n${config({ maxRisk: 'none' })}`);
+    const broken = breakMain(t);
+    await t.master.backlog.poll();
+    const p = onlyRepair(t);
+    const commit = String(broken.data.commit);
+    expect(p.title).toBe(`Fix the target branch: \`${CHECK}\` fails on ${commit.slice(0, 8)}`);
+    expect(p.what).toContain(
+      'Only fix what it takes for this command to pass on the target branch',
+    );
+    const text = [p.title, p.why, p.what, ...p.evidence, ...p.acceptance].join('\n');
     expect(text).not.toMatch(/[一-鿿]/);
   });
 });

@@ -1471,7 +1471,8 @@ export interface BacklogStatus {
 
 /**
  * GET /api/proposals: a proposal of the local backlog, newest first. `author` says whether a
- * scout proposed it or a human wrote it (POST /api/proposals).
+ * scout proposed it, a human wrote it (POST /api/proposals) or the Master opened it to fix the
+ * repo's target branch (`targetRepair`).
  */
 export interface ProposalView extends Proposal {
   /** Name of its repo as registered on the dashboard. */

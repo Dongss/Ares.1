@@ -36,6 +36,11 @@ import {
   proposalRestartable,
   REPO_SOURCE_DEFAULTS,
   requirementSource,
+  TARGET_REPAIR_DUE_EVENTS,
+  TARGET_REPAIR_FILED_EVENT,
+  type TargetRepairFiledEventData,
+  targetRepairDue,
+  targetRepairProposalOpen,
 } from '../config/flow.js';
 import {
   backlogConfigKey,
@@ -43,10 +48,12 @@ import {
   type HomePaths,
   type LoadedConfig,
 } from '../config/load.js';
+import { repoSecretValues } from '../config/repo-env.js';
 import type { BacklogRepoConfig } from '../config/schema.js';
 import { type Engine, InvalidInputError, InvalidStateError } from '../engine/engine.js';
 import { goalWithEarlierAttempts } from '../engine/prompts.js';
 import { failedAttempt, LABELS } from '../github/issues.js';
+import { secretMasker } from '../github/redact.js';
 import {
   type IterationUpdate,
   localProposalDigest,
@@ -95,6 +102,7 @@ import {
   type Scouting,
   type ScoutWait,
 } from './scouting.js';
+import { targetRepairRequirement } from './target-repair.js';
 
 export interface LocalBacklogDeps {
   store: Store;
@@ -358,7 +366,12 @@ interface RemoteRound {
  *   (`github.error`, `repeated` from the second failure in a row of the repo) and tried again next
  *   round; a round whose fetch failed does not push. The events carry `platform: 'git'` and the remote's name (`remoteName`). The dashboard
  *   shows the last pull and push, a divergence not merged yet and the latest failure (`status`,
- *   its `remoteSync`).
+ *   its `remoteSync`);
+ * - target repair: once the repo's target branch is found broken by itself, the Master files one
+ *   proposal to fix it (`fileTargetRepair`, author master, told by its `targetRepair`), accepted
+ *   at once under the repo's auto-accept whatever its limits on risk, size and today's count;
+ *   its Runs fix the target branch (`Run.fixesTarget`): they do not wait for the fix, and go
+ *   before the repo's other Runs.
  * Polls on its own timer (`backlog.poll_minutes`), whether or not GitHub is configured. Accepting
  * without a human, starting the next steps of iterations and automatic scouts only happen while
  * the work switch is on; the pulling and pushing happen either way.
@@ -484,7 +497,8 @@ export class LocalBacklog {
    * branch (`pullRemote`), and the templates are read again where that moved one. Then repo by
    * repo: record the failed Runs of proposals and (while the work switch is on) redo those whose
    * wait is over, follow the iterations (and, while the work switch is on, start the steps whose
-   * dependencies are done), then accept the pending proposals and iterations auto-accept takes,
+   * dependencies are done), then file the proposal to fix the target branch if one is due
+   * (`fileTargetRepair`), then accept the pending proposals and iterations auto-accept takes,
    * then start a scout where the repo is idle. Last the repos with `push` push their target
    * branch to their remote (`pushRemote`), the Runs merged this round included. A repo that is
    * misconfigured or not registered on the dashboard is skipped, with the reason kept as why it
@@ -545,6 +559,14 @@ export class LocalBacklog {
             reason: t({ zh: '工作开关已关闭', en: 'The work switch is off' }),
           });
           continue;
+        }
+        try {
+          // Before accepting: under auto-accept it gets its Run this round, before the scouts'
+          // proposals.
+          this.fileTargetRepair(setup.repo, setup.cfg);
+        } catch (err) {
+          failed = true;
+          this.report(err);
         }
         try {
           this.acceptWithinLimits(setup.repo, setup.cfg);
@@ -788,16 +810,18 @@ export class LocalBacklog {
    * used up, and those the settings take since they were loosened. Uses the risk and size the
    * scout gave them; an iteration goes by its riskiest and largest step (`iterationKind`), and is
    * accepted as a whole, counting once. The steps of an iteration are not proposals of their own,
-   * and a human's draft is theirs to start (`authorDecides`).
+   * and a human's draft is theirs to start (`authorDecides`). The proposals to fix the target
+   * branch go first, by their own rule (`acceptTargetRepairs`).
    */
   private acceptWithinLimits(repo: Repo, cfg: BacklogRepoConfig): void {
     if (cfg.auto_accept.max_risk === 'none') return;
+    this.acceptTargetRepairs(repo, cfg);
     const store = this.deps.store;
     const waiting: { at: string; kind: ProposalKind; accept: () => void }[] = [
       // Newest first as listed.
       ...store
         .listProposals({ repoId: repo.id, status: 'pending' })
-        .filter((p) => p.iterationId === null && !authorDecides(p))
+        .filter((p) => p.iterationId === null && p.targetRepair === null && !authorDecides(p))
         .reverse()
         .map((p) => ({
           at: p.createdAt,
@@ -820,6 +844,130 @@ export class LocalBacklog {
       if (!isAutoAcceptable(w.kind, cfg.auto_accept)) continue;
       if (!mayAutoAccept(store, repo, cfg)) return;
       w.accept();
+    }
+  }
+
+  // ---- the target branch broken by itself ------------------------------------
+
+  /**
+   * File the proposal to fix the target branch of the repo named `name` if one is due, and accept
+   * it if auto-accept takes it, now rather than at the next poll: the Master calls it when
+   * `repo.target_broken` is recorded. Nothing while the work switch is off (turning it on polls,
+   * which files it), nor for a repo not in backlog.repos or that the Master cannot work on (the
+   * poll keeps why). A failure is reported, and the next poll tries again.
+   */
+  fileTargetRepairNow(name: string): Promise<void> {
+    return this.serial(async () => {
+      if (this.stopping || !this.deps.store.working) return;
+      let setup: { repo: Repo; cfg: BacklogRepoConfig };
+      try {
+        setup = this.repoSetup(name);
+      } catch {
+        return;
+      }
+      try {
+        this.fileTargetRepair(setup.repo, setup.cfg);
+        this.acceptTargetRepairs(setup.repo, setup.cfg);
+      } catch (err) {
+        this.report(err);
+      }
+    });
+  }
+
+  /**
+   * File the proposal to fix the repo's target branch, broken by itself, when one is due
+   * (`targetRepairDue`): one per time broken, and none while the repo has one still open
+   * (`targetRepairProposalOpen`). Its title and texts are `targetRepairRequirement`'s, with the
+   * values of the repo's variables and what its secret files hold masked; it is of author master
+   * and no scout, so that auto-accept may take it (`authorDecides` keeps only a human's drafts
+   * back), and its `targetRepair` records the time broken, commit, phase and command it is for. In
+   * one transaction with `proposal.created` (`targetRepair: true`) and repo.target_repair_filed
+   * (source backlog, the proposal's id, and whether auto-accept takes it: the repo's max_risk is
+   * not none and the day's budget not spent). It is left pending: `acceptTargetRepairs` accepts it
+   * right after, under that rule, or a human on the dashboard. Whether one was filed for this time
+   * broken is read from the store, so a Master restart files none twice.
+   */
+  private fileTargetRepair(repo: Repo, cfg: BacklogRepoConfig): void {
+    const store = this.deps.store;
+    const open = store
+      .listProposals({ repoId: repo.id, status: ['pending', 'accepted'] })
+      .some((p) => p.targetRepair !== null && targetRepairProposalOpen(p, this.latestRun(p)));
+    const events = TARGET_REPAIR_DUE_EVENTS.flatMap((type) => store.listEventsOfType(type, ''));
+    const basis = targetRepairDue(events, repo.name, open);
+    if (!basis) return;
+    const auto = cfg.auto_accept.max_risk !== 'none' && !overBudget(store, repo, cfg);
+    const mask = secretMasker(repoSecretValues(this.deps.paths, repo.id));
+    const text = targetRepairRequirement(
+      basis,
+      { repo: repo.name, targetBranch: repo.targetBranch },
+      mask,
+    );
+    const { brokenAt, commit, phase, command } = basis;
+    store.tx(() => {
+      const p = store.createProposal({
+        repoId: repo.id,
+        scoutId: null,
+        author: 'master',
+        title: mask(text.title),
+        category: text.category,
+        size: text.size,
+        risk: text.risk,
+        why: mask(text.why),
+        evidence: text.evidence.map(mask),
+        what: mask(text.what),
+        acceptance: text.acceptance.map(mask),
+        targetRepair: { brokenAt, commit, phase, command },
+      });
+      store.event(null, 'proposal.created', {
+        repo: repo.name,
+        proposalId: p.id,
+        author: p.author,
+        targetRepair: true,
+      });
+      const filed: TargetRepairFiledEventData = {
+        repo: repo.name,
+        brokenAt,
+        commit,
+        phase,
+        command,
+        source: 'backlog',
+        proposalId: p.id,
+        auto,
+      };
+      store.event(null, TARGET_REPAIR_FILED_EVENT, { ...filed });
+    });
+  }
+
+  /**
+   * Accept, oldest first, the repo's proposals to fix its target branch still pending
+   * (`targetRepair` set), while its auto-accept is on (max_risk not none) and the day's budget is
+   * not spent: whatever the limits on risk, size and today's count, which they do not count
+   * toward (their `proposal.auto_accepted` has `targetRepair: true`, which `autoAcceptedToday`
+   * skips), so that the repo does not stand still waiting for a human. Those filed while it was
+   * off, or with the budget spent, are accepted once the settings or the next day allow.
+   */
+  private acceptTargetRepairs(repo: Repo, cfg: BacklogRepoConfig): void {
+    if (cfg.auto_accept.max_risk === 'none') return;
+    const store = this.deps.store;
+    const waiting = store
+      .listProposals({ repoId: repo.id, status: 'pending' })
+      .filter((p) => p.targetRepair !== null && p.iterationId === null)
+      // Newest first as listed.
+      .reverse();
+    for (const p of waiting) {
+      if (overBudget(store, repo, cfg)) return;
+      this.acceptProposal(p, repo, cfg, true);
+    }
+  }
+
+  /** The latest Run of a proposal (`runId`); null for none, or once it is gone. */
+  private latestRun(p: Pick<Proposal, 'runId'>): Run | null {
+    if (!p.runId) return null;
+    try {
+      return this.deps.store.getRun(p.runId);
+    } catch (err) {
+      if (err instanceof NotFoundError) return null;
+      throw err;
     }
   }
 
@@ -1083,10 +1231,13 @@ export class LocalBacklog {
 
   /**
    * Every proposal of its own is accepted here, by a human or not: a Run whose goal is the
-   * proposal's text (createProposalRun), recorded on the proposal.
+   * proposal's text (createProposalRun), recorded on the proposal. The event of one to fix the
+   * target branch says so (`targetRepair: true`): accepted without a human, it does not count
+   * toward today's auto-accepts (`autoAcceptedToday`).
    */
   private acceptProposal(p: Proposal, repo: Repo, cfg: BacklogRepoConfig, auto: boolean): Proposal {
-    const run = this.createProposalRun(repo, cfg, proposalGoal(p));
+    const fixesTarget = p.targetRepair !== null;
+    const run = this.createProposalRun(repo, cfg, proposalGoal(p), fixesTarget);
     const store = this.deps.store;
     return store.tx(() => {
       const accepted = store.updateProposal(p.id, {
@@ -1099,6 +1250,7 @@ export class LocalBacklog {
         repo: repo.name,
         proposalId: p.id,
         runId: run.id,
+        ...(fixesTarget ? { targetRepair: true } : {}),
       });
       return accepted;
     });
@@ -1108,8 +1260,16 @@ export class LocalBacklog {
    * The Run of a proposal, of its own or a step of an iteration: the repo's template, the goal
    * (the proposal's text, `proposalGoal`, with why the earlier attempts failed for a redo), and no
    * approval before merging when `auto_merge` is on (the other gates of the template stay).
+   * `fixesTarget`: the proposal is the one the Master filed to fix the repo's target branch
+   * (`Proposal.targetRepair`), so the Run does not wait for the fix and goes before the repo's
+   * other Runs (`Run.fixesTarget`); its redos and restarts too.
    */
-  private createProposalRun(repo: Repo, cfg: BacklogRepoConfig, goal: string): Run {
+  private createProposalRun(
+    repo: Repo,
+    cfg: BacklogRepoConfig,
+    goal: string,
+    fixesTarget: boolean,
+  ): Run {
     return this.deps.engine.createRun({
       repo: repo.name,
       template: cfg.template,
@@ -1118,6 +1278,7 @@ export class LocalBacklog {
         findTemplate(this.cfg, repo.name, cfg.template)?.template,
         cfg.auto_merge,
       ),
+      fixesTarget,
     });
   }
 
@@ -1268,6 +1429,7 @@ export class LocalBacklog {
       repo,
       cfg,
       goalWithEarlierAttempts(proposalGoal(p), p.failures),
+      p.targetRepair !== null,
     );
     store.tx(() => {
       store.updateProposal(p.id, { runId: run.id, attempt, redo: null });
@@ -1310,6 +1472,7 @@ export class LocalBacklog {
       repo,
       cfg,
       goalWithEarlierAttempts(proposalGoal(p), p.failures),
+      p.targetRepair !== null,
     );
     try {
       return store.tx(() => {
@@ -1651,7 +1814,8 @@ export class LocalBacklog {
     const what = child.closeout
       ? `${p.what.trimEnd()}\n\n${closeoutSuggestions(store, iteration, child)}`
       : p.what;
-    const run = this.createProposalRun(repo, cfg, proposalGoal({ ...p, what }));
+    // A step of an iteration is a scout's plan, never the fix of the target branch.
+    const run = this.createProposalRun(repo, cfg, proposalGoal({ ...p, what }), false);
     store.updateProposal(p.id, what === p.what ? { runId: run.id } : { runId: run.id, what });
   }
 

@@ -380,12 +380,13 @@ export class Master {
   /**
    * Has the source of the repo named `repoName`'s requirements (`requirementSource`) file the
    * requirement to fix its target branch if one is due, in the background: GitHub's or GitLab's
-   * bridge opens an issue. A repo of no source gets none.
+   * bridge opens an issue, the local backlog adds a proposal. A repo of no source gets none.
    */
   private fileTargetRepair(repoName: string): void {
     const source = requirementSource(this.config.master, repoName);
     if (source === 'github') void this.issues.fileTargetRepairNow(repoName);
     else if (source === 'gitlab') void this.gitlabIssues.fileTargetRepairNow(repoName);
+    else if (source === 'backlog') void this.backlog.fileTargetRepairNow(repoName);
   }
 
   /**

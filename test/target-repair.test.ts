@@ -12,6 +12,7 @@ import {
   targetRepairClosedData,
   targetRepairDue,
   targetRepairFiledData,
+  targetRepairProposalOpen,
   targetRepairsFiled,
 } from '../src/config/flow.js';
 import {
@@ -25,6 +26,7 @@ import {
 } from '../src/github/issues.js';
 import { proposalGoal } from '../src/github/scout.js';
 import { setLang } from '../src/i18n.js';
+import type { Proposal, RunStatus } from '../src/store/types.js';
 
 const HAN = /\p{Script=Han}/u;
 
@@ -272,6 +274,51 @@ describe('targetRepairDue', () => {
     expect(targetRepairDue([first, bad], 'acme/app', false)).not.toBeNull();
     const earlier = filed({ brokenAt: '2026-11-30T10:00:00.000Z' });
     expect(targetRepairDue([first, earlier], 'acme/app', false)).not.toBeNull();
+  });
+});
+
+describe('targetRepairProposalOpen', () => {
+  const repair = {
+    brokenAt: '2026-12-01T10:00:00.000Z',
+    commit: 'c0ffee0123456789',
+    phase: 'verify',
+    command: 'npm test',
+  } as const;
+  const proposal = (patch: Partial<Pick<Proposal, 'status' | 'redo' | 'targetRepair'>> = {}) => ({
+    targetRepair: repair,
+    status: 'accepted' as const,
+    redo: null,
+    ...patch,
+  });
+  const run = (status: RunStatus) => ({ status });
+
+  it('is open while pending, or accepted with its Run not finished', () => {
+    expect(targetRepairProposalOpen(proposal({ status: 'pending' }), null)).toBe(true);
+    expect(targetRepairProposalOpen(proposal(), null)).toBe(true);
+    expect(targetRepairProposalOpen(proposal(), run('queued'))).toBe(true);
+    expect(targetRepairProposalOpen(proposal(), run('running'))).toBe(true);
+    expect(targetRepairProposalOpen(proposal(), run('waiting_approval'))).toBe(true);
+  });
+
+  it('is open while its failed Run is still to be redone', () => {
+    expect(targetRepairProposalOpen(proposal(), run('failed'))).toBe(true);
+    expect(targetRepairProposalOpen(proposal({ redo: 'pending' }), run('failed'))).toBe(true);
+  });
+
+  it('is over once done, rejected, given up, terminated or dropped', () => {
+    expect(targetRepairProposalOpen(proposal(), run('completed'))).toBe(false);
+    expect(targetRepairProposalOpen(proposal(), run('cancelled'))).toBe(false);
+    expect(targetRepairProposalOpen(proposal(), run('dropped'))).toBe(false);
+    expect(targetRepairProposalOpen(proposal({ status: 'rejected' }), null)).toBe(false);
+    const givenUp = proposal({ status: 'failed', redo: 'exhausted' });
+    expect(targetRepairProposalOpen(givenUp, run('failed'))).toBe(false);
+  });
+
+  it('is never open for a proposal that does not fix the target branch', () => {
+    expect(
+      targetRepairProposalOpen(proposal({ targetRepair: null, status: 'pending' }), null),
+    ).toBe(false);
+    expect(targetRepairProposalOpen(proposal({ targetRepair: null }), run('running'))).toBe(false);
   });
 });
 

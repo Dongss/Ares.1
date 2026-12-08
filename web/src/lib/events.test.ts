@@ -157,10 +157,18 @@ const SAMPLES: [string, Record<string, unknown>][] = [
   ['proposal.created', { repo: 'demo', proposalId: 'proposal-1', author: 'human', started: true }],
   ['proposal.created', { repo: 'demo', proposalId: 'proposal-1', author: 'human', started: false }],
   [
+    'proposal.created',
+    { repo: 'demo', proposalId: 'proposal-1', author: 'master', targetRepair: true },
+  ],
+  [
     'proposal.edited',
     { repo: 'demo', proposalId: 'proposal-1', fields: ['title', 'what', 'acceptance', 'risk'] },
   ],
   ['proposal.auto_accepted', { repo: 'demo', proposalId: 'proposal-1', runId: 'run-1' }],
+  [
+    'proposal.auto_accepted',
+    { repo: 'demo', proposalId: 'proposal-1', runId: 'run-1', targetRepair: true },
+  ],
   ['proposal.accepted', { repo: 'demo', proposalId: 'proposal-1', runId: 'run-1' }],
   // The reason is a human's own words, kept as written: English here, so the check below holds.
   ['proposal.rejected', { repo: 'demo', proposalId: 'proposal-1', reason: 'a duplicate' }],
@@ -1410,6 +1418,32 @@ describe('globalEventText', () => {
     expect(text('proposal.created', { ...written, started: false })).toBe(
       'A human wrote a requirement for demo, kept in the local backlog until a human accepts it',
     );
+  });
+
+  it("says the Master filed and accepted a local proposal to fix the target branch, not a human's", () => {
+    const filed = { repo: 'demo', proposalId: 'proposal-1', author: 'master', targetRepair: true };
+    const accepted = { repo: 'demo', proposalId: 'proposal-1', runId: 'run-7', targetRepair: true };
+    expect(text('proposal.created', filed)).toBe(
+      'demo 的目标分支坏了，Master 在本地提案里建了一条修复它的提案',
+    );
+    expect(text('proposal.auto_accepted', accepted)).toBe(
+      '自动采纳了 demo 修复目标分支的本地提案（不占当天的自动采纳额度），用它的正文建了 Run run-7',
+    );
+    expect(text('proposal.accepted', accepted)).toBe(
+      '采纳了 demo 修复目标分支的本地提案，用它的正文建了 Run run-7',
+    );
+    setLang('en');
+    const english = [
+      text('proposal.created', filed),
+      text('proposal.auto_accepted', accepted),
+      text('proposal.accepted', accepted),
+    ];
+    expect(english).toEqual([
+      'The target branch of demo is broken; the Master added a proposal to fix it to the local backlog',
+      "Accepted the local proposal to fix the target branch of demo automatically (not counted toward today's auto-accept limit) and created Run run-7 from its text",
+      'Accepted the local proposal to fix the target branch of demo and created Run run-7 from its text',
+    ]);
+    expect(english.join('\n')).not.toMatch(/[一-鿿]/);
   });
 
   it('says a human edited a local proposal, naming what they changed but not the text', () => {
