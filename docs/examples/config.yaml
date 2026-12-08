@@ -31,6 +31,7 @@ bins:
   claude-code: claude
   cursor-agent: cursor-agent
   codex: codex
+  gemini: gemini
   # Master 自己用的 gh（GitHub）和 glab（GitLab）也可以在这里写路径，键是 gh、glab
   # gh: /opt/homebrew/bin/gh
   # glab: /opt/homebrew/bin/glab

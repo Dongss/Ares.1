@@ -4,15 +4,16 @@
 
 ## Agent 用的 CLI
 
-`agents.yaml` 里每个 Agent 的 `cli` 决定用哪个 CLI 运行它。可执行文件默认从 PATH 里找，不在 PATH 上时在 `config.yaml` 的 `bins` 里写路径（键就是 `cli` 的值，改了要重启 Master）。看板「配置」页的 Agent 一节列出了 Master 支持的 CLI 和其中能以只读方式运行的；某个 Agent 的设置它的 CLI 做不到时（比如下面 Codex 的 `permission: safe`），「配置」页和「Agent」页在这个 Agent 的状态下面写明，API 里是 `agentEntries` 各项的 `warnings`，键为 `agents.yaml#<id>` 的 `warnings` 里也有一份。
+`agents.yaml` 里每个 Agent 的 `cli` 决定用哪个 CLI 运行它。可执行文件默认从 PATH 里找，不在 PATH 上时在 `config.yaml` 的 `bins` 里写路径（键就是 `cli` 的值，改了要重启 Master）。看板「配置」页的 Agent 一节列出了 Master 支持的 CLI 和其中能以只读方式运行的；某个 Agent 的设置它的 CLI 做不到时（比如下面 Codex 和 Gemini CLI 的 `permission: safe`），「配置」页和「Agent」页在这个 Agent 的状态下面写明，API 里是 `agentEntries` 各项的 `warnings`，键为 `agents.yaml#<id>` 的 `warnings` 里也有一份。
 
 | `cli` | 默认的可执行文件 | 能以只读方式运行 | `effort` | 花费 |
 |---|---|---|---|---|
 | `claude-code` | `claude` | 能 | 传给 `--effort` | CLI 自己报 |
 | `cursor-agent` | `cursor-agent` | 不能 | 写在模型名里（比如 `grok-4.7-high`），不能配 `effort` 字段 | 不报，配了 `price` 由 Master 估算 |
 | `codex` | `codex` | 能 | 传给 `-c model_reasoning_effort=…` | 不报，配了 `price` 由 Master 估算 |
+| `gemini` | `gemini` | 不能 | 不支持，不能配 `effort` 字段 | 不报，配了 `price` 由 Master 估算 |
 
-需求评估、拆分任务（`planning: auto` / `llm`）和侦察都以只读方式运行，只能用能以只读方式运行的 CLI 的 Agent，否则加载模板时报错、侦察不启动；出错或额度用尽换 Agent 时，这几步也只换到这些 CLI 的 Agent。同时配上 claude-code 和 codex 的 Agent，模板再写上 `on_rate_limit: switch_agent`（默认的 self-dev 模板已经写了），一家的额度用完时，Run 就换另一家接着做，不用停下来等；怎么配见下面的[额度用完时换另一家 Agent](#额度用完时换另一家-agent)。
+需求评估、拆分任务（`planning: auto` / `llm`）和侦察都以只读方式运行，只能用能以只读方式运行的 CLI 的 Agent，否则加载模板时报错、侦察不启动；出错或额度用尽换 Agent 时，这几步也只换到这些 CLI 的 Agent。cursor-agent 和 Gemini CLI 的 Agent 只能做编码、评审和验收。同时配上 claude-code 和 codex 的 Agent，模板再写上 `on_rate_limit: switch_agent`（默认的 self-dev 模板已经写了），一家的额度用完时，Run 就换另一家接着做，不用停下来等；再配上 Gemini CLI 的 Agent，编码、评审和验收就多一家可以换。怎么配见下面的[额度用完时换另一家 Agent](#额度用完时换另一家-agent)。
 
 ### 本机装没装这些 CLI
 
@@ -48,7 +49,7 @@ Master 自己检查本机有没有每个 CLI，不用等第一个 Run 出错才�
 - 在系统临时目录建一个空目录（`ares1-agent-trial-*`），CLI 在它里面的 `work` 空目录里运行，原始输出写在旁边；CLI 的 `TMPDIR` 是旁边的 `tmp` 目录，它写的临时文件也留在这里。无论成功、失败、超时还是被结束，跑完都把整个目录删掉（CLI 写在 `TMPDIR` 的临时文件也一起删掉），不在数据目录留任何文件。
 - 提示词按 Master 的语言写，只让它用 `{"ok": true}` 这个 JSON 回答，不读写文件、不执行命令。用这个 Agent 的 `model`、`effort` 和 `args`。
 - 环境和 Agent 平时的一样，由 Master 准备：没有 GitHub、GitLab 凭据（见「Agent 拿不到 GitHub 和 GitLab 凭据」）；试跑不属于任何仓库，所以也没有任何仓库的环境变量和私密文件，PATH 里没有 `ares1-run`。
-- CLI 能以只读方式运行的（claude-code、codex，见上面的表）以只读方式运行；不能的（cursor-agent）用 `permission: safe`，不管这个 Agent 自己配的 `permission`。
+- CLI 能以只读方式运行的（claude-code、codex，见上面的表）以只读方式运行；不能的（cursor-agent、gemini）用 `permission: safe`，不管这个 Agent 自己配的 `permission`。
 - 最多 3 分钟，不看 Agent 的 `timeout_minutes`；到时还没答完就结束它，算作 `timeout`。
 - 「本机装没装这些 CLI」已经查出这个 CLI 没找到或不能执行时，不启动进程，直接返回 `not_installed`，不花钱。还没查完、或者查到了的，照常启动。
 - CLI 正常跑完这一轮就算成功，不细究它答的内容。
@@ -110,13 +111,43 @@ codex exec --json --skip-git-repo-check --ignore-user-config --ignore-rules --mo
 - Master 解析它的 JSONL 输出：`thread.started` 里的 `thread_id` 是会话 id；`item.completed` 里的 `agent_message` 是回复，`command_execution`、`file_change`、`mcp_tool_call`、`web_search` 显示成工具调用；`turn.completed` 的 `usage` 是 token 用量（`cached_input_tokens` 单独记为缓存，不算进输入）。Codex 的 JSONL 不报实际用的模型，看板上显示配置的模型。
 - 环境变量和别的 Agent 一样去掉了 GitHub 和 GitLab 凭据（见「Agent 拿不到 GitHub 和 GitLab 凭据」），Master 不另外给它任何凭据。
 
+### Gemini CLI
+
+Master 无交互地运行 Gemini CLI（按 Gemini CLI 0.46.0 的 `gemini --help` 和它的源码核对过）：
+
+```
+gemini --output-format stream-json --model <model> --approval-mode <yolo | auto_edit>
+  --skip-trust --extensions none --allowed-mcp-server-names ares1-none
+  [--resume <会话 id>] [<args>]
+```
+
+- 提示词从 stdin 传入：不带 `-p`、stdin 又不是终端时，CLI 无交互地运行，把 stdin 当作提示词。工作目录就是进程的当前目录。
+- `permission: full`（默认）：`--approval-mode yolo`，自动批准一切工具，能改文件、执行命令（没人能审批）。
+- `permission: safe`：`--approval-mode auto_edit`，只自动批准改文件；没有终端时，要批准的工具（比如执行命令）一律被拒绝。但这做不到严格：模型可以先进入计划模式，再自己批准计划退出，退出后就换成了 yolo，照样能执行命令；`~/.gemini` 里你自己的策略和设置自动批准的命令也照样能执行。所以加载 `agents.yaml` 时会对 `cli: gemini` 配 `permission: safe` 给出警告，看板「配置」页和「Agent」页都会显示。
+- 只读：Gemini CLI 没有它自己强制执行的只读模式。计划模式（`--approval-mode plan`）只让模型读，但没有终端时 CLI 让模型自己批准计划、退出计划模式，之后自动批准一切工具，不能算只读。所以 Gemini 的 Agent 不能用于需求评估、拆分任务（`planning: auto` / `llm`）和侦察：模板里这样用会报错、模板被停用，侦察用它时不启动；出错或额度用尽换 Agent 时，这几步也不会换到它。编码、评审和验收都能用它；试跑时用 `permission: safe`。
+- `effort`：Gemini CLI 没有推理强度的设置，不能配 `effort` 字段：配了的 Agent 加载时报错「gemini 不能配置 effort，请去掉 effort 字段」，被停用；看板的表单选了 gemini 就没有 effort 一项，原地写着这句话。`args` 里也不要写别的 CLI 的 `--effort`。
+- 模型：`model` 原样传给 `--model`，写 Gemini 的模型名（比如 `gemini-2.5-pro`），也可以写 CLI 的别名（`auto`、`pro`、`flash`）；账号能用哪些模型，在 `gemini` 里用 `/model` 查看。实际用的模型从 `init` 事件里取；结束时 `result` 的 `stats.models` 里用 token 最多的那个也记为实际用的模型，所以写别名、或者 CLI 自己换了模型时，看板上看得出实际用的是哪个。
+- 花费：Gemini CLI 只报 token 数、不报花费，配了 `price` 由 Master 按 token 用量估算，没配就是未知。`stats` 的 `input_tokens` 含缓存的部分，Master 把缓存（`cached`）单独记、不算进输入；思考用的 token 不在 `output_tokens` 里，用 `total_tokens` 减去输入和输出算出来，算进输出（按输出的价格计费）。
+- 返工时用 `--resume <会话 id>` 接着上一次的会话。Gemini CLI 按项目目录保存会话，同一个工作目录里返工能接上；它没有不保存会话的参数。
+- 不加载你装的扩展和 MCP 服务器（`--extensions none` 关掉所有扩展；`--allowed-mcp-server-names` 只允许一个谁都没有的 `ares1-none`，CLI 不接受空的名字，这样一个 MCP 服务器也不启动），理由和 Codex 的 `--ignore-user-config` 一样：个人的扩展、MCP 服务器可能带着凭据，或者添加工具和钩子。CLI 没有参数能不读 `~/.gemini` 里你自己的设置、策略和钩子，它们照样生效，不想带进 Agent 的执行就别配在那里。
+- `--skip-trust`：Gemini CLI 开了文件夹信任时，在没信任过的目录里（每个 Run 的工作目录都是新的）无交互地运行会被拒绝，或者退回逐个询问的审批模式；这个参数让这一次运行信任工作目录。
+- `args` 原样加在最后。`--model`、`--approval-mode`、`--output-format` 由上面的规则决定，不要写在 `args` 里。
+- Master 解析它的 stream-json 输出（每行一个 JSON）：`init` 的 `session_id` 是会话 id；助手的 `message`（分段发来）拼成回复，`tool_use` 显示成工具调用；`error` 事件是警告，显示在 stderr 一栏，这一轮最后成功了就不算失败；`result` 的 `status` 为 `success` 算正常结束，否则是失败，`stats` 是 token 用量。它没有按 JSON Schema 输出的参数，Master 和 cursor-agent 一样从最后一条回复里读 JSON 报告。
+- 登录用 Gemini CLI 自己的，以[它的文档](https://www.geminicli.com/docs/get-started/authentication)为准，Master 不另外给它凭据：
+  - Google 账号：在终端运行一次 `gemini`，选 Sign in with Google，在浏览器里登录，凭据存在 `~/.gemini` 里；用公司的 Gemini Code Assist 许可时还要设 `GOOGLE_CLOUD_PROJECT`。
+  - Gemini API key：设 `GEMINI_API_KEY`。
+  - Vertex AI：设 `GOOGLE_API_KEY` 和 `GOOGLE_GENAI_USE_VERTEXAI=true`。
+  - 环境变量要设在启动 Master 的环境里（保活脚本、launchd 或 systemd 启动的也一样），Agent 的环境从它来。CLI 也读 `.env` 文件，但用的是离工作目录最近的一个 `.gemini/.env` 或 `.env`，没有才用 `~/.gemini/.env`、`~/.env`：项目里有 `.env`（比如仓库登记的私密文件）时，`~/.gemini/.env` 里的 key 就读不到了，所以 key 放在 Master 的环境里最稳。
+  - Google 登录过期时，CLI 在 stdin 上问要不要打开浏览器，Master 传入的提示词第一行被当成回答「否」，这次执行失败，stderr 里有 `Authentication cancelled by user`。在终端运行一次 `gemini` 重新登录就好；试跑一次（见上面的「试跑 Agent」）能马上看出来。
+- 环境变量和别的 Agent 一样去掉了 GitHub 和 GitLab 凭据（见「Agent 拿不到 GitHub 和 GitLab 凭据」）。
+
 ### 在看板上新增、修改、停用、删除 Agent
 
 想加一个 Agent，或者把编码换成 Codex，在看板「Agent」页就能做：Agent 列表上面有「新增 Agent」按钮，`agents.yaml` 里的每个 Agent 在 id 下面有「修改」「停用」（停用了的是「启用」）和「删除」。它们调用下一节的 API，结果和手改 `agents.yaml` 一样：Master 只改写这一项，别的 Agent 和注释原样保留，校验通过才保存，马上生效。
 
 - 表单每一项按 `agents.yaml` 里的键命名：`id`（只有新增时能填，保存后不能改）、`cli`、`model`、`effort`、`tier`、`cost`、`permission`、`tags`（用逗号分隔）、`timeout_minutes`、`price` 的 `input` 和 `output`（两项都填或都不填）、`args`（每行一个）。修改时从这一项现在的设置开始；`enabled` 不在表单里，保存时保持原样（加载不了的项例外，见下面「停用」「启用」那一条）。
 - `cli` 下拉框只列 Master 支持的 CLI，每个后面写着本机检查的结果（找到了、没找到、不能执行、检查中…，和「本机的 CLI」一节一样，见「本机装没装这些 CLI」）和能不能以只读方式运行。选中的 CLI 下面再写一遍：没找到时写明怎么办，不能以只读方式运行的写明它不能用来做需求评估、拆分任务和侦察。
-- 表单只显示所选 CLI 用得上的项：选 cursor-agent 时没有 `effort`，原地说明 effort 写在模型名里（如 `grok-4.7-high`）；选 Codex 再选 `permission: safe` 时，下面显示和加载 `agents.yaml` 时一样的警告（见「Codex CLI」）。
+- 表单只显示所选 CLI 用得上的项：选 cursor-agent 时没有 `effort`，原地说明 effort 写在模型名里（如 `grok-4.7-high`）；选 gemini 时也没有，原地说明它不能配置 effort；选 Codex 或 gemini 再选 `permission: safe` 时，下面显示和加载 `agents.yaml` 时一样的警告（见「Codex CLI」「Gemini CLI」）。
 - 请求体只带和默认值不同的项（`tier: mid`、`cost: mid`、`permission: full`、`enabled: true`、空的 `tags` 和 `args` 都不带），所以这些不写进文件；这一项原来写着的、和默认值一样的行会删掉，原来有、表单里空着的项也会删掉（`PUT` 整项改写）。
 - 「停用」「启用」把这一项现在的全部设置原样提交，只改 `enabled`。加载不了的项（状态「无效」）没有这个按钮，用「修改」改好它或者「删除」；修改时表单只认得出它写的 `cli`、`model` 和 `enabled`，其余各项从默认值开始。写着 `enabled: false` 的，保存后仍然停用；没写 `enabled`，或者写的不是 `true`、`false`（这一项可能正因此加载不了）的，保存后是启用的，表单上方的提示写明这一点。已经不在 `agents.yaml` 里、只留有记录的 Agent 没有按钮。「删除」要再点一次确认。
 - 表单发送前先查看得出的问题（id 的格式、重名、Master 不支持的 CLI、没填 `model`、`price` 只填了一项等），有问题时列在表单下面，「保存」点不了。必填的 `id`、`cli`、`model` 空着时，在动过这一项之前不当作问题列出，只在「保存」「取消」旁边用灰字写「还没填：id、model，填好才能保存」，免得表单一打开就满是错误；动过之后又清空的，照常列出。「保存」照样点不了。Master 拒绝时，400 逐条显示它说的问题；删除被拒绝时（409，还有模板或侦察用着这个 Agent），按看板的语言列出是哪些模板的哪些阶段、哪些仓库的侦察。
@@ -175,7 +206,7 @@ Master 这样改写 `agents.yaml`：
   - `reloaded`：重新加载配置成功没有，一般是 `true`。`agents.yaml` 已经换上去之后，重新加载还可能失败（比如这期间 `config.yaml` 被手改坏了），这时是 `false`：`agents.yaml` 照样保存了，`agents.changed` 照样记下，状态码照样是 201 / 200，但 Master 仍在用上一份有效配置，`agents` 也是它的；`warnings` 第一条写明这一点和失败的原因。把配置改好、能加载之后，这次改动自动生效。
   - `uses`：现在哪里用到这个 Agent，`{ templates: [{ repo, file, template, stages }], scouts: [{ repo, source, fallback }] }`；`repo` 为 `null` 的是数据目录的模板，否则是自带这个模板的仓库；`source` 是 `github`、`gitlab` 或 `backlog`；`fallback` 为 `true` 时它是这个仓库侦察的后备 Agent（`scout.fallback_agents`），否则是 `scout.agent`。删除后是空的。
   - `notice`：这次改动把这个 Agent 停用了（原来是启用的、无效的，或者是新增的）而 `uses` 不空时，用 Master 的语言写明哪些模板和需求来源跟着停用；否则是 `null`。原来就停用了、这次只改别的字段（比如 `model`）的，不再重复提示。
-  - `warnings`：用 Master 的语言写的、不拦保存的问题：重新加载配置失败（见 `reloaded`），这个 Agent 的设置它的 CLI 做不到（比如 Codex 配 `permission: safe`），以及这次改动给模板、需求来源带来的新问题。
+  - `warnings`：用 Master 的语言写的、不拦保存的问题：重新加载配置失败（见 `reloaded`），这个 Agent 的设置它的 CLI 做不到（比如 Codex 或 Gemini CLI 配 `permission: safe`），以及这次改动给模板、需求来源带来的新问题。
 - 400：`{ "error": "设置有问题，agents.yaml 没有改动：<各条问题用「；」连起来>", "problems": ["<一条问题>", …] }`，用 Master 的语言。请求体不对的写成「字段: 原因」，多带了字段时字段写 `(body)`；重名的写明已经存在。
 - 404：`PUT`、`DELETE` 的 Agent 不在 `agents.yaml` 里。
 - 409：删除的 Agent 还在用，`{ "error": "<用 Master 的语言列出模板和阶段、仓库的侦察>", "uses": { … } }`，`uses` 的格式同上；或者配置现在就加载不了（上一次重新加载失败了，或者 `agents.yaml` 现在读不了、`agents` 不是映射），`{ "error": "配置现在加载不了，改好之后才能通过 API 修改 Agent：<原因>" }`，文件一个字节都不动。
@@ -260,8 +291,9 @@ defaults:
   - Claude Code：以它输出的限流事件（`rate_limit_event`）为准，重置时间也从事件里取。没有限流事件时，再看失败结果里 CLI 自己的错误文字，按下面同样的规则兜底。
   - cursor-agent：它不输出限流事件，只看失败时 CLI 自己的错误文字：失败的 `result` 事件里的文字，没有 `result` 事件、进程自己退出时则看 stderr 的末尾。超时、被停止或没能启动的不算限流。Agent 在回复里写的文字一律不看（Agent 讨论限流时不会被误判），成功的结果也不看。
   - Codex CLI：同样只看失败时 CLI 自己的错误文字：`turn.failed` 事件和最后一个 `error` 事件里的文字，没有这些事件、进程自己退出时则看 stderr 的末尾（比如额度用完时它报 `Quota exceeded. Check your plan and billing details.`）。中途重连时它也会发 `error` 事件（比如 `Reconnecting... 1/5 (… 429 …)`），这一轮最后完成了就不算失败，也不算限流。超时、被停止或没能启动的不算限流，Agent 回复的文字一律不看。
-  - 错误文字的规则（不区分大小写）：含 usage limit、rate limit（rate-limit、rate limited、rate_limit 等写法）、too many requests、resource exhausted（`RESOURCE_EXHAUSTED`）、hit your limit，配额用尽的说法（quota exceeded、exceeded … quota、out of quota、insufficient quota；单独的 quota 不算，disk quota 磁盘配额也不算），或者紧跟在 HTTP、status、code 后面的 429（比如 `HTTP 429`、`status code 429`；4290、行号 429 之类的数字不算）。误判成限流的 Run 会一直等下去，所以规则宁紧勿松：没识别出来的限流照常按出错处理。
-  - 错误文字里的重置时间按这个顺序找：Claude 老格式 `limit reached|<epoch>`、ISO 8601 时间、reset 或 retry 后面不远处 10 位的 epoch 秒数（13 位的毫秒数也行），然后是 Codex 的两种写法：`try again in 2 hours 5 minutes`（`retry in 90s` 之类也行，从现在算起）和 `try again at 3:15 PM`、`try again at Nov 25th, 2026 3:15 PM`（按本机时区；只有钟点时取下一次到这个钟点的时间）。找不到、已经过去或在 31 天以后的，当作没给重置时间。
+  - Gemini CLI：同样只看失败时 CLI 自己的错误文字：`status` 不是 `success` 的 `result` 事件里的 `error.message`，没有的话看最后一个 `error` 事件里的文字，没有 `result` 事件、进程自己退出时则看 stderr 的末尾（比如额度用完时它报 `You have exhausted your capacity on this model. Your quota will reset after 2h9m22s.`）。`error` 事件是警告，这一轮最后成功了就不算失败，也不算限流。超时、被停止或没能启动的不算限流，Agent 回复的文字一律不看。
+  - 错误文字的规则（不区分大小写）：含 usage limit、rate limit（rate-limit、rate limited、rate_limit 等写法）、too many requests、resource exhausted（`RESOURCE_EXHAUSTED`、Gemini 的 `Resource has been exhausted`）、hit your limit，配额用尽的说法（quota exceeded、exceeded … quota、out of quota、insufficient quota，Gemini 的 exhausted your capacity、exhausted your daily quota 这类说法；单独的 quota 不算，disk quota 磁盘配额也不算），或者紧跟在 HTTP、status、code 后面的 429（比如 `HTTP 429`、`status code 429`；4290、行号 429 之类的数字不算）。误判成限流的 Run 会一直等下去，所以规则宁紧勿松：没识别出来的限流照常按出错处理。
+  - 错误文字里的重置时间按这个顺序找：Claude 老格式 `limit reached|<epoch>`、ISO 8601 时间、reset 或 retry 后面不远处 10 位的 epoch 秒数（13 位的毫秒数也行），然后是 Codex 的两种写法：`try again in 2 hours 5 minutes`（`retry in 90s` 之类也行，从现在算起）和 `try again at 3:15 PM`、`try again at Nov 25th, 2026 3:15 PM`（按本机时区；只有钟点时取下一次到这个钟点的时间），以及 Gemini 的 `reset after 2h9m22s` 和 `Please retry in 19.5s`（秒数可以带小数，从现在算起）。找不到、已经过去或在 31 天以后的，当作没给重置时间。
   - 额度也按 Agent 记，Run 里的执行和侦察一起看，按它们结束的先后排：这个 Agent 最后一次正常结束（`completed`，不论通过、要返工还是输出不合约定）的执行或侦察之后，又有执行或侦察额度用尽、被限流，它就算额度用尽。「从几点起」是那之后第一次被限流的执行或侦察结束的时间；「预计几点恢复」看最近一次：执行取它那条 `task.rate_limited` 事件的 `retryAt`（就是 Run 继续的时间，CLI 给的重置时间多等 1 分钟，没给就是退避），侦察按自动侦察的等待规则算（`scout.rate_limited` 事件里 CLI 给的重置时间多等 1 分钟，没给就按这个 Agent 连续被限流的侦察次数退避）。之后有一次执行或侦察正常结束，或者预计恢复的时间已经过了，就不算用尽。连不上 API、别的出错、超时、被停止、中断的，既不开始也不结束额度用尽：它们说明不了额度回来没有。这些每次都从执行、侦察的记录和这两种事件里推出来，不另外保存，Master 重启后照样算得出来。
   - API：`GET /api/agents` 的每一项有 `quota`，额度用尽时是 `{ since, until }`（ISO 时间：从几点起、预计几点恢复），不在用尽时是 `null`；已经不在 `agents.yaml` 里的 Agent 总是 `null`，它不会再运行。新增、修改、停用、删除 Agent 返回的 `agents` 里也有。
   - 看板「Agent」页这个 Agent 那一行的状态下面写「额度用尽（从 HH:mm 起），预计 HH:mm 恢复」，不是今天的时间带上日期。首页最上面（连不上 API 的面板下面）列出额度用尽的 Agent，每个一行，写明同样的时间，再说明相关的 Run 和侦察在原地等、在那之前不再启动它（设了 `on_rate_limit: switch_agent` 的阶段先换到额度还在的 Agent，配了后备 Agent 的侦察换到后备 Agent），挑 Agent 时也先跳过它，不算出错，不消耗次数，不用人处理；没有额度用尽的 Agent 时不显示。首页在执行结束、`task.rate_limited`、`task.agent_switched`、侦察的事件和 Agent 配置改动时刷新，预计恢复的时间过了就不再列出。
@@ -279,8 +311,8 @@ defaults:
   - 故障是否在进行、记没记过这两条事件，每次都从执行、侦察的记录和这两种事件里推出来，不另外保存：Master 重启后照样接着算，同一次故障不会重复记或重复通知。
   - 看板首页最上面显示正在发生的故障（不到 30 分钟的也显示，没有故障时不显示）：每个 Agent 一行，写明「Agent X 从 HH:mm 起连不上 API」、已经持续多久、最后一次连不上的时间、是否已经通知（还没通知的写明持续满 30 分钟时通知），以及最后一次报错原文的第一行（最多 200 个字），报错不止这些时点开看全文；面板里说明相关的 Run 和侦察在原地按退避再试，不消耗次数，不用人处理，API 恢复后自动接着做。首页在执行结束、侦察、`task.unreachable` 和这两种事件时刷新，持续时间每 30 秒更新一次。
   - API 是 `GET /api/outages`：按开始时间从早到晚列出 `agents.yaml` 里各 Agent 正在发生的故障，每项是 `{ agentId, since, lastAt, lastError, notified }`：`since` 是故障开始的时间，`lastAt` 是最近一次连不上的执行或侦察结束的时间，`lastError` 是最后一次的报错原文（CLI 什么都没说时为 `null`），`notified` 表示这次故障已经记过 `agent.unreachable`、通知过你（恢复时还会通知一次）。都能连上时是 `[]`；故障在 Agent 下一次拿到 API 回应时结束，从列表里消失。已经不在 `agents.yaml` 里的 Agent 不列：它不会再运行，也就结束不了故障。
-  - 怎么认出连不上：和限流一样，只看 CLI 自己的报错，不看 Agent 的回答（Agent 讨论网络时不会被误判），成功的结果也不看；超时、被停止或没能启动的不算。Claude Code 看失败结果里的错误文字，没有结果时看 stderr 的末尾；cursor-agent 看失败的 `result` 事件里的文字，没有 `result` 事件时看 stderr 的末尾；Codex CLI 看 `turn.failed` 事件和最后一个 `error` 事件里的文字，没有这些事件时看 stderr 的末尾（中途重连后这一轮完成了的，不算失败）。
-  - 错误文字的规则（不区分大小写）：`Request blocked before it reached … API`，network … isn't allowed（网络或地区被拒，比如 `API Error: Request blocked before it reached Anthropic's API (HTTP 403) · the network this request came from isn't allowed`）；`ECONNREFUSED`、`ECONNRESET`、`ETIMEDOUT`、`ENOTFOUND`、`EAI_AGAIN`；`fetch failed`、`error sending request for url`、`stream disconnected before completion`；紧跟在 API Error 后面的 `Connection error`、`Request timed out`，以及 `APIConnectionError`、`APIConnectionTimeoutError`；`overloaded_error`（Claude 的服务过载）；紧跟在 HTTP、status 或 API Error 后面的 529、502、503、504（比如 `HTTP 503`、`unexpected status 503`、`API Error: 529`；5290、行号之类的数字不算）。同时像限流的算限流。单独的 401、403，以及 invalid api key、unauthorized、authentication failed、not logged in 这类登录和权限错误不算，文字里同时有网络错误也不算：那要人来处理。认错了 Run 会一直等下去，所以规则宁紧勿松：没认出来的照常按出错处理，只是多用一次重试。
+  - 怎么认出连不上：和限流一样，只看 CLI 自己的报错，不看 Agent 的回答（Agent 讨论网络时不会被误判），成功的结果也不看；超时、被停止或没能启动的不算。Claude Code 看失败结果里的错误文字，没有结果时看 stderr 的末尾；cursor-agent 看失败的 `result` 事件里的文字，没有 `result` 事件时看 stderr 的末尾；Codex CLI 看 `turn.failed` 事件和最后一个 `error` 事件里的文字，没有这些事件时看 stderr 的末尾（中途重连后这一轮完成了的，不算失败）；Gemini CLI 看失败的 `result` 事件里的 `error.message` 和最后一个 `error` 事件里的文字，没有这些时看 stderr 的末尾（这一轮最后成功了的，不算失败）。
+  - 错误文字的规则（不区分大小写）：`Request blocked before it reached … API`，network … isn't allowed（网络或地区被拒，比如 `API Error: Request blocked before it reached Anthropic's API (HTTP 403) · the network this request came from isn't allowed`）；`ECONNREFUSED`、`ECONNRESET`、`ETIMEDOUT`、`ENOTFOUND`、`EAI_AGAIN`；`fetch failed`、`error sending request for url`、`stream disconnected before completion`；紧跟在 API Error 后面的 `Connection error`、`Request timed out`，以及 `APIConnectionError`、`APIConnectionTimeoutError`；`overloaded_error`（Claude 的服务过载）；`The model is overloaded`（Gemini 的服务过载），紧跟在 status 后面的 `UNAVAILABLE`（Gemini 的服务不可用，比如 `(Status: UNAVAILABLE)`、`"status":"UNAVAILABLE"`；只认全大写的）；紧跟在 HTTP、status 或 API Error 后面的 529、502、503、504（比如 `HTTP 503`、`unexpected status 503`、`API Error: 529`；5290、行号之类的数字不算）。同时像限流的算限流。单独的 401、403，以及 invalid api key、unauthorized、authentication failed、not logged in 这类登录和权限错误不算，文字里同时有网络错误也不算：那要人来处理。认错了 Run 会一直等下去，所以规则宁紧勿松：没认出来的照常按出错处理，只是多用一次重试。
 
 数据目录里已经装好的 `workflows/self-dev.yaml` 不会自动更新。旧版本写的是 `on_agent_error: human`：出错时会先自动重试，重试用完后才卡住等人，加载时也会提示。想让它出错时也不等人，就手动改成 `switch_agent`；想让额度用完时换 Agent 接着做（见下面「额度用完时换另一家 Agent」），也要手动在 `defaults.escalate` 里加上 `on_rate_limit: switch_agent`，旧版本没有这一行，不写就是原地等。给 Ares.1 自己用的，也可以改用仓库自带的 `.ares1/workflows/self-dev.yaml`，它跟着代码更新（见[从数据目录的模板切换到仓库自带的](repo-setup.md#从数据目录的模板切换到仓库自带的)）。
 
@@ -304,8 +336,9 @@ agents:
 ```
 
 - **换给谁**：只写 `agent` 的阶段（self-dev 的阶段都是）在 `agents.yaml` 里所有已启用的 Agent 中挑：先挑档次不低于原来那个的，其中成本低的，成本一样按文件里的顺序；需求评估和拆分任务只挑能以只读方式运行的 CLI（claude-code、codex）的 Agent。上面的 `codex-coder` 档次够、成本比 `claude-coder` 低，`claude-coder` 额度用尽时编码和拆分任务都换给它；`claude-reviewer` 额度用尽时，需求评估、评审和验收也会换给它。想让这几步用便宜一档的，再加一个 `tier: mid` 的 Codex Agent，写在 `codex-coder` 前面（成本一样时按文件里的顺序），比如 [`docs/examples/agents.yaml`](../examples/agents.yaml) 里的 `codex-reviewer`，示例里两个都有，可以照抄。写了 `agent_candidates` 的阶段只在候选里换，候选里要有别家的 Agent。
+- **再多一家**：Gemini CLI 有自己的账号和额度，再加一个 `cli: gemini` 的 Agent（[`docs/examples/agents.yaml`](../examples/agents.yaml) 里有一个注释掉的 `gemini-coder`，怎么登录见上面的「Gemini CLI」），Claude 和 Codex 的额度都用完时，编码、评审和验收还能换给它。它不能以只读方式运行，需求评估和拆分任务不会换给它。档次和成本都和 `codex-coder` 一样时，写在它后面就先换 Codex（按文件里的顺序）。
 - **换的时候**：不接着原来的会话（另一家的 Agent 接不上），工作目录里已有的改动和返工意见都保留；不消耗重试次数，也不算进 issue 和本地提案的 `max_run_attempts`。事件列表里记一条 `task.agent_switched`，看板上写成「Agent X 额度用尽，换到 Agent Y 接着做」。之后的 Task 要启动的 Agent 已知额度用尽时，不再启动它白试，直接换。
-- **仍然原地等**：找不到可换的 Agent 时，照 `wait` 原地等当前这个 Agent 恢复额度。能换的都额度用尽了、这个 Task 已经都试过了、能跑这一阶段的只有它（比如需求评估和拆分任务只能用 claude-code、codex 的 Agent，别家只配了 cursor-agent 的），或者阶段写了 `agent_candidates`、候选里没有别家的 Agent，都是这种情况；换过去的 Agent 又被限流、再没有可换的，也原地等。侦察不换 Agent，总是原地等，见[接入 GitHub](github.md#接入-github)里侦察额度用尽的那一段。
+- **仍然原地等**：找不到可换的 Agent 时，照 `wait` 原地等当前这个 Agent 恢复额度。能换的都额度用尽了、这个 Task 已经都试过了、能跑这一阶段的只有它（比如需求评估和拆分任务只能用 claude-code、codex 的 Agent，别家只配了 cursor-agent 或 gemini 的），或者阶段写了 `agent_candidates`、候选里没有别家的 Agent，都是这种情况；换过去的 Agent 又被限流、再没有可换的，也原地等。侦察不换 Agent，总是原地等，见[接入 GitHub](github.md#接入-github)里侦察额度用尽的那一段。
 - **生效范围**：改了 `agents.yaml` 保存后自动生效，不用改模板。数据目录里已经装好的旧版 `workflows/self-dev.yaml` 没有 `on_rate_limit` 这一行，要手动加上，见上面「Agent 出错时」最后一段。
 
 ## 拆分任务

@@ -39,7 +39,22 @@ describe('CLI traits', () => {
       'claude-code': '/opt/claude',
       'cursor-agent': CLI_TRAITS['cursor-agent'].bin,
       codex: '/opt/codex',
+      gemini: CLI_TRAITS.gemini.bin,
     });
+  });
+
+  it('has a built-in Gemini CLI adapter, its executable from bins or else gemini', () => {
+    const gemini = (bins?: Record<string, string>) =>
+      builtinAdapters(bins).find((a) => a.cli === 'gemini');
+    expect(gemini()?.bin).toBe('gemini');
+    expect(gemini()?.supportsReadOnly).toBe(false);
+    expect(gemini({ gemini: '/x/gemini' })?.bin).toBe('/x/gemini');
+    expect(builtinAdapters().map((a) => a.cli)).toEqual([
+      'claude-code',
+      'cursor-agent',
+      'codex',
+      'gemini',
+    ]);
   });
 
   it('describes the three CLIs as they are', () => {

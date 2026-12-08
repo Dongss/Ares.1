@@ -26,7 +26,7 @@ afterEach(() => setLang('zh'));
 
 describe('configuration examples (docs/examples)', () => {
   it('load without any error or warning', () => {
-    expect(BUILTIN_CLIS).toEqual(['claude-code', 'cursor-agent', 'codex']);
+    expect(BUILTIN_CLIS).toEqual(['claude-code', 'cursor-agent', 'codex', 'gemini']);
     expect(BUILTIN_READ_ONLY_CLIS).toEqual(['claude-code', 'codex']);
     const cfg = loadExamples();
     expect(cfg.configFile.source).not.toBeNull();

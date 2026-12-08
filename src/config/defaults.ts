@@ -24,6 +24,7 @@ port: 4870
 #   claude-code: /usr/local/bin/claude
 #   cursor-agent: /usr/local/bin/cursor-agent
 #   codex: /usr/local/bin/codex
+#   gemini: /usr/local/bin/gemini
 #   glab: /usr/local/bin/glab
 
 defaults:
@@ -125,6 +126,7 @@ port: 4870
 #   claude-code: /usr/local/bin/claude
 #   cursor-agent: /usr/local/bin/cursor-agent
 #   codex: /usr/local/bin/codex
+#   gemini: /usr/local/bin/gemini
 #   glab: /usr/local/bin/glab
 
 defaults:
@@ -215,7 +217,7 @@ defaults:
 export function defaultAgentsYaml(): string {
   return t({
     zh: `# Agent = CLI + 模型 + 运行参数：同一个 CLI 换了模型或 effort 就是另一个 Agent
-# cli 可以写 claude-code、cursor-agent 或 codex；需求评估、拆分任务和侦察以只读方式运行，要用 claude-code 或 codex 的 Agent
+# cli 可以写 claude-code、cursor-agent、codex 或 gemini；需求评估、拆分任务和侦察以只读方式运行，要用 claude-code 或 codex 的 Agent
 agents:
   claude-coder:
     cli: claude-code
@@ -234,7 +236,7 @@ agents:
     tags: [review]
 `,
     en: `# Agent = CLI + model + run settings: the same CLI with another model or effort is another agent
-# cli can be claude-code, cursor-agent or codex; assessments, task plans and scouts run read-only, which needs a claude-code or codex agent
+# cli can be claude-code, cursor-agent, codex or gemini; assessments, task plans and scouts run read-only, which needs a claude-code or codex agent
 agents:
   claude-coder:
     cli: claude-code

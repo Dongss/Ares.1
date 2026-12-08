@@ -94,6 +94,7 @@ import { InvalidInputError, InvalidStateError } from '../src/engine/engine.js';
 import { storedRunTimes } from '../src/engine/times.js';
 import { redactForGitHub } from '../src/github/redact.js';
 import { setLang } from '../src/i18n.js';
+import { builtinAdapters } from '../src/master.js';
 import { type ExecFile, noticeScript } from '../src/notify/system.js';
 import { testNoticeText } from '../src/notify/test-notice.js';
 import type { Fetch } from '../src/notify/webhook.js';
@@ -6213,6 +6214,50 @@ describe('the CLIs on this machine (GET /api/config, POST /api/clis/refresh)', (
       { cli: 'codex', found: true, version: 'codex-cli 0.172.0', problem: null },
       { cli: 'fake', found: null },
     ]);
+  });
+
+  it('lists every built-in CLI, Gemini CLI included, with its executable from bins', async () => {
+    const bins = tmpDir('ares1-bins-');
+    const gemini = sh(join(bins, 'gemini'), 'echo 0.46.0');
+    h = await harness({
+      master: {
+        adapters: [
+          // The others are not there, so that nothing on this machine is run.
+          ...builtinAdapters({
+            'claude-code': join(bins, 'claude'),
+            'cursor-agent': join(bins, 'cursor-agent'),
+            codex: join(bins, 'codex'),
+            gemini,
+          }),
+          new FakeAdapter(() => done()),
+        ],
+      },
+    });
+    await waitFor(() => !(h as Harness).master.cliChecks.checking, 'the first check');
+    const list = await clis();
+    expect(list.map((c) => c.cli)).toEqual([
+      'claude-code',
+      'cursor-agent',
+      'codex',
+      'gemini',
+      'fake',
+    ]);
+    expect(list.find((c) => c.cli === 'gemini')).toEqual({
+      cli: 'gemini',
+      // Gemini CLI enforces no read-only run of its own.
+      readOnly: false,
+      bin: gemini,
+      found: true,
+      path: redactForGitHub(gemini),
+      version: '0.46.0',
+      problem: null,
+      checkedAt: expect.any(String),
+      checking: false,
+    } satisfies CliInfo);
+    expect(list.find((c) => c.cli === 'codex')).toMatchObject({
+      found: false,
+      problem: 'not_found',
+    });
   });
 
   it('opens without waiting for the check, which closing stops', async () => {

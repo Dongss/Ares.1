@@ -21,7 +21,8 @@
 agents:
   # 主力编码：最强的模型配高 effort，贵，但返工少
   claude-coder:
-    cli: claude-code          # 用哪个 CLI 运行：claude-code（Claude Code）、cursor-agent 或 codex（Codex CLI）
+    cli: claude-code          # 用哪个 CLI 运行：claude-code（Claude Code）、cursor-agent、codex（Codex CLI）
+                              # 或 gemini（Gemini CLI）
     model: opus               # 传给 claude --model：opus / sonnet / haiku 这类别名，或完整的模型名
     effort: xhigh             # 推理强度，传给 claude --effort：low / medium / high / xhigh / max；不写则用 CLI 的默认值
     tier: high                # 能力档次：low / mid / high，默认 mid；按难度挑候选时要不低于难度，
@@ -91,6 +92,26 @@ agents:
       input: 1.25
       output: 10
     # permission 不写 = full：编码要执行构建、测试等命令
+
+  # 再一家有自己额度的 CLI（Gemini CLI）：模板写了 on_rate_limit: switch_agent 时，Claude 和 Codex 的额度都用完，
+  # 编码、评审、验收还能换给它（档次、成本和 codex-coder 一样，写在它后面就先换 Codex）。
+  # 它不能以只读方式运行，不能用于需求评估、拆分任务和侦察。要用时去掉下面几行开头的 #
+  # gemini-coder:
+  #   cli: gemini
+  #   model: gemini-2.5-pro   # 传给 gemini --model：写 Gemini 的模型名（如 gemini-2.5-pro、gemini-3.1-pro-preview）
+  #                           # 或 CLI 的别名（auto、pro、flash）；账号能用哪些模型，在 gemini 里用 /model 查看。
+  #                           # Gemini CLI 没有推理强度的设置，不能配置 effort 字段（配了会报错）
+  #   tier: high
+  #   cost: mid
+  #   tags: [coding, review]
+  #   price:                  # Gemini CLI 只报 token 数、不报花费，配了价格 Master 才能估算花费；
+  #     input: 1.25           # 数字只是示例，按你账号的实际价格填写
+  #     output: 10
+  #   # permission 不写 = full：yolo 模式，自动批准一切，能改文件、执行命令。写 safe 用 auto_edit 模式，只自动批准
+  #   # 改文件，但模型能经计划模式自己切到 yolo，照样能执行命令，加载时会警告。
+  #   # 不加载你装的扩展和 MCP 服务器；~/.gemini 里的设置、策略和钩子照样生效。
+  #   # 登录：在终端运行一次 gemini，选 Sign in with Google 用 Google 账号登录；或者在启动 Master 的环境里
+  #   # 设 GEMINI_API_KEY，详见 docs/running/agents.md 的「Gemini CLI」
 
   # 另一家的模型（通过 cursor-agent 运行），用来交叉评审（见 workflows/cross-review.yaml）
   cursor-grok:

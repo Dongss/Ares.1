@@ -2024,6 +2024,80 @@ stages:
     expect(warning).not.toMatch(/[一-鿿]/);
   });
 
+  it('accepts gemini agents for coding and review, refusing an effort and warning about "safe"', () => {
+    const paths = home();
+    writeFile(
+      paths.agentsFile,
+      `agents:
+  gemini-coder: { cli: gemini, model: gemini-2.5-pro }
+  gemini-reviewer: { cli: gemini, model: gemini-2.5-flash }
+  gemini-docs: { cli: gemini, model: gemini-2.5-flash, permission: safe }
+  gemini-effort: { cli: gemini, model: gemini-2.5-pro, effort: high }
+`,
+    );
+    // The default template names claude agents.
+    rmSync(join(paths.workflowsDir, 'self-dev.yaml'));
+    writeFile(
+      join(paths.workflowsDir, 'gemini.yaml'),
+      `id: gemini
+stages:
+  - { id: implement, kind: agent, agent: gemini-coder }
+  - { id: review, kind: review, agent: gemini-reviewer, inputs: [diff], on_fail: implement }
+  - { id: merge, kind: merge, gate: true }
+`,
+    );
+    const cfg = loadConfig(paths, BUILTIN_CLIS, BUILTIN_READ_ONLY_CLIS);
+    expect(BUILTIN_CLIS).toContain('gemini');
+    // Gemini CLI enforces no read-only run of its own.
+    expect(BUILTIN_READ_ONLY_CLIS).not.toContain('gemini');
+    expect([...cfg.agents.keys()]).toEqual(['gemini-coder', 'gemini-reviewer', 'gemini-docs']);
+    expect(cfg.templates.has('gemini')).toBe(true);
+    for (const id of ['gemini-coder', 'gemini-reviewer']) {
+      expect(cfg.agentEntries.find((e) => e.id === id)?.warnings, id).toEqual([]);
+    }
+    // "safe" runs, but Gemini CLI cannot keep it from running commands: said where it is shown.
+    const docs = cfg.agentEntries.find((e) => e.id === 'gemini-docs');
+    expect(docs?.state).toBe('enabled');
+    expect(docs?.warnings).toHaveLength(1);
+    expect(docs?.warnings[0]).toMatch(/Gemini CLI 的 permission: safe 用 auto_edit 模式/);
+    expect(cfg.warnings).toEqual({ 'agents.yaml#gemini-docs': docs?.warnings });
+    // The CLI has no effort at all.
+    expect(Object.keys(cfg.errors)).toEqual(['agents.yaml#gemini-effort']);
+    expect(cfg.errors['agents.yaml#gemini-effort']?.join('\n')).toMatch(
+      /gemini 不能配置 effort，请去掉 effort 字段/,
+    );
+    expect(cfg.agentEntries.find((e) => e.id === 'gemini-effort')?.state).toBe('invalid');
+
+    // Loading follows config.yaml's language.
+    writeFile(paths.configFile, 'language: en\n');
+    const en = loadConfig(paths, BUILTIN_CLIS, BUILTIN_READ_ONLY_CLIS);
+    const warning = en.warnings['agents.yaml#gemini-docs']?.join('\n') ?? '';
+    expect(warning).toMatch(/Gemini CLI runs permission: safe in its auto_edit mode/);
+    expect(warning).not.toMatch(/[一-鿿]/);
+    const error = en.errors['agents.yaml#gemini-effort']?.join('\n') ?? '';
+    expect(error).toMatch(/gemini does not take an effort: remove the effort field/);
+    expect(error).not.toMatch(/[一-鿿]/);
+  });
+
+  it('refuses gemini agents where a stage or the scout runs read-only', () => {
+    const paths = home();
+    writeFile(paths.agentsFile, 'agents:\n  gemini: { cli: gemini, model: gemini-2.5-pro }\n');
+    rmSync(join(paths.workflowsDir, 'self-dev.yaml'));
+    writeFile(
+      join(paths.workflowsDir, 'assess.yaml'),
+      `id: assess
+stages:
+  - { id: assess, kind: assess, agent: gemini }
+  - { id: implement, kind: agent, agent: gemini, inputs: [assessment] }
+`,
+    );
+    const cfg = loadConfig(paths, BUILTIN_CLIS, BUILTIN_READ_ONLY_CLIS);
+    expect(cfg.templates.has('assess')).toBe(false);
+    expect(cfg.errors['workflows/assess.yaml']?.join('\n')).toMatch(
+      /Agent gemini 的 CLI gemini 不支持，请换用 claude-code、codex 的 Agent/,
+    );
+  });
+
   it('accepts placeholder stages, which take no agent and no checks', () => {
     const paths = home();
     const tpl = (extra: string) => `id: p

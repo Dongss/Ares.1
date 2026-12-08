@@ -9,6 +9,7 @@ import { ClaudeCodeAdapter } from './adapters/claude-code.js';
 import { CodexAdapter } from './adapters/codex.js';
 import { CursorAgentAdapter } from './adapters/cursor-agent.js';
 import { CliChecks } from './adapters/detect.js';
+import { GeminiAdapter } from './adapters/gemini.js';
 import { agentEnv } from './adapters/process.js';
 import { AgentTrials } from './adapters/trial.js';
 import { type AgentAdapter, readOnlyClis as readOnlyClisOf } from './adapters/types.js';
@@ -71,6 +72,7 @@ export function builtinAdapters(bins: Record<string, string> = {}): AgentAdapter
     new ClaudeCodeAdapter(bin('claude-code')),
     new CursorAgentAdapter(bin('cursor-agent')),
     new CodexAdapter(bin('codex')),
+    new GeminiAdapter(bin('gemini')),
   ];
 }
 
