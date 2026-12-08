@@ -1,3 +1,4 @@
+import { TARGET_REPAIR_CLOSED_EVENT, targetRepairClosedData } from '../../../src/config/flow.js';
 import { join, t, zhAfter } from '../../../src/i18n.js';
 import {
   divergedCause,
@@ -1166,6 +1167,35 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
         en: `${capitalize(branchOf(event))} is fixed: the command that failed on it by itself passes${on}${lasted}`,
       });
     }
+    case TARGET_REPAIR_CLOSED_EVENT: {
+      // The branch was fixed another way before the requirement to fix it was done.
+      const closed = targetRepairClosedData(d);
+      const on = closed
+        ? t({
+            zh: `在提交 ${shortSha(closed.commit)} 上`,
+            en: ` on commit ${shortSha(closed.commit)}`,
+          })
+        : '';
+      const fixed = t({
+        zh: `${branchOf(event)}已经${on}被别的方式修好`,
+        en: `${capitalize(branchOf(event))} was fixed another way${on}`,
+      });
+      const run = closed?.runId
+        ? t({
+            zh: `，它的 Run ${closed.runId} 已取消`,
+            en: `; its Run ${closed.runId} was cancelled`,
+          })
+        : '';
+      return closed?.issue
+        ? t({
+            zh: `${fixed}，修复它的 issue #${closed.issue.number} 不再需要：留言说明后关闭为 not planned${run}`,
+            en: `${fixed}, so issue #${closed.issue.number} to fix it is no longer needed: closed as not planned with a comment saying why${run}`,
+          })
+        : t({
+            zh: `${fixed}，修复它的本地提案不再需要，已标为不再需要${run}`,
+            en: `${fixed}, so the local proposal to fix it was marked as no longer needed${run}`,
+          });
+    }
     case 'upgrade.started': {
       if (d.reason === 'node_missing') {
         const from = str(d.from);
@@ -1390,7 +1420,8 @@ export function globalEventLink(event: GlobalEvent): EventLink | null {
     event.type.startsWith('scout.') ||
     event.type.startsWith('proposal.') ||
     event.type.startsWith('iteration.') ||
-    event.type === 'issue.auto_accepted'
+    event.type === 'issue.auto_accepted' ||
+    event.type === TARGET_REPAIR_CLOSED_EVENT
   ) {
     return { href: href.issues, label: t({ zh: '查看需求', en: 'See issues' }) };
   }

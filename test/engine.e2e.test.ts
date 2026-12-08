@@ -25,6 +25,7 @@ import {
   rateLimitDelayMs,
   serviceContainerName,
   TARGET_HEALTH_EVENTS,
+  TARGET_REPAIR_CANCELLED_EVENT,
   TARGET_WAIT_EVENT,
   targetBranchHealth,
   trialServiceContainerName,
@@ -525,6 +526,32 @@ agents:
     expect(cancelled.status).toBe('cancelled');
     expect(existsSync(cancelled.worktreePath as string)).toBe(true);
     expect(h.master.store.listRunTasks(run.id)[0]?.status).toBe('cancelled');
+  });
+
+  it('cancels a running Run once when cancelled twice at once, the second refused', async () => {
+    h = await harness();
+    h.scripts.coder = async (ctx) => {
+      writeFile(join(ctx.input.workdir, 'partial.txt'), 'half\n');
+      await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve));
+      return done();
+    };
+    const run = h.run();
+    await waitFor(() => h?.fake.calls.length === 1, 'agent to start');
+    const { engine, store } = h.master;
+    const [first, second] = await Promise.allSettled([
+      engine.cancel(run.id),
+      engine.cancel(run.id),
+    ]);
+    expect(first).toMatchObject({ status: 'fulfilled', value: { status: 'cancelled' } });
+    expect(second).toMatchObject({ status: 'rejected' });
+    expect((second as PromiseRejectedResult).reason).toBeInstanceOf(InvalidStateError);
+    const cancels = store
+      .listEvents(run.id)
+      .filter((e) => e.type === 'run.status' && e.data.status === 'cancelled');
+    expect(cancels).toHaveLength(1);
+    expect(existsSync(join(store.getRun(run.id).worktreePath as string, 'partial.txt'))).toBe(
+      false,
+    );
   });
 
   it('runs one Run at a time; the next starts when the first waits for a human', async () => {
@@ -5114,6 +5141,142 @@ stages:
       expect(outcomes(t, other)).toEqual(['passed']);
       expect(targetWaits(t, other)).toHaveLength(1);
       expect(leftovers(t)).toEqual([]);
+      // It fixed main itself: not taken for fixed another way.
+      expect(store.getRun(fix.id).status).toBe('completed');
+      expect(eventsOf(t, fix, TARGET_REPAIR_CANCELLED_EVENT)).toEqual([]);
+    });
+
+    it('is cancelled, queued or running, once main is found fixed another way, before the Runs waiting for main go on', async () => {
+      h = await rechecking({ verifyCommands: [CHECK], config: 'concurrency: { per_repo: 1 }\n' });
+      const t = h;
+      const { engine, store } = t.master;
+      const broken = recordBroken(t, commitOnMain(t.repoDir, 'broken', 'main is broken\n'));
+      // A coder on a worktree with main still broken works until stopped.
+      t.scripts.coder = async (ctx) => {
+        const { workdir } = ctx.input;
+        if (existsSync(join(workdir, 'broken'))) {
+          await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve));
+          return done();
+        }
+        writeFile(join(workdir, 'feature.txt'), 'ok\n');
+        return done();
+      };
+      const running = fixRun(t);
+      await waitFor(() => t.fake.calls.length === 1, "the fixing Run's coder to start");
+      const queued = fixRun(t, '再修一次');
+      const other = t.run('别的需求');
+      expect(store.getRun(running.id).status).toBe('running');
+      expect(store.getRun(queued.id).status).toBe('queued');
+      expect(targetWaits(t, other)).toHaveLength(1);
+
+      // A human fixes main: both are cancelled as no longer needed, why recorded on each in the
+      // transaction that cancelled it.
+      const fixed = fixMain(t.repoDir);
+      expect(await engine.checkTargetHealth()).toEqual(['demo']);
+      const why = { repo: 'demo', reason: 'target_fixed', brokenAt: broken.ts, commit: fixed };
+      for (const run of [running, queued]) {
+        expect(store.getRun(run.id).status).toBe('cancelled');
+        expect(eventsOf(t, run, TARGET_REPAIR_CANCELLED_EVENT)).toEqual([why]);
+        const events = store.listEvents(run.id);
+        const at = events.findIndex(
+          (e) => e.type === 'run.status' && e.data.status === 'cancelled',
+        );
+        expect(events[at + 1]?.type).toBe(TARGET_REPAIR_CANCELLED_EVENT);
+      }
+      expect(starts(t, queued)).toBe(0);
+      expect(store.listRunTasks(running.id)[0]?.status).toBe('cancelled');
+      expect(fixedEvents(t).map((e) => e.data)).toEqual([
+        { repo: 'demo', commit: fixed, brokenAt: broken.ts, waiting: 1 },
+      ]);
+
+      // The Run waiting for main goes on from the fix; the cancelled ones stay so.
+      const after = await t.waitStatus(other.id, 'waiting_approval');
+      expect(after.baseCommit).toBe(fixed);
+      expect(store.getRun(running.id).status).toBe('cancelled');
+      expect(store.getRun(queued.id).status).toBe('cancelled');
+      expect(starts(t, queued)).toBe(0);
+    });
+
+    it('is not cancelled when main was found fixed on a commit with its work in it', async () => {
+      h = await rechecking({ verifyCommands: [CHECK] });
+      const t = h;
+      const { engine, store } = t.master;
+      const broken = recordBroken(t, commitOnMain(t.repoDir, 'broken', 'main is broken\n'));
+      t.scripts.coder = (ctx) => {
+        rmSync(join(ctx.input.workdir, 'broken'), { force: true });
+        return done();
+      };
+      const fix = fixRun(t);
+      const waiting = await t.waitStatus(fix.id, 'waiting_approval');
+      expect(waiting.headCommit).not.toBe(waiting.baseCommit);
+
+      // A human merges its branch into main by hand before approving its merge.
+      git(t.repoDir, 'merge', '-q', '--ff-only', waiting.branch as string);
+      const fixed = git(t.repoDir, 'rev-parse', 'HEAD');
+      expect(fixed).toBe(waiting.headCommit);
+      expect(await engine.checkTargetHealth()).toEqual(['demo']);
+      expect(fixedEvents(t).map((e) => e.data)).toEqual([
+        { repo: 'demo', commit: fixed, brokenAt: broken.ts, waiting: 0 },
+      ]);
+      expect(store.getRun(fix.id).status).toBe('waiting_approval');
+      expect(eventsOf(t, fix, TARGET_REPAIR_CANCELLED_EVENT)).toEqual([]);
+      expect(
+        await engine.cancelTargetRepair(fix.id, {
+          repo: 'demo',
+          brokenAt: broken.ts,
+          commit: fixed,
+        }),
+      ).toBe(false);
+
+      // Its merge goes through: nothing left to bring in.
+      engine.approve(fix.id);
+      await t.waitStatus(fix.id, 'completed');
+      expect(eventsOf(t, fix, TARGET_REPAIR_CANCELLED_EVENT)).toEqual([]);
+    });
+
+    it('is not cancelled while main is broken still, nor once broken again since', async () => {
+      h = await rechecking({ verifyCommands: [CHECK] });
+      const t = h;
+      const { engine, store } = t.master;
+      const first = recordBroken(t, commitOnMain(t.repoDir, 'broken', 'main is broken\n'));
+      engine.hold(true);
+      const fix = fixRun(t);
+      const fixedOn = git(t.repoDir, 'rev-parse', 'HEAD');
+      // Still broken since it was created for it: needed.
+      expect(
+        await engine.cancelTargetRepair(fix.id, {
+          repo: 'demo',
+          brokenAt: first.ts,
+          commit: fixedOn,
+        }),
+      ).toBe(false);
+      expect(store.getRun(fix.id).status).toBe('queued');
+
+      // Fixed, then broken again: the time broken it was created for is over, it is cancelled;
+      // a Run created for the new one is not.
+      const fixed = fixMain(t.repoDir);
+      expect(await engine.checkTargetHealth()).toEqual(['demo']);
+      expect(store.getRun(fix.id).status).toBe('cancelled');
+      const again = recordBroken(t, commitOnMain(t.repoDir, 'broken', 'main is broken again\n'));
+      const next = fixRun(t, '再修一次');
+      expect(
+        await engine.cancelTargetRepair(next.id, {
+          repo: 'demo',
+          brokenAt: again.ts,
+          commit: fixed,
+        }),
+      ).toBe(false);
+      expect(store.getRun(next.id).status).toBe('queued');
+      // A Run that fixes nothing is never cancelled this way.
+      const plain = t.run('别的需求');
+      expect(
+        await engine.cancelTargetRepair(plain.id, {
+          repo: 'demo',
+          brokenAt: first.ts,
+          commit: fixed,
+        }),
+      ).toBe(false);
+      expect(store.getRun(plain.id).status).toBe('queued');
     });
 
     it("starts before the repo's Runs ahead of it in the queue", async () => {

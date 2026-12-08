@@ -5,13 +5,18 @@ import {
   targetRepairRequirement,
 } from '../src/backlog/target-repair.js';
 import {
+  TARGET_REPAIR_CANCELLED_EVENT,
   TARGET_REPAIR_CLOSED_EVENT,
   TARGET_REPAIR_FILED_EVENT,
   type TargetRepairBasis,
+  type TargetRepairRunState,
+  targetFixedOf,
   targetRepairBasis,
+  targetRepairCancelledData,
   targetRepairClosedData,
   targetRepairDue,
   targetRepairFiledData,
+  targetRepairObsolete,
   targetRepairProposalOpen,
   targetRepairsFiled,
 } from '../src/config/flow.js';
@@ -22,6 +27,7 @@ import {
   LABELS,
   parseTargetRepair,
   targetRepairBody,
+  targetRepairClosedComment,
   targetRepairMarker,
 } from '../src/github/issues.js';
 import { proposalGoal } from '../src/github/scout.js';
@@ -185,6 +191,125 @@ describe('the target repair events', () => {
       '2026-12-01T10:00:00.000Z',
       '2026-12-02T10:00:00.000Z',
     ]);
+  });
+});
+
+describe('when a requirement to fix the target branch is no longer needed', () => {
+  const BROKEN_AT = '2026-12-01T10:00:00.000Z';
+  const state = (s: Partial<TargetRepairRunState> = {}): TargetRepairRunState => ({
+    status: 'running',
+    merged: false,
+    merging: false,
+    inFix: false,
+    ...s,
+  });
+
+  it('reads the latest repo.target_fixed that ended a time broken, by event id', () => {
+    const first = fixed({ commit: 'aaa111' });
+    const later = fixed({ commit: 'bbb222' });
+    const other = fixed({ commit: 'ccc333', brokenAt: '2026-12-02T10:00:00.000Z' });
+    const elsewhere = fixed({ repo: 'acme/other', commit: 'ddd444' });
+    const events = [later, other, first, elsewhere, broken()];
+    expect(targetFixedOf(events, 'acme/app', BROKEN_AT)).toEqual({
+      repo: 'acme/app',
+      commit: 'bbb222',
+      brokenAt: BROKEN_AT,
+    });
+    expect(targetFixedOf(events, 'acme/app', '2026-12-02T10:00:00.000Z')?.commit).toBe('ccc333');
+    expect(targetFixedOf(events, 'acme/app', '2026-12-03T10:00:00.000Z')).toBeNull();
+    expect(targetFixedOf([broken()], 'acme/app', BROKEN_AT)).toBeNull();
+    // One missing a field is passed by.
+    expect(targetFixedOf([fixed({ commit: 7 })], 'acme/app', BROKEN_AT)).toBeNull();
+  });
+
+  it('is not while the branch is broken still since that time', () => {
+    expect(targetRepairObsolete(BROKEN_AT, BROKEN_AT, null)).toBe(false);
+    expect(targetRepairObsolete(BROKEN_AT, BROKEN_AT, state({ status: 'queued' }))).toBe(false);
+  });
+
+  it('is once that time is over, fixed or broken again since, with no Run or one that did not fix it', () => {
+    for (const since of [null, '2026-12-02T10:00:00.000Z']) {
+      expect(targetRepairObsolete(BROKEN_AT, since, null)).toBe(true);
+      for (const status of [
+        'queued',
+        'running',
+        'paused',
+        'blocked',
+        'waiting_approval',
+        'failed',
+        'cancelled',
+      ] as const) {
+        expect(targetRepairObsolete(BROKEN_AT, since, state({ status }))).toBe(true);
+      }
+    }
+  });
+
+  it('is not when its Run completed or was dropped, is past its merge or merging, or has its work in the fix', () => {
+    for (const s of [
+      state({ status: 'completed' }),
+      state({ status: 'dropped' }),
+      state({ merged: true }),
+      state({ status: 'waiting_approval', merged: true }),
+      state({ merging: true }),
+      state({ status: 'waiting_approval', inFix: true }),
+      state({ status: 'cancelled', inFix: true }),
+    ]) {
+      expect(targetRepairObsolete(BROKEN_AT, null, s)).toBe(false);
+    }
+  });
+
+  it('reads run.target_repair_cancelled only with its reason', () => {
+    expect(TARGET_REPAIR_CANCELLED_EVENT).toBe('run.target_repair_cancelled');
+    const data = {
+      repo: 'acme/app',
+      reason: 'target_fixed',
+      brokenAt: BROKEN_AT,
+      commit: 'beef01',
+    };
+    expect(targetRepairCancelledData(data)).toEqual(data);
+    expect(targetRepairCancelledData({ ...data, reason: 'other' })).toBeNull();
+    expect(targetRepairCancelledData({ ...data, commit: undefined })).toBeNull();
+    expect(targetRepairCancelledData({ ...data, repo: 1 })).toBeNull();
+  });
+});
+
+describe('the comment closing an issue to fix the target branch no longer needed', () => {
+  afterEach(() => setLang('zh'));
+  const input = {
+    targetBranch: 'main',
+    commit: 'beef0123456789',
+    runId: 'run-abc',
+    brokenAgain: false,
+    dashboardUrl: 'http://127.0.0.1:4870/',
+  };
+
+  it('says on which commit it was fixed, that its Run did not do it and was cancelled', () => {
+    const text = targetRepairClosedComment(input);
+    expect(text).toContain(
+      '目标分支 `main` 已经在提交 `beef0123` 上修好了，不是这条需求的 Run 修的',
+    );
+    expect(text).toContain('这条修复需求不再需要，关闭为 not planned。它的 Run `run-abc` 已取消。');
+    expect(text).toContain('run-abc');
+    expect(text).toContain('#/runs/run-abc');
+    expect(text).not.toContain('又坏了');
+  });
+
+  it('says another issue comes when broken again, and leaves out a Run it has none of', () => {
+    const text = targetRepairClosedComment({ ...input, runId: null, brokenAgain: true });
+    expect(text).toContain('目标分支之后又坏了');
+    expect(text).not.toContain('Run `');
+    expect(text).not.toContain('#/runs/');
+  });
+
+  it('speaks English without Chinese left', () => {
+    setLang('en');
+    const text = targetRepairClosedComment({ ...input, brokenAgain: true });
+    expect(text).not.toMatch(HAN);
+    expect(text).toContain(
+      "The target branch `main` was fixed on commit `beef0123`, and not by this issue's Run",
+    );
+    expect(text).toContain('closed as not planned. Its Run `run-abc` was cancelled. The target');
+    expect(text).toContain('opens another issue to fix that');
   });
 });
 

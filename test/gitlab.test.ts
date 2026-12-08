@@ -9,7 +9,11 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { AGENT_GH_TOKEN, AGENT_GITLAB_TOKEN } from '../src/adapters/process.js';
 import type { GitHubStatus } from '../src/api/types.js';
-import { startOrder } from '../src/config/flow.js';
+import {
+  startOrder,
+  TARGET_REPAIR_CANCELLED_EVENT,
+  TARGET_REPAIR_CLOSED_EVENT,
+} from '../src/config/flow.js';
 import { writeRepoEnv } from '../src/config/repo-env.js';
 import {
   goalFromIssue,
@@ -20,8 +24,10 @@ import {
   parseDependsOn,
   parseIterationOf,
   parseTargetRepair,
+  stripMarker,
 } from '../src/github/issues.js';
 import { redactForGitHub } from '../src/github/redact.js';
+import { setLang } from '../src/i18n.js';
 import { noticeFor } from '../src/notify/notice.js';
 import type { EventRow, Run } from '../src/store/types.js';
 import {
@@ -841,7 +847,123 @@ describe('gitlab: the issue to fix a target branch broken by itself', () => {
     await t.waitStatus(fix.id, 'waiting_approval');
     expect(store.getRun(other.id).status).toBe('queued');
     expect(engine.waitingForTarget(store.getRun(other.id))).toMatchObject({ since: broken.ts });
+
+    // Its merge fixes main: the issue is closed as completed, not as fixed another way.
+    engine.approve(fix.id);
+    await t.waitStatus(fix.id, 'completed');
+    await waitFor(
+      () => store.listEventsOfType('repo.target_fixed', '').length === 1,
+      'repo.target_fixed',
+    );
+    await waitFor(() => gl.get(1).state === 'closed', 'the issue to close');
+    await t.master.gitlabIssues.poll();
+    expect(gl.get(1).stateReason).toBe('completed');
+    expect(closedRepairs(t)).toEqual([]);
+    expect(store.listEventsOfType(TARGET_REPAIR_CANCELLED_EVENT, '')).toEqual([]);
   });
+
+  const closedRepairs = (t: Harness) =>
+    t.master.store.listEventsOfType(TARGET_REPAIR_CLOSED_EVENT, '').map((e) => e.data);
+  /** Commits on main what CHECK needs, as a human fixing it there would, and returns it. */
+  const fixMainByHand = (t: Harness) => {
+    writeFile(join(t.repoDir, 'feature.txt'), 'ok\n');
+    git(t.repoDir, 'add', '-A');
+    git(t.repoDir, 'commit', '-q', '-m', 'fix main by hand');
+    return git(t.repoDir, 'rev-parse', 'main');
+  };
+
+  it('closes one waiting for a human as not planned, with a marked comment, once main is fixed another way', async () => {
+    const t = await start(acceptingConfig('none'));
+    const broken = breakMain(t);
+    await t.master.gitlabIssues.poll();
+    expect(gl.get(1).labels).toEqual([LABELS.proposal]);
+    const fixed = fixMainByHand(t);
+    expect(await t.master.engine.checkTargetHealth()).toEqual(['demo']);
+
+    await waitFor(() => closedRepairs(t).length === 1, 'the issue to close');
+    const issue = gl.get(1);
+    expect(issue).toMatchObject({ state: 'closed', stateReason: 'not_planned' });
+    expect(closedRepairs(t)).toEqual([
+      {
+        repo: 'demo',
+        brokenAt: broken.ts,
+        commit: fixed,
+        issue: { number: 1, url: 'https://gitlab.com/grp/sub/demo/-/issues/1' },
+        platform: 'gitlab',
+      },
+    ]);
+    const comments = issue.comments.filter(isMasterComment);
+    expect(comments).toHaveLength(1);
+    expect(comments[0]).toContain(
+      `目标分支 \`main\` 已经在提交 \`${fixed.slice(0, 8)}\` 上修好了，不是这条需求的 Run 修的`,
+    );
+
+    // Later polls leave it be.
+    await t.master.gitlabIssues.poll();
+    expect(gl.get(1).comments.filter(isMasterComment)).toHaveLength(1);
+    expect(gl.issues.size).toBe(1);
+    expect(t.master.store.listRuns()).toEqual([]);
+  });
+
+  it.each(['zh', 'en'] as const)(
+    'cancels the Run of an accepted one still running and closes it as not planned, with no word of a failure (%s)',
+    async (lang) => {
+      const t = await start(`${lang === 'en' ? 'language: en\n' : ''}${acceptingConfig('low')}`);
+      try {
+        const { store } = t.master;
+        t.scripts.coder = async (ctx) => {
+          await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve));
+          return done();
+        };
+        const broken = breakMain(t);
+        await t.master.gitlabIssues.poll();
+        const run = onlyRun(t);
+        expect(run).toMatchObject({ fixesTarget: true, issue: { platform: 'gitlab', number: 1 } });
+        await waitFor(() => t.fake.calls.length === 1, "the fixing Run's coder to start");
+
+        const fixed = fixMainByHand(t);
+        expect(await t.master.engine.checkTargetHealth()).toEqual(['demo']);
+        await waitFor(() => closedRepairs(t).length === 1, 'the issue to close');
+        // The engine and the bridge both cancelling it went one after the other.
+        expect(store.listEventsOfType('github.error', '')).toEqual([]);
+        expect(store.getRun(run.id).status).toBe('cancelled');
+        expect(
+          store
+            .listEvents(run.id)
+            .filter((e) => e.type === TARGET_REPAIR_CANCELLED_EVENT)
+            .map((e) => e.data),
+        ).toEqual([{ repo: 'demo', reason: 'target_fixed', brokenAt: broken.ts, commit: fixed }]);
+        const issue = gl.get(1);
+        expect(issue).toMatchObject({ state: 'closed', stateReason: 'not_planned' });
+        expect(issue.labels).toEqual([LABELS.proposal, LABELS.auto]);
+        expect(closedRepairs(t)).toEqual([
+          expect.objectContaining({ runId: run.id, platform: 'gitlab', commit: fixed }),
+        ]);
+        const last = issue.comments.at(-1) ?? '';
+        expect(isMasterComment(last)).toBe(true);
+        expect(last).toContain(
+          lang === 'en'
+            ? `Its Run \`${run.id}\` was cancelled.`
+            : `它的 Run \`${run.id}\` 已取消。`,
+        );
+        if (lang === 'en') {
+          expect(stripMarker(last)).not.toMatch(/\p{Script=Han}/u);
+          expect(last).toContain('no longer needed, so it is closed as not planned');
+        }
+
+        // Nothing more is said of the cancelled Run; nothing is redone.
+        const said = issue.comments.length;
+        await t.master.gitlabIssues.sync();
+        await t.master.gitlabIssues.poll();
+        await t.master.gitlabIssues.sync();
+        expect(gl.get(1).comments).toHaveLength(said);
+        expect(gl.get(1).labels).not.toContain(LABELS.failed);
+        expect(store.listRuns().map((r) => r.id)).toEqual([run.id]);
+      } finally {
+        setLang('zh');
+      }
+    },
+  );
 
   it('accepts one waiting for a human once auto_accept is turned on', async () => {
     const t = await start(acceptingConfig('none'));

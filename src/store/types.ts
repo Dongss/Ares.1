@@ -235,8 +235,8 @@ export type PrReworkKind = (typeof PR_REWORK_KINDS)[number];
 /**
  * Why the Master closed the pull request a Run left open when it ended without completing, as
  * its `github.pr_closed_by_master` event records it: the Run failed, was terminated (by a human,
- * because its issue was closed, or to start over on its changed issue), or the requirement
- * assessment dropped it.
+ * because its issue was closed, to start over on its changed issue, or because the target branch
+ * it was to fix was fixed another way), or the requirement assessment dropped it.
  */
 export const PR_CLOSE_REASONS = [
   'failed',
@@ -244,6 +244,7 @@ export const PR_CLOSE_REASONS = [
   'issue_closed',
   'restarted',
   'dropped',
+  'target_fixed',
 ] as const;
 export type PrCloseReason = (typeof PR_CLOSE_REASONS)[number];
 
@@ -470,9 +471,13 @@ export interface ScoutProposal {
  * pending: waits for a human, or for the automatic acceptance; accepted: a Run was created from
  * it (a failed one being redone included); rejected: a human turned it down, with a reason the
  * next scouts are shown; failed: its Runs failed until `max_run_attempts` was used up, so it is
- * not redone any more (`failures` says why); a step of an iteration that failed so blocks it.
+ * not redone any more (`failures` says why); a step of an iteration that failed so blocks it;
+ * obsolete: a proposal the Master filed to fix the repo's target branch (`targetRepair`) that is
+ * no longer needed, the branch having been fixed another way (`targetRepairObsolete` in
+ * src/config/flow.ts) before it was done: closed by the Master, its Run cancelled if it had one
+ * going, and neither redone nor taken for a failure.
  */
-export const PROPOSAL_STATUSES = ['pending', 'accepted', 'rejected', 'failed'] as const;
+export const PROPOSAL_STATUSES = ['pending', 'accepted', 'rejected', 'failed', 'obsolete'] as const;
 export type ProposalStatus = (typeof PROPOSAL_STATUSES)[number];
 
 /**
@@ -561,7 +566,7 @@ export interface Proposal {
    */
   dependsOn: string[];
   createdAt: string;
-  /** When it was accepted or rejected. */
+  /** When it was accepted or rejected, or found no longer needed (obsolete). */
   decidedAt: string | null;
   /**
    * When a human last edited its text or kind while it was pending (PATCH /api/proposals/:id);

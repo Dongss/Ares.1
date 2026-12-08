@@ -310,6 +310,25 @@ const SAMPLES: [string, Record<string, unknown>][] = [
     'repo.target_fixed',
     { repo: 'demo', commit: '1234567890abcdef', brokenAt: '2026-11-23T10:00:00Z' },
   ],
+  [
+    'repo.target_repair_closed',
+    {
+      repo: 'demo',
+      brokenAt: '2026-11-23T10:00:00Z',
+      commit: '1234567890abcdef',
+      issue: { number: 7, url: 'https://github.com/me/demo/issues/7' },
+      runId: 'run-1',
+    },
+  ],
+  [
+    'repo.target_repair_closed',
+    {
+      repo: 'demo',
+      brokenAt: '2026-11-23T10:00:00Z',
+      commit: '1234567890abcdef',
+      proposalId: 'proposal-1',
+    },
+  ],
   ['agent.trialed', { agent: 'coder', ok: true, kind: null, costUsd: 0.0123, durationMs: 12_400 }],
   ['agent.trialed', { agent: 'coder', ok: true, kind: null, costUsd: null, durationMs: 9000 }],
   ['agent.trialed', { agent: 'coder', ok: false, kind: 'auth', costUsd: null, durationMs: 3000 }],
@@ -1104,6 +1123,32 @@ describe('globalEventText', () => {
       `The target branch of demo is fixed: the command that failed on it by itself passes on its new commit 12345678; it had been broken since ${from}, for 1h 21m`,
     );
     expect(globalEventLink(ev('repo.target_fixed', fixed))?.label).toBe('See the repos');
+  });
+
+  it('says the requirement to fix a target branch fixed another way was closed, and its Run cancelled', () => {
+    const base = { repo: 'demo', brokenAt: '2026-11-23T10:00:00Z', commit: '1234567890abcdef' };
+    const issue = { ...base, issue: { number: 7, url: 'u' }, runId: 'run-1' };
+    const proposal = { ...base, proposalId: 'proposal-1' };
+    expect(text('repo.target_repair_closed', issue)).toBe(
+      'demo 的目标分支已经在提交 12345678 上被别的方式修好，修复它的 issue #7 不再需要：留言说明后关闭为 not planned，它的 Run run-1 已取消',
+    );
+    expect(text('repo.target_repair_closed', proposal)).toBe(
+      'demo 的目标分支已经在提交 12345678 上被别的方式修好，修复它的本地提案不再需要，已标为不再需要',
+    );
+    // It leads to the Issues page, where the requirement is.
+    const issues = { href: '#/issues', label: '查看需求' };
+    expect(globalEventLink(ev('repo.target_repair_closed', issue))).toEqual(issues);
+    expect(globalEventLink(ev('repo.target_repair_closed', proposal))).toEqual(issues);
+    setLang('en');
+    const english = [
+      text('repo.target_repair_closed', issue),
+      text('repo.target_repair_closed', proposal),
+    ];
+    expect(english).toEqual([
+      'The target branch of demo was fixed another way on commit 12345678, so issue #7 to fix it is no longer needed: closed as not planned with a comment saying why; its Run run-1 was cancelled',
+      'The target branch of demo was fixed another way on commit 12345678, so the local proposal to fix it was marked as no longer needed',
+    ]);
+    expect(english.join('\n')).not.toMatch(/\p{Script=Han}/u);
   });
 
   it("says how an agent's trial went, how long it took and what it cost", () => {

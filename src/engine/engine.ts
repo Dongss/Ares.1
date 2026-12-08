@@ -67,14 +67,18 @@ import {
   stageAgentIds,
   startOrder,
   TARGET_HEALTH_EVENTS,
+  TARGET_REPAIR_CANCELLED_EVENT,
   TARGET_WAIT_EVENT,
   type TargetBrokenEventData,
   type TargetFixedEventData,
   type TargetHealth,
+  type TargetRepairCancelledEventData,
+  type TargetRepairRunState,
   type TargetWaitEventData,
   targetBranchHealth,
   targetBrokenStart,
   targetBrokenTail,
+  targetRepairObsolete,
   targetWaitLifted,
   UNREACHABLE_WAIT,
   waitsForMaxRuns,
@@ -888,6 +892,8 @@ export class Engine {
    * events (`recordedLimitWait`), so they hold across Master restarts.
    */
   private readonly limitWaits = new Map<string, RunLimitWait>();
+  /** The latest `cancel` of each Run while one is under way: the next waits for it. */
+  private readonly cancelling = new Map<string, Promise<Run>>();
   /** Wakes `kick` when the first wait in `limitWaits` ends. */
   private limitTimer: ReturnType<typeof setTimeout> | undefined;
   /** Wakes `checkQuotas` when `agent.quota_exhausted` is next due for an agent. */
@@ -2350,9 +2356,36 @@ export class Engine {
   /**
    * Terminate a Run. Its worktree and branch are kept for inspection. `origin`: where a human
    * cancelled it, recorded with its `run.status` event; left out when the Master ends it for a
-   * reason it records itself (its issue closed or changed, its iteration ended).
+   * reason it records itself (its issue closed or changed, its iteration ended). `why`: the
+   * event of that reason, when it is recorded on the Run in the same transaction as the
+   * cancellation, so that nothing reads the Run cancelled without it. A cancellation of a Run
+   * that another one is under way for (a human's, and the Master's as its issue closed or its
+   * target branch was fixed) waits for it rather than stopping the agent and resetting the
+   * worktree alongside it, and is then refused as for any Run that ended.
    */
-  async cancel(runId: string, origin?: DecisionOrigin): Promise<Run> {
+  cancel(
+    runId: string,
+    origin?: DecisionOrigin,
+    why?: { type: string; data: Record<string, unknown> },
+  ): Promise<Run> {
+    const under = this.cancelling.get(runId);
+    const cancelled = under
+      ? under.catch(() => undefined).then(() => this.cancelNow(runId, origin, why))
+      : this.cancelNow(runId, origin, why);
+    this.cancelling.set(runId, cancelled);
+    const forget = () => {
+      if (this.cancelling.get(runId) === cancelled) this.cancelling.delete(runId);
+    };
+    cancelled.then(forget, forget);
+    return cancelled;
+  }
+
+  /** `cancel` itself, once no other cancellation of the Run is under way. */
+  private async cancelNow(
+    runId: string,
+    origin?: DecisionOrigin,
+    why?: { type: string; data: Record<string, unknown> },
+  ): Promise<Run> {
     const run = this.store.getRun(runId);
     if (FINISHED_RUN_STATUSES.includes(run.status)) {
       throw new InvalidStateError(alreadyFinished(run.status));
@@ -2364,12 +2397,16 @@ export class Engine {
       await this.discardInFlight(this.store.getRun(runId));
     }
     this.store.tx(() => {
+      // Ended meanwhile, as by another cancellation while this one waited for the agent to stop:
+      // recorded once.
+      this.assertNotFinished(runId);
       for (const task of this.store.listRunTasks(runId)) {
         if (task.status !== 'passed' && task.status !== 'failed') {
           this.store.updateTask(task.id, { status: 'cancelled' });
         }
       }
       this.setStatus(runId, 'cancelled', { queuePos: null, finishedAt: nowIso() }, origin);
+      if (why) this.store.event(runId, why.type, why.data);
     });
     this.limitWaits.delete(runId);
     // Runs that overlap it wait for it no longer (`conflictWith`), also when it was not executing
@@ -3220,7 +3257,16 @@ export class Engine {
     this.healthChecked.set(repo.id, { key, told: true });
     // Still broken on the new head: as it was found, nothing more to record.
     if (!result.passed) return false;
-    return this.recordTargetFixed(repo, head, health);
+    const fixed = this.recordTargetFixed(repo, head, health);
+    if (!fixed) return false;
+    try {
+      // Before the queue moves: a fixing Run no longer needed does not start for nothing.
+      await this.cancelTargetRepairs(fixed.data, fixed.fixing);
+    } finally {
+      // Outside the transaction: the Runs that start see the fix committed.
+      this.kick();
+    }
+    return true;
   }
 
   /**
@@ -3230,15 +3276,18 @@ export class Engine {
    * failing since, and how many queued Runs of the repo were waiting for it (`waitingForTarget`).
    * Not recorded when the repo's health changed meanwhile: found fixed already, or broken
    * otherwise since (a Run's recheck recorded another `repo.target_broken`), of which the recheck
-   * says nothing. Whether it was recorded. Once it is, the queue moves again: the Runs of the repo
-   * that waited for the fix (`waitsForTarget`) go on.
+   * says nothing. Returns what it recorded and the repo's unfinished Runs that fix its target
+   * branch then (`Run.fixesTarget`), all of them for the time broken it ends or an earlier one;
+   * null when nothing was recorded. Once it is, the caller cancels those no longer needed
+   * (`cancelTargetRepairs`) and moves the queue: the Runs of the repo that waited for the fix
+   * (`waitsForTarget`) go on.
    */
   private recordTargetFixed(
     repo: Repo,
     commit: string,
     broken: Extract<TargetHealth, { status: 'broken' }>,
-  ): boolean {
-    const recorded = this.store.tx(() => {
+  ): { data: TargetFixedEventData; fixing: string[] } | null {
+    return this.store.tx(() => {
       const events = this.targetHealthEvents();
       const now = this.targetHealth(repo.name, events);
       if (
@@ -3248,7 +3297,7 @@ export class Engine {
         now.phase !== broken.phase ||
         now.command !== broken.command
       ) {
-        return false;
+        return null;
       }
       // Since it was first found broken, through the other commands found failing meanwhile.
       const brokenAt = targetBrokenStart(events, repo.name) ?? broken.since;
@@ -3258,11 +3307,122 @@ export class Engine {
         .filter((r) => r.repoId === repo.id && this.waitingForTarget(r) !== null).length;
       const data: TargetFixedEventData = { repo: repo.name, commit, brokenAt, waiting };
       this.store.event(null, 'repo.target_fixed', { ...data });
-      return true;
+      const fixing = this.store
+        .listRuns({ repoId: repo.id })
+        .filter((r) => r.fixesTarget && !FINISHED_RUN_STATUSES.includes(r.status))
+        // The queued first: cancelling an executing one frees its room, which a queued one would
+        // take only to be cancelled next.
+        .sort((a, b) => Number(a.status !== 'queued') - Number(b.status !== 'queued'))
+        .map((r) => r.id);
+      return { data, fixing };
     });
-    // Outside the transaction: the Runs that start see the fix committed.
-    if (recorded) this.kick();
-    return recorded;
+  }
+
+  /**
+   * Once the target branch was found fixed (`fixed`, the `repo.target_fixed` just recorded),
+   * cancel the Runs among `runIds`, those of the repo that fixed it when it was recorded, that are
+   * no longer needed (`cancelTargetRepair`): something else fixed it. Those waiting for their pull
+   * request (deliver: pr) are left to the bridge, which tells whether it was merged on the code
+   * host; their issues and proposals, to their source of requirements, which closes them. A Run
+   * that cannot be cancelled is passed by (warned of): its source looks at it again.
+   */
+  private async cancelTargetRepairs(fixed: TargetFixedEventData, runIds: string[]): Promise<void> {
+    for (const runId of runIds) {
+      if (this.stopping) return;
+      try {
+        await this.cancelTargetRepair(runId, fixed);
+      } catch (err) {
+        console.warn(
+          t({
+            zh: `[复核] 目标分支已修好，但没能取消不再需要的修复 Run ${runId}：${errorMessage(err)}`,
+            en: `[recheck] The target branch is fixed, but the fixing Run ${runId}, no longer needed, could not be cancelled: ${errorMessage(err)}`,
+          }),
+        );
+      }
+    }
+  }
+
+  /**
+   * How far `run`, a Run that fixes its repo's target branch, got (`TargetRepairRunState`), for
+   * whether it is still needed (`targetRepairObsolete`): its status, whether it is past its merge
+   * stage or merging now, and whether its own commits (its head, being past its base) are in
+   * `fixedOn`, the commit the target branch was found fixed on (null when that is not known: they
+   * are not). False when git cannot tell.
+   */
+  async targetRepairRunState(run: Run, fixedOn: string | null): Promise<TargetRepairRunState> {
+    const repo = this.store.findRepo(run.repoId);
+    const head = run.headCommit;
+    const inFix =
+      repo !== undefined &&
+      fixedOn !== null &&
+      head !== null &&
+      head !== run.baseCommit &&
+      (await isAncestor(repo.path, head, fixedOn).catch(() => false));
+    return { ...this.targetRepairStage(this.store.getRun(run.id)), inFix };
+  }
+
+  /** `targetRepairRunState` but `inFix`, read from the store as the Run is now. */
+  private targetRepairStage(run: Run): Omit<TargetRepairRunState, 'inFix'> {
+    return { status: run.status, merged: this.pastMerge(run), merging: this.mergingNow(run) };
+  }
+
+  /**
+   * Whether the Run is merging into its target branch this moment: it runs, and its current stage
+   * is its merge stage, executing.
+   */
+  private mergingNow(run: Run): boolean {
+    if (run.status !== 'running' || !run.currentStageRunId) return false;
+    const sr = this.store.getStageRun(run.currentStageRunId);
+    return sr.stageId === mergeStageId(run) && sr.status === 'executing';
+  }
+
+  /**
+   * Cancel `runId`, a Run that fixes its repo's target branch (`Run.fixesTarget`), as no longer
+   * needed: the time broken it was for, `fixed.brokenAt`, ended with `fixed` (the
+   * `repo.target_fixed` that recorded the branch fixed on `fixed.commit`) and is still over, and
+   * the Run did not fix it (`targetRepairObsolete`, by `targetRepairRunState`). Through the usual
+   * termination (`cancel`), with `run.target_repair_cancelled` (`TARGET_REPAIR_CANCELLED_EVENT`,
+   * `reason: 'target_fixed'`) recorded on the Run in the same transaction, which tells its page,
+   * the scout and its issue why. A Run waiting for its pull request (deliver: pr) only with
+   * `prNotMerged`: the bridge saw that it was not merged on the code host, which the engine cannot
+   * tell. Returns whether it cancelled the Run; false for a Run that fixes nothing, ended, is past
+   * its merge stage or merging, or has its commits in the fix.
+   */
+  async cancelTargetRepair(
+    runId: string,
+    fixed: Pick<TargetFixedEventData, 'repo' | 'brokenAt' | 'commit'>,
+    opts: { prNotMerged?: boolean } = {},
+  ): Promise<boolean> {
+    const run = this.store.getRun(runId);
+    if (!run.fixesTarget || FINISHED_RUN_STATUSES.includes(run.status)) return false;
+    if (run.blocked?.kind === 'pr_open' && !opts.prNotMerged) return false;
+    const state = await this.targetRepairRunState(run, fixed.commit);
+    if (this.stopping) return false;
+    // Read again right before cancelling it, with nothing awaited in between: it may have moved on
+    // to its merge while git answered.
+    const now = this.store.getRun(runId);
+    if (now.blocked?.kind === 'pr_open' && !opts.prNotMerged) return false;
+    const brokenSince = targetBrokenStart(this.targetHealthEvents(), fixed.repo);
+    const current = { ...state, ...this.targetRepairStage(now) };
+    if (FINISHED_RUN_STATUSES.includes(now.status)) return false;
+    if (!targetRepairObsolete(fixed.brokenAt, brokenSince, current)) return false;
+    const data: TargetRepairCancelledEventData = {
+      repo: fixed.repo,
+      reason: 'target_fixed',
+      brokenAt: fixed.brokenAt,
+      commit: fixed.commit,
+    };
+    try {
+      await this.cancel(runId, undefined, {
+        type: TARGET_REPAIR_CANCELLED_EVENT,
+        data: { ...data },
+      });
+    } catch (err) {
+      // It finished meanwhile.
+      if (err instanceof InvalidStateError) return false;
+      throw err;
+    }
+    return true;
   }
 
   /** Check again in `TARGET_HEALTH_CHECK_MS` while some repo's target branch is broken. */

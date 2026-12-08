@@ -3,7 +3,12 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ConfigView } from '../src/api/types.js';
 import type { ProposalSource } from '../src/backlog/scouting.js';
-import { REDO_BACKOFF_MAX_HOURS, startOrder } from '../src/config/flow.js';
+import {
+  REDO_BACKOFF_MAX_HOURS,
+  startOrder,
+  TARGET_REPAIR_CANCELLED_EVENT,
+  TARGET_REPAIR_CLOSED_EVENT,
+} from '../src/config/flow.js';
 import { backlogConfigKey } from '../src/config/load.js';
 import { writeRepoEnv } from '../src/config/repo-env.js';
 import type { BacklogRepoConfig } from '../src/config/schema.js';
@@ -1631,6 +1636,139 @@ describe('local backlog: the proposal to fix a target branch broken by itself', 
     );
     const text = [p.title, p.why, p.what, ...p.evidence, ...p.acceptance].join('\n');
     expect(text).not.toMatch(/[一-鿿]/);
+  });
+
+  const closedRepairs = (t: Harness) => eventData(t, TARGET_REPAIR_CLOSED_EVENT);
+  /** Commits on main what CHECK needs, as a human fixing it there would, and returns it. */
+  const fixMainByHand = (t: Harness) => {
+    writeFile(join(t.repoDir, 'feature.txt'), 'ok\n');
+    git(t.repoDir, 'add', '-A');
+    git(t.repoDir, 'commit', '-q', '-m', 'fix main by hand');
+    return git(t.repoDir, 'rev-parse', 'main');
+  };
+
+  it('marks one waiting for a human no longer needed once main is fixed another way, filing, redoing and accepting nothing', async () => {
+    const t = await start(config({ maxRisk: 'none' }));
+    t.scripts.scout = () => ({ structured: { gaps: [], proposals: [] } });
+    const broken = breakMain(t);
+    await t.master.backlog.poll();
+    const p = onlyRepair(t);
+    expect(p.status).toBe('pending');
+
+    const fixed = fixMainByHand(t);
+    expect(await t.master.engine.checkTargetHealth()).toEqual(['demo']);
+    // Right away, not at the next poll.
+    await waitFor(() => closedRepairs(t).length === 1, 'the proposal marked no longer needed');
+    const obsolete = t.master.store.getProposal(p.id);
+    expect(obsolete).toMatchObject({ status: 'obsolete', runId: null });
+    expect(obsolete.decidedAt).not.toBeNull();
+    expect(closedRepairs(t)).toEqual([
+      { repo: 'demo', brokenAt: broken.ts, commit: fixed, proposalId: p.id },
+    ]);
+
+    // Later polls file none again and start nothing; a human cannot accept it any more.
+    await t.master.backlog.poll();
+    await t.master.backlog.poll();
+    expect(repairs(t)).toHaveLength(1);
+    expect(closedRepairs(t)).toHaveLength(1);
+    expect(t.master.store.listRuns()).toEqual([]);
+    expect(() => t.master.backlog.accept(p.id)).toThrow(InvalidStateError);
+    await expect(t.master.backlog.restart(p.id)).rejects.toThrow('不再需要');
+    expect(t.master.store.getProposal(p.id).status).toBe('obsolete');
+
+    // The scout is told it is no longer needed: neither failed nor turned down.
+    await scoutByHand(t);
+    const prompt = lastScoutPrompt(t);
+    expect(prompt).toContain(
+      '### 不再需要（要修的目标分支已经被别的方式修好，不是失败，也不是人拒绝的）',
+    );
+    expect(prompt).toContain(`- ${p.id} ${p.title}（Master 为修复目标分支建的）`);
+  });
+
+  it.each(['zh', 'en'] as const)(
+    'cancels the Run of an accepted one still running and marks it no longer needed, redoing nothing (%s)',
+    async (lang) => {
+      const t = await start(
+        `${lang === 'en' ? 'language: en\n' : ''}${config({ maxRisk: 'low' })}`,
+      );
+      const { store } = t.master;
+      t.scripts.scout = () => ({ structured: { gaps: [], proposals: [] } });
+      t.scripts.coder = async (ctx) => {
+        await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve));
+        return done();
+      };
+      const broken = breakMain(t);
+      await t.master.backlog.poll();
+      const p = onlyRepair(t);
+      expect(p).toMatchObject({ status: 'accepted', auto: true });
+      const runId = p.runId ?? '';
+      await waitFor(() => t.fake.calls.length === 1, "the fixing Run's coder to start");
+
+      const fixed = fixMainByHand(t);
+      expect(await t.master.engine.checkTargetHealth()).toEqual(['demo']);
+      await waitFor(() => closedRepairs(t).length === 1, 'the proposal marked no longer needed');
+      expect(store.getRun(runId).status).toBe('cancelled');
+      expect(
+        store
+          .listEvents(runId)
+          .filter((e) => e.type === TARGET_REPAIR_CANCELLED_EVENT)
+          .map((e) => e.data),
+      ).toEqual([{ repo: 'demo', reason: 'target_fixed', brokenAt: broken.ts, commit: fixed }]);
+      expect(store.getProposal(p.id)).toMatchObject({ status: 'obsolete', runId });
+      expect(closedRepairs(t)).toEqual([
+        { repo: 'demo', brokenAt: broken.ts, commit: fixed, proposalId: p.id, runId },
+      ]);
+      // The engine and the backlog both cancelling it went one after the other.
+      expect(t.master.backlog.status().lastError).toBeNull();
+
+      // Neither redone nor taken for a failure.
+      await t.master.backlog.poll();
+      await t.master.backlog.poll();
+      expect(store.listRuns().map((r) => r.id)).toEqual([runId]);
+      expect(store.getProposal(p.id)).toMatchObject({ status: 'obsolete', redo: null });
+      expect(repairs(t)).toHaveLength(1);
+
+      await scoutByHand(t);
+      const prompt = lastScoutPrompt(t);
+      if (lang === 'en') {
+        expect(prompt).toContain(
+          '### No longer needed (the target branch they were to fix was fixed another way; neither failed nor rejected by a human)',
+        );
+        expect(prompt).toContain(`- ${p.id} ${p.title} (`);
+        expect(prompt).toContain(`Run ${runId}: `);
+        expect(prompt).toContain(
+          'the target branch it was to fix was fixed another way, so it was no longer needed',
+        );
+        const section = prompt.slice(prompt.indexOf('### No longer needed'));
+        expect(section.split('\n\n')[0]).not.toMatch(/[一-鿿]/);
+      } else {
+        expect(prompt).toContain(
+          `- ${p.id} ${p.title}（Master 为修复目标分支建的，Run ${runId}：已终止）`,
+        );
+        expect(prompt).toContain('终止：它要修的目标分支已经被别的方式修好，不再需要');
+      }
+    },
+  );
+
+  it('leaves accepted the one whose Run fixed main itself', async () => {
+    const t = await start(config({ maxRisk: 'low' }));
+    const { store } = t.master;
+    t.scripts.coder = (ctx) => {
+      writeFile(join(ctx.input.workdir, 'feature.txt'), 'ok\n');
+      return done();
+    };
+    breakMain(t);
+    await t.master.backlog.poll();
+    const p = onlyRepair(t);
+    await t.waitStatus(p.runId ?? '', 'completed');
+    await waitFor(
+      () => store.listEventsOfType('repo.target_fixed', '').length === 1,
+      'repo.target_fixed',
+    );
+    await t.master.backlog.poll();
+    expect(store.getProposal(p.id).status).toBe('accepted');
+    expect(closedRepairs(t)).toEqual([]);
+    expect(store.listEventsOfType(TARGET_REPAIR_CANCELLED_EVENT, '')).toEqual([]);
   });
 });
 

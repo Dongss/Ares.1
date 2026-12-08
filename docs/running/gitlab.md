@@ -96,8 +96,9 @@
 - **隐藏标记**：页脚里的 `<!-- ares1:target-repair <这次坏的开始时间> <提交号> -->`，只认页脚里、受信任的人（项目的 Developer 及以上和 Master 自己用的账号）写的 issue 上的。
 - **打码**：标题和正文发出前把仓库的环境变量的值、私密文件的内容换成 `***`，用户主目录换成 `~`，先打码再截断。
 - **采纳**：开了自动采纳（`auto_accept.max_risk` 不是 `none`）、当天的自动花费也没到上限时，建好就带 `ares1:proposal`、`ares1:ready` 和 `ares1:auto` 直接采纳，不看 `max_risk`、`max_size`，不占当天的自动采纳条数（`max_per_day`）；之后才开自动采纳的，下一轮检查直接采纳还在等人的。没开时只带 `ares1:proposal`，等人加 `ares1:ready`；不做就关闭，同时加上 `ares1:not-planned`（见上面的「和 GitHub 不一样的地方」）。
-- **修复 Run**：从它建的 Run 不等目标分支修好，排在这个仓库其他 Run 的前面，重做和改了 issue 后重来的也一样；它合并（`deliver: mr` 时是 MR 合并后拉取到本地）后 Master 马上复查目标分支，通过就记 `repo.target_fixed`，等着的 Run 接着做。
-- **事件**：`repo.target_repair_filed` 的数据和 GitHub 的一样，`source` 是 `gitlab`，另外多一个 `platform: 'gitlab'`；`issue` 的 `number` 是项目里的编号。
+- **修复 Run**：从它建的 Run 不等目标分支修好，排在这个仓库其他 Run 的前面，重做和改了 issue 后重来的也一样；它合并（`deliver: mr` 时是 MR 合并后拉取到本地）后 Master 马上按 [「目标分支本身坏了时」](runs.md#目标分支本身坏了时)里的恢复判定复查目标分支，通过就记 `repo.target_fixed`，等着的 Run 接着做，issue 按完成关闭。
+- **被别的方式修好时**：和 GitHub 上一样（见 [「目标分支坏了时的修复需求」](github.md#目标分支坏了时的修复需求)里的「被别的方式修好时」）。修复 issue 还没做完，目标分支就被别的方式修好了（记下 `repo.target_fixed`），Master 马上（之后每轮检查也看一遍）先取消它没结束的修复 Run（在 Run 上记 `run.target_repair_cancelled`；`deliver: mr` 时等着 MR 的，先看过 MR 没合并才取消，MR 随后由 Master 关掉），再在 issue 上评论说明目标分支已经在哪个提交上修好、不是这条需求的 Run 修的、这条需求不再需要，去掉状态标签，关闭 issue 并加上 `ares1:not-planned`，记 `repo.target_repair_closed`。不另发「Run 已终止」的评论，不当成失败去重做；修复 Run 自己合并修好的，照常按完成关闭。
+- **事件**：`repo.target_repair_filed` 和 `repo.target_repair_closed` 的数据和 GitHub 的一样，`source` 是 `gitlab`，另外多一个 `platform: 'gitlab'`；`issue` 的 `number` 是项目里的编号。
 
 ### 看板
 

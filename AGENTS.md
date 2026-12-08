@@ -253,10 +253,13 @@ test/
     human let one through all the same, having paused or retried it since its latest
     `run.waiting_target` (`targetWaitLifted`), when a requirement to fix it is due, one for each
     time broken (`targetRepairDue` / `targetRepairBasis`, by `TARGET_REPAIR_DUE_EVENTS`), whether
-    a local proposal to fix it is still open (`targetRepairProposalOpen`), and the events that
-    record filing and
+    a local proposal to fix it is still open (`targetRepairProposalOpen`), when a requirement to
+    fix it or its Run is no longer needed, the branch fixed another way (`targetRepairObsolete`
+    by `TargetRepairRunState`, with the `repo.target_fixed` that ended its time broken:
+    `targetFixedOf`), and the events that record filing and
     closing one (`repo.target_repair_filed` / `repo.target_repair_closed`:
-    `targetRepairFiledData` / `targetRepairClosedData` / `targetRepairsFiled`), and how a Run's
+    `targetRepairFiledData` / `targetRepairClosedData` / `targetRepairsFiled`) and cancelling its
+    Run (`run.target_repair_cancelled`: `targetRepairCancelledData`), and how a Run's
     failed command is rechecked on its
     base commit: the recheck's worktree, what tells one recheck from another, how much output is
     kept (`baselineRecheckWorktreeName` / `baselineRecheckKey` / `targetBrokenTail` /

@@ -11,6 +11,7 @@ import {
   REQUIREMENT_ITEMS_MAX,
   REQUIREMENT_TEXT_MAX,
   REQUIREMENT_TITLE_MAX,
+  TARGET_REPAIR_CLOSED_EVENT,
 } from '../../../src/config/flow.js';
 import { join, t } from '../../../src/i18n.js';
 import type {
@@ -33,6 +34,7 @@ export const PROPOSAL_STATUS: Record<ProposalStatus, { readonly label: string; t
   accepted: badge('已采纳', 'Accepted', 'success'),
   rejected: badge('已拒绝', 'Rejected', 'muted'),
   failed: badge('已失败', 'Failed', 'danger'),
+  obsolete: badge('不再需要', 'No longer needed', 'muted'),
 };
 
 /**
@@ -551,11 +553,13 @@ export function proposalCountsText(
   const accepted = count('accepted');
   const rejected = count('rejected');
   const failed = count('failed');
+  const obsolete = count('obsolete');
   const parts = [
     pending > 0 ? t({ zh: `${pending} 条待处理`, en: `${pending} pending` }) : null,
     accepted > 0 ? t({ zh: `${accepted} 条已采纳`, en: `${accepted} accepted` }) : null,
     rejected > 0 ? t({ zh: `${rejected} 条已拒绝`, en: `${rejected} rejected` }) : null,
     failed > 0 ? t({ zh: `${failed} 条已失败`, en: `${failed} failed` }) : null,
+    obsolete > 0 ? t({ zh: `${obsolete} 条不再需要`, en: `${obsolete} no longer needed` }) : null,
   ].filter((s): s is string => s !== null);
   return parts.length > 0 ? join(parts) : null;
 }
@@ -745,8 +749,26 @@ export function restartLabels(): { label: string; confirm: string } {
 }
 
 /**
+ * Why a proposal is no longer needed (obsolete): the Master filed it to fix the target branch,
+ * which was fixed another way before it was done; null for any other status.
+ */
+export function obsoleteText(p: Pick<ProposalView, 'status' | 'runId'>): string | null {
+  if (p.status !== 'obsolete') return null;
+  return p.runId
+    ? t({
+        zh: '要修的目标分支已经被别的方式修好（比如有人直接在目标分支上修好了），这条修复提案不再需要；它的 Run 没做完，不再接着做，也不重做',
+        en: 'The target branch it was to fix was fixed another way (someone fixed it on the branch directly, say), so this proposal is no longer needed; its Run, not done, is neither carried on nor redone',
+      })
+    : t({
+        zh: '要修的目标分支已经被别的方式修好（比如有人直接在目标分支上修好了），这条修复提案不再需要',
+        en: 'The target branch it was to fix was fixed another way (someone fixed it on the branch directly, say), so this proposal is no longer needed',
+      });
+}
+
+/**
  * How and when a proposal was decided: 「11-20 09:30 自动采纳」 / "Accepted automatically
- * 11-20 09:30"; null while pending.
+ * 11-20 09:30", or when the Master found a proposal to fix the target branch no longer needed;
+ * null while pending.
  */
 export function decidedText(
   p: Pick<ProposalView, 'status' | 'auto' | 'decidedAt'>,
@@ -756,6 +778,11 @@ export function decidedText(
   const at = p.decidedAt ? formatTime(p.decidedAt, now) : null;
   if (p.status === 'rejected') {
     return at ? t({ zh: `${at} 拒绝`, en: `Rejected ${at}` }) : t({ zh: '拒绝', en: 'Rejected' });
+  }
+  if (p.status === 'obsolete') {
+    return at
+      ? t({ zh: `${at} 不再需要`, en: `No longer needed since ${at}` })
+      : t({ zh: '不再需要', en: 'No longer needed' });
   }
   if (p.auto) {
     return at
@@ -780,9 +807,10 @@ export function scoutProposalFiled(p: Pick<ScoutProposal, 'issue' | 'local'>): {
 
 /**
  * The live events after which the local backlog on the page is out of date: proposals filed,
- * accepted, rejected, redone, failed or started over, on their own or with their iteration,
- * scouts, Runs created or changing status (an accepted proposal shows its Run's status), and
- * configuration reloads (backlog.repos changed).
+ * accepted, rejected, redone, failed or started over, on their own or with their iteration, a
+ * proposal to fix the target branch found no longer needed, scouts, Runs created or changing
+ * status (an accepted proposal shows its Run's status), and configuration reloads (backlog.repos
+ * changed).
  */
 export function backlogOutdatedBy(type: string): boolean {
   return (
@@ -790,6 +818,7 @@ export function backlogOutdatedBy(type: string): boolean {
     type.startsWith('iteration.') ||
     type.startsWith('scout.') ||
     type.startsWith('config.') ||
+    type === TARGET_REPAIR_CLOSED_EVENT ||
     type === 'run.created' ||
     type === 'run.status'
   );

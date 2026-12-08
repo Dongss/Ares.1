@@ -72,6 +72,7 @@ import {
   type ListField,
   listFill,
   mergeProposals,
+  obsoleteText,
   PROPOSAL_STATUS,
   type ProposalGroup,
   pendingText,
@@ -1207,6 +1208,7 @@ function ProposalItem(props: {
   const decided = decidedText(p);
   const attempts = attemptsText(p);
   const redo = proposalRedoText(p);
+  const obsolete = obsoleteText(p);
   const accept = async () => {
     if ((await action.run(() => api.acceptProposal(p.id))) !== undefined) onChanged();
   };
@@ -1242,7 +1244,7 @@ function ProposalItem(props: {
         </summary>
         <ProposalBody proposal={p} />
       </details>
-      {(p.status === 'accepted' || p.status === 'failed') && (
+      {(p.status === 'accepted' || p.status === 'failed' || p.status === 'obsolete') && (
         <div className="proposal-outcome">
           {p.auto && <Badge tone="active">{t({ zh: '已自动采纳', en: 'Auto-accepted' })}</Badge>}
           {decided && <span className="muted">{decided}</span>}
@@ -1258,6 +1260,7 @@ function ProposalItem(props: {
         </div>
       )}
       {redo && <div className="hint">{redo}</div>}
+      {obsolete && <div className="hint">{obsolete}</div>}
       <FailedAttempts failures={p.failures} />
       {p.restartable && (
         <RestartAction

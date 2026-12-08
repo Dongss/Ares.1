@@ -23,6 +23,8 @@ import {
   scoutBackoff,
   scoutFailureStreak,
   startOrder,
+  TARGET_REPAIR_CANCELLED_EVENT,
+  TARGET_REPAIR_CLOSED_EVENT,
 } from '../src/config/flow.js';
 import { findTemplate, githubConfigKey } from '../src/config/load.js';
 import { saveRepoFiles, writeRepoEnv } from '../src/config/repo-env.js';
@@ -8407,6 +8409,213 @@ stages:
     await waitFor(() => store.getRun(other.id).status !== 'queued', 'the other Run to go on');
     await waitFor(() => gh.get(1).state === 'closed', 'the issue to close');
     expect(gh.get(1).stateReason).toBe('completed');
+    // Its own Run fixed main: not taken for fixed another way.
+    await t.master.issues.poll();
+    expect(store.getRun(fix.id).status).toBe('completed');
+    expect(closedRepairs(t)).toEqual([]);
+    expect(store.listEventsOfType(TARGET_REPAIR_CANCELLED_EVENT, '')).toEqual([]);
+    expect(gh.get(1).comments.join('\n')).not.toContain('不再需要');
+  });
+
+  const closedRepairs = (t: Harness) =>
+    t.master.store.listEventsOfType(TARGET_REPAIR_CLOSED_EVENT, '').map((e) => e.data);
+  /** Commits on main what CHECK needs, as a human fixing it there would, and returns it. */
+  const fixMainByHand = (t: Harness) => {
+    writeFile(join(t.repoDir, 'feature.txt'), 'ok\n');
+    git(t.repoDir, 'add', '-A');
+    git(t.repoDir, 'commit', '-q', '-m', 'fix main by hand');
+    return git(t.repoDir, 'rev-parse', 'main');
+  };
+
+  it.each(['zh', 'en'] as const)(
+    'closes one waiting for a human as not planned, with a marked comment, once main is fixed another way (%s)',
+    async (lang) => {
+      const t = await start(
+        `${lang === 'en' ? 'language: en\n' : ''}${config({ maxRisk: 'none' })}`,
+      );
+      try {
+        const broken = breakMain(t);
+        await t.master.issues.poll();
+        expect(gh.get(1).labels).toEqual([LABELS.proposal]);
+        const fixed = fixMainByHand(t);
+        expect(await t.master.engine.checkTargetHealth()).toEqual(['demo']);
+
+        // Closed right away, not at the next poll.
+        await waitFor(() => closedRepairs(t).length === 1, 'the issue to close');
+        const issue = gh.get(1);
+        expect(issue).toMatchObject({ state: 'closed', stateReason: 'not_planned' });
+        expect(issue.labels).toEqual([LABELS.proposal]);
+        expect(closedRepairs(t)).toEqual([
+          {
+            repo: 'demo',
+            brokenAt: broken.ts,
+            commit: fixed,
+            issue: { number: 1, url: issue.url },
+          },
+        ]);
+        const comments = issue.comments.filter(isMasterComment);
+        expect(comments).toHaveLength(1);
+        const [comment = ''] = comments;
+        expect(comment).toContain(`\`${fixed.slice(0, 8)}\``);
+        if (lang === 'en') {
+          expect(stripMarker(comment)).not.toMatch(/\p{Script=Han}/u);
+          expect(comment).toContain(
+            `The target branch \`main\` was fixed on commit \`${fixed.slice(0, 8)}\`, and not by this issue's Run`,
+          );
+          expect(comment).toContain('no longer needed, so it is closed as not planned');
+        } else {
+          expect(comment).toContain(
+            `目标分支 \`main\` 已经在提交 \`${fixed.slice(0, 8)}\` 上修好了，不是这条需求的 Run 修的`,
+          );
+          expect(comment).toContain('这条修复需求不再需要，关闭为 not planned');
+        }
+
+        // Later polls leave it be: nothing more said, nothing redone or filed.
+        await t.master.issues.poll();
+        await t.master.issues.poll();
+        expect(gh.get(1).comments.filter(isMasterComment)).toHaveLength(1);
+        expect(gh.issues.size).toBe(1);
+        expect(closedRepairs(t)).toHaveLength(1);
+        expect(t.master.store.listRuns()).toEqual([]);
+      } finally {
+        setLang('zh');
+      }
+    },
+  );
+
+  it.each(['zh', 'en'] as const)(
+    'cancels the Run of an accepted one still running and closes it as not planned, with no word of a failure (%s)',
+    async (lang) => {
+      const t = await start(
+        `${lang === 'en' ? 'language: en\n' : ''}${config({ maxRisk: 'low' })}`,
+      );
+      try {
+        const { store } = t.master;
+        t.scripts.coder = async (ctx) => {
+          await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve));
+          return done();
+        };
+        const broken = breakMain(t);
+        await t.master.issues.poll();
+        const [run] = store.listRuns();
+        if (!run) throw new Error('no Run of the issue');
+        expect(run).toMatchObject({ fixesTarget: true, issue: { number: 1 } });
+        await waitFor(() => t.fake.calls.length === 1, "the fixing Run's coder to start");
+        expect(gh.get(1).labels).toEqual([LABELS.proposal, LABELS.auto, LABELS.running]);
+
+        const fixed = fixMainByHand(t);
+        expect(await t.master.engine.checkTargetHealth()).toEqual(['demo']);
+        await waitFor(() => closedRepairs(t).length === 1, 'the issue to close');
+        // The engine and the bridge both cancelling it went one after the other.
+        expect(store.listEventsOfType('github.error', '')).toEqual([]);
+        expect(store.getRun(run.id).status).toBe('cancelled');
+        expect(
+          store.listEvents(run.id).filter((e) => e.type === TARGET_REPAIR_CANCELLED_EVENT),
+        ).toEqual([
+          expect.objectContaining({
+            data: { repo: 'demo', reason: 'target_fixed', brokenAt: broken.ts, commit: fixed },
+          }),
+        ]);
+        const issue = gh.get(1);
+        expect(issue).toMatchObject({ state: 'closed', stateReason: 'not_planned' });
+        // Its status label went; no ares1:failed.
+        expect(issue.labels).toEqual([LABELS.proposal, LABELS.auto]);
+        expect(closedRepairs(t)).toEqual([
+          {
+            repo: 'demo',
+            brokenAt: broken.ts,
+            commit: fixed,
+            issue: { number: 1, url: issue.url },
+            runId: run.id,
+          },
+        ]);
+        const last = issue.comments.at(-1) ?? '';
+        expect(isMasterComment(last)).toBe(true);
+        expect(last).toContain(run.id);
+        expect(last).toContain(
+          lang === 'en'
+            ? `Its Run \`${run.id}\` was cancelled.`
+            : `它的 Run \`${run.id}\` 已取消。`,
+        );
+        if (lang === 'en') expect(stripMarker(last)).not.toMatch(/\p{Script=Han}/u);
+
+        // Syncing the Runs and polling again says nothing of the cancelled Run, redoes nothing.
+        const said = issue.comments.length;
+        await t.master.issues.sync();
+        await t.master.issues.poll();
+        await t.master.issues.sync();
+        const after = gh.get(1);
+        expect(after.comments).toHaveLength(said);
+        expect(after.comments.join('\n')).not.toContain(
+          lang === 'en' ? 'The Run was cancelled.' : 'Run 已终止',
+        );
+        expect(after.labels).not.toContain(LABELS.failed);
+        expect(after.state).toBe('closed');
+        expect(store.listRuns().map((r) => r.id)).toEqual([run.id]);
+        expect(store.listEventsOfType('run.issue_closed', '')).toEqual([]);
+      } finally {
+        setLang('zh');
+      }
+    },
+  );
+
+  it('closes the one of an earlier time broken before it opens the next, never two open at once', async () => {
+    const t = await start(config({ maxRisk: 'none' }));
+    const { store } = t.master;
+    const first = breakMain(t);
+    await t.master.issues.poll();
+    expect(gh.issues.size).toBe(1);
+
+    // Fixed another way, then broken again by another command before the bridge looked.
+    const fixed = fixMainByHand(t);
+    store.event(null, 'repo.target_fixed', {
+      repo: 'demo',
+      commit: fixed,
+      brokenAt: first.ts,
+      waiting: 0,
+    });
+    const again = breakMain(t, { command: 'npm run lint' });
+    await waitFor(() => gh.issues.size === 2, 'the issue of the new time broken');
+    await t.master.issues.poll();
+    expect(gh.issues.size).toBe(2);
+
+    const old = gh.get(1);
+    expect(old).toMatchObject({ state: 'closed', stateReason: 'not_planned' });
+    expect(old.comments.at(-1)).toContain('目标分支之后又坏了');
+    expect(gh.get(2).state).toBe('open');
+    expect(parseTargetRepair(gh.get(2).body)).toEqual({ brokenAt: again.ts, commit: fixed });
+    // Closed, then the next filed.
+    const closedAt = store.listEventsOfType(TARGET_REPAIR_CLOSED_EVENT, '')[0]?.id ?? Infinity;
+    const filedAt =
+      store
+        .listEventsOfType('repo.target_repair_filed', '')
+        .find((e) => e.data.brokenAt === again.ts)?.id ?? -1;
+    expect(closedAt).toBeLessThan(filedAt);
+    expect(closedRepairs(t)).toEqual([
+      expect.objectContaining({ brokenAt: first.ts, commit: fixed }),
+    ]);
+  });
+
+  it('leaves alone one a human closed before main was fixed', async () => {
+    const t = await start(config({ maxRisk: 'none' }));
+    const { store } = t.master;
+    const first = breakMain(t);
+    await t.master.issues.poll();
+    // A human closes it themselves before main is fixed.
+    gh.get(1).state = 'closed';
+    gh.get(1).stateReason = 'completed';
+    const fixed = fixMainByHand(t);
+    store.event(null, 'repo.target_fixed', {
+      repo: 'demo',
+      commit: fixed,
+      brokenAt: first.ts,
+      waiting: 0,
+    });
+    await t.master.issues.poll();
+    await t.master.issues.poll();
+    expect(gh.get(1).comments.filter(isMasterComment)).toEqual([]);
+    expect(gh.get(1).stateReason).toBe('completed');
+    expect(closedRepairs(t)).toEqual([]);
   });
 
   it('accepts one waiting for a human once auto-accept is turned on, still counting nothing', async () => {

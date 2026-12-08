@@ -909,6 +909,49 @@ export function targetRepairAcceptedComment(): string {
   });
 }
 
+/**
+ * Posted on an issue to fix a repo's target branch once it is no longer needed, right before the
+ * Master closes it as not planned: the branch was found fixed on `commit` another way, not by the
+ * issue's Run (a human fixed it on the branch, say). `runId`: the issue's Run, cancelled with it,
+ * when it had one unfinished; null for none. `brokenAgain`: the branch broke again since, which
+ * gets an issue of its own.
+ */
+export function targetRepairClosedComment(input: {
+  targetBranch: string;
+  commit: string;
+  runId: string | null;
+  brokenAgain: boolean;
+  dashboardUrl: string;
+}): string {
+  const branch = `\`${input.targetBranch}\``;
+  const commit = `\`${input.commit.slice(0, 8)}\``;
+  const brand = brandName();
+  const lines = [
+    t({
+      zh: `目标分支 ${branch} 已经在提交 ${commit} 上修好了，不是这条需求的 Run 修的（比如有人直接在目标分支上修好了）。这条修复需求不再需要，关闭为 not planned。`,
+      en: `The target branch ${branch} was fixed on commit ${commit}, and not by this issue's Run (someone fixed it on the branch directly, say). This issue to fix it is no longer needed, so it is closed as not planned.`,
+    }),
+  ];
+  if (input.runId) {
+    lines.push(
+      t({
+        zh: `它的 Run \`${input.runId}\` 已取消。`,
+        en: `Its Run \`${input.runId}\` was cancelled.`,
+      }),
+    );
+  }
+  if (input.brokenAgain) {
+    lines.push(
+      t({
+        zh: `目标分支之后又坏了，${brand}会为那一次另开一条修复需求。`,
+        en: `The target branch broke again since; ${brand} opens another issue to fix that.`,
+      }),
+    );
+  }
+  const text = lines.join(t({ zh: '', en: ' ' }));
+  return input.runId ? `${text}\n\n${dashboardLink(input.dashboardUrl, input.runId)}` : text;
+}
+
 /** 「#12、#13」, issue numbers as a list in the language in use. */
 const issueList = (issues: readonly number[]) => join(issues.map((n) => `#${n}`));
 
@@ -1628,6 +1671,11 @@ export function pullRequestClosedComment(input: {
         return t({
           zh: `${run} 被终止了，这个 ${short} 不会再更新，${brand}把它关掉了。`,
           en: `${run} was terminated, so this ${long} gets no more updates and ${brand} closed it.`,
+        });
+      case 'target_fixed':
+        return t({
+          zh: `目标分支已经被别的方式修好，这次修复不再需要：${brand}终止了 ${run}，关掉了这个 ${short}。`,
+          en: `The target branch was fixed another way, so this fix is no longer needed: ${brand} terminated ${run} and closed this ${long}.`,
         });
     }
   })();

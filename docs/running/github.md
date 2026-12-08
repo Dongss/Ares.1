@@ -373,8 +373,15 @@ github:
 - **隐藏标记**：页脚里有 `<!-- ares1:target-repair <这次坏的开始时间> <提交号> -->`，不随语言变。Master 只按它认出修复 issue，不看标题和标签；标记要在页脚里，issue 也要是受信任的人写的（见下面的「只信任仓库成员写的内容」），别人抄一个标记进自己的 issue 不算。
 - **打码**：标题和正文发出前都和评论一样处理（见下面的「发到 GitHub 的文字不带用户目录」）：仓库现在的环境变量的值和私密文件的内容换成 `***`，用户主目录换成 `~`。命令和输出末尾先打码再截断，不会截剩半个值。
 - **采纳**：仓库开了自动采纳（`auto_accept.max_risk` 不是 `none`）、当天的自动花费也没到 `daily_budget_usd` 时，建好就直接采纳，带 `ares1:proposal`、`ares1:ready` 和 `ares1:auto`：不看 `max_risk` 和 `max_size`，也不看当天的自动采纳条数（`max_per_day`），不记 `issue.auto_accepted`，不占当天的条数。没开时只带 `ares1:proposal`，等人加 `ares1:ready` 采纳，不做就关闭为 not planned。之后开了自动采纳的，下一轮检查直接采纳还在等人的修复 issue（同样不看风险、大小，不占条数，只受当天自动花费的限制），并在 issue 上评论说明。
-- **修复 Run**：从修复 issue 建的 Run 是修复目标分支的 Run（`fixesTarget` 为 `true`）：它不等目标分支修好，排队时排在这个仓库其他 Run 的前面，自己的命令失败时照常返工或失败（见 [「Run 停下来等目标分支修好」](runs.md#run-停下来等目标分支修好)）。开了自动采纳时，建好 issue 马上就建出它的 Run。它失败后按上面的「Run 失败后自动重做」重做，重做的、issue 改过后重来的 Run 也都是修复 Run。它合并后 Master 马上复查目标分支，通过就记 `repo.target_fixed`，等着的 Run 接着做，issue 照常关闭。
-- **事件**：`repo.target_repair_filed`，数据是 `{ repo, brokenAt, commit, phase, command, source, issue, auto }`：`repo` 是仓库名；`brokenAt` 是这次坏最早那条 `repo.target_broken` 的时间；`commit`、`phase`、`command` 是建的时候目标分支坏在哪个提交、哪个阶段的哪条命令；`source` 是 `github`；`issue` 是 `{ number, url }`；`auto` 表示建好就采纳了。补记的那条也一样，`auto` 看 issue 有没有 `ares1:auto`。
+- **修复 Run**：从修复 issue 建的 Run 是修复目标分支的 Run（`fixesTarget` 为 `true`）：它不等目标分支修好，排队时排在这个仓库其他 Run 的前面，自己的命令失败时照常返工或失败（见 [「Run 停下来等目标分支修好」](runs.md#run-停下来等目标分支修好)）。开了自动采纳时，建好 issue 马上就建出它的 Run。它失败后按上面的「Run 失败后自动重做」重做，重做的、issue 改过后重来的 Run 也都是修复 Run。它合并后 Master 马上按 [「目标分支本身坏了时」](runs.md#目标分支本身坏了时)里的恢复判定复查目标分支（在新的头提交上重跑那条命令），通过就记 `repo.target_fixed`，等着的 Run 接着做，issue 照常按完成关闭。
+- **被别的方式修好时**：修复 issue 还没做完，目标分支就被别的方式修好了（比如有人直接在目标分支上推了修复，复查通过、记下 `repo.target_fixed`），这条 issue 就不再需要。Master 记下 `repo.target_fixed` 时马上收掉它，之后每轮检查也看一遍，工作开关关着时也看（收掉不算开始新的工作）：
+  - 先取消它还没结束的修复 Run（排队、执行、阻塞、等审批、等人回复、暂停都算），走和人终止 Run 一样的路，在 Run 上记 `run.target_repair_cancelled`（`reason: 'target_fixed'`），Run 的页面写明原因。Master 在记下 `repo.target_fixed` 后自己也会马上取消这些 Run，不等 GitHub。`deliver: pr` 时等着 PR 的修复 Run，要先在 GitHub 上看过 PR 没有合并才取消，它的 PR 随后由 Master 评论说明后关掉。
+  - 然后在 issue 上评论：目标分支已经在哪个提交上修好、不是这条需求的 Run 修的、这条需求不再需要；取消了 Run 的写明是哪个并附看板链接，修好后又坏了的说明会为那一次另开一条。评论和别的评论一样带隐藏标记、发出前打码。再去掉 `ares1:running` 这类状态标签，关闭为 not planned，记 `repo.target_repair_closed`。
+  - 不当成失败：Run 取消后 issue 上不另发「Run 已终止」的评论，也不加 `ares1:failed`；失败后等着重做的修复 Run 不再重做，issue 关掉后重做随之放弃。
+  - 不误收：修复 Run 已经完成、正在合并、过了合并阶段、它自己的提交已经在记为修好的那个提交里，或者它的 PR 已经在 GitHub 上合并的，都是它自己修好的，照常走完，issue 由它按完成关闭。
+  - 修好后又坏了：先收掉上一次的，再为这一次另开一条，同一个仓库同时最多开着一条。
+  - 只看记过 `repo.target_repair_filed`、还没记 `repo.target_repair_closed` 的 issue；已经被人关掉的不再动它。
+- **事件**：`repo.target_repair_filed`，数据是 `{ repo, brokenAt, commit, phase, command, source, issue, auto }`：`repo` 是仓库名；`brokenAt` 是这次坏最早那条 `repo.target_broken` 的时间；`commit`、`phase`、`command` 是建的时候目标分支坏在哪个提交、哪个阶段的哪条命令；`source` 是 `github`；`issue` 是 `{ number, url }`；`auto` 表示建好就采纳了。补记的那条也一样，`auto` 看 issue 有没有 `ares1:auto`。`repo.target_repair_closed`，数据是 `{ repo, brokenAt, commit, issue, runId }`：`brokenAt` 是这条 issue 修的那次坏，`commit` 是记为修好的提交，`runId` 是随之取消的修复 Run，没有就不带。记在 Run 上的 `run.target_repair_cancelled`，数据是 `{ repo, reason, brokenAt, commit }`，`reason` 是 `target_fixed`。
 
 ### 补删遗留的工作目录
 

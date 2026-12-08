@@ -36,10 +36,17 @@ import {
   proposalRestartable,
   REPO_SOURCE_DEFAULTS,
   requirementSource,
+  TARGET_HEALTH_EVENTS,
+  TARGET_REPAIR_CANCELLED_EVENT,
+  TARGET_REPAIR_CLOSED_EVENT,
   TARGET_REPAIR_DUE_EVENTS,
   TARGET_REPAIR_FILED_EVENT,
+  type TargetRepairClosedEventData,
   type TargetRepairFiledEventData,
+  targetBrokenStart,
+  targetFixedOf,
   targetRepairDue,
+  targetRepairObsolete,
   targetRepairProposalOpen,
 } from '../config/flow.js';
 import {
@@ -223,7 +230,16 @@ function decidedAlready(p: Proposal): string {
       en: `Proposal ${p.id} was accepted already, and given up after its Runs failed ${p.attempt === 1 ? 'once' : `${p.attempt} times`}`,
     });
   }
+  if (p.status === 'obsolete') return noLongerNeeded(p);
   return t({ zh: `提案 ${p.id} 已经采纳过了`, en: `Proposal ${p.id} was accepted already` });
+}
+
+/** A proposal to fix the target branch closed as no longer needed (obsolete). */
+function noLongerNeeded(p: Proposal): string {
+  return t({
+    zh: `提案 ${p.id} 要修的目标分支已经被别的方式修好，这条提案不再需要了`,
+    en: `The target branch proposal ${p.id} was to fix was fixed another way, so it is no longer needed`,
+  });
 }
 
 /** Why a proposal cannot be started over: `proposalRestartable` says it cannot. */
@@ -246,6 +262,7 @@ function notRestartable(p: Proposal, iteration: Iteration | null): string {
       en: `Proposal ${p.id} has not failed: only a proposal whose Runs used up their attempts can be started over`,
     });
   }
+  if (p.status === 'obsolete') return noLongerNeeded(p);
   // Failed, but a step its iteration no longer wants.
   if (!iteration || (iteration.status !== 'active' && iteration.status !== 'blocked')) {
     return t({
@@ -371,7 +388,8 @@ interface RemoteRound {
  *   proposal to fix it (`fileTargetRepair`, author master, told by its `targetRepair`), accepted
  *   at once under the repo's auto-accept whatever its limits on risk, size and today's count;
  *   its Runs fix the target branch (`Run.fixesTarget`): they do not wait for the fix, and go
- *   before the repo's other Runs.
+ *   before the repo's other Runs. Once the branch is found fixed another way, one not done is
+ *   marked as no longer needed (obsolete) and its Run cancelled (`closeTargetRepairs`).
  * Polls on its own timer (`backlog.poll_minutes`), whether or not GitHub is configured. Accepting
  * without a human, starting the next steps of iterations and automatic scouts only happen while
  * the work switch is on; the pulling and pushing happen either way.
@@ -495,15 +513,16 @@ export class LocalBacklog {
   /**
    * One round. First the repos with `push` pull their remote's new commits into their target
    * branch (`pullRemote`), and the templates are read again where that moved one. Then repo by
-   * repo: record the failed Runs of proposals and (while the work switch is on) redo those whose
-   * wait is over, follow the iterations (and, while the work switch is on, start the steps whose
-   * dependencies are done), then file the proposal to fix the target branch if one is due
-   * (`fileTargetRepair`), then accept the pending proposals and iterations auto-accept takes,
-   * then start a scout where the repo is idle. Last the repos with `push` push their target
-   * branch to their remote (`pushRemote`), the Runs merged this round included. A repo that is
-   * misconfigured or not registered on the dashboard is skipped, with the reason kept as why it
-   * does not scout; with the work switch off, only the pulling, the failed Runs, the iterations
-   * and the pushing are followed.
+   * repo: mark the proposals to fix the target branch no longer needed as such
+   * (`closeTargetRepairs`), record the failed Runs of proposals and (while the work switch is on)
+   * redo those whose wait is over, follow the iterations (and, while the work switch is on, start
+   * the steps whose dependencies are done), then file the proposal to fix the target branch if
+   * one is due (`fileTargetRepair`), then accept the pending proposals and iterations auto-accept
+   * takes, then start a scout where the repo is idle. Last the repos with `push` push their
+   * target branch to their remote (`pushRemote`), the Runs merged this round included. A repo
+   * that is misconfigured or not registered on the dashboard is skipped, with the reason kept as
+   * why it does not scout; with the work switch off, only the pulling, the proposals no longer
+   * needed, the failed Runs, the iterations and the pushing are followed.
    */
   poll(): Promise<void> {
     return this.serial(async () => {
@@ -536,6 +555,16 @@ export class LocalBacklog {
         } catch (err) {
           this.scoutWaiting.set(name, { reason: errorMessage(err) });
           continue;
+        }
+        try {
+          // With the work switch off too, as it starts nothing. Before the redos, so that a
+          // proposal to fix the target branch no longer needed is not redone; before
+          // fileTargetRepair, so that the proposal of a time broken that is over is closed before
+          // the next one's is filed.
+          await this.closeTargetRepairs(setup.repo);
+        } catch (err) {
+          failed = true;
+          this.report(err);
         }
         try {
           // Before following the iterations: a step whose Run failed with attempts left is seen
@@ -852,9 +881,10 @@ export class LocalBacklog {
   /**
    * File the proposal to fix the target branch of the repo named `name` if one is due, and accept
    * it if auto-accept takes it, now rather than at the next poll: the Master calls it when
-   * `repo.target_broken` is recorded. Nothing while the work switch is off (turning it on polls,
-   * which files it), nor for a repo not in backlog.repos or that the Master cannot work on (the
-   * poll keeps why). A failure is reported, and the next poll tries again.
+   * `repo.target_broken` is recorded. The proposal of an earlier time broken no longer needed is
+   * closed first (`closeTargetRepairs`), as in a poll. Nothing while the work switch is off
+   * (turning it on polls, which files it), nor for a repo not in backlog.repos or that the Master
+   * cannot work on (the poll keeps why). A failure is reported, and the next poll tries again.
    */
   fileTargetRepairNow(name: string): Promise<void> {
     return this.serial(async () => {
@@ -866,12 +896,100 @@ export class LocalBacklog {
         return;
       }
       try {
+        await this.closeTargetRepairs(setup.repo);
         this.fileTargetRepair(setup.repo, setup.cfg);
         this.acceptTargetRepairs(setup.repo, setup.cfg);
       } catch (err) {
         this.report(err);
       }
     });
+  }
+
+  /**
+   * Close the proposals of the repo named `name` to fix its target branch that are no longer
+   * needed now rather than at the next poll: the Master calls it when `repo.target_fixed` is
+   * recorded. Nothing for a repo not in backlog.repos or that the Master cannot work on; a
+   * failure is reported, and the next poll tries again.
+   */
+  closeTargetRepairsNow(name: string): Promise<void> {
+    return this.serial(async () => {
+      if (this.stopping) return;
+      let repo: Repo;
+      try {
+        repo = this.repoSetup(name).repo;
+      } catch {
+        return;
+      }
+      try {
+        await this.closeTargetRepairs(repo);
+      } catch (err) {
+        this.report(err);
+      }
+    });
+  }
+
+  /**
+   * Mark the repo's proposals to fix its target branch that are no longer needed
+   * (`targetRepairObsolete`) as such (obsolete): the time broken each was filed for is over, the
+   * branch found fixed on some commit, and not by the proposal's Run: pending, never accepted; or
+   * accepted, its latest Run unfinished, failed (its redo not due yet) or cancelled, neither past
+   * its merge stage nor merging, with no commits of its own in the fix. One whose Run completed
+   * stays accepted, and one whose Runs failed for good stays failed. An unfinished Run is
+   * cancelled first (`Engine.cancelTargetRepair`, which records run.target_repair_cancelled with
+   * it); then, in one transaction, the proposal is marked obsolete, decided now, and
+   * repo.target_repair_closed is recorded, with the Run cancelled for it, if any. Obsolete, it is
+   * neither redone (only an accepted one is) nor taken for a failure, and the scout sees it as no
+   * longer needed. With the work switch off too: it starts nothing.
+   */
+  private async closeTargetRepairs(repo: Repo): Promise<void> {
+    const store = this.deps.store;
+    const repairs = store
+      .listProposals({ repoId: repo.id, status: ['pending', 'accepted'] })
+      .filter((p) => p.targetRepair !== null);
+    if (repairs.length === 0) return;
+    const events = TARGET_HEALTH_EVENTS.flatMap((type) => store.listEventsOfType(type, ''));
+    for (const found of repairs) {
+      if (this.stopping) return;
+      const brokenAt = found.targetRepair?.brokenAt;
+      if (brokenAt === undefined) continue;
+      const fixed = targetFixedOf(events, repo.name, brokenAt);
+      if (!fixed) continue;
+      const run = this.latestRun(found);
+      const state = run ? await this.deps.engine.targetRepairRunState(run, fixed.commit) : null;
+      if (!targetRepairObsolete(brokenAt, this.brokenSince(repo), state)) continue;
+      if (run && !FINISHED_RUN_STATUSES.includes(run.status)) {
+        await this.deps.engine.cancelTargetRepair(run.id, fixed);
+      }
+      store.tx(() => {
+        // Read again: a human may have decided it, or its Run moved on, while git answered.
+        const p = store.getProposal(found.id);
+        if (p.status !== found.status || p.runId !== found.runId) return;
+        const latest = this.latestRun(p);
+        if (latest && !FINISHED_RUN_STATUSES.includes(latest.status)) return;
+        if (latest?.status === 'completed' || latest?.status === 'dropped') return;
+        const cancelled =
+          latest?.status === 'cancelled' &&
+          store.listEvents(latest.id).some((e) => e.type === TARGET_REPAIR_CANCELLED_EVENT);
+        store.updateProposal(p.id, { status: 'obsolete', decidedAt: nowIso() });
+        const data: TargetRepairClosedEventData = {
+          repo: repo.name,
+          brokenAt,
+          commit: fixed.commit,
+          proposalId: p.id,
+          ...(cancelled && latest ? { runId: latest.id } : {}),
+        };
+        store.event(null, TARGET_REPAIR_CLOSED_EVENT, { ...data });
+      });
+    }
+  }
+
+  /** Since when the repo's target branch has been broken now (`targetBrokenStart`); null if ok. */
+  private brokenSince(repo: Repo): string | null {
+    const store = this.deps.store;
+    return targetBrokenStart(
+      TARGET_HEALTH_EVENTS.flatMap((type) => store.listEventsOfType(type, '')),
+      repo.name,
+    );
   }
 
   /**

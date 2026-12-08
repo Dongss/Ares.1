@@ -34,11 +34,20 @@ import {
   replyTimeoutHours,
   repoDeliversByPr,
   rollbackTarget,
+  TARGET_REPAIR_CANCELLED_EVENT,
+  TARGET_REPAIR_CLOSED_EVENT,
   TARGET_REPAIR_DUE_EVENTS,
   TARGET_REPAIR_FILED_EVENT,
+  type TargetFixedEventData,
   type TargetRepairBasis,
+  type TargetRepairClosedEventData,
   type TargetRepairFiledEventData,
+  targetBrokenStart,
+  targetFixedOf,
+  targetRepairClosedData,
   targetRepairDue,
+  targetRepairObsolete,
+  targetRepairsFiled,
 } from '../config/flow.js';
 import {
   findTemplate,
@@ -128,6 +137,7 @@ import {
   revisedPlan,
   targetRepairAcceptedComment,
   targetRepairBody,
+  targetRepairClosedComment,
   untrustedAuthor,
   untrustedGoalMessage,
   withDependsOn,
@@ -216,8 +226,28 @@ function prCloseReason(run: Run, events: readonly EventRow[]): PrCloseReason {
   if (events.some((e) => e.type === 'run.issue_closed' || e.type === 'run.iteration_closed')) {
     return 'issue_closed';
   }
+  if (events.some((e) => e.type === TARGET_REPAIR_CANCELLED_EVENT)) return 'target_fixed';
   return 'cancelled';
 }
+
+/**
+ * Whether the Run was cancelled as no longer needed, the target branch it was to fix having been
+ * fixed another way (`Engine.cancelTargetRepair`, which records run.target_repair_cancelled in the
+ * same transaction).
+ */
+function cancelledAsNotNeeded(store: Store, run: Pick<Run, 'id' | 'status'>): boolean {
+  return (
+    run.status === 'cancelled' &&
+    store.listEvents(run.id).some((e) => e.type === TARGET_REPAIR_CANCELLED_EVENT)
+  );
+}
+
+/** The code host an event the bridge recorded is of: GitLab's carry it in their data. */
+const eventPlatform = (e: Pick<EventRow, 'data'>): HostPlatform =>
+  e.data.platform === 'gitlab' ? 'gitlab' : 'github';
+
+/** What tells an issue to fix a repo's target branch in `repairsFoundClosed`. */
+const repairKey = (name: string, number: number) => JSON.stringify([name, number]);
 
 /** Statuses of a step that is over: its issue is closed, nothing more to write on it. */
 const STEP_OVER: readonly IterationChild['status'][] = ['done', 'failed', 'dropped'];
@@ -582,6 +612,12 @@ export class IssueBridge {
    * the first check reads them.
    */
   private readonly commandsReadAt = new Map<string, number>();
+  /**
+   * The issues to fix a target branch, by repo name and number (`repairKey`), found closed on the
+   * platform although no longer needed (`closeTargetRepairs`): by a human, or by syncRuns once
+   * their Runs failed for good. Not asked about again while this Master runs.
+   */
+  private readonly repairsFoundClosed = new Set<string>();
   private stopping = false;
   private readonly onEvent = (e: EventRow) => {
     // An assessment's result changes the discussion, not always the Run status (go keeps running).
@@ -767,7 +803,8 @@ export class IssueBridge {
   /**
    * One round: catch the target branches up with GitHub (`syncTarget`), close the pull requests
    * Runs left open when they ended without completing, open the pull requests of Runs done but
-   * for one (deliver: pr) and follow those opened, open the issue to fix a target branch broken by
+   * for one (deliver: pr) and follow those opened, close the issues to fix a target branch that
+   * was fixed another way, open the issue to fix a target branch broken by
    * itself, finish writing out the iterations scouts left halfway, accept proposals the settings
    * allow, start Runs for ready issues (the steps of an iteration once their dependencies are
    * done), terminate Runs whose issue a human closed and start over those whose issue a human
@@ -775,8 +812,8 @@ export class IssueBridge {
    * was dropped, turned down when a human closed their issue, summed up once done), pass on
    * replies to the assessments' questions, carry out the commands trusted humans wrote on issues
    * (approve, reject, retry, confirm, resume, cancel), start a scout where the repo is idle. With
-   * the work switch off only the pulling, the pull requests, the terminating and the catching up
-   * happen: none of them starts new work.
+   * the work switch off only the pulling, the pull requests, the closing of issues no longer
+   * needed, the terminating and the catching up happen: none of them starts new work.
    */
   poll(): Promise<void> {
     return this.serial(async () => {
@@ -816,6 +853,10 @@ export class IssueBridge {
       await each(async (name) => {
         if (!(await this.followPullRequests(name))) failed = true;
       });
+      // With the work switch off too, as it starts nothing. After followPullRequests, so that a
+      // fixing Run whose pull request was merged counts as merged; before fileTargetRepair, so
+      // that the issue of a time broken that is over is closed before the next one's is opened.
+      await each((name) => this.closeTargetRepairs(name));
       if (working) {
         // Before acceptBacklog and intake: an issue to fix a target branch, accepted at once
         // under auto-accept, gets its Run this round.
@@ -1213,14 +1254,16 @@ export class IssueBridge {
   /**
    * Open the issue to fix the target branch of the repo named `name` if one is due, and take it
    * at once if it was accepted at once, now rather than at the next poll: the Master calls it when
-   * `repo.target_broken` is recorded. Nothing while the work switch is off (the poll that turning
-   * it on starts files it) or for a repo not in this platform's section; a failure is reported,
-   * and the next poll tries again.
+   * `repo.target_broken` is recorded. The issue of an earlier time broken no longer needed is
+   * closed first (`closeTargetRepairs`), as in a poll. Nothing while the work switch is off (the
+   * poll that turning it on starts files it) or for a repo not in this platform's section; a
+   * failure is reported, and the next poll tries again.
    */
   fileTargetRepairNow(name: string): Promise<void> {
     return this.serial(async () => {
       if (this.stopping || !this.deps.store.working || !this.platform.repoConfig(name)) return;
       try {
+        await this.closeTargetRepairs(name);
         if (!(await this.fileTargetRepair(name))) return;
         // As a poll does before it creates Runs.
         await this.deps.refreshTemplates?.();
@@ -1284,11 +1327,14 @@ export class IssueBridge {
 
   /**
    * The events whether a repo's issue to fix its target branch is due goes by
-   * (`TARGET_REPAIR_DUE_EVENTS`), every repo's.
+   * (`TARGET_REPAIR_DUE_EVENTS`) and those recording such issues closed by the Master
+   * (`TARGET_REPAIR_CLOSED_EVENT`), every repo's.
    */
   private targetRepairEvents(): EventRow[] {
     const store = this.deps.store;
-    return TARGET_REPAIR_DUE_EVENTS.flatMap((type) => store.listEventsOfType(type, ''));
+    return [...TARGET_REPAIR_DUE_EVENTS, TARGET_REPAIR_CLOSED_EVENT].flatMap((type) =>
+      store.listEventsOfType(type, ''),
+    );
   }
 
   /**
@@ -1325,6 +1371,178 @@ export class IssueBridge {
       auto,
     };
     this.hostEvent(null, TARGET_REPAIR_FILED_EVENT, { ...data });
+  }
+
+  /**
+   * Close the issues of the repo named `name` to fix its target branch that are no longer needed
+   * now rather than at the next poll: the Master calls it when `repo.target_fixed` is recorded.
+   * Nothing for a repo not in this platform's section; a failure is reported, and the next poll
+   * tries again.
+   */
+  closeTargetRepairsNow(name: string): Promise<void> {
+    return this.serial(async () => {
+      if (this.stopping || !this.platform.repoConfig(name)) return;
+      try {
+        await this.closeTargetRepairs(name);
+      } catch (err) {
+        this.report(err);
+      }
+    });
+  }
+
+  /**
+   * Close the repo's issues to fix its target branch that are no longer needed
+   * (`targetRepairObsolete`): the time broken each was opened for is over, the branch found fixed
+   * on some commit, and not by the issue's Run: it has none, or one that did not complete, is
+   * neither past its merge stage nor merging, has no commits of its own in the fix, and whose pull
+   * request (deliver: pr) was not merged. Its unfinished Run is cancelled first
+   * (`Engine.cancelTargetRepair`, which records run.target_repair_cancelled with it), so that
+   * neither followIssues takes the issue for one a human closed nor syncRuns comments that the Run
+   * was terminated; then a comment says on which commit the branch was fixed, that the issue's Run
+   * did not do it and that the issue is no longer needed (`targetRepairClosedComment`, through
+   * `comment`: marked and publishable), the status label goes, the issue is closed as not planned
+   * and repo.target_repair_closed is recorded. An issue whose Run fixed it is left to syncRuns,
+   * which closes it as completed.
+   *
+   * The issues looked at are those recorded as filed (repo.target_repair_filed) on this platform
+   * and not as closed by the Master; one is asked of the platform only once the store says it is
+   * no longer needed, and one found closed already (by a human, or by syncRuns after its Runs
+   * failed for good) is not asked about again while this Master runs. A failure of the platform
+   * leaves the rest to the next poll.
+   */
+  private async closeTargetRepairs(name: string): Promise<void> {
+    const store = this.deps.store;
+    const repo = store.findRepo(name);
+    if (!repo) return;
+    const events = this.targetRepairEvents();
+    const open = this.unclosedTargetRepairs(name, events);
+    if (open.size === 0) return;
+    const runs = store.listRuns({ repoId: repo.id }).filter((r) => this.platform.ownsRun(r));
+    for (const [number, filed] of open) {
+      if (this.stopping) return;
+      if (this.repairsFoundClosed.has(repairKey(name, number))) continue;
+      const brokenSince = targetBrokenStart(this.targetRepairEvents(), name);
+      if (filed.brokenAts.has(brokenSince ?? '')) continue;
+      // The latest end of the times broken it was filed for.
+      const fixed = [...filed.brokenAts]
+        .map((brokenAt) => targetFixedOf(events, name, brokenAt))
+        .filter((f) => f !== null)
+        .sort((a, b) => a.brokenAt.localeCompare(b.brokenAt))
+        .at(-1);
+      if (!fixed) continue;
+      const latest = runs
+        .filter((r) => r.issue?.number === number)
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+        .at(-1);
+      const run = latest ? store.getRun(latest.id) : undefined;
+      if (!(await this.repairObsolete(run, fixed, brokenSince))) continue;
+      const { cfg } = this.repoSetup(name);
+      const full = await this.issuesRepo(repo, cfg);
+      const host = this.host();
+      if (run?.blocked?.kind === 'pr_open' && run.pr) {
+        // Merged on the code host: followPullRequests completes the Run, and syncRuns closes the
+        // issue as completed.
+        if ((await host.getChangeRequest(full, run.pr.number)).state === 'merged') continue;
+      }
+      const issue = await host.getIssue(full, number);
+      if (issue.state === 'closed') {
+        this.repairsFoundClosed.add(repairKey(name, number));
+        continue;
+      }
+      // Its own marker may say another time broken: the one it was opened for.
+      const marked = parseTargetRepair(issue.body)?.brokenAt;
+      if (this.stopping || (marked !== undefined && marked === brokenSince)) continue;
+      if (run && !FINISHED_RUN_STATUSES.includes(run.status)) {
+        await this.deps.engine.cancelTargetRepair(run.id, fixed, { prNotMerged: true });
+        // Not cancelled: it moved on meanwhile (to its merge, say); the next poll looks again.
+        if (!cancelledAsNotNeeded(store, store.getRun(run.id))) continue;
+      }
+      const cancelled = run && cancelledAsNotNeeded(store, store.getRun(run.id)) ? run.id : null;
+      await this.comment(
+        full,
+        number,
+        targetRepairClosedComment({
+          targetBranch: repo.targetBranch,
+          commit: fixed.commit,
+          runId: cancelled,
+          brokenAgain: brokenSince !== null,
+          dashboardUrl: this.dashboardUrl(),
+        }),
+        { repoId: repo.id },
+      );
+      if (hasStatusLabel(issue.labels)) {
+        await host.setLabels(full, number, withStatusLabel(issue.labels, null));
+      }
+      await host.close(full, number, 'not_planned');
+      const data: TargetRepairClosedEventData = {
+        repo: name,
+        brokenAt: fixed.brokenAt,
+        commit: fixed.commit,
+        issue: { number, url: issue.url },
+        ...(cancelled ? { runId: cancelled } : {}),
+      };
+      this.hostEvent(null, TARGET_REPAIR_CLOSED_EVENT, { ...data });
+    }
+  }
+
+  /**
+   * Whether the issue to fix a target branch whose latest Run is `run` (undefined for none) is no
+   * longer needed (`targetRepairObsolete`), the time broken it was filed for having ended with
+   * `fixed` and the branch broken since `brokenSince` now (null while ok).
+   */
+  private async repairObsolete(
+    run: Run | undefined,
+    fixed: TargetFixedEventData,
+    brokenSince: string | null,
+  ): Promise<boolean> {
+    const state = run ? await this.deps.engine.targetRepairRunState(run, fixed.commit) : null;
+    return targetRepairObsolete(fixed.brokenAt, brokenSince, state);
+  }
+
+  /**
+   * The repo's issues to fix its target branch on this platform recorded as filed
+   * (repo.target_repair_filed) and not as closed by the Master (repo.target_repair_closed), by
+   * number, with the times broken each was filed for (more than one when one already open was
+   * recorded for a later one) and its URL.
+   */
+  private unclosedTargetRepairs(
+    name: string,
+    events: readonly EventRow[],
+  ): Map<number, { brokenAts: Set<string>; url: string }> {
+    const platform = this.platform.platform;
+    const closed = new Set<number>();
+    for (const e of events) {
+      if (e.type !== TARGET_REPAIR_CLOSED_EVENT || eventPlatform(e) !== platform) continue;
+      const data = targetRepairClosedData(e.data);
+      if (data?.repo === name && data.issue) closed.add(data.issue.number);
+    }
+    const open = new Map<number, { brokenAts: Set<string>; url: string }>();
+    for (const filed of targetRepairsFiled(events, name)) {
+      if (filed.source !== platform || !filed.issue || closed.has(filed.issue.number)) continue;
+      const known = open.get(filed.issue.number);
+      if (known) known.brokenAts.add(filed.brokenAt);
+      else
+        open.set(filed.issue.number, {
+          brokenAts: new Set([filed.brokenAt]),
+          url: filed.issue.url,
+        });
+    }
+    return open;
+  }
+
+  /**
+   * Whether the issue to fix the target branch of the repo named `name`, `issue` as the platform
+   * has it, is no longer needed by the time broken it is for: neither the time its marker names
+   * nor any it was recorded as filed for is the one the branch is broken since now. Whether its
+   * Run fixed it is not asked: for a failed Run's redo, which is left to `closeTargetRepairs`.
+   */
+  private targetRepairOver(name: string, issue: Pick<HostIssue, 'number' | 'body'>): boolean {
+    const events = this.targetRepairEvents();
+    const brokenSince = targetBrokenStart(events, name);
+    if (brokenSince === null) return true;
+    if (parseTargetRepair(issue.body)?.brokenAt === brokenSince) return false;
+    const filed = this.unclosedTargetRepairs(name, events).get(issue.number);
+    return !filed?.brokenAts.has(brokenSince);
   }
 
   /**
@@ -2034,6 +2252,13 @@ export class IssueBridge {
     // The discussion first, so a conclusion is on the issue before it closes.
     await this.syncDiscussion(run, issue);
     if (run.issueSynced === run.status) return;
+    // Cancelled as no longer needed, the target branch fixed another way: closeTargetRepairs says
+    // so on the issue and closes it, rather than a comment that the Run was terminated and the
+    // ares1:failed label inviting a redo.
+    if (cancelledAsNotNeeded(this.deps.store, run)) {
+      this.deps.store.setIssueSynced(run.id, run.status);
+      return;
+    }
     const repo = this.deps.store.getRepo(run.repoId);
     const stageName = this.stageNameOf(run);
     const announced = this.announcedApproval(run);
@@ -2218,6 +2443,9 @@ export class IssueBridge {
         this.abandonRedo(name, failed, prev, 'closed');
         continue;
       }
+      // An issue to fix the target branch whose time broken is over, the branch fixed another
+      // way: no longer needed, closeTargetRepairs closes it, and the redo is abandoned then.
+      if (failed.fixesTarget && this.targetRepairOver(name, issue)) continue;
       const attempt = (prev.attempt ?? 1) + 1;
       const max = attemptsAllowed(cfg.max_run_attempts, attempt);
       // The goal is read from the issue again: a human may have made it clearer meanwhile.

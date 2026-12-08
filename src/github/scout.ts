@@ -13,6 +13,7 @@ import {
   proposalAwaitingRedo,
   RISKS,
   sizeMeanings,
+  TARGET_REPAIR_CANCELLED_EVENT,
   unmetDependencies,
 } from '../config/flow.js';
 import {
@@ -1340,6 +1341,11 @@ const TERMINATION_REASONS: Record<string, (data: EventRow['data']) => string> = 
       zh: '所属迭代被人在看板上终止，没做完的子项随之不做',
       en: 'its iteration was cancelled on the dashboard, and its steps not done dropped with it',
     }),
+  [TARGET_REPAIR_CANCELLED_EVENT]: () =>
+    t({
+      zh: '它要修的目标分支已经被别的方式修好，不再需要',
+      en: 'the target branch it was to fix was fixed another way, so it was no longer needed',
+    }),
   'run.goal_changed': ({ newRun }) =>
     typeof newRun === 'string'
       ? t({
@@ -1756,6 +1762,8 @@ const MAX_LOCAL_ACCEPTED = 50;
 const MAX_LOCAL_REJECTED = 300;
 /** Proposals given up after repeated failures, newest first. */
 const MAX_LOCAL_FAILED = 50;
+/** Proposals to fix the target branch no longer needed, newest first. */
+const MAX_LOCAL_OBSOLETE = 20;
 
 /** What the scout's list of local proposals reads of the Run an accepted one became. */
 export type ProposalRun = Pick<Run, 'status' | 'error' | 'discussion'>;
@@ -1888,7 +1896,9 @@ function failedProposalLine(p: Proposal, iteration: ProposalIteration | undefine
  * The repo's local proposals (backlog.repos), so the scout does not propose them again: those
  * waiting for a human, those accepted with the Run each became (`runOf`, undefined when it is not
  * known), the rejected ones with the human's reason, as counterexamples, and, when there are any,
- * those given up after their Runs failed every attempt, with why each attempt failed. Pending and
+ * those given up after their Runs failed every attempt, with why each attempt failed, and the
+ * Master's proposals to fix the target branch no longer needed (obsolete), the branch fixed
+ * another way, which are neither failures nor turned down. Pending and
  * accepted proposals carry their next steps (see nextSteps), so that the scout proposes the next
  * step of a large capability once the one before it is done. Each line says first where its
  * proposal came from (`proposalSourcePart`): written by a human, a scout's edited by a human, a
@@ -1953,6 +1963,16 @@ export function localProposalDigest(
     );
   }
   const failed = of('failed').map((p) => failedProposalLine(p, iterationOf(p)));
+  // The Master's proposals to fix the target branch, closed once it was fixed another way: done
+  // with, neither turned down nor failed.
+  const obsolete = of('obsolete').map((p) => {
+    const parts = [proposalSourcePart(p)];
+    if (p.runId) {
+      const run = runOf?.(p.runId);
+      parts.push(run ? `Run ${p.runId}${colon()}${statusText(run.status)}` : `Run ${p.runId}`);
+    }
+    return `- ${p.id} ${oneLine(p.title, 120)}${aboutParts(parts)}`;
+  });
   return [
     digestSection(
       t({ zh: '### 等人决定', en: '### Waiting for a human' }),
@@ -1970,6 +1990,18 @@ export function localProposalDigest(
             }),
             failed,
             MAX_LOCAL_FAILED,
+          ),
+        ]
+      : []),
+    ...(obsolete.length > 0
+      ? [
+          digestSection(
+            t({
+              zh: '### 不再需要（要修的目标分支已经被别的方式修好，不是失败，也不是人拒绝的）',
+              en: '### No longer needed (the target branch they were to fix was fixed another way; neither failed nor rejected by a human)',
+            }),
+            obsolete,
+            MAX_LOCAL_OBSOLETE,
           ),
         ]
       : []),

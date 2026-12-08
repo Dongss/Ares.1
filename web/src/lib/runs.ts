@@ -18,7 +18,9 @@ import {
   runRawLogsExpired,
   sizeMeanings,
   startOrder,
+  TARGET_REPAIR_CANCELLED_EVENT,
   TARGET_WAIT_EVENT,
+  targetRepairCancelledData,
   targetWaitData,
   UNREACHABLE_WAIT,
 } from '../../../src/config/flow.js';
@@ -1070,6 +1072,11 @@ function prCloseReasonText(reason: PrCloseReason): string {
       });
     case 'dropped':
       return t({ zh: '需求评估决定不做', en: 'the requirement assessment dropped it' });
+    case 'target_fixed':
+      return t({
+        zh: '要修的目标分支已被别的方式修好，Run 随之终止',
+        en: 'the target branch it was to fix was fixed another way',
+      });
   }
 }
 
@@ -1706,6 +1713,19 @@ export function eventText(
     return t({
       zh: '所属迭代被人在看板上终止了，这个 Run 随之终止',
       en: 'Its iteration was cancelled on the dashboard, so this Run was terminated',
+    });
+  }
+  if (event.type === TARGET_REPAIR_CANCELLED_EVENT) {
+    const cancelled = targetRepairCancelledData(event.data);
+    const on = cancelled
+      ? t({
+          zh: `在提交 ${shortSha(cancelled.commit)} 上`,
+          en: ` on commit ${shortSha(cancelled.commit)}`,
+        })
+      : '';
+    return t({
+      zh: `这个 Run 要修的目标分支已经${on}被别的方式修好了（比如有人直接在目标分支上修好），不再需要，已自动终止；它的修复需求随之关掉`,
+      en: `The target branch this Run was to fix was fixed another way${on} (someone fixed it on the branch directly, say), so it was no longer needed and was terminated automatically; its requirement to fix it is closed with it`,
     });
   }
   const { newRun } = event.data;

@@ -2161,7 +2161,8 @@ button.flow-stage-body:hover:not(:disabled) {
   font-weight: 600;
   overflow-wrap: anywhere;
 }
-.proposal-rejected .proposal-title {
+.proposal-rejected .proposal-title,
+.proposal-obsolete .proposal-title {
   color: var(--text-2);
 }
 .proposal-body {

@@ -3938,6 +3938,11 @@ backlog:
     expect(await titles('/api/proposals?repo=demo&status=rejected')).toEqual(['B']);
     expect(await titles('/api/proposals?repo=demo&status=accepted')).toEqual([]);
     expect(await titles('/api/proposals?limit=2')).toEqual(['C', 'B']);
+    // The Master's proposals to fix the target branch, no longer needed once fixed another way.
+    expect(await titles('/api/proposals?status=obsolete')).toEqual([]);
+    t.master.store.updateProposal(b.id, { status: 'obsolete' });
+    expect(await titles('/api/proposals?status=obsolete')).toEqual(['B']);
+    t.master.store.updateProposal(b.id, { status: 'rejected' });
 
     expect((await call('GET', '/api/proposals?status=done')).status).toBe(400);
     expect((await call('GET', '/api/proposals?limit=0')).status).toBe(400);

@@ -332,6 +332,11 @@ export class Master {
     ) {
       this.fileTargetRepair(e.data.repo);
     }
+    // Found fixed: the requirement to fix it, if fixed another way, is closed now rather than at
+    // the next poll (the engine cancels its Run itself).
+    if (e.type === 'repo.target_fixed' && typeof e.data.repo === 'string') {
+      this.closeTargetRepairs(e.data.repo);
+    }
   };
   /** The sweeps of leftover service containers: `close` kills their docker call and waits. */
   private readonly containerSweeps = new StoppableWork();
@@ -387,6 +392,18 @@ export class Master {
     if (source === 'github') void this.issues.fileTargetRepairNow(repoName);
     else if (source === 'gitlab') void this.gitlabIssues.fileTargetRepairNow(repoName);
     else if (source === 'backlog') void this.backlog.fileTargetRepairNow(repoName);
+  }
+
+  /**
+   * Has the source of the repo named `repoName`'s requirements (`requirementSource`) close the
+   * requirements to fix its target branch no longer needed, in the background: GitHub's or
+   * GitLab's bridge closes the issue, the local backlog marks the proposal obsolete.
+   */
+  private closeTargetRepairs(repoName: string): void {
+    const source = requirementSource(this.config.master, repoName);
+    if (source === 'github') void this.issues.closeTargetRepairsNow(repoName);
+    else if (source === 'gitlab') void this.gitlabIssues.closeTargetRepairsNow(repoName);
+    else if (source === 'backlog') void this.backlog.closeTargetRepairsNow(repoName);
   }
 
   /**

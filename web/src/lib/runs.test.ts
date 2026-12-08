@@ -1105,6 +1105,28 @@ describe('a Run terminated because its iteration was closed', () => {
     );
     expect(english).not.toMatch(/[一-鿿]/);
   });
+
+  it('says the target branch a Run was to fix was fixed another way, in both languages', () => {
+    const data = {
+      repo: 'demo',
+      reason: 'target_fixed',
+      brokenAt: '2026-11-23T10:00:00Z',
+      commit: '1234567890abcdef',
+    };
+    expect(eventText({ type: 'run.target_repair_cancelled', data })).toBe(
+      '这个 Run 要修的目标分支已经在提交 12345678 上被别的方式修好了（比如有人直接在目标分支上修好），不再需要，已自动终止；它的修复需求随之关掉',
+    );
+    // Data not of that shape still says why, without the commit.
+    expect(eventText({ type: 'run.target_repair_cancelled', data: {} })).toBe(
+      '这个 Run 要修的目标分支已经被别的方式修好了（比如有人直接在目标分支上修好），不再需要，已自动终止；它的修复需求随之关掉',
+    );
+    setLang('en');
+    const english = eventText({ type: 'run.target_repair_cancelled', data });
+    expect(english).toBe(
+      'The target branch this Run was to fix was fixed another way on commit 12345678 (someone fixed it on the branch directly, say), so it was no longer needed and was terminated automatically; its requirement to fix it is closed with it',
+    );
+    expect(english).not.toMatch(/[一-鿿]/);
+  });
 });
 
 describe('what a human did with a command on the issue', () => {
@@ -1826,6 +1848,7 @@ describe('waiting for a pull request', () => {
     expect(closed('issue_closed')).toContain('（issue 被关掉，Run 随之终止）');
     expect(closed('restarted')).toContain('（issue 的内容改了，按新内容重新开始）');
     expect(closed('dropped')).toContain('（需求评估决定不做）');
+    expect(closed('target_fixed')).toContain('（要修的目标分支已被别的方式修好，Run 随之终止）');
     expect(eventText({ type: 'github.pr_found_closed', data: { ...pr, state: 'merged' } })).toBe(
       'Run 没做完就结束了，它的 PR #12 在 GitHub 上已经合并，Master 没有动它',
     );

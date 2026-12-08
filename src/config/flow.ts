@@ -6,8 +6,8 @@
 // automatically, how long the automatic scout backs off and which Runs it waits for, after how
 // many failed scouts in a row a human is notified, whether a repo's target branch is broken by
 // itself, which Runs wait for it to be fixed and when a human let one through, when the Master
-// files a requirement to fix it (one for each time broken) and the events that record filing and
-// closing one, and how a Run's
+// files a requirement to fix it (one for each time broken), when one is no longer needed (the
+// branch fixed another way) and the events that record filing and closing one, and how a Run's
 // failed command is rechecked on its base commit (the recheck's
 // worktree, what tells one recheck from another, how much output is kept), how long a failed
 // Run of an issue or a local proposal waits before it is redone (and whether a step of an
@@ -3268,6 +3268,100 @@ export function targetRepairProposalOpen(
   if (p.status !== 'accepted') return false;
   if (!run || !FINISHED_RUN_STATUSES.includes(run.status)) return true;
   return run.status === 'failed' && p.redo !== 'exhausted';
+}
+
+/**
+ * The `repo.target_fixed` of the repo named `repo` that ended the time broken since `brokenAt`
+ * (its `brokenAt`, `targetBrokenStart`), the latest if there are several; null while that time
+ * broken has not ended, or its end is not among `events`.
+ */
+export function targetFixedOf(
+  events: readonly Pick<EventRow, 'id' | 'type' | 'data'>[],
+  repo: string,
+  brokenAt: string,
+): TargetFixedEventData | null {
+  let found: { id: number; data: TargetFixedEventData } | null = null;
+  for (const e of events) {
+    if (e.type !== 'repo.target_fixed' || (found && e.id <= found.id)) continue;
+    const data = targetFixedData(e.data);
+    if (data?.repo === repo && data.brokenAt === brokenAt) found = { id: e.id, data };
+  }
+  return found?.data ?? null;
+}
+
+/**
+ * What tells whether the Run of a requirement to fix its repo's target branch (`Run.fixesTarget`)
+ * fixed it, or is on its way to (`targetRepairObsolete`).
+ */
+export interface TargetRepairRunState {
+  status: Run['status'];
+  /** Past its merge stage: its work went into the target branch. */
+  merged: boolean;
+  /**
+   * Merging now: its merge stage executes while it runs. Its work may be going into the target
+   * branch this very moment, and stopping it there could leave it merged and cancelled.
+   */
+  merging: boolean;
+  /**
+   * Commits of its own (its head, being past its base) are in the commit the target branch was
+   * found fixed on: it merged, and the target branch was found fixed by its merge before its merge
+   * stage was recorded as passed.
+   */
+  inFix: boolean;
+}
+
+/**
+ * Whether a requirement to fix a repo's target branch (an issue with the hidden marker, a proposal
+ * with `targetRepair`), or the Run of one, is no longer needed: the time broken it is for
+ * (`brokenAt`, a `targetBrokenStart`) is over, the repo being ok now or broken again since
+ * (`brokenSince`, its `targetBrokenStart` now, null while ok), and its Run (`run`, its latest;
+ * null for none) did not fix it and is not fixing it: it did not complete, its assessment did not
+ * drop it (either ended it by itself), it is not past its merge stage nor merging now, and no
+ * commit of its own is in the commit the branch was found fixed on. Something else fixed the
+ * branch then, a human on the branch say, and the requirement is closed, its Run cancelled if
+ * unfinished. A Run that fixed it is left to complete: the target branch may well be found fixed
+ * by its merge before the Run gets past its merge stage, and it would cancel itself.
+ */
+export function targetRepairObsolete(
+  brokenAt: string,
+  brokenSince: string | null,
+  run: TargetRepairRunState | null,
+): boolean {
+  if (brokenSince === brokenAt) return false;
+  if (!run) return true;
+  if (run.status === 'completed' || run.status === 'dropped') return false;
+  return !run.merged && !run.merging && !run.inFix;
+}
+
+/**
+ * The event recorded on a Run that fixes its repo's target branch (`Run.fixesTarget`) when the
+ * Master cancels it as no longer needed (`targetRepairObsolete`), in the same transaction as its
+ * cancellation: what tells the Run's page, the scout and its issue that nobody terminated it for
+ * a failure, and that the requirement it worked on was closed for it.
+ */
+export const TARGET_REPAIR_CANCELLED_EVENT = 'run.target_repair_cancelled';
+
+/** The data of `run.target_repair_cancelled` (`TARGET_REPAIR_CANCELLED_EVENT`). */
+export interface TargetRepairCancelledEventData {
+  /** The repo's name. */
+  repo: string;
+  /** Why: the target branch was found fixed another way. Part of the protocol. */
+  reason: 'target_fixed';
+  /** The time broken the Run was to fix (`targetBrokenStart`). */
+  brokenAt: string;
+  /** The target branch's commit the command passed on again (`repo.target_fixed`'s). */
+  commit: string;
+}
+
+/** `data` of `run.target_repair_cancelled` when every field is there with its type, else null. */
+export function targetRepairCancelledData(
+  data: Record<string, unknown>,
+): TargetRepairCancelledEventData | null {
+  const { repo, reason, brokenAt, commit } = data;
+  if (typeof repo !== 'string' || typeof brokenAt !== 'string' || typeof commit !== 'string') {
+    return null;
+  }
+  return reason === 'target_fixed' ? { repo, reason, brokenAt, commit } : null;
 }
 
 /**

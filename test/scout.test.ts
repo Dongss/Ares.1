@@ -2569,7 +2569,7 @@ describe('localProposalDigest', () => {
     const edited = '2026-11-21T00:00:00.000Z';
     /** One proposal of each source in `status`, newest first. */
     const each = (status: Proposal['status'], extra: Partial<Proposal> = {}) => {
-      const n = { pending: 0, accepted: 3, rejected: 6, failed: 9 }[status];
+      const n = { pending: 0, accepted: 3, rejected: 6, failed: 9, obsolete: 12 }[status];
       const of = { status, ...extra };
       return [
         localProposal(`proposal-${n + 3}`, `${status}-人写`, {

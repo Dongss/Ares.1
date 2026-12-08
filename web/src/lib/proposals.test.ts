@@ -29,6 +29,7 @@ import {
   lineItems,
   listFill,
   mergeProposals,
+  obsoleteText,
   PROPOSAL_STATUS,
   pendingText,
   proposalCountsText,
@@ -726,12 +727,14 @@ describe('local proposal labels', () => {
     expect(PROPOSAL_STATUS.accepted).toMatchObject({ label: '已采纳', tone: 'success' });
     expect(PROPOSAL_STATUS.rejected).toMatchObject({ label: '已拒绝', tone: 'muted' });
     expect(PROPOSAL_STATUS.failed).toMatchObject({ label: '已失败', tone: 'danger' });
+    expect(PROPOSAL_STATUS.obsolete).toMatchObject({ label: '不再需要', tone: 'muted' });
     setLang('en');
     expect(Object.values(PROPOSAL_STATUS).map((s) => s.label)).toEqual([
       'Pending',
       'Accepted',
       'Rejected',
       'Failed',
+      'No longer needed',
     ]);
   });
 
@@ -740,6 +743,39 @@ describe('local proposal labels', () => {
     expect(proposalCountsText(ps)).toBe('1 条已采纳、1 条已失败');
     setLang('en');
     expect(proposalCountsText(ps)).toBe('1 accepted, 1 failed');
+  });
+
+  it('counts, dates and explains the ones no longer needed', () => {
+    const at = '2026-11-20T09:30:00.000Z';
+    const time = formatTime(at, NOW);
+    const ps = [
+      proposal({ id: '1', status: 'accepted' }),
+      proposal({ id: '2', status: 'obsolete', decidedAt: at }),
+    ];
+    expect(proposalCountsText(ps)).toBe('1 条已采纳、1 条不再需要');
+    expect(decidedText(ps[1] as ProposalView, NOW)).toBe(`${time} 不再需要`);
+    expect(decidedText({ ...(ps[1] as ProposalView), decidedAt: null }, NOW)).toBe('不再需要');
+    const pending = proposal({ id: '3' });
+    expect(obsoleteText(pending)).toBeNull();
+    expect(obsoleteText({ ...pending, status: 'failed' })).toBeNull();
+    expect(obsoleteText({ status: 'obsolete', runId: null })).toBe(
+      '要修的目标分支已经被别的方式修好（比如有人直接在目标分支上修好了），这条修复提案不再需要',
+    );
+    expect(obsoleteText({ status: 'obsolete', runId: 'run-1' })).toContain(
+      '它的 Run 没做完，不再接着做，也不重做',
+    );
+    setLang('en');
+    expect(proposalCountsText(ps)).toBe('1 accepted, 1 no longer needed');
+    expect(decidedText(ps[1] as ProposalView, NOW)).toBe(`No longer needed since ${time}`);
+    const english = [
+      obsoleteText({ status: 'obsolete', runId: null }),
+      obsoleteText({ status: 'obsolete', runId: 'run-1' }),
+    ];
+    expect(english[0]).toBe(
+      'The target branch it was to fix was fixed another way (someone fixed it on the branch directly, say), so this proposal is no longer needed',
+    );
+    expect(english[1]).toContain('its Run, not done, is neither carried on nor redone');
+    expect(english.join('\n')).not.toMatch(/\p{Script=Han}/u);
   });
 
   it('tells the attempts at a proposal, the redo to come and why each attempt failed', () => {
@@ -964,6 +1000,7 @@ describe('backlogOutdatedBy', () => {
       'run.created',
       'run.status',
       'config.reloaded',
+      'repo.target_repair_closed',
     ]) {
       expect(backlogOutdatedBy(type), type).toBe(true);
     }
