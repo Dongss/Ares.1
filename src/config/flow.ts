@@ -2797,6 +2797,11 @@ export interface TargetBrokenEventData {
   command: string;
   /** The end of the command's output, masked (`maskSecrets`) and then cut (`targetBrokenTail`). */
   outputTail: string;
+  /**
+   * Recorded while the repo was broken already, by another command: the same time broken, which
+   * a human was told of, so it notifies nobody (noticeFor). Absent on the first of a time broken.
+   */
+  repeated?: true;
 }
 
 /** The data of `repo.target_fixed`. */
@@ -2805,7 +2810,10 @@ export interface TargetFixedEventData {
   repo: string;
   /** The target branch's commit the command passed on again. */
   commit: string;
-  /** When the target branch was found broken: the time of the `repo.target_broken` this ends. */
+  /**
+   * When the target branch was found broken: the time of the first `repo.target_broken` of the
+   * time broken this ends (`targetBrokenStart`).
+   */
   brokenAt: string;
 }
 
@@ -2875,6 +2883,33 @@ export function targetBranchHealth(
     if (health) latest = { id: e.id, health };
   }
   return latest?.health ?? { status: 'ok' };
+}
+
+/**
+ * Since when the target branch of the repo named `repo` has been broken, the whole time: the time
+ * of the first of its `repo.target_broken` after its latest `repo.target_fixed` (by event id, as
+ * `targetBranchHealth` reads them), so that another command found failing meanwhile (recorded
+ * with `repeated: true`) does not start it over. null when it is not broken now. What
+ * `repo.target_fixed` records as `brokenAt`, which its notification tells how long it lasted by.
+ */
+export function targetBrokenStart(
+  events: readonly Pick<EventRow, 'id' | 'type' | 'data' | 'ts'>[],
+  repo: string,
+): string | null {
+  if (targetBranchHealth(events, repo).status !== 'broken') return null;
+  const mine = events
+    .filter((e) =>
+      e.type === 'repo.target_broken'
+        ? targetBrokenData(e.data)?.repo === repo
+        : e.type === 'repo.target_fixed' && targetFixedData(e.data)?.repo === repo,
+    )
+    .sort((a, b) => a.id - b.id);
+  let start: string | null = null;
+  for (const e of mine) {
+    if (e.type === 'repo.target_fixed') start = null;
+    else start ??= e.ts;
+  }
+  return start;
 }
 
 /**

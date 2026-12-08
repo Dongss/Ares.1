@@ -243,7 +243,8 @@ test/
     `leftoverTrialWorktrees`), which Runs'
     temporary directories under the home's tmp/ are left over (`leftoverRunTmpDirs`), whether a
     repo's target branch is broken by itself, by its `repo.target_broken` / `repo.target_fixed`
-    events (`targetBranchHealth`), and how a Run's failed command is rechecked on its base commit:
+    events (`targetBranchHealth`), and since when it has been broken the whole time
+    (`targetBrokenStart`), and how a Run's failed command is rechecked on its base commit:
     the recheck's worktree, what tells one recheck from another, how much output is kept
     (`baselineRecheckWorktreeName` / `baselineRecheckKey` / `targetBrokenTail` /
     `TARGET_BROKEN_TAIL_MAX`), which template a repo's

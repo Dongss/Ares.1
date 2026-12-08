@@ -4148,6 +4148,72 @@ describe('engine: a target branch broken by itself', () => {
     expect(brokenEvents(h).map((e) => e.data.commit)).toEqual([first]);
   });
 
+  it('records another command failing on a broken branch as repeated, notifying each way once', async () => {
+    /** Fails while the worktree has a file `broken2`, as CHECK does with `broken`. */
+    const CHECK2 = 'test ! -f broken2 || { cat broken2; false; }';
+    const sent: string[] = [];
+    h = await harness({
+      config: 'notify:\n  system: true\n',
+      verifyCommands: [CHECK, CHECK2],
+      master: { notice: (title) => sent.push(title) },
+    });
+    const t = h;
+    const told = () => sent.filter((title) => title.startsWith('目标分支'));
+    const first = commitOnMain(t.repoDir, 'broken', 'main is broken\n');
+    t.scripts.coder = fixingCoder(false);
+    const a = t.run('第一个');
+    await t.waitStatus(a.id, 'waiting_approval');
+    await t.master.engine.targetChecksIdle();
+    expect(told()).toEqual(['目标分支坏了：demo']);
+    await t.master.engine.cancel(a.id);
+
+    // main breaks on another command too: a Run that gets past the first fails on it.
+    const second = commitOnMain(t.repoDir, 'broken2', 'main is broken again\n');
+    const calls = new Map<string, number>();
+    t.scripts.coder = (ctx) => {
+      const { workdir } = ctx.input;
+      const n = (calls.get(workdir) ?? 0) + 1;
+      calls.set(workdir, n);
+      writeFile(join(workdir, 'feature.txt'), 'ok\n');
+      rmSync(join(workdir, 'broken'), { force: true });
+      if (n > 1) rmSync(join(workdir, 'broken2'), { force: true });
+      return done();
+    };
+    const b = t.run('第二个');
+    await t.waitStatus(b.id, 'waiting_approval');
+    await t.master.engine.targetChecksIdle();
+    expect(outcomes(t, b)).toEqual(['rework', 'passed']);
+
+    // Recorded, as the branch is broken by it now, but the same time broken: told once.
+    const broken = brokenEvents(t);
+    expect(broken.map((e) => e.data)).toEqual([
+      {
+        repo: 'demo',
+        commit: first,
+        phase: 'verify',
+        command: CHECK,
+        outputTail: expect.any(String),
+      },
+      {
+        repo: 'demo',
+        commit: second,
+        phase: 'verify',
+        command: CHECK2,
+        outputTail: 'main is broken again\n',
+        repeated: true,
+      },
+    ]);
+    expect(health(t)).toMatchObject({ status: 'broken', command: CHECK2 });
+    expect(told()).toEqual(['目标分支坏了：demo']);
+
+    // Fixed: told once, broken since the first of them.
+    git(t.repoDir, 'rm', '-q', 'broken', 'broken2');
+    git(t.repoDir, 'commit', '-q', '-m', 'fix main');
+    expect(await t.master.engine.checkTargetHealth()).toEqual(['demo']);
+    expect(fixedEvents(t).map((e) => e.data.brokenAt)).toEqual([broken[0]?.ts]);
+    expect(told()).toEqual(['目标分支坏了：demo', '目标分支又好了：demo']);
+  });
+
   it('records repo.target_broken of the setup when a setup command fails on the base commit as well', async () => {
     h = await harness({ setupCommands: [CHECK] });
     const base = commitOnMain(h.repoDir, 'broken', 'main is broken\n');

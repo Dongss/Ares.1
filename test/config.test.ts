@@ -110,6 +110,7 @@ import {
   TRIAL_SERVICE_CONTAINER_PREFIX,
   TRIAL_WORKTREE_PREFIX,
   targetBranchHealth,
+  targetBrokenStart,
   targetBrokenTail,
   templateSplits,
   touchesOverlap,
@@ -4566,6 +4567,42 @@ describe('targetBranchHealth', () => {
         status: 'broken',
       });
     }
+  });
+
+  describe('targetBrokenStart', () => {
+    it('is null while the branch is ok', () => {
+      expect(targetBrokenStart([], 'acme/app')).toBeNull();
+      expect(targetBrokenStart([broken({}), fixed({})], 'acme/app')).toBeNull();
+    });
+
+    it('is the time of the first repo.target_broken since the latest repo.target_fixed', () => {
+      const first = broken({}, '2026-12-01T10:00:00.000Z');
+      // Another command found failing meanwhile: the same time broken.
+      const other = broken({ command: 'npm run lint', repeated: true }, '2026-12-01T10:30:00.000Z');
+      expect(targetBrokenStart([first, other], 'acme/app')).toBe('2026-12-01T10:00:00.000Z');
+      // By event id, whatever order the events come in.
+      expect(targetBrokenStart([other, first], 'acme/app')).toBe('2026-12-01T10:00:00.000Z');
+      const back = fixed({});
+      const again = broken({ commit: 'dead02' }, '2026-12-01T12:00:00.000Z');
+      expect(targetBrokenStart([first, other, back, again], 'acme/app')).toBe(
+        '2026-12-01T12:00:00.000Z',
+      );
+    });
+
+    it("skips another repo's events and those a field of which is missing", () => {
+      const first = broken({ repo: 'acme/other' }, '2026-12-01T09:00:00.000Z');
+      const skipped = broken({ phase: 'deploy' }, '2026-12-01T09:30:00.000Z');
+      const mine = broken({}, '2026-12-01T10:00:00.000Z');
+      expect(targetBrokenStart([first, skipped, mine], 'acme/app')).toBe(
+        '2026-12-01T10:00:00.000Z',
+      );
+      // A fixed event of another repo does not start it over.
+      const otherFixed = fixed({ repo: 'acme/other' });
+      const later = broken({ command: 'npm run lint' }, '2026-12-01T11:00:00.000Z');
+      expect(targetBrokenStart([mine, otherFixed, later], 'acme/app')).toBe(
+        '2026-12-01T10:00:00.000Z',
+      );
+    });
   });
 });
 

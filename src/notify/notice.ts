@@ -128,6 +128,7 @@ export type NoticeKind =
   | 'quota'
   | 'github'
   | 'pull'
+  | 'target'
   | 'upgrade'
   | 'login';
 
@@ -251,6 +252,16 @@ export const NOTICE_KINDS: Record<NoticeKind, { label: string; when: string }> =
       when: 'The target branch on GitHub or GitLab has commits the local one lacks, but the Master could not bring the local branch up to them, with the repo after the title (which says GitLab for GitLab): the two have diverged (each has commits the other lacks) and the Master\'s merge of the two conflicts or fails the checks, so a Run takes it over, whose coding agent merges them, pushed once the Run is reviewed and merged (a click opens the Run); when no Run can be created, or the Run is terminated or fails, you need to merge them; nothing is pushed until they are merged. Or a program the checks start is missing; or the target branch is checked out with uncommitted changes. Within a divergence, handing it to a Run, asking you to merge, and each reason are each notified once. The same goes for a repo of the local backlog with push: true whose git remote has commits the local branch lacks, titled "Could not pull new commits from the remote repository": the target branch is checked out with uncommitted changes; or the two have diverged and the Master\'s merge did not go through, so a Run merges them as well, pushed in the round after it has, and when no Run can take it you need to merge them and push. Nothing is pushed until they are merged, and the notices are counted as above',
     },
   },
+  target: {
+    zh: {
+      label: '目标分支坏了',
+      when: 'Run 的准备命令或检查命令失败后，Master 在 Run 出发的基线提交上另建干净的工作目录重跑，同样失败，说明目标分支本身就坏了，不是 Run 的改动弄坏的，标题后面写着仓库名，正文写明哪个提交、准备命令还是检查命令、哪条命令和输出里的一行。之后目标分支前进到这条命令又通过的提交上时，再通知一次「目标分支又好了」，写明坏了多久。每次坏只通知这一对：修好之前，同一个仓库又有别的命令在目标分支上失败，只记在「事件」页，不再通知',
+    },
+    en: {
+      label: 'Target branch broken',
+      when: 'A setup or verify command that failed in a Run failed as well when run again on the Run\'s base commit in a clean worktree, so the target branch is broken by itself and no Run\'s changes broke it, with the repo after the title, and the commit, whether a setup or a verify command, the command and a line of its output in the body. Once the branch moves on to a commit the command passes on, "Target branch fixed" says how long it was broken. Each time it breaks is notified only this pair of times: other commands of the repo found failing on the target branch before it is fixed are only recorded on the Events page',
+    },
+  },
   upgrade: {
     zh: {
       label: 'Master 自动升级失败',
@@ -279,15 +290,19 @@ export interface Notice {
   body: string;
   /** The Run it is about, if any (a click opens it). */
   runId: string | null;
-  /** What it is about otherwise: the Issues page, the Agents page, or nothing in particular. */
-  about: 'run' | 'issues' | 'agents' | 'master';
+  /**
+   * What it is about otherwise: the Issues page, the Agents page, the Repos page, or nothing in
+   * particular.
+   */
+  about: 'run' | 'issues' | 'agents' | 'repos' | 'master';
 }
 
 /**
  * The dashboard's page a notification leads to, as its hash route: the Run it is about, the
  * iteration's page for an event of an iteration that names it, the Issues page, the Agents page,
- * or Home. A click on the browser's notification opens it, and the webhook's notifications link
- * to it (`dashboardLink`). The routes are the dashboard's (web/src/lib/router.ts).
+ * the Repos page, or Home. A click on the browser's notification opens it, and the webhook's
+ * notifications link to it (`dashboardLink`). The routes are the dashboard's
+ * (web/src/lib/router.ts).
  */
 export function noticePath(
   event: Pick<EventRow, 'type' | 'data'>,
@@ -298,8 +313,16 @@ export function noticePath(
   if (event.type.startsWith('iteration.') && typeof iterationId === 'string' && iterationId) {
     return `#/iterations/${encodeURIComponent(iterationId)}`;
   }
-  if (notice.about === 'issues') return '#/issues';
-  return notice.about === 'agents' ? '#/agents' : '#/';
+  switch (notice.about) {
+    case 'issues':
+      return '#/issues';
+    case 'agents':
+      return '#/agents';
+    case 'repos':
+      return '#/repos';
+    default:
+      return '#/';
+  }
 }
 
 /**
@@ -801,6 +824,116 @@ function agentQuotaRestoredNotice(event: EventRow): Notice {
   };
 }
 
+const ESC = String.fromCharCode(27);
+const BEL = String.fromCharCode(7);
+/** Terminal escape sequences (colors, cursor moves, OSC links) tools print even when piped. */
+const ESCAPES = new RegExp(
+  `${ESC}\\[[0-9;?]*[ -/]*[@-~]|${ESC}\\][^${BEL}${ESC}]*(?:${BEL}|${ESC}\\\\)|${ESC}`,
+  'g',
+);
+
+/** A line of command output that names what failed: a test failure, an error, a failed summary. */
+const FAILURE_LINE = /\bFAIL(ED)?\b|\w*(error|exception)\b|[×✗✘]|\bERR!|\bpanic\b/i;
+
+/**
+ * The line of a command's output a notification quotes: the last that names what failed, else
+ * the last with anything in it, without terminal escapes, cut to `max` characters with "…";
+ * '' for no such line.
+ */
+function tellingLine(output: string, max: number): string {
+  const lines = output
+    .split('\n')
+    .map((line) => line.replace(ESCAPES, '').trim())
+    .filter((line) => line && line !== '…');
+  const line = lines.findLast((l) => FAILURE_LINE.test(l)) ?? lines.at(-1) ?? '';
+  return line.length > max ? `${line.slice(0, max)}…` : line;
+}
+
+/** A commit as the notifications of a target branch name it, as the Repos page does. */
+const shortCommit = (sha: string) => sha.slice(0, 8);
+
+/** 「准备命令」 / "setup command", 「检查命令」 / "verify command"; another, 「命令」 / "command". */
+function targetPhaseText(phase: unknown): string {
+  switch (phase) {
+    case 'setup':
+      return t({ zh: '准备命令', en: 'setup command' });
+    case 'verify':
+      return t({ zh: '检查命令', en: 'verify command' });
+    default:
+      return t({ zh: '命令', en: 'command' });
+  }
+}
+
+/**
+ * A repo's target branch was found broken by itself (`repo.target_broken`, the first of a time
+ * broken): on which commit, by which command of which phase, and a line of its output (masked
+ * when the event was recorded). Titled with the repo; leads to the Repos page, which says whether
+ * it is broken still and shows the end of the output.
+ */
+function targetBrokenNotice(event: EventRow): Notice {
+  const d = event.data;
+  const repo = text(d.repo);
+  const commit = text(d.commit);
+  const command = text(d.command);
+  const phase = targetPhaseText(d.phase);
+  const on = commit
+    ? t({ zh: `在提交 ${shortCommit(commit)} 上`, en: ` on commit ${shortCommit(commit)}` })
+    : '';
+  const branch = repo
+    ? t({ zh: `${repo} 的目标分支`, en: `The target branch of ${repo}` })
+    : t({ zh: '目标分支', en: 'The target branch' });
+  // Spaced off the Chinese word that follows when it ends with the command.
+  const zhWhat = command ? `${phase} \`${command}\` ` : `一条${phase}`;
+  const enWhat = command ? `the ${phase} \`${command}\`` : `a ${phase}`;
+  const line = tellingLine(text(d.outputTail) ?? '', 200);
+  const said = line ? t({ zh: `输出里写着：${line}`, en: ` Its output says: ${line}` }) : '';
+  return {
+    kind: 'target',
+    title: titleOf('target', repo ?? undefined),
+    body: t({
+      zh: `${branch}${on}本身就坏了：${zhWhat}在干净的工作目录里重跑也失败，不是 Run 的改动弄坏的，修好之前跑这条命令的 Run 都会同样失败。目标分支前进后，Master 会在新提交上再跑这条命令，通过了再通知你。${said}`,
+      en: `${branch} is broken by itself${on}: ${enWhat} fails as well when run again in a clean worktree, so no Run's changes broke it, and every Run that runs it fails alike until it is fixed. Once the branch moves on, the Master runs the command again on the new commit and tells you when it passes.${said}`,
+    }),
+    runId: null,
+    about: 'repos',
+  };
+}
+
+/**
+ * A repo's target branch broken by itself was found fixed (`repo.target_fixed`): on which commit
+ * the command passes again, and from when to when it was broken, how long. Titled with the repo,
+ * as the notice of its breaking.
+ */
+function targetFixedNotice(event: EventRow): Notice {
+  const d = event.data;
+  const repo = text(d.repo);
+  const commit = text(d.commit);
+  const sinceIso = text(d.brokenAt);
+  const since = localTime(sinceIso);
+  const at = localTime(event.ts);
+  const sha = commit ? shortCommit(commit) : null;
+  const zhOn = sha ? `在新提交 ${sha} 上` : '在新提交上';
+  const enOn = sha ? `on its new commit ${sha}` : 'on a new commit';
+  const passes = t({
+    zh: `${zhOn}，弄坏它的那条命令又通过了，Run 不会再因为它失败`,
+    en: `the command that broke it passes again ${enOn}, so Runs no longer fail on it`,
+  });
+  const body =
+    sinceIso && since && at
+      ? t({
+          zh: `从 ${since} 到 ${at}，目标分支坏了 ${outageSpan(Date.parse(event.ts) - Date.parse(sinceIso))}；${passes}`,
+          en: `It was broken from ${since} to ${at}, for ${outageSpan(Date.parse(event.ts) - Date.parse(sinceIso))}; ${passes}`,
+        })
+      : capitalize(passes);
+  return {
+    kind: 'target',
+    title: withDetail(t({ zh: '目标分支又好了', en: 'Target branch fixed' }), repo ?? undefined),
+    body,
+    runId: null,
+    about: 'repos',
+  };
+}
+
 /**
  * A source address gave its `LOGIN_FAILURE_NOTIFY_AFTER`-th wrong access token in a row
  * (`api.login_failed`): titled with the address, and what to do if it was not the human. Never
@@ -838,8 +971,9 @@ function proposalsOnHostText(host: string): string {
  * automation (GitHub or GitLab, a git remote of the local backlog, upgrades, a scout that keeps
  * failing), an agent that has not reached its API for long (and once more when it does again),
  * an agent out of quota for long with work waiting for it (and once more when it is back),
- * a target branch that cannot take the new commits on its code host or git remote by itself, and
- * a source address that keeps giving wrong access tokens.
+ * a target branch that cannot take the new commits on its code host or git remote by itself, a
+ * target branch broken by itself (and once more when it is fixed), and a source address that
+ * keeps giving wrong access tokens.
  * Finished Runs are not announced.
  */
 export function noticeFor(event: EventRow, goal: string | undefined): Notice | null {
@@ -1059,6 +1193,13 @@ export function noticeFor(event: EventRow, goal: string | undefined): Notice | n
         }),
       );
     }
+    case 'repo.target_broken':
+      // Another command found failing while the repo was broken already: the same time broken,
+      // told when it began.
+      if (event.data.repeated === true) return null;
+      return targetBrokenNotice(event);
+    case 'repo.target_fixed':
+      return targetFixedNotice(event);
     case 'upgrade.failed':
       // The same environment problem failing the same target again: told the first time.
       if (event.data.repeated === true) return null;

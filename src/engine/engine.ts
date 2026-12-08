@@ -71,6 +71,7 @@ import {
   type TargetFixedEventData,
   type TargetHealth,
   targetBranchHealth,
+  targetBrokenStart,
   targetBrokenTail,
   UNREACHABLE_WAIT,
   waitsForMaxRuns,
@@ -2910,7 +2911,8 @@ export class Engine {
    * the command that failed there, which may be a setup command run before the verify command.
    * The output is masked with what the repo has now, then cut (`targetBrokenTail`). Not recorded
    * when the repo has been removed meanwhile, nor when it is known broken by that command already,
-   * whichever commit that was found on.
+   * whichever commit that was found on. Known broken by another command, it is recorded with
+   * `repeated: true`: the same time broken, which a human was told of already.
    */
   private recordTargetBroken(repoId: string, commit: string, result: BaselineRecheckResult): void {
     const repo = this.store.findRepo(repoId);
@@ -2929,6 +2931,7 @@ export class Engine {
         command: result.command,
         outputTail,
       };
+      if (health.status === 'broken') data.repeated = true;
       this.store.event(null, 'repo.target_broken', { ...data });
     });
     // From now on, whether the branch moves on to a commit that fixes it.
@@ -3019,10 +3022,11 @@ export class Engine {
 
   /**
    * Records `repo.target_fixed`: the command that broke `repo`'s target branch, as `broken` says
-   * (read by `checkTargetHealth` before it rechecked), passed on `commit`, the branch's new head.
-   * Not recorded when the repo's health changed meanwhile: found fixed already, or broken
-   * otherwise since (a Run's recheck recorded another `repo.target_broken`), of which the recheck
-   * says nothing. Whether it was recorded.
+   * (read by `checkTargetHealth` before it rechecked), passed on `commit`, the branch's new head,
+   * with when it was first found broken (`targetBrokenStart`), whatever other commands were found
+   * failing since. Not recorded when the repo's health changed meanwhile: found fixed already, or
+   * broken otherwise since (a Run's recheck recorded another `repo.target_broken`), of which the
+   * recheck says nothing. Whether it was recorded.
    */
   private recordTargetFixed(
     repo: Repo,
@@ -3030,7 +3034,8 @@ export class Engine {
     broken: Extract<TargetHealth, { status: 'broken' }>,
   ): boolean {
     return this.store.tx(() => {
-      const now = this.targetHealth(repo.name);
+      const events = this.targetHealthEvents();
+      const now = this.targetHealth(repo.name, events);
       if (
         now.status !== 'broken' ||
         now.since !== broken.since ||
@@ -3040,7 +3045,9 @@ export class Engine {
       ) {
         return false;
       }
-      const data: TargetFixedEventData = { repo: repo.name, commit, brokenAt: broken.since };
+      // Since it was first found broken, through the other commands found failing meanwhile.
+      const brokenAt = targetBrokenStart(events, repo.name) ?? broken.since;
+      const data: TargetFixedEventData = { repo: repo.name, commit, brokenAt };
       this.store.event(null, 'repo.target_fixed', { ...data });
       return true;
     });

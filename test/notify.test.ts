@@ -1080,6 +1080,171 @@ describe('an agent out of quota with work waiting for it', () => {
   });
 });
 
+describe('a target branch broken by itself', () => {
+  afterEach(() => setLang('zh'));
+  const COMMIT = 'abc12345def67890';
+  // In local time, which the notification shows.
+  const brokenAt = new Date(2026, 11, 2, 21, 25).toISOString();
+  const fixedAt = new Date(2026, 11, 2, 23, 46).toISOString();
+  const OUTPUT = [
+    '> demo@1.0.0 test',
+    '> vitest run',
+    '',
+    '\u001b[31m FAIL \u001b[39m test/a.test.ts > adds',
+    'AssertionError: expected 3 to be 4',
+    ' Test Files  1 failed (1)',
+    '   Duration  1.2s',
+    '',
+  ].join('\n');
+  const target = (type: string, data: Record<string, unknown>, ts = brokenAt) => ({
+    id: 14,
+    runId: null,
+    ts,
+    type,
+    data: { repo: 'demo', ...data },
+  });
+  const broken = (data: Record<string, unknown> = {}) =>
+    target('repo.target_broken', {
+      commit: COMMIT,
+      phase: 'verify',
+      command: 'npm test',
+      outputTail: OUTPUT,
+      ...data,
+    });
+  const fixed = (data: Record<string, unknown> = {}) =>
+    target('repo.target_fixed', { commit: 'fedcba9876543210', brokenAt, ...data }, fixedAt);
+
+  it('is told with the repo, the commit, the command and a line of its output', () => {
+    expect(noticeFor(broken(), undefined)).toEqual({
+      kind: 'target',
+      title: '目标分支坏了：demo',
+      body: 'demo 的目标分支在提交 abc12345 上本身就坏了：检查命令 `npm test` 在干净的工作目录里重跑也失败，不是 Run 的改动弄坏的，修好之前跑这条命令的 Run 都会同样失败。目标分支前进后，Master 会在新提交上再跑这条命令，通过了再通知你。输出里写着：Test Files  1 failed (1)',
+      runId: null,
+      about: 'repos',
+    });
+    // A setup command; output with no line naming a failure gives its last line; none, nothing.
+    expect(
+      noticeFor(broken({ phase: 'setup', command: 'npm ci', outputTail: 'a\nlast\n\n' }), undefined)
+        ?.body,
+    ).toMatch(/：准备命令 `npm ci` 在干净的.*。输出里写着：last$/);
+    expect(noticeFor(broken({ outputTail: '' }), undefined)?.body).toMatch(/通过了再通知你。$/);
+    expect(noticeFor(broken({ outputTail: `${'x'.repeat(300)}\n` }), undefined)?.body).toMatch(
+      new RegExp(`输出里写着：${'x'.repeat(200)}…$`),
+    );
+    // What a field missing leaves.
+    expect(
+      noticeFor(
+        target('repo.target_broken', { repo: undefined, phase: 'verify', outputTail: '' }),
+        undefined,
+      ),
+    ).toMatchObject({
+      title: '目标分支坏了',
+      body: expect.stringMatching(/^目标分支本身就坏了：一条检查命令在干净的工作目录里重跑也失败/),
+    });
+  });
+
+  it('is not told again for another command failing before it is fixed', () => {
+    expect(noticeFor(broken({ command: 'npm run lint', repeated: true }), undefined)).toBeNull();
+  });
+
+  it('is told once more when it is fixed, with how long it was broken', () => {
+    expect(noticeFor(fixed(), undefined)).toEqual({
+      kind: 'target',
+      title: '目标分支又好了：demo',
+      body: '从 2026-12-02 21:25 到 2026-12-02 23:46，目标分支坏了 2 小时 21 分钟；在新提交 fedcba98 上，弄坏它的那条命令又通过了，Run 不会再因为它失败',
+      runId: null,
+      about: 'repos',
+    });
+    expect(noticeFor(fixed({ brokenAt: undefined, commit: undefined }), undefined)?.body).toBe(
+      '在新提交上，弄坏它的那条命令又通过了，Run 不会再因为它失败',
+    );
+  });
+
+  it('leads to the Repos page', () => {
+    for (const event of [broken(), fixed()]) {
+      const notice = noticeFor(event, undefined);
+      expect(notice && noticePath(event, notice)).toBe('#/repos');
+    }
+  });
+
+  it('is told in English without Chinese', () => {
+    setLang('en');
+    expect(noticeFor(broken(), undefined)).toMatchObject({
+      title: 'Target branch broken: demo',
+      body: "The target branch of demo is broken by itself on commit abc12345: the verify command `npm test` fails as well when run again in a clean worktree, so no Run's changes broke it, and every Run that runs it fails alike until it is fixed. Once the branch moves on, the Master runs the command again on the new commit and tells you when it passes. Its output says: Test Files  1 failed (1)",
+    });
+    expect(noticeFor(fixed(), undefined)).toMatchObject({
+      title: 'Target branch fixed: demo',
+      body: 'It was broken from 2026-12-02 21:25 to 2026-12-02 23:46, for 2 hours 21 minutes; the command that broke it passes again on its new commit fedcba98, so Runs no longer fail on it',
+    });
+    const texts = [
+      noticeFor(broken(), undefined),
+      noticeFor(broken({ phase: 'setup', command: undefined, outputTail: '' }), undefined),
+      noticeFor(target('repo.target_broken', { repo: undefined }), undefined),
+      noticeFor(fixed({ brokenAt: undefined }), undefined),
+      noticeFor(fixed({ commit: undefined, repo: undefined }), undefined),
+    ].map((n) => `${n?.title}\n${n?.body}`);
+    texts.push(`${NOTICE_KINDS.target.label}\n${NOTICE_KINDS.target.when}`);
+    for (const text of texts) expect(text).not.toMatch(/\p{Script=Han}/u);
+    expect(noticeFor(fixed({ brokenAt: undefined }), undefined)?.body).toBe(
+      'The command that broke it passes again on its new commit fedcba98, so Runs no longer fail on it',
+    );
+  });
+
+  it('says when it is sent: once each way, not again before it is fixed', () => {
+    expect(NOTICE_KINDS.target.when).toContain('目标分支又好了');
+    expect(NOTICE_KINDS.target.when).toContain('每次坏只通知这一对');
+  });
+
+  it('goes to the webhook once each way, linked to the Repos page and masked', async () => {
+    const hook = await startHook();
+    h = await harness({
+      config: `dashboard_url: https://ares.example.com\n${webhookYaml(hook.url)}`,
+    });
+    const { paths, store, webhook } = h.master;
+    const secret = 'sk-target-1a2b3c4d5e';
+    writeRepoEnv(paths, h.repo.id, { TOKEN: secret });
+    const home = homedir();
+    const outputTail = `Error: ${join(home, 'demo', 'a.ts')} leaked ${secret}\n`;
+    store.event(null, 'repo.target_broken', broken({ outputTail }).data);
+    // Another command failing meanwhile: the same time broken.
+    store.event(
+      null,
+      'repo.target_broken',
+      broken({ command: 'npm run lint', repeated: true }).data,
+    );
+    store.event(null, 'repo.target_fixed', fixed().data);
+    await webhook.idle();
+    const link = 'https://ares.example.com/#/repos';
+    const sent = hook.received.map((r) => JSON.parse(r.body) as WebhookPayload);
+    expect(sent).toEqual([
+      expect.objectContaining({
+        kind: 'target',
+        title: '目标分支坏了：demo',
+        runId: null,
+        about: 'repos',
+        eventType: 'repo.target_broken',
+        url: link,
+      }),
+      expect.objectContaining({
+        kind: 'target',
+        title: '目标分支又好了：demo',
+        about: 'repos',
+        eventType: 'repo.target_fixed',
+        url: link,
+      }),
+    ]);
+    expect(sent[0]?.body).toMatch(
+      new RegExp(`输出里写着：Error: ${join('~', 'demo', 'a.ts')} leaked \\*\\*\\*$`),
+    );
+    expect(sent[0]?.text).toBe(`${sent[0]?.title}\n${sent[0]?.body}\n看板：${link}`);
+    for (const r of hook.received) {
+      expect(r.body).not.toContain(secret.slice(0, MIN_SECRET_LENGTH));
+      expect(r.body).not.toContain(home);
+    }
+  });
+});
+
 describe('the target branch cannot take the commits on GitHub', () => {
   afterEach(() => setLang('zh'));
   const ev = (type: string, data: Record<string, unknown>) => ({

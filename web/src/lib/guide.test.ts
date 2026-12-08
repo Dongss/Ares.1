@@ -940,6 +940,14 @@ describe('notifications', () => {
       ],
       ['github', ev('github.error', { message: 'x' }, null)],
       ['pull', ev('github.diverged', { repo: 'demo', local: 'a', remote: 'b' }, null)],
+      [
+        'target',
+        ev(
+          'repo.target_broken',
+          { repo: 'demo', commit: 'abc', phase: 'verify', command: 'npm test', outputTail: 'x' },
+          null,
+        ),
+      ],
       ['upgrade', ev('upgrade.failed', { message: 'x' }, null)],
       ['login', ev('api.login_failed', { address: '203.0.113.7', failures: 5 }, null)],
     ];
@@ -971,6 +979,11 @@ describe('notifications', () => {
     expect(noticeFor(ev('agent.reachable', { agentId: 'coder' }, null), 'g')).toMatchObject({
       kind: 'unreachable',
       title: 'Agent 又连上了 API：coder',
+    });
+    // A target branch broken by itself: told once more, of the same kind, when it is fixed.
+    expect(noticeFor(ev('repo.target_fixed', { repo: 'demo' }, null), 'g')).toMatchObject({
+      kind: 'target',
+      title: '目标分支又好了：demo',
     });
     const handle = noticeRows().find((r) => r.kind === 'unreachable')?.handle;
     expect(handle).toContain('等着的 Run 和侦察按 1、2、4、8 分钟、之后每 15 分钟自己再试');
