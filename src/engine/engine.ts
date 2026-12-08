@@ -65,6 +65,12 @@ import {
   runPlatform,
   serviceContainerName,
   stageAgentIds,
+  TARGET_HEALTH_EVENTS,
+  type TargetBrokenEventData,
+  type TargetBrokenPhase,
+  type TargetHealth,
+  targetBranchHealth,
+  targetBrokenTail,
   UNREACHABLE_WAIT,
   waitsForMaxRuns,
 } from '../config/flow.js';
@@ -104,6 +110,7 @@ import {
 } from '../github/pr-rework.js';
 import {
   MIN_SECRET_LENGTH,
+  maskSecrets,
   maskSecretsDeep,
   redactForGitHub,
   secretMasker,
@@ -145,7 +152,11 @@ import {
   removeContainersNamed,
   runCommands,
 } from '../verify/commands.js';
-import { BaselineRechecks } from '../verify/recheck.js';
+import {
+  type BaselineRecheckResult,
+  BaselineRechecks,
+  BaselineRecheckUndecided,
+} from '../verify/recheck.js';
 import {
   type RunScript,
   removeRunScript,
@@ -873,6 +884,11 @@ export class Engine {
    * with the engine; the repos rechecking keep their worktrees from the trials' sweep.
    */
   readonly rechecks: BaselineRechecks;
+  /**
+   * The rechecks the engine started in the background for its Runs (`recheckBaseline`): each
+   * settles, never rejecting, once its recheck is over and what it found is recorded.
+   */
+  private readonly targetChecks = new Set<Promise<void>>();
 
   constructor(private readonly deps: EngineDeps) {
     this.store = deps.store;
@@ -1027,14 +1043,24 @@ export class Engine {
     this.conflictWaits.clear();
     this.outlasted.clear();
     // A sweep ends after the removal in progress, or the process group it is ending; the store
-    // must stay open until it has. The rechecks' commands are killed and their worktrees deleted.
+    // must stay open until it has. The rechecks' commands are killed and their worktrees deleted;
+    // what the engine does with their results records nothing once it is stopping.
     await Promise.all([
       this.stopActive(),
       this.rechecks.stop(),
+      this.targetChecksIdle(),
       this.sweeping?.catch(() => {}),
       this.sweepingGroups?.catch(() => {}),
       this.sweepingTmpDirs?.catch(() => {}),
     ]);
+  }
+
+  /**
+   * Resolves once no recheck the engine started in the background for its Runs' failed commands
+   * (`recheckBaseline`) is under way, and what each found is recorded. Never rejects.
+   */
+  async targetChecksIdle(): Promise<void> {
+    while (this.targetChecks.size > 0) await Promise.all(this.targetChecks);
   }
 
   /**
@@ -2734,6 +2760,8 @@ export class Engine {
             }),
           );
         });
+        // Whether the target branch fails it by itself; the Run has ended all the same.
+        this.recheckBaseline(run, 'setup', base, failed.command);
         return;
       }
     }
@@ -2742,6 +2770,97 @@ export class Engine {
       worktreePath: path,
       baseCommit: base,
       headCommit: base,
+    });
+  }
+
+  /**
+   * Whether the target branch of the repo named `repoName` is broken by itself now: by its
+   * `repo.target_broken` and `repo.target_fixed` (`targetBranchHealth`), read from the store.
+   */
+  private targetHealth(repoName: string): TargetHealth {
+    const events = TARGET_HEALTH_EVENTS.flatMap((type) => this.store.listEventsOfType(type, ''));
+    return targetBranchHealth(events, repoName);
+  }
+
+  /**
+   * In the background, without holding the Run up: `command`, which failed in `run` for its code
+   * and not for the environment (a setup command, `phase` 'setup', or a task's verify command,
+   * 'verify'), runs again on `commit`, the commit of the target branch the Run started from, in a
+   * clean worktree of it (`rechecks`), to tell whether the target branch is broken by itself.
+   * When it fails there as well, `repo.target_broken` is recorded (`recordTargetBroken`). Nothing
+   * is recorded when it passes there (the rechecks keep that), nor when the recheck cannot tell
+   * or the Master stops. Not rechecked when the repo is known broken on that commit by that
+   * command already (`targetBranchHealth`), so that a Master that restarted does not recheck it.
+   * The Run goes on as it would without it. Never rejects: what goes wrong is only warned of.
+   */
+  private recheckBaseline(
+    run: Pick<Run, 'id' | 'repoId'>,
+    phase: TargetBrokenPhase,
+    commit: string,
+    command: string,
+  ): void {
+    const check = this.recheckBaselineNow(run.repoId, phase, commit, command)
+      .catch((err: unknown) => {
+        console.warn(
+          t({
+            zh: `[复核] Run ${run.id} 失败的命令 \`${command}\` 没能在基线提交 ${commit} 上复核：${errorMessage(err)}`,
+            en: `[recheck] The command \`${command}\` that failed in Run ${run.id} could not be rechecked on its base commit ${commit}: ${errorMessage(err)}`,
+          }),
+        );
+      })
+      .finally(() => this.targetChecks.delete(check));
+    this.targetChecks.add(check);
+  }
+
+  private async recheckBaselineNow(
+    repoId: string,
+    phase: TargetBrokenPhase,
+    commit: string,
+    command: string,
+  ): Promise<void> {
+    if (this.stopping) return;
+    const repo = this.store.findRepo(repoId);
+    if (!repo) return;
+    const known = this.targetHealth(repo.name);
+    if (known.status === 'broken' && known.commit === commit && known.command === command) return;
+    let result: BaselineRecheckResult;
+    try {
+      result = await this.rechecks.recheck(repo, { commit, phase, command });
+    } catch (err) {
+      // Cut short by the Master stopping: that tells nothing.
+      if (err instanceof BaselineRecheckUndecided && err.reason === 'stopped') return;
+      throw err;
+    }
+    if (this.stopping || result.passed) return;
+    this.recordTargetBroken(repoId, commit, result);
+  }
+
+  /**
+   * Records `repo.target_broken`: `result`, the recheck of a Run's failed command on `commit`, the
+   * Run's base commit, failed there too. With the phase, the command and the end of the output of
+   * the command that failed there, which may be a setup command run before the verify command.
+   * The output is masked with what the repo has now, then cut (`targetBrokenTail`). Not recorded
+   * when the repo has been removed meanwhile, nor when it is known broken by that command already,
+   * whichever commit that was found on.
+   */
+  private recordTargetBroken(repoId: string, commit: string, result: BaselineRecheckResult): void {
+    const repo = this.store.findRepo(repoId);
+    if (!repo) return;
+    // Masked before it is cut, or part of a value would be left.
+    const outputTail = targetBrokenTail(
+      maskSecrets(result.outputTail, this.runSecrets({ repoId })),
+    );
+    this.store.tx(() => {
+      const health = this.targetHealth(repo.name);
+      if (health.status === 'broken' && health.command === result.command) return;
+      const data: TargetBrokenEventData = {
+        repo: repo.name,
+        commit,
+        phase: result.phase,
+        command: result.command,
+        outputTail,
+      };
+      this.store.event(null, 'repo.target_broken', { ...data });
     });
   }
 
@@ -3439,6 +3558,8 @@ export class Engine {
     if (failed) {
       const missing = environmentBlock(failed, env);
       if (missing) return this.blockOnEnvironment(run, failed.command, missing, 'verify', sr.id);
+      // Whether the target branch fails it by itself; the task is sent back all the same.
+      if (run.baseCommit) this.recheckBaseline(run, 'verify', run.baseCommit, failed.command);
       return this.rework(run, eff, task, attempt, formatCommandFailure(failed));
     }
 

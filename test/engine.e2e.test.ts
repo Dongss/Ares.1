@@ -24,6 +24,8 @@ import {
   REDO_BACKOFF_MAX_HOURS,
   rateLimitDelayMs,
   serviceContainerName,
+  TARGET_HEALTH_EVENTS,
+  targetBranchHealth,
   trialServiceContainerName,
 } from '../src/config/flow.js';
 import { repoEnvFile, saveRepoFiles, writeRepoEnv } from '../src/config/repo-env.js';
@@ -3973,6 +3975,197 @@ agents:
   });
 });
 
+describe('engine: a target branch broken by itself', () => {
+  /** Fails while the worktree has a file `broken`, printing what it holds. */
+  const CHECK = 'test ! -f broken || { cat broken; false; }';
+
+  /** Commits `content` as `file` on main, as another Run's work would land, and returns it. */
+  const commitOnMain = (repoDir: string, file: string, content: string) => {
+    writeFile(join(repoDir, file), content);
+    git(repoDir, 'add', '-A');
+    git(repoDir, 'commit', '-q', '-m', `main changes ${file}`);
+    return git(repoDir, 'rev-parse', 'HEAD');
+  };
+
+  /**
+   * A coder that writes feature.txt, with `broken` too in its first attempt in a worktree when
+   * `breaks`, and that removes `broken` from its second attempt in a worktree on: the rework
+   * passes.
+   */
+  const fixingCoder = (breaks: boolean): Script => {
+    const calls = new Map<string, number>();
+    return (ctx) => {
+      const { workdir } = ctx.input;
+      const n = (calls.get(workdir) ?? 0) + 1;
+      calls.set(workdir, n);
+      writeFile(join(workdir, 'feature.txt'), 'ok\n');
+      if (n === 1 && breaks) writeFile(join(workdir, 'broken'), 'the agent broke it\n');
+      if (n > 1) rmSync(join(workdir, 'broken'), { force: true });
+      return done();
+    };
+  };
+
+  const brokenEvents = (t: Harness) => t.master.store.listEventsOfType('repo.target_broken', '');
+  const health = (t: Harness) =>
+    targetBranchHealth(
+      TARGET_HEALTH_EVENTS.flatMap((type) => t.master.store.listEventsOfType(type, '')),
+      'demo',
+    );
+  /** The outcomes of the Run's coding attempts. */
+  const outcomes = (t: Harness, run: Run) =>
+    t.master.store
+      .listRunAttempts(run.id)
+      .filter((a) => a.agentId === 'coder')
+      .map((a) => a.outcome);
+  /** The worktrees and temporary directories named like a trial's: a recheck's left behind. */
+  const leftovers = (t: Harness) => {
+    const { worktreesDir, tmpDir: tmp } = t.master.paths;
+    return [worktreesDir, tmp].flatMap((dir) =>
+      existsSync(dir) ? readdirSync(dir).filter((name) => name.startsWith('trial-')) : [],
+    );
+  };
+  /**
+   * `command` logging the directory it runs in to `log` first: a recheck's is named like a
+   * trial's, a Run's after the Run.
+   */
+  const logged = (log: string, command: string) => `basename "$PWD" >> '${log}'; ${command}`;
+  const rechecksLogged = (log: string) =>
+    existsSync(log)
+      ? readFileSync(log, 'utf8')
+          .split('\n')
+          .filter((line) => line.startsWith('trial-'))
+      : [];
+
+  it('records repo.target_broken when a verify command fails on the base commit as well', async () => {
+    h = await harness({ verifyCommands: [CHECK] });
+    const base = commitOnMain(h.repoDir, 'broken', 'main is broken\n');
+    h.scripts.coder = fixingCoder(false);
+    const run = h.run();
+    await h.waitStatus(run.id, 'waiting_approval');
+    await h.master.engine.targetChecksIdle();
+
+    // The Run went on as it would have: sent back once, then passed.
+    expect(outcomes(h, run)).toEqual(['rework', 'passed']);
+    expect(h.master.store.getRun(run.id).baseCommit).toBe(base);
+    const events = brokenEvents(h);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      runId: null,
+      data: {
+        repo: 'demo',
+        commit: base,
+        phase: 'verify',
+        command: CHECK,
+        outputTail: expect.stringContaining('main is broken'),
+      },
+    });
+    expect(health(h)).toMatchObject({
+      status: 'broken',
+      commit: base,
+      phase: 'verify',
+      command: CHECK,
+      since: events[0]?.ts,
+    });
+    // The recheck's worktree and temporary directory are gone.
+    expect(leftovers(h)).toEqual([]);
+  });
+
+  it("records nothing when only the Run's changes break the command", async () => {
+    const log = join(tmpDir(), 'checks.log');
+    h = await harness({ verifyCommands: [logged(log, CHECK)] });
+    h.scripts.coder = fixingCoder(true);
+    const run = h.run();
+    await h.waitStatus(run.id, 'waiting_approval');
+    await h.master.engine.targetChecksIdle();
+
+    expect(outcomes(h, run)).toEqual(['rework', 'passed']);
+    // Rechecked on the base commit, where it passed.
+    expect(rechecksLogged(log)).toHaveLength(1);
+    expect(brokenEvents(h)).toEqual([]);
+    expect(health(h)).toEqual({ status: 'ok' });
+    expect(leftovers(h)).toEqual([]);
+  });
+
+  it('rechecks a commit and a command once for two Runs failing alike', async () => {
+    const log = join(tmpDir(), 'checks.log');
+    const command = logged(log, CHECK);
+    h = await harness({ config: 'concurrency: { per_repo: 2 }\n', verifyCommands: [command] });
+    const t = h;
+    const base = commitOnMain(t.repoDir, 'broken', 'main is broken\n');
+    // Both Runs code at once, then fail their checks at about the same time.
+    const fixing = fixingCoder(false);
+    let started = 0;
+    let release = () => {};
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    t.scripts.coder = async (ctx) => {
+      started++;
+      await released;
+      return fixing(ctx);
+    };
+    const a = t.run('第一个');
+    const b = t.run('第二个');
+    await waitFor(() => started === 2, 'both coders to start');
+    release();
+    await t.waitStatus(a.id, 'waiting_approval');
+    await t.waitStatus(b.id, 'waiting_approval');
+    await t.master.engine.targetChecksIdle();
+
+    expect(outcomes(t, a)).toEqual(['rework', 'passed']);
+    expect(outcomes(t, b)).toEqual(['rework', 'passed']);
+    expect(t.master.store.getRun(a.id).baseCommit).toBe(base);
+    expect(t.master.store.getRun(b.id).baseCommit).toBe(base);
+    expect(rechecksLogged(log)).toHaveLength(1);
+    expect(brokenEvents(t).map((e) => e.data)).toEqual([
+      { repo: 'demo', commit: base, phase: 'verify', command, outputTail: 'main is broken\n' },
+    ]);
+  });
+
+  it('records it once for a repo broken by the same command on a later commit', async () => {
+    h = await harness({ verifyCommands: [CHECK] });
+    const first = commitOnMain(h.repoDir, 'broken', 'main is broken\n');
+    h.scripts.coder = fixingCoder(false);
+    const a = h.run('第一个');
+    await h.waitStatus(a.id, 'waiting_approval');
+    await h.master.engine.targetChecksIdle();
+    // main moves on, still broken: the next Run's base commit is another one.
+    commitOnMain(h.repoDir, 'other.txt', 'other\n');
+    await h.master.engine.cancel(a.id);
+    const b = h.run('第二个');
+    await h.waitStatus(b.id, 'waiting_approval');
+    await h.master.engine.targetChecksIdle();
+
+    expect(h.master.store.getRun(b.id).baseCommit).not.toBe(first);
+    expect(outcomes(h, b)).toEqual(['rework', 'passed']);
+    expect(brokenEvents(h).map((e) => e.data.commit)).toEqual([first]);
+  });
+
+  it('records repo.target_broken of the setup when a setup command fails on the base commit as well', async () => {
+    h = await harness({ setupCommands: [CHECK] });
+    const base = commitOnMain(h.repoDir, 'broken', 'main is broken\n');
+    const run = h.run();
+    const failed = await h.waitStatus(run.id, 'failed');
+    await h.master.engine.targetChecksIdle();
+
+    // The Run ended as it would have.
+    expect(failed.error).toContain(`准备命令 \`${CHECK}\` 失败`);
+    expect(failed.baseCommit).toBe(base);
+    expect(h.fake.calls).toEqual([]);
+    expect(brokenEvents(h).map((e) => e.data)).toEqual([
+      {
+        repo: 'demo',
+        commit: base,
+        phase: 'setup',
+        command: CHECK,
+        outputTail: 'main is broken\n',
+      },
+    ]);
+    expect(health(h)).toMatchObject({ status: 'broken', phase: 'setup', command: CHECK });
+    expect(leftovers(h)).toEqual([]);
+  });
+});
+
 describe('engine: a program missing from the environment', () => {
   const MISSING = 'ares1-no-such-tool';
 
@@ -5275,7 +5468,12 @@ describe("engine: commands in a container of the repo's image", () => {
     expect(String(rework?.data.feedback)).toContain(
       '检查命令 `grep -q ok feature.txt || exit 125` 未通过（退出码 125）',
     );
-    expect(docker.runs().map((r) => r.script)).toEqual([
+    // The failed command is rechecked on the base commit in a worktree of its own, in a
+    // container too: those are not the Run's.
+    await (h as Harness).master.engine.targetChecksIdle();
+    const worktree = store().getRun(run.id).worktreePath;
+    const runs = docker.runs().filter((r) => r.args[r.args.indexOf('-w') + 1] === worktree);
+    expect(runs.map((r) => r.script)).toEqual([
       'grep -q ok feature.txt || exit 125',
       ':',
       'grep -q ok feature.txt || exit 125',
