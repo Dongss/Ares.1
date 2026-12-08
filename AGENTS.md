@@ -243,9 +243,12 @@ test/
     `leftoverTrialWorktrees`), which Runs'
     temporary directories under the home's tmp/ are left over (`leftoverRunTmpDirs`), whether a
     repo's target branch is broken by itself, by its `repo.target_broken` / `repo.target_fixed`
-    events (`targetBranchHealth`), and how a Run's failed command is rechecked on its base commit:
-    the recheck's worktree, what tells one recheck from another, how much output is kept
-    (`baselineRecheckWorktreeName` / `baselineRecheckKey` / `targetBrokenTail` /
+    events (`targetBranchHealth`), which queued Runs wait for it to be fixed rather than start:
+    every queued Run of a broken repo but one that fixes it (`waitsForTargetFix`), and when a
+    human let one through all the same, having paused or retried it since its latest
+    `run.waiting_target` (`targetWaitLifted`), and how a Run's failed command is rechecked on its
+    base commit: the recheck's worktree, what tells one recheck from another, how much output is
+    kept (`baselineRecheckWorktreeName` / `baselineRecheckKey` / `targetBrokenTail` /
     `TARGET_BROKEN_TAIL_MAX`), which template a repo's
     Runs get by id, the home directory's or the repo's own (`resolveTemplate`), where a repo's
     requirements come from, GitHub, GitLab or the local backlog (`requirementSource`: a name in
