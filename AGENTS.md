@@ -58,6 +58,7 @@ src/
                       database, and what of them to mask
     flow.ts           workflow, scout, redo and retention rules (shared by Master and dashboard)
     effort.ts         helpers for agent effort (shared with the dashboard)
+    clis.ts           what each agent CLI can do (shared with the dashboard)
   store/              SQLite store (node:sqlite): store.ts, migrations.ts, types.ts (entity types)
   adapters/           agent adapters: types.ts (interface), claude-code.ts, cursor-agent.ts, codex.ts,
                       fake.ts (tests), process.ts (processes, agents' env), rate-limit.ts,
@@ -278,9 +279,15 @@ test/
     (`parseIssueCommand` / `commandsAfterMaster`), which commands a Run takes in what it is at
     (`commandState` / `commandsFor`), and what the Master answers to them (`commandReply`):
     `src/github/issues.ts`
-  - which CLIs take their effort in the model name, so that their agents have no `effort` field
-    (`effortInModelName` / `effortFieldProblem`), and the efforts there are (`EFFORTS`):
-    `src/config/effort.ts`
+  - what each agent CLI can do: the executable it starts by default, whether it can run
+    read-only, how it takes an effort (an argument, in the model name, or none), whether it
+    reports its cost and whether `permission: safe` is exactly what it does (`CLI_TRAITS` /
+    `cliTraits`): `src/config/clis.ts`; the built-in adapters' default executables and
+    `supportsReadOnly`, `effortInModelName`, `effortFieldProblem` and `agentSettingWarnings` all
+    read it
+  - which CLIs take their effort in the model name, so that their agents have no `effort` field,
+    and which take none (`effortInModelName` / `effortFieldProblem`, by `CLI_TRAITS`), and the
+    efforts there are (`EFFORTS`): `src/config/effort.ts`
   - notification rules: `src/notify/notice.ts`
   - assessment conclusion rules: `src/engine/discussion.ts`
   - how a Run's time is split, and the names and groups of the parts: `src/engine/times.ts`
@@ -297,7 +304,7 @@ test/
 - No natively compiled dependencies (e.g. better-sqlite3): keep `npm install` simple.
 - Dashboard:
   - Import API data types from `src/api/types.ts` and `src/store/types.ts`; don't redefine them in `web/`. These two files hold type declarations only and must not import Node modules.
-  - The dashboard also imports `src/i18n.ts`, `src/brand.ts`, `src/config/flow.ts`, `src/config/effort.ts`, `src/api/cost.ts`, `src/notify/notice.ts`, `src/engine/discussion.ts`, `src/engine/times.ts` and `src/engine/plan.ts`. They may contain only pure logic and type imports. Don't even import types from files that pull in Node modules, such as `src/store/store.ts`.
+  - The dashboard also imports `src/i18n.ts`, `src/brand.ts`, `src/config/flow.ts`, `src/config/effort.ts`, `src/config/clis.ts`, `src/api/cost.ts`, `src/notify/notice.ts`, `src/engine/discussion.ts`, `src/engine/times.ts` and `src/engine/plan.ts`. They may contain only pure logic and type imports. Don't even import types from files that pull in Node modules, such as `src/store/store.ts`.
   - Hash routing (`#/runs/<id>`); no router or UI component library. Styles go in `web/src/styles.css`, and colors use its CSS variables, which adapt to dark mode.
   - No browser `alert` / `confirm`; dangerous actions use `ConfirmButton` to confirm.
   - Load page data with `useResource` and refresh it on relevant events with `useReloadOn`.

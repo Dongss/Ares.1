@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { CLI_TRAITS } from '../config/clis.js';
 import { t } from '../i18n.js';
 import { runProcess } from './process.js';
 import { failureFromText, resetTime, unreachableFromText } from './rate-limit.js';
@@ -22,9 +23,9 @@ import {
  */
 export class ClaudeCodeAdapter implements AgentAdapter {
   readonly cli = 'claude-code';
-  readonly supportsReadOnly = true;
+  readonly supportsReadOnly = CLI_TRAITS['claude-code'].readOnly;
 
-  constructor(readonly bin = 'claude') {}
+  constructor(readonly bin: string = CLI_TRAITS['claude-code'].bin) {}
 
   buildArgs(input: StartInput, sessionId: string | undefined): string[] {
     const args = ['-p', '--output-format', 'stream-json', '--verbose', '--model', input.model];

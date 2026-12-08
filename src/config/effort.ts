@@ -1,7 +1,8 @@
 // Helpers about an agent's effort, shared by the Master and the dashboard. Pure logic (src/i18n.ts
-// only), so the dashboard's form follows the rules agents.yaml is loaded by.
+// and src/config/clis.ts only), so the dashboard's form follows the rules agents.yaml is loaded by.
 
 import { t } from '../i18n.js';
+import { cliTraits } from './clis.js';
 
 /**
  * The efforts an agent's `effort` may name: Claude Code's --effort and Codex's
@@ -32,17 +33,26 @@ export function agentEffort(agent: {
  * Whether a CLI's effort is part of its model names (cursor-agent's grok-4.7-high), so that an
  * agent of it takes no `effort` field: one set there would be ignored.
  */
-export const effortInModelName = (cli: string): boolean => cli === 'cursor-agent';
+export const effortInModelName = (cli: string): boolean => cliTraits(cli)?.effort === 'model';
 
 /**
  * Why an agent of `cli` cannot set `effort`, in the language in use: the loading rules refuse such
  * an entry with it, and the dashboard's form says it where the field would be. Undefined when the
- * CLI takes the field.
+ * CLI takes the field, and for a CLI not described in `CLI_TRAITS`.
  */
 export function effortFieldProblem(cli: string): string | undefined {
-  if (!effortInModelName(cli)) return undefined;
-  return t({
-    zh: `${cli} 的 effort 包含在模型名里（如 grok-4.7-high），请写进 model，不要配置 effort 字段`,
-    en: `${cli}'s effort is part of the model name (e.g. grok-4.7-high): put it in model and do not set the effort field`,
-  });
+  switch (cliTraits(cli)?.effort) {
+    case 'model':
+      return t({
+        zh: `${cli} 的 effort 包含在模型名里（如 grok-4.7-high），请写进 model，不要配置 effort 字段`,
+        en: `${cli}'s effort is part of the model name (e.g. grok-4.7-high): put it in model and do not set the effort field`,
+      });
+    case 'none':
+      return t({
+        zh: `${cli} 不能配置 effort，请去掉 effort 字段`,
+        en: `${cli} does not take an effort: remove the effort field`,
+      });
+    default:
+      return undefined;
+  }
 }

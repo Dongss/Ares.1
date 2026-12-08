@@ -1,6 +1,7 @@
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative } from 'node:path';
+import { CLI_TRAITS } from '../config/clis.js';
 import { t } from '../i18n.js';
 import { runProcess } from './process.js';
 import { failureFromText } from './rate-limit.js';
@@ -39,9 +40,9 @@ import {
  */
 export class CodexAdapter implements AgentAdapter {
   readonly cli = 'codex';
-  readonly supportsReadOnly = true;
+  readonly supportsReadOnly = CLI_TRAITS.codex.readOnly;
 
-  constructor(readonly bin = 'codex') {}
+  constructor(readonly bin: string = CLI_TRAITS.codex.bin) {}
 
   buildArgs(input: StartInput, schemaFile?: string): string[] {
     const readOnly = input.readOnly === true;

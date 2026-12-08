@@ -1,6 +1,6 @@
 import { type FormEvent, Fragment, type ReactNode, useEffect, useRef, useState } from 'react';
 import type { AgentSaved, AgentSummary, CliInfo } from '../../../src/api/types.js';
-import { EFFORTS } from '../../../src/config/effort.js';
+import { EFFORTS, effortInModelName } from '../../../src/config/effort.js';
 import { AGENT_LEVELS, AGENT_PERMISSIONS } from '../../../src/config/flow.js';
 import type { AgentEntry } from '../../../src/config/schema.js';
 import { t } from '../../../src/i18n.js';
@@ -844,12 +844,12 @@ function AgentFormPanel(props: {
             <FieldLabel
               name="model"
               hint={
-                fields.effort
-                  ? t({ zh: '这个 CLI 认得的模型名', en: 'A model name the CLI knows' })
-                  : t({
+                effortInModelName(form.cli)
+                  ? t({
                       zh: '这个 CLI 认得的模型名，effort 也写在里面',
                       en: 'A model name the CLI knows, with the effort in it',
                     })
+                  : t({ zh: '这个 CLI 认得的模型名', en: 'A model name the CLI knows' })
               }
             />
             <input

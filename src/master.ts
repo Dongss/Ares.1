@@ -24,6 +24,7 @@ import { defaultWebDir } from './api/static.js';
 import { LocalBacklog } from './backlog/local.js';
 import { Scouting } from './backlog/scouting.js';
 import { brandName } from './brand.js';
+import { CLI_TRAITS, type KnownCli } from './config/clis.js';
 import { saveRepoSource, watcherDeps } from './config/edit.js';
 import { agentEditDeps, saveAgent } from './config/edit-agents.js';
 import { type Backoff, type RateLimitWait, targetBranchMovedBy } from './config/flow.js';
@@ -60,12 +61,16 @@ import { leftoverServiceGroupsWarning, removeLeftoverServiceContainers } from '.
 import { RepoTrials } from './verify/trial.js';
 import { git, revParse } from './workspace/git.js';
 
-/** The built-in adapters, with the executables config.yaml's `bins` sets. */
+/**
+ * The built-in adapters, with the executables config.yaml's `bins` sets, else each CLI's default
+ * (`CLI_TRAITS`).
+ */
 export function builtinAdapters(bins: Record<string, string> = {}): AgentAdapter[] {
+  const bin = (cli: KnownCli): string => bins[cli] ?? CLI_TRAITS[cli].bin;
   return [
-    new ClaudeCodeAdapter(bins['claude-code'] ?? 'claude'),
-    new CursorAgentAdapter(bins['cursor-agent'] ?? 'cursor-agent'),
-    new CodexAdapter(bins.codex ?? 'codex'),
+    new ClaudeCodeAdapter(bin('claude-code')),
+    new CursorAgentAdapter(bin('cursor-agent')),
+    new CodexAdapter(bin('codex')),
   ];
 }
 

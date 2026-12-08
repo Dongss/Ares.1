@@ -46,8 +46,9 @@ const FILE = 'agents.yaml';
 
 // The fields validate as in agents.yaml, with the same messages; only the defaults are taken off,
 // so that a field the request leaves out stays out of the file instead of being filled in. What
-// needs more than one field or the CLI (effort with --effort in args, effort for cursor-agent, a
-// CLI the Master has no adapter for) is the loading rules', checked when the edited file loads.
+// needs more than one field or the CLI (effort with --effort in args, effort for a CLI that cannot
+// take it in the field, a CLI the Master has no adapter for) is the loading rules', checked when
+// the edited file loads.
 const agent = AgentSchema.shape;
 const agentFields = {
   cli: agent.cli,
@@ -330,8 +331,8 @@ export class AgentEditInvalid extends Error {
  * - an AgentNotFound when an agent to update or delete is not in agents.yaml;
  * - an AgentEditInvalid when an agent to create already is, or the edited file, loaded first as
  *   the Master would load it from a file beside agents.yaml, finds problems in the agent's own
- *   entry (a CLI the Master has no adapter for, effort for cursor-agent, effort with --effort in
- *   args, ...);
+ *   entry (a CLI the Master has no adapter for, effort for a CLI that cannot take it in the field,
+ *   effort with --effort in args, ...);
  * - an AgentInUseError when an agent to delete is used by a template or a scout (`agentUses`).
  * Problems the change brings elsewhere do not stop it: they are told in the result's `warnings`,
  * and for an agent the change disables while something uses it, in its `notice` (not again for

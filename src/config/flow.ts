@@ -26,8 +26,8 @@
 // (`concurrency.max_runs`), and the rules of iterations: how many
 // children one plans at most, the kind auto-accept judges one by as a whole, which children a
 // child waits for, its progress and where it stands.
-// Pure logic (type imports, src/i18n.ts, src/store/types.ts and src/engine/discussion.ts only),
-// so the dashboard shows the same rules the engine applies.
+// Pure logic (type imports, src/i18n.ts, src/store/types.ts, src/engine/discussion.ts and
+// src/config/clis.ts only), so the dashboard shows the same rules the engine applies.
 
 import { replyDeadline } from '../engine/discussion.js';
 import { t } from '../i18n.js';
@@ -47,6 +47,7 @@ import {
   type Run,
   type Scout,
 } from '../store/types.js';
+import { cliTraits } from './clis.js';
 import type {
   AgentConfig,
   BacklogConfig,
@@ -888,7 +889,8 @@ export type AgentLevel = (typeof AGENT_LEVELS)[number];
 
 /**
  * What an agent may do (`permission` in agents.yaml): `full` runs commands too, `safe` only edits
- * files (Codex cannot tell the two apart: `agentSettingWarnings`).
+ * files (a CLI whose `strictSafe` is false in `CLI_TRAITS` cannot tell the two apart:
+ * `agentSettingWarnings`).
  */
 export const AGENT_PERMISSIONS = ['full', 'safe'] as const;
 export type AgentPermission = (typeof AGENT_PERMISSIONS)[number];
@@ -927,17 +929,13 @@ export function agentIdProblem(id: string): string | null {
 
 /**
  * Settings of a valid agent its CLI cannot honor exactly, in the language in use: loading
- * agents.yaml warns of them, and the dashboard's form says them by the field. Codex has no "edits
- * only" mode: its adapter runs `safe` in the same sandbox as `full`, without network access.
+ * agents.yaml warns of them, and the dashboard's form says them by the field: `permission: safe`
+ * for a CLI with no "edits only" mode (`strictSafe` false in `CLI_TRAITS`), what it does instead.
  */
 export function agentSettingWarnings(agent: { cli: string; permission: string }): string[] {
-  if (agent.cli !== 'codex' || agent.permission !== 'safe') return [];
-  return [
-    t({
-      zh: 'Codex 没有「只改文件、不执行命令」的模式：permission: safe 时它在工作目录可写的沙箱里运行（不能联网），仍然能执行命令。只用它做需求评估、拆分任务和侦察（都以只读方式运行）时不受影响，可以去掉 permission: safe 消除这条警告',
-      en: 'Codex has no "edits only, no commands" mode: with permission: safe it runs in the workspace-write sandbox (no network access) and can still run commands. Agents used only to assess, plan and scout (which run read-only) are not affected; remove permission: safe to get rid of this warning',
-    }),
-  ];
+  const traits = cliTraits(agent.cli);
+  if (agent.permission !== 'safe' || traits === undefined || traits.strictSafe) return [];
+  return [traits.safeWarning()];
 }
 
 const LEVEL_RANKS = { low: 0, mid: 1, high: 2 } as const;

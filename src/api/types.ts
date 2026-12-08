@@ -923,7 +923,10 @@ export interface AgentInput {
   /** One of the CLIs the Master has an adapter for (`CliInfo.cli`). */
   cli: string;
   model: string;
-  /** Not for cursor-agent, whose effort is part of the model name. */
+  /**
+   * Not for a CLI whose effort cannot be set in this field (part of its model names, or none at
+   * all: `effortFieldProblem`).
+   */
   effort?: NonNullable<AgentConfig['effort']>;
   tier?: AgentConfig['tier'];
   cost?: AgentConfig['cost'];

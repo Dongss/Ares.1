@@ -8,7 +8,7 @@ import type {
   CliInfo,
   NewAgentInput,
 } from '../../../src/api/types.js';
-import { effortFieldProblem, effortInModelName } from '../../../src/config/effort.js';
+import { effortFieldProblem } from '../../../src/config/effort.js';
 import {
   AGENT_DEFAULTS,
   type AgentLevel,
@@ -131,7 +131,10 @@ export function unloadedEntryNote(entry: AgentEntry): string | null {
 
 /** What the form shows for the CLI chosen. */
 export interface AgentFormFields {
-  /** Whether it has the effort box: not for a CLI whose effort is part of its model names. */
+  /**
+   * Whether it has the effort box: not for a CLI that takes no effort in the field (it is part of
+   * its model names, or it has none).
+   */
   effort: boolean;
   /** Said where the effort box would be when there is none; null when there is one. */
   effortNote: string | null;
@@ -365,11 +368,11 @@ type FullInput = Omit<AgentConfig, 'id'>;
 /**
  * The body of an entry with the fields that equal agents.yaml's defaults left out, so that the
  * Master does not write them into the file (it fills them in when they are not there). Neither is
- * `effort` for a CLI whose effort is part of its model names.
+ * `effort` for a CLI that takes none in the field (`effortFieldProblem`).
  */
 function compactInput(full: FullInput): AgentInput {
   const input: AgentInput = { cli: full.cli, model: full.model };
-  if (full.effort && !effortInModelName(full.cli)) input.effort = full.effort;
+  if (full.effort && !effortFieldProblem(full.cli)) input.effort = full.effort;
   if (full.tier !== AGENT_DEFAULTS.tier) input.tier = full.tier;
   if (full.cost !== AGENT_DEFAULTS.cost) input.cost = full.cost;
   if (full.tags.length > 0) input.tags = [...full.tags];

@@ -1,3 +1,4 @@
+import { CLI_TRAITS } from '../config/clis.js';
 import { t } from '../i18n.js';
 import { runProcess } from './process.js';
 import { failureFromText } from './rate-limit.js';
@@ -20,8 +21,9 @@ import {
  */
 export class CursorAgentAdapter implements AgentAdapter {
   readonly cli = 'cursor-agent';
+  readonly supportsReadOnly = CLI_TRAITS['cursor-agent'].readOnly;
 
-  constructor(readonly bin = 'cursor-agent') {}
+  constructor(readonly bin: string = CLI_TRAITS['cursor-agent'].bin) {}
 
   buildArgs(input: StartInput): string[] {
     const args = ['-p', '--output-format', 'stream-json', '--trust', '--model', input.model];

@@ -1,0 +1,86 @@
+// What each agent CLI the Master has a built-in adapter for can do, in one place: the executable
+// it starts by default, whether it can run read-only, how it takes an effort, whether it reports
+// its cost and whether `permission: safe` is exactly what it does. The adapters, the loading rules
+// of agents.yaml (`effortFieldProblem`, `agentSettingWarnings`) and the dashboard's form all read
+// it, so that adding a CLI means adding its entry here. Pure logic (src/i18n.ts only), so the
+// dashboard can import it.
+
+import { t } from '../i18n.js';
+
+/**
+ * How a CLI takes an agent's effort: `arg` = a command-line argument the adapter passes from the
+ * agent's `effort` field; `model` = it is part of the model names (cursor-agent's grok-4.7-high),
+ * so the field would be ignored; `none` = the CLI has no effort at all.
+ */
+export type EffortWay = 'arg' | 'model' | 'none';
+
+interface CliTraitsBase {
+  /** The executable its adapter starts when config.yaml's `bins` names none. */
+  bin: string;
+  /** Whether the CLI itself enforces a read-only run (the adapter's `supportsReadOnly`). */
+  readOnly: boolean;
+  effort: EffortWay;
+  /** Whether it reports what a run cost; otherwise the Master estimates it from the agent's price. */
+  reportsCost: boolean;
+}
+
+/** What a CLI can do. */
+export type CliTraits = CliTraitsBase &
+  (
+    | {
+        /** `permission: safe` is exactly what it does: edits files, runs no commands. */
+        strictSafe: true;
+      }
+    | {
+        /** It has no mode that edits files without running commands. */
+        strictSafe: false;
+        /**
+         * What it does with `permission: safe` instead, in the language in use: loading
+         * agents.yaml warns of it. A function, so that the text is picked when it is read.
+         */
+        safeWarning: () => string;
+      }
+  );
+
+/** The CLIs with a built-in adapter, by `cli` as agents.yaml names them. */
+export const CLI_TRAITS = {
+  'claude-code': {
+    bin: 'claude',
+    readOnly: true,
+    effort: 'arg',
+    reportsCost: true,
+    strictSafe: true,
+  },
+  'cursor-agent': {
+    bin: 'cursor-agent',
+    readOnly: false,
+    effort: 'model',
+    reportsCost: false,
+    strictSafe: true,
+  },
+  codex: {
+    bin: 'codex',
+    readOnly: true,
+    effort: 'arg',
+    reportsCost: false,
+    // Codex edits through its shell and patch tools, so its adapter runs `safe` in the same
+    // sandbox as `full`, without network access.
+    strictSafe: false,
+    safeWarning: () =>
+      t({
+        zh: 'Codex 没有「只改文件、不执行命令」的模式：permission: safe 时它在工作目录可写的沙箱里运行（不能联网），仍然能执行命令。只用它做需求评估、拆分任务和侦察（都以只读方式运行）时不受影响，可以去掉 permission: safe 消除这条警告',
+        en: 'Codex has no "edits only, no commands" mode: with permission: safe it runs in the workspace-write sandbox (no network access) and can still run commands. Agents used only to assess, plan and scout (which run read-only) are not affected; remove permission: safe to get rid of this warning',
+      }),
+  },
+} satisfies Record<string, CliTraits>;
+
+/** A CLI described in `CLI_TRAITS`. */
+export type KnownCli = keyof typeof CLI_TRAITS;
+
+/**
+ * What `cli` can do; undefined for a CLI not described here (it has no built-in adapter), and for
+ * names that are only keys of the object's prototype, such as `constructor`.
+ */
+export function cliTraits(cli: string): CliTraits | undefined {
+  return Object.hasOwn(CLI_TRAITS, cli) ? CLI_TRAITS[cli as KnownCli] : undefined;
+}
