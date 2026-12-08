@@ -4,7 +4,7 @@
 
 ## 安装和启动
 
-需要 Node.js >= 24 和 git。要用的 Agent CLI（Claude Code 的 `claude`、`cursor-agent`、Codex CLI 的 `codex`）需要先装好并登录，各自的用法见下面的「Agent 用的 CLI」。Master 启动后，看板「Agent」页顶部的「本机的 CLI」一节显示它找没找到每个 CLI（见「本机装没装这些 CLI」）。
+需要 Node.js >= 24 和 git。要用的 Agent CLI（Claude Code 的 `claude`、`cursor-agent`、Codex CLI 的 `codex`、Gemini CLI 的 `gemini`、OpenCode 的 `opencode`）需要先装好并登录，各自的用法见下面的「Agent 用的 CLI」。Master 启动后，看板「Agent」页顶部的「本机的 CLI」一节显示它找没找到每个 CLI（见「本机装没装这些 CLI」）。
 
 ```bash
 npm install

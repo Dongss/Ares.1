@@ -120,7 +120,7 @@ scripts/keepalive.sh <安装目录> <数据目录> [<端口>] [<node 路径>] [<
 - 观察期内新版本崩溃仍由升级脚本回退；回退后旧版本也起不来时，升级脚本发通知后退出，之后保活脚本每分钟再试一次。
 - 想有意停掉 Master（比如下面的「手动升级」），要先停掉定时任务，否则一分钟内它又会被拉起来，做完再打开。
 
-下面的例子假设稳定副本在 `~/ares1-stable`、数据目录是 `~/.ares1`，换成你自己的路径。定时任务的 PATH 很短，例子里都显式设了 PATH，要包含 node、git、gh 和用到的 Agent CLI（claude、cursor-agent、codex、gemini）所在的目录（用 `command -v node git gh claude cursor-agent codex gemini` 查）；node 不在 PATH 里时，也可以作为第四个参数传进去。
+下面的例子假设稳定副本在 `~/ares1-stable`、数据目录是 `~/.ares1`，换成你自己的路径。定时任务的 PATH 很短，例子里都显式设了 PATH，要包含 node、git、gh 和用到的 Agent CLI（claude、cursor-agent、codex、gemini、opencode）所在的目录（用 `command -v node git gh claude cursor-agent codex gemini opencode` 查）；node 不在 PATH 里时，也可以作为第四个参数传进去。
 
 node 参数怎么填最稳：
 

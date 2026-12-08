@@ -48,7 +48,7 @@ stages:
     kind: assess               # 评估给出 go 时同时给出难度 difficulty：low = 局部的小改动，比如改一处文案、补测试；
                                # mid = 跨模块的行为改动；high = 涉及核心的状态机、git 操作、数据库迁移，
                                # 或者对正确性要求很高的改动。后面写了 agent_candidates 的阶段按它挑 Agent
-    agent: claude-reviewer     # 以只读方式运行，要用支持只读的 CLI（claude-code、codex）的 Agent；
+    agent: claude-reviewer     # 以只读方式运行，要用支持只读的 CLI（claude-code、codex、opencode）的 Agent；
                                # 这里写 agent_candidates 也行，每个候选都要支持只读（评估前还没有难度，一般用第一个）
 
   - id: implement

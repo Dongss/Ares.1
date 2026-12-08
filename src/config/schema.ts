@@ -29,7 +29,7 @@ export const Level = z.enum(AGENT_LEVELS);
  * issues labeled ares1:proposal on GitHub or as proposals in the local backlog.
  */
 export const ScoutConfigSchema = z.strictObject({
-  /** An agent of a CLI that can run read-only (claude-code, codex); it runs read-only. */
+  /** An agent of a CLI that can run read-only (claude-code, codex, opencode); it runs read-only. */
   agent: z.string().min(1),
   /**
    * Agents the scout switches to, in this order, while the one before is out of quota or

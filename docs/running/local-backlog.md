@@ -15,7 +15,7 @@ backlog:
     my-local-repo:             # 看板「仓库」页登记的仓库名
       template: self-dev       # 采纳的提案建 Run 用的模板
       scout:                   # 不写 = 不侦察，这个仓库只做人写的需求（见「人写需求」）
-        agent: claude-reviewer # 以只读方式运行，要用支持只读的 CLI（claude-code、codex）的 Agent
+        agent: claude-reviewer # 以只读方式运行，要用支持只读的 CLI（claude-code、codex、opencode）的 Agent
         auto: true             # 默认 true：仓库没有会自己往下走的 Run 时自动侦察；false = 只在看板上手动触发
         interval_minutes: 120  # 两次自动侦察至少间隔几分钟，默认 0（不限）
         max_proposals: 3       # 一次最多提几条，默认 5（1 到 20）

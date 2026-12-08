@@ -40,6 +40,7 @@ describe('CLI traits', () => {
       'cursor-agent': CLI_TRAITS['cursor-agent'].bin,
       codex: '/opt/codex',
       gemini: CLI_TRAITS.gemini.bin,
+      opencode: CLI_TRAITS.opencode.bin,
     });
   });
 
@@ -54,7 +55,17 @@ describe('CLI traits', () => {
       'cursor-agent',
       'codex',
       'gemini',
+      'opencode',
     ]);
+  });
+
+  it('has a built-in OpenCode adapter, its executable from bins or else opencode', () => {
+    const opencode = (bins?: Record<string, string>) =>
+      builtinAdapters(bins).find((a) => a.cli === 'opencode');
+    expect(opencode()?.bin).toBe('opencode');
+    expect(opencode()?.supportsReadOnly).toBe(true);
+    expect(opencode({ opencode: '/x/opencode' })?.bin).toBe('/x/opencode');
+    expect(BUILTIN_READ_ONLY_CLIS).toEqual(['claude-code', 'codex', 'opencode']);
   });
 
   it('describes the three CLIs as they are', () => {
@@ -91,6 +102,17 @@ describe('CLI traits', () => {
     });
   });
 
+  it('describes OpenCode: read-only, the effort in the model, its cost, safe strict', () => {
+    expect(cliTraits('opencode')).toMatchObject({
+      bin: 'opencode',
+      readOnly: true,
+      effort: 'model',
+      effortExample: 'anthropic/claude-sonnet-4-5#high',
+      reportsCost: true,
+      strictSafe: true,
+    });
+  });
+
   it('knows no CLI by a key of the prototype, nor an unknown one', () => {
     expect(cliTraits('constructor')).toBeUndefined();
     expect(cliTraits('toString')).toBeUndefined();
@@ -103,8 +125,9 @@ describe('CLI traits', () => {
 });
 
 describe('effort by CLI', () => {
-  it('is part of the model names only for cursor-agent', () => {
+  it('is part of the model names only for cursor-agent and OpenCode', () => {
     expect(effortInModelName('cursor-agent')).toBe(true);
+    expect(effortInModelName('opencode')).toBe(true);
     expect(effortInModelName('claude-code')).toBe(false);
     expect(effortInModelName('codex')).toBe(false);
     expect(effortInModelName('aider')).toBe(false);
@@ -128,6 +151,18 @@ describe('effort by CLI', () => {
     expect(hasChinese(problem ?? '')).toBe(false);
   });
 
+  it("refuses the field for OpenCode, with an example of a model's variant", () => {
+    expect(effortFieldProblem('opencode')).toBe(
+      'opencode 的 effort 包含在模型名里（如 anthropic/claude-sonnet-4-5#high），请写进 model，不要配置 effort 字段',
+    );
+    setLang('en');
+    const problem = effortFieldProblem('opencode');
+    expect(problem).toBe(
+      "opencode's effort is part of the model name (e.g. anthropic/claude-sonnet-4-5#high): put it in model and do not set the effort field",
+    );
+    expect(hasChinese(problem ?? '')).toBe(false);
+  });
+
   it('refuses the field for Gemini CLI, which takes no effort at all', () => {
     expect(effortInModelName('gemini')).toBe(false);
     expect(effortFieldProblem('gemini')).toBe('gemini 不能配置 effort，请去掉 effort 字段');
@@ -140,7 +175,7 @@ describe('effort by CLI', () => {
 
 describe('permission: safe by CLI', () => {
   it('warns of Codex, not of the CLIs with an edits-only mode', () => {
-    for (const cli of ['claude-code', 'cursor-agent', 'aider']) {
+    for (const cli of ['claude-code', 'cursor-agent', 'opencode', 'aider']) {
       expect(agentSettingWarnings({ cli, permission: 'safe' })).toEqual([]);
     }
     expect(agentSettingWarnings({ cli: 'codex', permission: 'full' })).toEqual([]);

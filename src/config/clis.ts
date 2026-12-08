@@ -9,8 +9,9 @@ import { t } from '../i18n.js';
 
 /**
  * How a CLI takes an agent's effort: `arg` = a command-line argument the adapter passes from the
- * agent's `effort` field; `model` = it is part of the model names (cursor-agent's grok-4.7-high),
- * so the field would be ignored; `none` = the CLI has no effort at all.
+ * agent's `effort` field; `model` = it is part of the model names (cursor-agent's grok-4.7-high,
+ * OpenCode's variant after `#`), so the field would be ignored; `none` = the CLI has no effort at
+ * all.
  */
 export type EffortWay = 'arg' | 'model' | 'none';
 
@@ -19,13 +20,22 @@ interface CliTraitsBase {
   bin: string;
   /** Whether the CLI itself enforces a read-only run (the adapter's `supportsReadOnly`). */
   readOnly: boolean;
-  effort: EffortWay;
   /** Whether it reports what a run cost; otherwise the Master estimates it from the agent's price. */
   reportsCost: boolean;
 }
 
+/** How a CLI takes an effort. */
+type EffortTraits =
+  | { effort: 'arg' | 'none' }
+  | {
+      effort: 'model';
+      /** A model name of the CLI with an effort in it, which the texts give as an example. */
+      effortExample: string;
+    };
+
 /** What a CLI can do. */
 export type CliTraits = CliTraitsBase &
+  EffortTraits &
   (
     | {
         /** `permission: safe` is exactly what it does: edits files, runs no commands. */
@@ -55,6 +65,7 @@ export const CLI_TRAITS = {
     bin: 'cursor-agent',
     readOnly: false,
     effort: 'model',
+    effortExample: 'grok-4.7-high',
     reportsCost: false,
     strictSafe: true,
   },
@@ -86,6 +97,19 @@ export const CLI_TRAITS = {
         zh: 'Gemini CLI 的 permission: safe 用 auto_edit 模式：只自动批准改文件，没有终端时不执行要批准的命令。但它可以先进入计划模式、再自己批准计划退出，退出后换成自动批准一切的 yolo 模式，照样能执行命令；~/.gemini 里你自己的策略和设置自动批准的命令也照样生效。所以 safe 不能保证它不执行命令',
         en: 'Gemini CLI runs permission: safe in its auto_edit mode, which approves file edits only and, without a terminal, runs no command that needs an approval. But it can enter plan mode and approve its own plan to leave it, which switches it to yolo mode, where every tool is approved, commands included; commands your own policies and settings in ~/.gemini approve run as well. So safe does not guarantee that it runs no commands',
       }),
+  },
+  opencode: {
+    bin: 'opencode',
+    // The permissions its adapter gives deny every tool but reading and searching (and editing,
+    // for "safe"), and OpenCode leaves a denied tool out of what the model is offered. No config
+    // of the user's or of the repo is read, so nothing loosens them.
+    readOnly: true,
+    // The model's variant, after `#`: provider/model#variant. Which variants there are depends on
+    // the model, and one it does not have fails the run.
+    effort: 'model',
+    effortExample: 'anthropic/claude-sonnet-4-5#high',
+    reportsCost: true,
+    strictSafe: true,
   },
 } satisfies Record<string, CliTraits>;
 

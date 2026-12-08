@@ -13,7 +13,7 @@
 #   - 出错换 Agent：模板设了 on_agent_error: switch_agent（默认就是）时，Agent 出错且重试用完后，挑一个
 #     这个 Task 还没用过、已启用的 Agent 接着做：先挑 tier 不低于当前 Agent 的，其中挑 cost 低的，再一样
 #     就按顺序。阶段写了 agent_candidates 时只在它的候选里换（按候选列表的顺序），只写 agent 时在这个文件的
-#     所有 Agent 里换（按这个文件里的顺序）；需求评估和拆分任务只挑支持只读的 CLI（claude-code、codex）的 Agent。
+#     所有 Agent 里换（按这个文件里的顺序）；需求评估和拆分任务只挑支持只读的 CLI（claude-code、codex、opencode）的 Agent。
 #   - 额度用尽换 Agent：模板设了 on_rate_limit: switch_agent 时，Agent 额度用尽或被限流，按同样的顺序挑一个接着做，
 #     并跳过额度用尽的；没有可换的才原地等。照这个文件的档次和顺序，只写 agent 的阶段（比如默认的 self-dev 模板）里
 #     claude-coder 额度用尽换成 codex-coder，claude-reviewer 额度用尽换成 codex-reviewer（见下面这两个 Agent）。
@@ -21,8 +21,8 @@
 agents:
   # 主力编码：最强的模型配高 effort，贵，但返工少
   claude-coder:
-    cli: claude-code          # 用哪个 CLI 运行：claude-code（Claude Code）、cursor-agent、codex（Codex CLI）
-                              # 或 gemini（Gemini CLI）
+    cli: claude-code          # 用哪个 CLI 运行：claude-code（Claude Code）、cursor-agent、codex（Codex CLI）、
+                              # gemini（Gemini CLI）或 opencode（OpenCode，接任意模型提供方）
     model: opus               # 传给 claude --model：opus / sonnet / haiku 这类别名，或完整的模型名
     effort: xhigh             # 推理强度，传给 claude --effort：low / medium / high / xhigh / max；不写则用 CLI 的默认值
     tier: high                # 能力档次：low / mid / high，默认 mid；按难度挑候选时要不低于难度，
@@ -43,7 +43,7 @@ agents:
     tier: mid
     cost: mid
     tags: [review, assess, scout]
-    # 需求评估、拆分任务和侦察都以只读方式运行，要用支持只读的 CLI（claude-code、codex）的 Agent
+    # 需求评估、拆分任务和侦察都以只读方式运行，要用支持只读的 CLI（claude-code、codex、opencode）的 Agent
 
   # 只改文件、不执行命令的 Agent：适合改文档这类不用跑命令的小活（见 workflows/light.yaml），
   # 也是交叉评审里难度为 low 时挑到的编码 Agent（见 workflows/cross-review.yaml）
@@ -112,6 +112,24 @@ agents:
   #   # 不加载你装的扩展和 MCP 服务器；~/.gemini 里的设置、策略和钩子照样生效。
   #   # 登录：在终端运行一次 gemini，选 Sign in with Google 用 Google 账号登录；或者在启动 Master 的环境里
   #   # 设 GEMINI_API_KEY，详见 docs/running/agents.md 的「Gemini CLI」
+
+  # 用 OpenCode 接任意一家模型提供方（Anthropic、OpenAI、Google、OpenRouter、DeepSeek、本地模型等）：手里有哪家的
+  # API key，就能用哪家的模型当 Agent。模板写了 on_rate_limit: switch_agent 时，前面几家的额度都用完，还能换给它。
+  # 它能以只读方式运行，需求评估、拆分任务和侦察也能用它（档次、成本和 codex-coder 一样，写在它后面就先换 Codex）。
+  # 要用时去掉下面几行开头的 #
+  # opencode-coder:
+  #   cli: opencode
+  #   model: openrouter/qwen/qwen3-coder  # 写成「提供方/模型」，原样传给 opencode run --model；
+  #                           # 本机能用哪些：opencode models。推理强度是模型的 variant，写在 # 后面
+  #                           # （如 anthropic/claude-sonnet-4-5#high），不能配置 effort 字段（配了会报错）
+  #   tier: high
+  #   cost: mid
+  #   tags: [coding, review, assess]
+  #   # 不用配 price：OpenCode 按它知道的模型价格自己报花费
+  #   # permission 不写 = full：允许所有工具，能改文件、执行命令。写 safe 只能读、搜索和改文件，不能执行命令；
+  #   # 以只读方式运行时只能读和搜索，不保留会话。权限由 Master 注入，不读你的 ~/.config/opencode 和仓库里的 opencode.json。
+  #   # 提供方的 key：在终端运行 opencode auth login 选提供方登录；或者在启动 Master 的环境里设它的环境变量
+  #   # （如 OPENROUTER_API_KEY、ANTHROPIC_API_KEY），详见 docs/running/agents.md 的「OpenCode」
 
   # 另一家的模型（通过 cursor-agent 运行），用来交叉评审（见 workflows/cross-review.yaml）
   cursor-grok:

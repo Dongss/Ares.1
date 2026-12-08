@@ -7124,6 +7124,66 @@ agents:
     expect(h.master.store.listAttempts(laterTask.id).map((a) => a.agentId)).toEqual(['coder2']);
   });
 
+  it("hands a claude-code agent's task, out of quota, to an opencode agent among its candidates", async () => {
+    // Stand-ins for the two CLIs: the Run sees their agents as claude-code's and opencode's.
+    const claude = new FakeAdapter((ctx) => {
+      writeFile(join(ctx.input.workdir, 'partial.txt'), 'half done\n');
+      return limited();
+    }, 'claude-code');
+    let seen: { partial: boolean; prompt: string } | undefined;
+    const opencode = new FakeAdapter((ctx) => {
+      seen = {
+        partial: existsSync(join(ctx.input.workdir, 'partial.txt')),
+        prompt: ctx.input.prompt,
+      };
+      return writeFeature(ctx);
+    }, 'opencode');
+    h = await harness({
+      agents: `
+agents:
+  claude-coder: { cli: claude-code, model: opus, tier: high, cost: high }
+  opencode-coder: { cli: opencode, model: openrouter/qwen/qwen3-coder, tier: high, cost: mid }
+`,
+      workflow: `
+id: dev
+defaults:
+  escalate: { max_retries: 1, on_agent_error: human, on_rate_limit: switch_agent }
+stages:
+  - id: implement
+    agent_candidates: [claude-coder, opencode-coder]
+`,
+      master: { ...LONG, adapters: [claude, opencode] },
+    });
+    const run = h.run();
+    const completed = await h.waitStatus(run.id, 'completed');
+    // No difficulty: the first candidate coded, until claude-code's quota ran out.
+    expect(claude.calls.map((c) => c.model)).toEqual(['opus']);
+    // The opencode agent went on with the same task, its model passed as written, in a session
+    // of its own, with the work so far and the goal.
+    expect(opencode.calls.map((c) => [c.model, c.resumeSessionId])).toEqual([
+      ['openrouter/qwen/qwen3-coder', undefined],
+    ]);
+    expect(opencode.calls[0]?.workdir).toBe(claude.calls[0]?.workdir);
+    expect(seen?.partial).toBe(true);
+    expect(seen?.prompt).toContain('添加 feature.txt');
+    const tasks = h.master.store.listRunTasks(run.id);
+    expect(tasks.map((task) => task.agentId)).toEqual(['opencode-coder']);
+    const task = tasks[0] as Task;
+    expect(h.master.store.listAttempts(task.id).map((a) => [a.agentId, a.outcome])).toEqual([
+      ['claude-coder', 'rate_limited'],
+      ['opencode-coder', 'passed'],
+    ]);
+    expect(eventData(run.id, 'task.agent_switched')).toMatchObject([
+      { taskId: task.id, from: 'claude-coder', to: 'opencode-coder', reason: 'rate_limited' },
+    ]);
+    // Went on at once: no wait for claude-code's quota, nothing for a human.
+    expect(eventData(run.id, 'task.rate_limited')).toEqual([]);
+    expect(eventData(run.id, 'run.blocked')).toEqual([]);
+    expect(completed.error).toBeNull();
+    expect(h.master.engine.quotas.limit('claude-coder')).not.toBeNull();
+    expect(h.master.engine.quotas.limit('opencode-coder')).toBeNull();
+  });
+
   it('waits in place when the agent it switched to hits its limit too', async () => {
     h = await harness({ agents: AGENTS, workflow: WORKFLOW, master: LONG });
     h.scripts.coder = limited;

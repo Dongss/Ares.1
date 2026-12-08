@@ -6216,9 +6216,10 @@ describe('the CLIs on this machine (GET /api/config, POST /api/clis/refresh)', (
     ]);
   });
 
-  it('lists every built-in CLI, Gemini CLI included, with its executable from bins', async () => {
+  it('lists every built-in CLI, Gemini CLI and OpenCode included, with its executable from bins', async () => {
     const bins = tmpDir('ares1-bins-');
     const gemini = sh(join(bins, 'gemini'), 'echo 0.46.0');
+    const opencode = sh(join(bins, 'opencode'), 'echo opencode v2.1.2');
     h = await harness({
       master: {
         adapters: [
@@ -6228,6 +6229,7 @@ describe('the CLIs on this machine (GET /api/config, POST /api/clis/refresh)', (
             'cursor-agent': join(bins, 'cursor-agent'),
             codex: join(bins, 'codex'),
             gemini,
+            opencode,
           }),
           new FakeAdapter(() => done()),
         ],
@@ -6240,8 +6242,21 @@ describe('the CLIs on this machine (GET /api/config, POST /api/clis/refresh)', (
       'cursor-agent',
       'codex',
       'gemini',
+      'opencode',
       'fake',
     ]);
+    expect(list.find((c) => c.cli === 'opencode')).toEqual({
+      cli: 'opencode',
+      // The permissions its adapter gives OpenCode keep a read-only run read-only.
+      readOnly: true,
+      bin: opencode,
+      found: true,
+      path: redactForGitHub(opencode),
+      version: 'opencode v2.1.2',
+      problem: null,
+      checkedAt: expect.any(String),
+      checking: false,
+    } satisfies CliInfo);
     expect(list.find((c) => c.cli === 'gemini')).toEqual({
       cli: 'gemini',
       // Gemini CLI enforces no read-only run of its own.

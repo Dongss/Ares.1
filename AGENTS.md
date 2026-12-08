@@ -61,10 +61,11 @@ src/
     clis.ts           what each agent CLI can do (shared with the dashboard)
   store/              SQLite store (node:sqlite): store.ts, migrations.ts, types.ts (entity types)
   adapters/           agent adapters: types.ts (interface), claude-code.ts, cursor-agent.ts, codex.ts,
-                      gemini.ts, fake.ts (tests), process.ts (processes, agents' env), rate-limit.ts,
-                      tool-summary.ts, detect.ts (whether each adapter's CLI is on this machine:
-                      its executable and version, checked in the background and kept), trial.ts
-                      (trial runs of an agent: a tiny task in an empty temporary directory)
+                      gemini.ts, opencode.ts, fake.ts (tests), process.ts (processes, agents' env),
+                      rate-limit.ts, tool-summary.ts, detect.ts (whether each adapter's CLI is on
+                      this machine: its executable and version, checked in the background and
+                      kept), trial.ts (trial runs of an agent: a tiny task in an empty temporary
+                      directory)
   engine/
     engine.ts         workflow engine: queue, state machine, checks, rework, agent errors, rollback,
                       approvals, merge, recovery after restart, removing Runs' worktrees

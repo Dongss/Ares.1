@@ -11,6 +11,7 @@ import { switchCandidate } from '../src/engine/engine.js';
 import { setLang } from '../src/i18n.js';
 import { BUILTIN_CLIS, BUILTIN_READ_ONLY_CLIS } from '../src/master.js';
 import { DIFFICULTIES, type Difficulty } from '../src/store/types.js';
+import { tmpDir, writeFile } from './helpers.js';
 
 // docs/examples is laid out like a Master home. Loading it reads config.yaml, agents.yaml and
 // workflows/ only and writes nothing, so the directory is used in place.
@@ -26,8 +27,8 @@ afterEach(() => setLang('zh'));
 
 describe('configuration examples (docs/examples)', () => {
   it('load without any error or warning', () => {
-    expect(BUILTIN_CLIS).toEqual(['claude-code', 'cursor-agent', 'codex', 'gemini']);
-    expect(BUILTIN_READ_ONLY_CLIS).toEqual(['claude-code', 'codex']);
+    expect(BUILTIN_CLIS).toEqual(['claude-code', 'cursor-agent', 'codex', 'gemini', 'opencode']);
+    expect(BUILTIN_READ_ONLY_CLIS).toEqual(['claude-code', 'codex', 'opencode']);
     const cfg = loadExamples();
     expect(cfg.configFile.source).not.toBeNull();
     expect(cfg.agentsFile.source).not.toBeNull();
@@ -193,6 +194,33 @@ describe('configuration examples (docs/examples)', () => {
     expect(configs.some((a) => a.price !== undefined)).toBe(true);
     expect(configs.some((a) => a.timeout_minutes !== undefined)).toBe(true);
     expect(configs.some((a) => a.args.length > 0)).toBe(true);
+  });
+
+  it('the commented-out agents of other CLIs load as they are once uncommented', () => {
+    const text = readFileSync(join(examplesDir, 'agents.yaml'), 'utf8');
+    /** The lines of the commented-out entry `id`, with their "# " taken out. */
+    const uncommented = (id: string) => {
+      const lines = text.split('\n');
+      const start = lines.indexOf(`  # ${id}:`);
+      expect(start, id).toBeGreaterThan(0);
+      const end = lines.findIndex((line, i) => i > start && !line.startsWith('  #   '));
+      return lines.slice(start, end).map((line) => line.replace('  # ', '  '));
+    };
+    const home = tmpDir('ares1-examples-');
+    writeFile(
+      join(home, 'agents.yaml'),
+      ['agents:', ...uncommented('gemini-coder'), ...uncommented('opencode-coder'), ''].join('\n'),
+    );
+    const cfg = loadConfig(homePaths(home), BUILTIN_CLIS, BUILTIN_READ_ONLY_CLIS);
+    expect(cfg.errors).toEqual({});
+    expect(cfg.agentEntries.map((e) => [e.id, e.state, e.warnings])).toEqual([
+      ['gemini-coder', 'enabled', []],
+      ['opencode-coder', 'enabled', []],
+    ]);
+    const opencode = cfg.agents.get('opencode-coder');
+    expect(opencode).toMatchObject({ cli: 'opencode', model: 'openrouter/qwen/qwen3-coder' });
+    // OpenCode reports its cost: no price needed.
+    expect(opencode?.price).toBeUndefined();
   });
 
   it('the default self-dev template still loads with the example agents', () => {

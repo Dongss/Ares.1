@@ -2094,8 +2094,73 @@ stages:
     const cfg = loadConfig(paths, BUILTIN_CLIS, BUILTIN_READ_ONLY_CLIS);
     expect(cfg.templates.has('assess')).toBe(false);
     expect(cfg.errors['workflows/assess.yaml']?.join('\n')).toMatch(
-      /Agent gemini 的 CLI gemini 不支持，请换用 claude-code、codex 的 Agent/,
+      /Agent gemini 的 CLI gemini 不支持，请换用 claude-code、codex、opencode 的 Agent/,
     );
+  });
+
+  it('accepts opencode agents of any provider for every stage and the scout, refusing an effort', () => {
+    const paths = home();
+    writeFile(
+      paths.agentsFile,
+      `agents:
+  opencode-coder: { cli: opencode, model: anthropic/claude-sonnet-4-5#high }
+  opencode-reviewer: { cli: opencode, model: openrouter/qwen/qwen3-coder }
+  opencode-docs: { cli: opencode, model: deepseek/deepseek-chat, permission: safe }
+  opencode-effort: { cli: opencode, model: openai/gpt-5.5, effort: high }
+`,
+    );
+    // The default template names claude agents.
+    rmSync(join(paths.workflowsDir, 'self-dev.yaml'));
+    writeFile(
+      join(paths.workflowsDir, 'opencode.yaml'),
+      `id: opencode
+stages:
+  - { id: assess, kind: assess, agent: opencode-reviewer }
+  - { id: implement, kind: agent, agent: opencode-coder, inputs: [assessment], planning: auto }
+  - id: review
+    kind: review
+    agent: opencode-reviewer
+    inputs: [assessment, diff]
+    on_fail: implement
+  - { id: merge, kind: merge, gate: true }
+`,
+    );
+    writeFile(
+      paths.configFile,
+      'backlog:\n  repos:\n    demo: { template: opencode, scout: { agent: opencode-reviewer } }\n',
+    );
+    const cfg = loadConfig(paths, BUILTIN_CLIS, BUILTIN_READ_ONLY_CLIS);
+    expect(BUILTIN_CLIS).toContain('opencode');
+    // Its adapter's permissions keep a read-only run read-only.
+    expect(BUILTIN_READ_ONLY_CLIS).toContain('opencode');
+    expect([...cfg.agents.keys()]).toEqual([
+      'opencode-coder',
+      'opencode-reviewer',
+      'opencode-docs',
+    ]);
+    expect(cfg.agents.get('opencode-coder')?.model).toBe('anthropic/claude-sonnet-4-5#high');
+    expect(cfg.templates.has('opencode')).toBe(true);
+    expect(cfg.master.backlog?.repos.demo?.scout?.agent).toBe('opencode-reviewer');
+    // "safe" is exactly what it does: no warning.
+    for (const id of ['opencode-coder', 'opencode-reviewer', 'opencode-docs']) {
+      expect(cfg.agentEntries.find((e) => e.id === id)?.warnings, id).toEqual([]);
+    }
+    expect(cfg.warnings).toEqual({});
+    // The effort is the model's variant, in the model.
+    expect(Object.keys(cfg.errors)).toEqual(['agents.yaml#opencode-effort']);
+    expect(cfg.errors['agents.yaml#opencode-effort']?.join('\n')).toMatch(
+      /opencode 的 effort 包含在模型名里（如 anthropic\/claude-sonnet-4-5#high），请写进 model，不要配置 effort 字段/,
+    );
+    expect(cfg.agentEntries.find((e) => e.id === 'opencode-effort')?.state).toBe('invalid');
+
+    writeFile(
+      paths.configFile,
+      'language: en\nbacklog:\n  repos:\n    demo: { template: opencode, scout: { agent: opencode-reviewer } }\n',
+    );
+    const en = loadConfig(paths, BUILTIN_CLIS, BUILTIN_READ_ONLY_CLIS);
+    const error = en.errors['agents.yaml#opencode-effort']?.join('\n') ?? '';
+    expect(error).toMatch(/opencode's effort is part of the model name/);
+    expect(error).not.toMatch(/[一-鿿]/);
   });
 
   it('accepts placeholder stages, which take no agent and no checks', () => {

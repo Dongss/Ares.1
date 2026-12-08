@@ -30,8 +30,9 @@ export function agentEffort(agent: {
 }
 
 /**
- * Whether a CLI's effort is part of its model names (cursor-agent's grok-4.7-high), so that an
- * agent of it takes no `effort` field: one set there would be ignored.
+ * Whether a CLI's effort is part of its model names (cursor-agent's grok-4.7-high, OpenCode's
+ * provider/model#variant), so that an agent of it takes no `effort` field: one set there would be
+ * ignored.
  */
 export const effortInModelName = (cli: string): boolean => cliTraits(cli)?.effort === 'model';
 
@@ -41,12 +42,15 @@ export const effortInModelName = (cli: string): boolean => cliTraits(cli)?.effor
  * CLI takes the field, and for a CLI not described in `CLI_TRAITS`.
  */
 export function effortFieldProblem(cli: string): string | undefined {
-  switch (cliTraits(cli)?.effort) {
-    case 'model':
-      return t({
-        zh: `${cli} 的 effort 包含在模型名里（如 grok-4.7-high），请写进 model，不要配置 effort 字段`,
-        en: `${cli}'s effort is part of the model name (e.g. grok-4.7-high): put it in model and do not set the effort field`,
-      });
+  const traits = cliTraits(cli);
+  if (traits?.effort === 'model') {
+    const example = traits.effortExample;
+    return t({
+      zh: `${cli} 的 effort 包含在模型名里（如 ${example}），请写进 model，不要配置 effort 字段`,
+      en: `${cli}'s effort is part of the model name (e.g. ${example}): put it in model and do not set the effort field`,
+    });
+  }
+  switch (traits?.effort) {
     case 'none':
       return t({
         zh: `${cli} 不能配置 effort，请去掉 effort 字段`,

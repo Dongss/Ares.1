@@ -25,10 +25,11 @@ port: 4870
 #   cursor-agent: /usr/local/bin/cursor-agent
 #   codex: /usr/local/bin/codex
 #   gemini: /usr/local/bin/gemini
+#   opencode: /usr/local/bin/opencode
 #   glab: /usr/local/bin/glab
 
 defaults:
-  timeout_minutes: 60          # 单次 Agent 执行的超时
+  timeout_minutes: 60        # 单次 Agent 执行的超时
   command_timeout_minutes: 20  # 单条检查 / 准备命令的超时
 
 # 同一仓库最多同时执行几个 Run，各在自己的工作目录里做，合并时一个一个来；大于 1 时更容易出现合并冲突，
@@ -46,7 +47,7 @@ defaults:
 #     my-repo:                   # 看板上登记的仓库名
 #       template: self-dev       # 从 issue 建 Run 用的模板
 #       scout:                   # AI 侦察：读代码、文档和 Run 记录，提 issue
-#         agent: claude-reviewer # 以只读方式运行，要用支持只读的 CLI（claude-code、codex）的 Agent
+#         agent: claude-reviewer # 以只读方式运行，要用支持只读的 CLI（claude-code、codex、opencode）的 Agent
 #         fallback_agents: []    # 后备 Agent：agent 额度用尽时按顺序换下一个额度还在的接着侦察；同样要能只读运行
 #         auto: true             # 仓库没有会自己往下走的 Run 时自动侦察（只等人的 Run 不挡，计入 max_proposals）；false = 只在看板上手动触发
 #         interval_minutes: 0    # 两次自动侦察至少间隔几分钟；0 = 不限（侦察没找到需求或失败后另会退避，最长 6 小时；遇到额度用尽或限流则等额度恢复）
@@ -87,7 +88,7 @@ defaults:
 #     my-local-repo:             # 看板上登记的仓库名，不能和 github.repos、gitlab.repos 里的重名
 #       template: self-dev       # 采纳的提案建 Run 用的模板
 #       scout:                   # 不写 = 不侦察，这个仓库只做人写的需求
-#         agent: claude-reviewer # 以只读方式运行，要用支持只读的 CLI（claude-code、codex）的 Agent
+#         agent: claude-reviewer # 以只读方式运行，要用支持只读的 CLI（claude-code、codex、opencode）的 Agent
 #         auto: true             # 仓库没有会自己往下走的 Run 时自动侦察；false = 只在看板上手动触发
 #       auto_accept:
 #         max_risk: low          # 风险和大小都在范围内的提案直接建 Run；范围外的等你在看板上采纳或拒绝
@@ -127,6 +128,7 @@ port: 4870
 #   cursor-agent: /usr/local/bin/cursor-agent
 #   codex: /usr/local/bin/codex
 #   gemini: /usr/local/bin/gemini
+#   opencode: /usr/local/bin/opencode
 #   glab: /usr/local/bin/glab
 
 defaults:
@@ -147,7 +149,7 @@ defaults:
 #     my-repo:                   # the repo name registered on the dashboard
 #       template: self-dev       # template of the Runs created from issues
 #       scout:                   # AI scout: reads code, docs and Run records, files issues
-#         agent: claude-reviewer # runs read-only, so it needs an agent of a CLI that supports that (claude-code, codex)
+#         agent: claude-reviewer # runs read-only, so it needs an agent of a CLI that supports that (claude-code, codex, opencode)
 #         fallback_agents: []    # agents to switch to, in order, while the one before is out of quota; read-only too
 #         auto: true             # scout whenever no Run of the repo goes on by itself (Runs only a human moves on count toward max_proposals instead); false = only from the dashboard
 #         interval_minutes: 0    # at least this many minutes between automatic scouts; 0 = no minimum (scouts that find nothing or fail still back off, up to 6 hours; out of quota or rate-limited, it waits for the quota)
@@ -189,7 +191,7 @@ defaults:
 #     my-local-repo:             # the repo name registered on the dashboard; not one of github.repos or gitlab.repos
 #       template: self-dev       # template of the Runs created from accepted proposals
 #       scout:                   # omitted = no scouting: the repo works on the requirements humans write
-#         agent: claude-reviewer # runs read-only, so it needs an agent of a CLI that supports that (claude-code, codex)
+#         agent: claude-reviewer # runs read-only, so it needs an agent of a CLI that supports that (claude-code, codex, opencode)
 #         auto: true             # scout whenever no Run of the repo goes on by itself; false = only from the dashboard
 #       auto_accept:
 #         max_risk: low          # proposals within both risk and size become Runs right away; the others wait for you to accept or reject them on the dashboard
@@ -217,7 +219,7 @@ defaults:
 export function defaultAgentsYaml(): string {
   return t({
     zh: `# Agent = CLI + 模型 + 运行参数：同一个 CLI 换了模型或 effort 就是另一个 Agent
-# cli 可以写 claude-code、cursor-agent、codex 或 gemini；需求评估、拆分任务和侦察以只读方式运行，要用 claude-code 或 codex 的 Agent
+# cli 可以写 claude-code、cursor-agent、codex、gemini 或 opencode；需求评估、拆分任务和侦察以只读方式运行，要用 claude-code、codex 或 opencode 的 Agent
 agents:
   claude-coder:
     cli: claude-code
@@ -236,7 +238,7 @@ agents:
     tags: [review]
 `,
     en: `# Agent = CLI + model + run settings: the same CLI with another model or effort is another agent
-# cli can be claude-code, cursor-agent, codex or gemini; assessments, task plans and scouts run read-only, which needs a claude-code or codex agent
+# cli can be claude-code, cursor-agent, codex, gemini or opencode; assessments, task plans and scouts run read-only, which needs a claude-code, codex or opencode agent
 agents:
   claude-coder:
     cli: claude-code
