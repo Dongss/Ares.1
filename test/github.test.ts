@@ -22,6 +22,7 @@ import {
   type Risk,
   scoutBackoff,
   scoutFailureStreak,
+  startOrder,
 } from '../src/config/flow.js';
 import { findTemplate, githubConfigKey } from '../src/config/load.js';
 import { saveRepoFiles, writeRepoEnv } from '../src/config/repo-env.js';
@@ -57,6 +58,7 @@ import {
   type PlanItem,
   parseDependsOn,
   parseIterationOf,
+  parseTargetRepair,
   planLists,
   proposalBody,
   proposalSections,
@@ -71,6 +73,7 @@ import {
   repliesAfterMaster,
   revisedPlan,
   stripMarker,
+  targetRepairMarker,
   untrustedGoalMessage,
   withDependsOn,
   withReviewSuggestions,
@@ -8158,6 +8161,342 @@ stages:
       setLang('zh');
     }
     expect(t.master.store.listScouts()).toHaveLength(0);
+  });
+});
+
+describe('issues: the issue to fix a target branch broken by itself', () => {
+  const CHECK = 'grep -q ok feature.txt';
+
+  /** Records main broken by itself on its head, as a Run's recheck finding it would. */
+  const breakMain = (t: Harness, data: Record<string, unknown> = {}) =>
+    t.master.store.event(null, 'repo.target_broken', {
+      repo: 'demo',
+      commit: git(t.repoDir, 'rev-parse', 'main'),
+      phase: 'verify',
+      command: CHECK,
+      outputTail: 'grep: feature.txt: No such file or directory\n',
+      ...data,
+    });
+  const filed = (t: Harness) =>
+    t.master.store.listEventsOfType('repo.target_repair_filed', '').map((e) => e.data);
+
+  /** The test template, but a Run fails at once when its agent errors. */
+  const FAILING_WORKFLOW = `
+id: dev
+name: 测试流程
+defaults:
+  escalate:
+    max_retries: 0
+    on_agent_error: retry
+stages:
+  - id: implement
+    name: 编码
+    kind: agent
+    agent: coder
+  - id: merge
+    name: 合并
+    kind: merge
+`;
+
+  it('opens one issue for a time broken, and only one, across polls, another failing command and a restart', async () => {
+    const t = await start(config({ maxRisk: 'none' }));
+    const broken = breakMain(t);
+    const commit = String(broken.data.commit);
+    // Right away, not at the next poll.
+    await waitFor(() => gh.issues.size === 1, 'the issue to fix main');
+    await t.master.issues.poll();
+    await t.master.issues.poll();
+    expect(gh.issues.size).toBe(1);
+    const issue = gh.get(1);
+    expect(issue.title).toBe(`修复目标分支：${CHECK} 在 ${commit.slice(0, 8)} 上失败`);
+    expect(issue.labels).toEqual([LABELS.proposal]);
+    expect(parseTargetRepair(issue.body)).toEqual({ brokenAt: broken.ts, commit });
+    expect(issue.body).toContain('采纳：加标签 `ares1:ready`');
+    expect(filed(t)).toEqual([
+      {
+        repo: 'demo',
+        brokenAt: broken.ts,
+        commit,
+        phase: 'verify',
+        command: CHECK,
+        source: 'github',
+        issue: { number: 1, url: issue.url },
+        auto: false,
+      },
+    ]);
+    // It waits for a human: no Run, nothing counted as auto-accepted.
+    expect(t.master.store.listRuns()).toEqual([]);
+    expect(t.master.store.listEventsOfType('issue.auto_accepted', '')).toEqual([]);
+
+    // Another command found failing meanwhile: the same time broken.
+    breakMain(t, { command: 'npm run lint', repeated: true });
+    await t.master.issues.poll();
+    expect(gh.issues.size).toBe(1);
+
+    // A new Master files none again.
+    await t.close();
+    const again = await restart(t, config({ maxRisk: 'none' }));
+    await again.master.issues.poll();
+    expect(gh.issues.size).toBe(1);
+    expect(filed(again)).toHaveLength(1);
+
+    // A human accepts it: its Run fixes the target branch.
+    gh.get(1).labels = [LABELS.proposal, LABELS.ready];
+    await again.master.issues.poll();
+    const [run] = again.master.store.listRuns();
+    expect(run).toMatchObject({ fixesTarget: true, issue: { number: 1, auto: false, attempt: 1 } });
+    expect(gh.get(1).labels).toEqual([LABELS.proposal, LABELS.running]);
+  });
+
+  it('files none while the work switch is off, and files it once it is on', async () => {
+    const t = await start(config({ maxRisk: 'none' }));
+    t.master.engine.setWorking(false);
+    breakMain(t);
+    await t.master.issues.poll();
+    expect(gh.issues.size).toBe(0);
+    expect(filed(t)).toEqual([]);
+
+    // Turning it on polls GitHub, which files it.
+    t.master.engine.setWorking(true);
+    await waitFor(() => filed(t).length === 1, 'the issue filed once work is on');
+    expect(gh.issues.size).toBe(1);
+  });
+
+  /** An issue body whose footer has the hidden marker of the time broken `broken` is of. */
+  const markedBody = (broken: { ts: string; data: Record<string, unknown> }) =>
+    `修好它\n\n${FOOTER_MARKER}\n---\n${targetRepairMarker({
+      brokenAt: broken.ts,
+      commit: String(broken.data.commit),
+    })}`;
+
+  it('records an issue to fix it already open, as left by a Master that stopped, rather than opening another', async () => {
+    const t = await start(config({ maxRisk: 'none' }));
+    t.master.engine.setWorking(false);
+    const broken = breakMain(t);
+    // As if the Master had opened it, then stopped before recording it.
+    const own = gh.add({
+      title: '修复目标分支',
+      body: markedBody(broken),
+      labels: [LABELS.proposal],
+    });
+
+    t.master.engine.setWorking(true);
+    await waitFor(() => filed(t).length === 1, 'the open issue recorded');
+    await t.master.issues.poll();
+    expect(gh.issues.size).toBe(1);
+    expect(filed(t)).toEqual([
+      expect.objectContaining({
+        brokenAt: broken.ts,
+        commit: broken.data.commit,
+        issue: { number: own.number, url: own.url },
+        auto: false,
+      }),
+    ]);
+  });
+
+  it("is not held back by a stranger's copy of the marker, nor takes it for one", async () => {
+    const t = await start(config({ maxRisk: 'low' }));
+    t.master.engine.setWorking(false);
+    const broken = breakMain(t);
+    gh.add({
+      title: '照抄的标记',
+      body: markedBody(broken),
+      labels: [LABELS.proposal],
+      author: STRANGER,
+    });
+
+    t.master.engine.setWorking(true);
+    await waitFor(() => filed(t).length === 1, 'an issue filed');
+    await t.master.issues.poll();
+    expect(gh.issues.size).toBe(2);
+    expect(filed(t)[0]).toMatchObject({ issue: { number: 2 }, auto: true });
+    expect(gh.get(2).author).toBe('me');
+    // Not accepted as one either: still waiting for a human.
+    expect(gh.get(1).labels).toEqual([LABELS.proposal]);
+    expect(t.master.store.listRuns().map((r) => r.issue?.number)).toEqual([2]);
+  });
+
+  it.each(['zh', 'en'] as const)(
+    'writes the commit, the command and the end of its output, masked before it is cut (%s)',
+    async (lang) => {
+      const t = await start(
+        `${lang === 'en' ? 'language: en\n' : ''}${config({ maxRisk: 'none' })}`,
+      );
+      const secret = 'sk-target-9a8b7c6d5e';
+      writeRepoEnv(t.master.paths, t.repo.id, { TOKEN: secret });
+      const file = join(homedir(), 'src', 'demo', 'test', 'a.test.ts');
+      try {
+        const broken = breakMain(t, {
+          command: `TOKEN=${secret} npm test`,
+          outputTail: `FAIL ${file}\nTOKEN=${secret} was refused\n`,
+        });
+        const commit = String(broken.data.commit);
+        await t.master.issues.poll();
+        expect(gh.issues.size).toBe(1);
+        const issue = gh.get(1);
+        const text = `${issue.title}\n${issue.body}`;
+        expect(text).not.toContain(secret);
+        expect(text).not.toContain(homedir());
+        expect(issue.body).toContain(commit);
+        expect(issue.body).toContain('`TOKEN=*** npm test`');
+        expect(issue.body).toContain('FAIL ~/src/demo/test/a.test.ts\nTOKEN=*** was refused');
+        expect(parseTargetRepair(issue.body)).toEqual({ brokenAt: broken.ts, commit });
+        if (lang === 'en') {
+          expect(text).not.toMatch(/\p{Script=Han}/u);
+          expect(issue.title).toBe(
+            `Fix the target branch: \`TOKEN=*** npm test\` fails on ${commit.slice(0, 8)}`,
+          );
+          expect(issue.body).toContain(
+            'Only fix what it takes for this command to pass on the target branch',
+          );
+        } else {
+          expect(issue.title).toBe(
+            `修复目标分支：TOKEN=*** npm test 在 ${commit.slice(0, 8)} 上失败`,
+          );
+          expect(issue.body).toContain('只修复让这条命令在目标分支上通过所需的改动');
+        }
+        // The store keeps what was recorded.
+        expect(filed(t)[0]).toMatchObject({ command: `TOKEN=${secret} npm test` });
+      } finally {
+        setLang('zh');
+      }
+    },
+  );
+
+  it('accepts it at once under auto-accept, past max_per_day and counting nothing; its Run goes first, and its merge fixes main', async () => {
+    const t = await start(config({ maxRisk: 'low', maxPerDay: 1 }));
+    const { store, engine } = t.master;
+    // Today's auto-accept is used up already.
+    store.event(null, 'issue.auto_accepted', { repo: 'demo', issue: 99 });
+    engine.hold(true);
+    const other = t.run();
+    const broken = breakMain(t);
+    await t.master.issues.poll();
+
+    expect(gh.issues.size).toBe(1);
+    const issue = gh.get(1);
+    expect(issue.labels).toEqual([LABELS.proposal, LABELS.auto, LABELS.running]);
+    expect(issue.body).toContain('已按自动采纳的设置开工');
+    expect(filed(t)).toEqual([
+      expect.objectContaining({ issue: { number: 1, url: issue.url }, auto: true }),
+    ]);
+    expect(store.listEventsOfType('issue.auto_accepted', '')).toHaveLength(1);
+    expect(t.master.issues.status().repos[0]?.autoAccept.usedToday).toBe(1);
+    const fix = store.listRuns().find((r) => r.issue?.number === 1);
+    if (!fix) throw new Error('no Run of the issue');
+    expect(fix).toMatchObject({ fixesTarget: true, issue: { auto: true, attempt: 1 } });
+    expect(issue.comments[0]).toContain(fix.id);
+    // Queued after the other Run, it starts before it.
+    expect(startOrder(store.queuedRuns()).map((r) => r.id)).toEqual([fix.id, other.id]);
+
+    engine.hold(false);
+    await t.waitStatus(fix.id, 'waiting_approval');
+    expect(store.getRun(other.id).status).toBe('queued');
+    expect(engine.waitingForTarget(store.getRun(other.id))).toMatchObject({
+      repo: 'demo',
+      since: broken.ts,
+    });
+
+    // Its merge makes the command pass on main again: main is fixed, the other Run goes on.
+    engine.approve(fix.id);
+    await t.waitStatus(fix.id, 'completed');
+    await waitFor(
+      () => store.listEventsOfType('repo.target_fixed', '').length === 1,
+      'repo.target_fixed',
+    );
+    await waitFor(() => store.getRun(other.id).status !== 'queued', 'the other Run to go on');
+    await waitFor(() => gh.get(1).state === 'closed', 'the issue to close');
+    expect(gh.get(1).stateReason).toBe('completed');
+  });
+
+  it('accepts one waiting for a human once auto-accept is turned on, still counting nothing', async () => {
+    const t = await start(config({ maxRisk: 'none', maxPerDay: 1 }));
+    const { store } = t.master;
+    store.event(null, 'issue.auto_accepted', { repo: 'demo', issue: 99 });
+    breakMain(t);
+    await t.master.issues.poll();
+    expect(gh.get(1).labels).toEqual([LABELS.proposal]);
+    expect(store.listRuns()).toEqual([]);
+
+    writeFile(join(t.home, 'config.yaml'), config({ maxRisk: 'low', maxPerDay: 1 }));
+    t.master.configWatcher.reload();
+    await t.master.issues.poll();
+    expect(gh.get(1).labels).toEqual([LABELS.proposal, LABELS.auto, LABELS.running]);
+    expect(gh.get(1).comments[0]).toContain('已自动采纳这条修复目标分支的需求');
+    expect(store.listRuns()).toEqual([
+      expect.objectContaining({
+        fixesTarget: true,
+        issue: expect.objectContaining({ auto: true }),
+      }),
+    ]);
+    expect(store.listEventsOfType('issue.auto_accepted', '')).toHaveLength(1);
+    expect(t.master.issues.status().repos[0]?.autoAccept.usedToday).toBe(1);
+    // Filed once, as waiting for a human.
+    expect(filed(t)).toEqual([expect.objectContaining({ auto: false })]);
+  });
+
+  it("leaves it to a human over today's budget, auto-accept or not", async () => {
+    const t = await start(config({ maxRisk: 'high', budget: 1 }));
+    // Today's automatic spending is $5 already: a scout cost that much.
+    const store = t.master.store;
+    const scout = store.createScout({
+      repoId: t.repo.id,
+      issuesRepo: 'me/demo',
+      trigger: 'auto',
+      agentId: 'scout',
+      model: 'scout',
+      logPath: '',
+    });
+    store.updateScout(scout.id, {
+      status: 'completed',
+      costUsd: 5,
+      endedAt: new Date().toISOString(),
+    });
+    breakMain(t);
+    await t.master.issues.poll();
+    expect(gh.get(1).labels).toEqual([LABELS.proposal]);
+    expect(t.master.store.listRuns()).toEqual([]);
+    await t.master.issues.poll();
+    expect(gh.get(1).labels).toEqual([LABELS.proposal]);
+  });
+
+  it('starts a changed issue over, and redoes a failed Run, as Runs that still fix the target branch', async () => {
+    const t = await start(config({ maxRisk: 'low' }), FAILING_WORKFLOW);
+    let calls = 0;
+    t.scripts.coder = (ctx) => {
+      calls++;
+      if (calls === 1) return { status: 'failed', error: '模型出错了' };
+      writeFile(join(ctx.input.workdir, 'feature.txt'), 'ok\n');
+      return done('写了 feature.txt');
+    };
+    const { store, engine } = t.master;
+    engine.hold(true);
+    breakMain(t);
+    await t.master.issues.poll();
+    const [first] = store.listRuns();
+    if (!first) throw new Error('no Run of the issue');
+    expect(first.fixesTarget).toBe(true);
+
+    // Changed by a human before it started: started over, fixing main still.
+    gh.get(1).title = '修复目标分支：改过的标题';
+    await t.master.issues.poll();
+    const second = store.listRuns().find((r) => r.id !== first.id);
+    if (!second) throw new Error('not started over');
+    expect(second).toMatchObject({ fixesTarget: true, status: 'queued' });
+    expect(store.getRun(first.id).status).toBe('cancelled');
+
+    // Failed: redone as a Run fixing main too.
+    engine.hold(false);
+    await t.waitStatus(second.id, 'failed');
+    await t.master.issues.sync();
+    for (const r of store.listRuns({ status: 'failed' })) {
+      const ended = Date.parse(r.finishedAt ?? '');
+      const earlier = ended - REDO_BACKOFF_MAX_HOURS * 3_600_000;
+      store.updateRun(r.id, { finishedAt: new Date(earlier).toISOString() });
+    }
+    await t.master.issues.sync();
+    const third = store.listRuns().find((r) => r.issue?.attempt === 2);
+    expect(third).toMatchObject({ fixesTarget: true });
   });
 });
 

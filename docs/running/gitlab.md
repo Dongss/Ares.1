@@ -86,6 +86,19 @@
 - **事件和通知**：事件类型和 GitHub 的一样（`github.error`、`github.pushed`、`github.pulled`、`github.diverged` 等，以及 `scout.completed`、`issue.auto_accepted`、`iteration.*`），GitLab 仓库的事件数据里多一个 `platform: 'gitlab'`。事件页、Run 详情页和通知都说 GitLab，比如「GitLab 访问失败」「没能拉取 GitLab 上的新提交」，「有提案等你决定」让你去 GitLab 上采纳或关闭；通知的种类不变。GitLab 访问失败和 GitHub 的分开去重：两边各有各的「一串连续失败」（见「通知」）。
 - **侦察**：提示词里列的是 GitLab 上已有的 issue（被关成不做的按 `ares1:not-planned` 标签找），说的也是 GitLab issue；建出的提案 issue、迭代 issue 和 GitHub 上的格式相同。
 
+### 目标分支坏了时的修复需求
+
+和 GitHub 一样（见 [「目标分支坏了时的修复需求」](github.md#目标分支坏了时的修复需求)），目标分支本身坏了（记下 `repo.target_broken`）后，Master 在 `issues_repo` 这个项目里开一条修复目标分支的 issue，交给 Agent 去修：
+
+- **什么时候建**：工作开关打开时，记下 `repo.target_broken` 后马上建，不等下一轮检查，没建成的下一轮检查再建；带 `repeated: true` 的不另建；工作开关关着时不建，打开后马上补建。
+- **只建一条**：同一次坏只建一条，建好后记 `repo.target_repair_filed`，按它判重，Master 重启后、人关掉之后都不再建；建之前还看一遍项目里打开着的 issue（最近的 100 条），已经开着一条修复 issue 时不再建，把它补记成这次坏的。同一个仓库同时最多开着一条。
+- **标题和正文**：标题是「修复目标分支：<命令> 在 <短提交号> 上失败」，正文写坏了的提交、准备命令还是检查命令、失败的命令和输出末尾，并要求只修复让这条命令在目标分支上通过所需的改动，和 GitHub 上的一样。
+- **隐藏标记**：页脚里的 `<!-- ares1:target-repair <这次坏的开始时间> <提交号> -->`，只认页脚里、受信任的人（项目的 Developer 及以上和 Master 自己用的账号）写的 issue 上的。
+- **打码**：标题和正文发出前把仓库的环境变量的值、私密文件的内容换成 `***`，用户主目录换成 `~`，先打码再截断。
+- **采纳**：开了自动采纳（`auto_accept.max_risk` 不是 `none`）、当天的自动花费也没到上限时，建好就带 `ares1:proposal`、`ares1:ready` 和 `ares1:auto` 直接采纳，不看 `max_risk`、`max_size`，不占当天的自动采纳条数（`max_per_day`）；之后才开自动采纳的，下一轮检查直接采纳还在等人的。没开时只带 `ares1:proposal`，等人加 `ares1:ready`；不做就关闭，同时加上 `ares1:not-planned`（见上面的「和 GitHub 不一样的地方」）。
+- **修复 Run**：从它建的 Run 不等目标分支修好，排在这个仓库其他 Run 的前面，重做和改了 issue 后重来的也一样；它合并（`deliver: mr` 时是 MR 合并后拉取到本地）后 Master 马上复查目标分支，通过就记 `repo.target_fixed`，等着的 Run 接着做。
+- **事件**：`repo.target_repair_filed` 的数据和 GitHub 的一样，`source` 是 `gitlab`，另外多一个 `platform: 'gitlab'`；`issue` 的 `number` 是项目里的编号。
+
 ### 看板
 
 - 「需求」页给 GitHub 和 GitLab 各一节，GitLab 那一节的标题带上 host，各有概况、「立即检查」按钮和仓库卡片；「待审提案」「全部 issue」链接到 GitLab 上的 issue 列表（`https://<host>/<项目路径>/-/issues`），「新建 issue」用描述里的快捷命令带上 `ares1:ready`。没配 `gitlab` 时给出配置示例。

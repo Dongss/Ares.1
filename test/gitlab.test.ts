@@ -9,6 +9,8 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { AGENT_GH_TOKEN, AGENT_GITLAB_TOKEN } from '../src/adapters/process.js';
 import type { GitHubStatus } from '../src/api/types.js';
+import { startOrder } from '../src/config/flow.js';
+import { writeRepoEnv } from '../src/config/repo-env.js';
 import {
   goalFromIssue,
   hasReviewSuggestions,
@@ -17,6 +19,7 @@ import {
   LABELS,
   parseDependsOn,
   parseIterationOf,
+  parseTargetRepair,
 } from '../src/github/issues.js';
 import { redactForGitHub } from '../src/github/redact.js';
 import { noticeFor } from '../src/notify/notice.js';
@@ -710,6 +713,149 @@ describe('gitlab: scout', () => {
       'gitlab',
       'gitlab',
     ]);
+  });
+});
+
+describe('gitlab: the issue to fix a target branch broken by itself', () => {
+  const CHECK = 'grep -q ok feature.txt';
+
+  /** CONFIG with auto_accept: up to `maxRisk`, one a day. */
+  const acceptingConfig = (maxRisk: 'none' | 'low') => `${CONFIG}      auto_accept:
+        max_risk: ${maxRisk}
+        max_per_day: 1
+`;
+
+  /** Records main broken by itself on its head, as a Run's recheck finding it would. */
+  const breakMain = (t: Harness, data: Record<string, unknown> = {}) =>
+    t.master.store.event(null, 'repo.target_broken', {
+      repo: 'demo',
+      commit: git(t.repoDir, 'rev-parse', 'main'),
+      phase: 'verify',
+      command: CHECK,
+      outputTail: 'grep: feature.txt: No such file or directory\n',
+      ...data,
+    });
+  const filed = (t: Harness) =>
+    t.master.store.listEventsOfType('repo.target_repair_filed', '').map((e) => e.data);
+
+  it('opens one issue in the GitLab project, told by its marker and masked, across polls and a restart', async () => {
+    const t = await start();
+    const secret = 'sk-gitlab-1a2b3c4d5e';
+    writeRepoEnv(t.master.paths, t.repo.id, { TOKEN: secret });
+    const file = join(homedir(), 'src', 'demo', 'a.test.ts');
+    const broken = breakMain(t, { outputTail: `FAIL ${file}\nTOKEN=${secret} was refused\n` });
+    const commit = String(broken.data.commit);
+    // Right away, not at the next poll.
+    await waitFor(() => gl.issues.size === 1, 'the issue to fix main');
+    await t.master.gitlabIssues.poll();
+    await t.master.gitlabIssues.poll();
+    expect(gl.issues.size).toBe(1);
+
+    const issue = gl.get(1);
+    expect(issue.title).toBe(`修复目标分支：${CHECK} 在 ${commit.slice(0, 8)} 上失败`);
+    expect(issue.labels).toEqual([LABELS.proposal]);
+    expect(parseTargetRepair(issue.body)).toEqual({ brokenAt: broken.ts, commit });
+    expect(issue.body).toContain(commit);
+    expect(issue.body).toContain(`\`${CHECK}\``);
+    expect(issue.body).toContain('FAIL ~/src/demo/a.test.ts\nTOKEN=*** was refused');
+    expect(issue.body).toContain('只修复让这条命令在目标分支上通过所需的改动');
+    expect(issue.body).not.toContain(secret);
+    expect(issue.body).not.toContain(homedir());
+    expect(filed(t)).toEqual([
+      {
+        repo: 'demo',
+        brokenAt: broken.ts,
+        commit,
+        phase: 'verify',
+        command: CHECK,
+        source: 'gitlab',
+        issue: { number: 1, url: 'https://gitlab.com/grp/sub/demo/-/issues/1' },
+        auto: false,
+        platform: 'gitlab',
+      },
+    ]);
+    expect(t.master.store.listRuns()).toEqual([]);
+    expect([...gl.projects]).toEqual(['grp/sub/demo']);
+
+    // Another command found failing meanwhile: the same time broken.
+    breakMain(t, { command: 'npm run lint', repeated: true });
+    await t.master.gitlabIssues.poll();
+    expect(gl.issues.size).toBe(1);
+
+    // A new Master files none again.
+    await t.close();
+    const again = await harness({
+      agents: AGENTS,
+      config: CONFIG,
+      gitlab: gl,
+      home: t.home,
+      repoDir: t.repoDir,
+    });
+    h = again;
+    await again.master.gitlabIssues.poll();
+    expect(gl.issues.size).toBe(1);
+    expect(filed(again)).toHaveLength(1);
+
+    // A human accepts it: its Run fixes the target branch.
+    gl.get(1).labels = [LABELS.proposal, LABELS.ready];
+    await again.master.gitlabIssues.poll();
+    expect(onlyRun(again)).toMatchObject({
+      fixesTarget: true,
+      issue: { platform: 'gitlab', number: 1, auto: false },
+    });
+  });
+
+  it('files none while the work switch is off, and files it once it is on', async () => {
+    const t = await start();
+    t.master.engine.setWorking(false);
+    breakMain(t);
+    await t.master.gitlabIssues.poll();
+    expect(gl.issues.size).toBe(0);
+
+    t.master.engine.setWorking(true);
+    await waitFor(() => filed(t).length === 1, 'the issue filed once work is on');
+    expect(gl.issues.size).toBe(1);
+  });
+
+  it('accepts it at once under auto_accept, past max_per_day and counting nothing; its Run goes first', async () => {
+    const t = await start(acceptingConfig('low'));
+    const { store, engine } = t.master;
+    // Today's auto-accept is used up already.
+    store.event(null, 'issue.auto_accepted', { repo: 'demo', issue: 99, platform: 'gitlab' });
+    engine.hold(true);
+    const other = t.run();
+    const broken = breakMain(t);
+    await t.master.gitlabIssues.poll();
+
+    expect(gl.issues.size).toBe(1);
+    expect(gl.get(1).labels).toEqual([LABELS.proposal, LABELS.auto, LABELS.running]);
+    expect(filed(t)).toEqual([expect.objectContaining({ source: 'gitlab', auto: true })]);
+    expect(store.listEventsOfType('issue.auto_accepted', '')).toHaveLength(1);
+    expect(t.master.gitlabIssues.status().repos[0]?.autoAccept.usedToday).toBe(1);
+    const fix = store.listRuns().find((r) => r.issue?.number === 1);
+    if (!fix) throw new Error('no Run of the issue');
+    expect(fix).toMatchObject({ fixesTarget: true, issue: { platform: 'gitlab', auto: true } });
+    expect(startOrder(store.queuedRuns()).map((r) => r.id)).toEqual([fix.id, other.id]);
+
+    engine.hold(false);
+    await t.waitStatus(fix.id, 'waiting_approval');
+    expect(store.getRun(other.id).status).toBe('queued');
+    expect(engine.waitingForTarget(store.getRun(other.id))).toMatchObject({ since: broken.ts });
+  });
+
+  it('accepts one waiting for a human once auto_accept is turned on', async () => {
+    const t = await start(acceptingConfig('none'));
+    breakMain(t);
+    await t.master.gitlabIssues.poll();
+    expect(gl.get(1).labels).toEqual([LABELS.proposal]);
+
+    writeFile(join(t.home, 'config.yaml'), acceptingConfig('low'));
+    t.master.configWatcher.reload();
+    await t.master.gitlabIssues.poll();
+    expect(gl.get(1).labels).toEqual([LABELS.proposal, LABELS.auto, LABELS.running]);
+    expect(isMasterComment(gl.get(1).comments[0] ?? '')).toBe(true);
+    expect(onlyRun(t)).toMatchObject({ fixesTarget: true, issue: { auto: true } });
+    expect(t.master.gitlabIssues.status().repos[0]?.autoAccept.usedToday).toBe(0);
   });
 });
 

@@ -29,7 +29,12 @@ import { brandName } from './brand.js';
 import { CLI_TRAITS, type KnownCli } from './config/clis.js';
 import { saveRepoSource, watcherDeps } from './config/edit.js';
 import { agentEditDeps, saveAgent } from './config/edit-agents.js';
-import { type Backoff, type RateLimitWait, targetBranchMovedBy } from './config/flow.js';
+import {
+  type Backoff,
+  type RateLimitWait,
+  requirementSource,
+  targetBranchMovedBy,
+} from './config/flow.js';
 import {
   type HomePaths,
   homePaths,
@@ -317,6 +322,16 @@ export class Master {
     if (targetBranchMovedBy(e.type)) void this.repoWorkflows.refresh();
     // The work switch or keep_awake may have changed: take the lock against sleep or let it go.
     if (e.type === 'master.working' || e.type === 'config.reloaded') this.keepAwake.refresh();
+    // A target branch found broken by itself: the requirement to fix it is filed now, not at the
+    // next poll of the repo's source. A `repeated` one is the same time broken, filed already.
+    // Turning the work switch on polls every source, which files those due meanwhile.
+    if (
+      e.type === 'repo.target_broken' &&
+      e.data.repeated !== true &&
+      typeof e.data.repo === 'string'
+    ) {
+      this.fileTargetRepair(e.data.repo);
+    }
   };
   /** The sweeps of leftover service containers: `close` kills their docker call and waits. */
   private readonly containerSweeps = new StoppableWork();
@@ -360,6 +375,17 @@ export class Master {
   /** The configuration in use; reloaded when the files change. */
   get config(): LoadedConfig {
     return this.configWatcher.current;
+  }
+
+  /**
+   * Has the source of the repo named `repoName`'s requirements (`requirementSource`) file the
+   * requirement to fix its target branch if one is due, in the background: GitHub's or GitLab's
+   * bridge opens an issue. A repo of no source gets none.
+   */
+  private fileTargetRepair(repoName: string): void {
+    const source = requirementSource(this.config.master, repoName);
+    if (source === 'github') void this.issues.fileTargetRepairNow(repoName);
+    else if (source === 'gitlab') void this.gitlabIssues.fileTargetRepairNow(repoName);
   }
 
   /**

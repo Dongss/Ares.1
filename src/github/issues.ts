@@ -898,6 +898,17 @@ export function targetRepairBody(
   ].join('\n');
 }
 
+/**
+ * Posted on an issue to fix a repo's target branch that waited for a human, once the repo's
+ * auto-accept was turned on: accepted, whatever its limits on risk, size and the day's count.
+ */
+export function targetRepairAcceptedComment(): string {
+  return t({
+    zh: `按当前的自动采纳设置，已自动采纳这条修复目标分支的需求（加上 \`${LABELS.ready}\`）：它的 Run 不用等，排在这个仓库其他 Run 的前面。不想做就关闭为 not planned，并留一句理由。`,
+    en: `Accepted automatically under the current auto-accept setting (\`${LABELS.ready}\` added), as an issue to fix the target branch: its Run does not wait, and goes before the repo's other Runs. If you don't want it, close it as not planned with a one-line reason.`,
+  });
+}
+
 /** 「#12、#13」, issue numbers as a list in the language in use. */
 const issueList = (issues: readonly number[]) => join(issues.map((n) => `#${n}`));
 

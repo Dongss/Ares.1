@@ -19,6 +19,7 @@ import {
   type Scouting,
   type ScoutWait,
 } from '../backlog/scouting.js';
+import { targetRepairRequirement } from '../backlog/target-repair.js';
 import { brandName } from '../brand.js';
 import {
   attemptsAllowed,
@@ -33,6 +34,11 @@ import {
   replyTimeoutHours,
   repoDeliversByPr,
   rollbackTarget,
+  TARGET_HEALTH_EVENTS,
+  TARGET_REPAIR_FILED_EVENT,
+  type TargetRepairBasis,
+  type TargetRepairFiledEventData,
+  targetRepairDue,
 } from '../config/flow.js';
 import {
   findTemplate,
@@ -109,6 +115,7 @@ import {
   labelDefs,
   markComment,
   parseDependsOn,
+  parseTargetRepair,
   planLists,
   proposalBody,
   pullRequestClosedComment,
@@ -119,6 +126,8 @@ import {
   redoStartedComment,
   repliesAfterMaster,
   revisedPlan,
+  targetRepairAcceptedComment,
+  targetRepairBody,
   untrustedAuthor,
   untrustedGoalMessage,
   withDependsOn,
@@ -758,15 +767,16 @@ export class IssueBridge {
   /**
    * One round: catch the target branches up with GitHub (`syncTarget`), close the pull requests
    * Runs left open when they ended without completing, open the pull requests of Runs done but
-   * for one (deliver: pr) and follow those opened, finish writing out the iterations scouts left
-   * halfway, accept proposals the settings allow, start Runs for ready issues (the steps of an
-   * iteration once their dependencies are done), terminate Runs whose issue a human closed and
-   * start over those whose issue a human changed, catch issues up, follow the iterations under
-   * way (blocked by a step that failed or was dropped, turned down when a human closed their
-   * issue, summed up once done), pass on replies to the assessments' questions, carry out the
-   * commands trusted humans wrote on issues (approve, reject, retry, confirm, resume, cancel),
-   * start a scout where the repo is idle. With the work switch off only the pulling, the pull requests, the
-   * terminating and the catching up happen: none of them starts new work.
+   * for one (deliver: pr) and follow those opened, open the issue to fix a target branch broken by
+   * itself, finish writing out the iterations scouts left halfway, accept proposals the settings
+   * allow, start Runs for ready issues (the steps of an iteration once their dependencies are
+   * done), terminate Runs whose issue a human closed and start over those whose issue a human
+   * changed, catch issues up, follow the iterations under way (blocked by a step that failed or
+   * was dropped, turned down when a human closed their issue, summed up once done), pass on
+   * replies to the assessments' questions, carry out the commands trusted humans wrote on issues
+   * (approve, reject, retry, confirm, resume, cancel), start a scout where the repo is idle. With
+   * the work switch off only the pulling, the pull requests, the terminating and the catching up
+   * happen: none of them starts new work.
    */
   poll(): Promise<void> {
     return this.serial(async () => {
@@ -807,6 +817,11 @@ export class IssueBridge {
         if (!(await this.followPullRequests(name))) failed = true;
       });
       if (working) {
+        // Before acceptBacklog and intake: an issue to fix a target branch, accepted at once
+        // under auto-accept, gets its Run this round.
+        await each(async (name) => {
+          await this.fileTargetRepair(name);
+        });
         await each((name) => this.finishIterations(name));
         await each((name) => this.acceptBacklog(name));
         await each((name) => this.intake(name));
@@ -982,7 +997,12 @@ export class IssueBridge {
             attempt: 1,
             ...(untrusted ? { untrusted } : {}),
           },
-          untrusted ? untrustedGoalMessage(issue) : undefined,
+          {
+            confirmGoal: untrusted ? untrustedGoalMessage(issue) : undefined,
+            // The issue the Master opened to fix the target branch: its Run does not wait for the
+            // fix, and goes before the repo's other Runs. Only the marker of a trusted author.
+            fixesTarget: !untrusted && parseTargetRepair(issue.body) !== null,
+          },
         );
         const templateName = this.templateName(name, cfg);
         const runUrl = `${this.dashboardUrl()}/#/runs/${run.id}`;
@@ -1085,13 +1105,16 @@ export class IssueBridge {
    * `auto_merge` is on (the other gates of the template stay). Every Run from an issue is created
    * here, whether a human added ares1:ready, a failed one is redone, or the issue was changed. The
    * issue records the platform it is on (`RunIssue.platform`), so that this bridge follows it.
+   * `confirmGoal`: the issue's author is not trusted, a human confirms the goal first.
+   * `fixesTarget`: the issue is the one the Master opened to fix the repo's target branch
+   * (`Run.fixesTarget`).
    */
   private createIssueRun(
     repo: Repo,
     cfg: HostRepoConfig,
     goal: string,
     issue: Omit<RunIssue, 'platform'>,
-    confirmGoal?: string,
+    opts: { confirmGoal?: string; fixesTarget?: boolean } = {},
   ): Run {
     return this.deps.engine.createRun({
       repo: repo.name,
@@ -1099,7 +1122,8 @@ export class IssueBridge {
       goal,
       overrides: issueRunOverrides(this.template(repo.name, cfg), cfg.auto_merge),
       issue: { ...issue, ...this.platform.issueFields() },
-      confirmGoal,
+      confirmGoal: opts.confirmGoal,
+      fixesTarget: opts.fixesTarget ?? false,
     });
   }
 
@@ -1119,7 +1143,10 @@ export class IssueBridge {
   /**
    * Accept proposals still waiting for a human that the auto-accept settings now allow, e.g. after
    * the settings were loosened. Uses the risk and size the scout gave them; an iteration is
-   * accepted as a whole, by its riskiest and largest step (`iterationKind`), and counts once.
+   * accepted as a whole, by its riskiest and largest step (`iterationKind`), and counts once. An
+   * issue to fix the target branch (`targetRepairIssues`) is accepted whatever the limits on risk,
+   * size and the day's count, and counts nothing against the latter, as when it is filed
+   * (`fileTargetRepair`); only the day's budget holds it back.
    */
   private async acceptBacklog(name: string): Promise<void> {
     const { repo, cfg } = this.repoSetup(name);
@@ -1130,9 +1157,20 @@ export class IssueBridge {
       label: LABELS.proposal,
       limit: 100,
     });
+    const waiting = untriaged(open).sort((a, b) => a.number - b.number);
+    const repairs = await this.targetRepairIssues(waiting);
+    for (const issue of repairs) {
+      if (this.stopping || this.overBudget(repo, cfg)) break;
+      await this.host().setLabels(full, issue.number, [
+        ...withStatusLabel(issue.labels, LABELS.ready),
+        LABELS.auto,
+      ]);
+      await this.comment(full, issue.number, targetRepairAcceptedComment(), { repoId: repo.id });
+    }
     const scouts = this.deps.store.listScouts({ repoId: repo.id, limit: 200 });
     const iterations = this.hostIterations(repo, full, 'pending');
-    for (const issue of untriaged(open).sort((a, b) => a.number - b.number)) {
+    for (const issue of waiting) {
+      if (repairs.includes(issue)) continue;
       if (!this.mayAutoAccept(repo, cfg)) return;
       const iteration = iterations.find((it) => it.issue?.number === issue.number);
       if (iteration) {
@@ -1168,6 +1206,128 @@ export class IssueBridge {
         );
       });
     }
+  }
+
+  // ---- the target branch broken by itself ------------------------------------
+
+  /**
+   * Open the issue to fix the target branch of the repo named `name` if one is due, and take it
+   * at once if it was accepted at once, now rather than at the next poll: the Master calls it when
+   * `repo.target_broken` is recorded. Nothing while the work switch is off (the poll that turning
+   * it on starts files it) or for a repo not in this platform's section; a failure is reported,
+   * and the next poll tries again.
+   */
+  fileTargetRepairNow(name: string): Promise<void> {
+    return this.serial(async () => {
+      if (this.stopping || !this.deps.store.working || !this.platform.repoConfig(name)) return;
+      try {
+        if (!(await this.fileTargetRepair(name))) return;
+        // As a poll does before it creates Runs.
+        await this.deps.refreshTemplates?.();
+        await this.intake(name);
+      } catch (err) {
+        this.report(err);
+      }
+    });
+  }
+
+  /**
+   * Open the issue to fix the repo's target branch, broken by itself, when one is due
+   * (`targetRepairDue`): one per time broken, and none while the repo has one open. Its title and
+   * text are `targetRepairRequirement`'s, its footer carries the hidden marker the Master tells it
+   * by (`targetRepairBody`), and both are `publishable`: the repo's variables and secret files
+   * masked, the home directory left out. Under the repo's auto-accept (max_risk not none) and
+   * within the day's budget it is labeled ares1:ready and ares1:auto at once, whatever the limits
+   * on risk, size and the day's count, and counts nothing against the latter (no
+   * issue.auto_accepted); else it waits for a human as ares1:proposal. Recorded as
+   * repo.target_repair_filed; its Runs fix the target branch by its marker (`intake`).
+   *
+   * Whether one was filed for this time broken is read from the store; but the Master may have
+   * stopped between creating the issue and recording it, so the open issues are looked at too: an
+   * open issue to fix the target branch (`targetRepairIssues`), whichever time broken it was
+   * opened for, is recorded as filed for this one rather than another opened. Returns whether it
+   * opened an issue accepted at once.
+   */
+  private async fileTargetRepair(name: string): Promise<boolean> {
+    const { repo, cfg } = this.repoSetup(name);
+    // From the store first: nothing is asked of the platform while none is due.
+    if (!targetRepairDue(this.targetRepairEvents(), name, false)) return false;
+    const full = await this.issuesRepo(repo, cfg);
+    const host = this.host();
+    const repairs = await this.targetRepairIssues(
+      await host.listIssues(full, { state: 'open', limit: 100 }),
+    );
+    if (this.stopping) return false;
+    // Read again: the branch may have been found fixed while the platform answered.
+    const basis = targetRepairDue(this.targetRepairEvents(), name, false);
+    if (!basis) return false;
+    const open =
+      repairs.find((i) => parseTargetRepair(i.body)?.brokenAt === basis.brokenAt) ?? repairs[0];
+    if (open) {
+      this.recordTargetRepairFiled(name, basis, open, open.labels.includes(LABELS.auto));
+      return false;
+    }
+    await this.ensureLabels(full);
+    const auto = cfg.auto_accept.max_risk !== 'none' && !this.overBudget(repo, cfg);
+    const about: TextAbout = { repoId: repo.id };
+    const publish = (text: string) => this.publishable(text, about);
+    const place = { repo: name, targetBranch: repo.targetBranch };
+    const p = targetRepairRequirement(basis, place, publish);
+    const issue = await host.createIssue(full, {
+      title: publish(p.title),
+      body: publish(targetRepairBody(p, basis, auto)),
+      labels: auto ? [LABELS.proposal, LABELS.ready, LABELS.auto] : [LABELS.proposal],
+    });
+    this.recordTargetRepairFiled(name, basis, issue, auto);
+    return auto;
+  }
+
+  /**
+   * The events whether a repo's issue to fix its target branch is due goes by
+   * (`targetRepairDue`): every repo's `repo.target_broken` and `repo.target_fixed`, and the
+   * requirements filed to fix them.
+   */
+  private targetRepairEvents(): EventRow[] {
+    const store = this.deps.store;
+    return [...TARGET_HEALTH_EVENTS, TARGET_REPAIR_FILED_EVENT].flatMap((type) =>
+      store.listEventsOfType(type, ''),
+    );
+  }
+
+  /**
+   * The issues among `issues` that fix the repo's target branch: with the hidden marker in their
+   * footer (`parseTargetRepair`), written by someone the Master trusts, as its own are. Anybody
+   * can copy the marker into an issue of theirs; that does not make it one.
+   */
+  private async targetRepairIssues(issues: readonly HostIssue[]): Promise<HostIssue[]> {
+    const marked = issues.filter((i) => parseTargetRepair(i.body) !== null);
+    if (marked.length === 0) return [];
+    const login = await this.masterLogin();
+    return marked.filter((i) => isTrusted(i, login));
+  }
+
+  /**
+   * Record repo.target_repair_filed: `issue` fixes the target branch of the repo named `name` for
+   * the time broken `basis` is of, accepted at once (`auto`) or waiting for a human.
+   */
+  private recordTargetRepairFiled(
+    name: string,
+    basis: TargetRepairBasis,
+    issue: Pick<HostIssue, 'number' | 'url'>,
+    auto: boolean,
+  ): void {
+    const { brokenAt, commit, phase, command } = basis;
+    const data: TargetRepairFiledEventData = {
+      repo: name,
+      brokenAt,
+      commit,
+      phase,
+      command,
+      source: this.platform.platform,
+      issue: { number: issue.number, url: issue.url },
+      auto,
+    };
+    this.hostEvent(null, TARGET_REPAIR_FILED_EVENT, { ...data });
   }
 
   /**
@@ -1731,14 +1891,21 @@ export class IssueBridge {
     }
     // Created before the old Run is marked caught up, so a crash in between leaves the issue
     // with an unfinished Run rather than none.
-    const next = this.createIssueRun(repo, cfg, goal, {
-      repo: prev.repo,
-      number: prev.number,
-      url: prev.url,
-      auto: prev.auto,
-      attempt: prev.attempt ?? 1,
-      ...(prev.earlier ? { earlier: prev.earlier } : {}),
-    });
+    const next = this.createIssueRun(
+      repo,
+      cfg,
+      goal,
+      {
+        repo: prev.repo,
+        number: prev.number,
+        url: prev.url,
+        auto: prev.auto,
+        attempt: prev.attempt ?? 1,
+        ...(prev.earlier ? { earlier: prev.earlier } : {}),
+      },
+      // Still the issue to fix the target branch, if it was.
+      { fixesTarget: run.fixesTarget },
+    );
     store.tx(() => {
       // Terminated on purpose: no ares1:failed, no comment saying it was terminated.
       const old = store.getRun(run.id);
@@ -2083,7 +2250,12 @@ export class IssueBridge {
           ],
           ...(untrusted ? { untrusted } : {}),
         },
-        untrusted && untrusted.confirmedAt === null ? untrustedGoalMessage(issue) : undefined,
+        {
+          confirmGoal:
+            untrusted && untrusted.confirmedAt === null ? untrustedGoalMessage(issue) : undefined,
+          // A redo of the issue to fix the target branch fixes it too.
+          fixesTarget: failed.fixesTarget,
+        },
       );
       store.tx(() => {
         store.setIssueRedo(failed.id, 'redone');
