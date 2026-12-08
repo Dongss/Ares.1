@@ -31,6 +31,10 @@ const failed = (message: string, type = 'Error') =>
   `{"type":"result","timestamp":"${TS}","status":"error","error":{"type":"${type}","message":${JSON.stringify(message)}},"stats":${NO_STATS}}`;
 const warning = (message: string) =>
   `{"type":"error","timestamp":"${TS}","severity":"warning","message":${JSON.stringify(message)}}`;
+const errorEvent = (message: string) =>
+  `{"type":"error","timestamp":"${TS}","severity":"error","message":${JSON.stringify(message)}}`;
+/** The text of an error event that is no warning. */
+const MAX_TURNS = 'Maximum session turns exceeded';
 
 /** A whole run: it reads, runs the tests, edits, searches, and answers. */
 const RUN = [
@@ -170,13 +174,40 @@ describe('GeminiStreamParser', () => {
     expect(result).not.toHaveProperty('errorKind');
   });
 
-  it('shows error events as stderr, and gives the last one when the result has no error', () => {
-    const { events, result } = parse([init(), warning('Loop detected, stopping execution')], 1);
-    expect(events).toContainEqual({ type: 'stderr', text: 'Loop detected, stopping execution' });
-    expect(result.error).toBe('Loop detected, stopping execution');
+  it('shows error events as stderr, and gives the last error when the result has no error', () => {
+    const { events, result } = parse([init(), errorEvent(MAX_TURNS)], 1);
+    expect(events).toContainEqual({ type: 'stderr', text: MAX_TURNS });
+    expect(result.error).toBe(MAX_TURNS);
     // The result's error is the one that counts.
-    const both = parse([init(), warning('Loop detected, stopping execution'), failed(TURNS)], 1);
+    const both = parse([init(), errorEvent(MAX_TURNS), failed(TURNS)], 1);
     expect(both.result.error).toBe(TURNS);
+    // An error event that says no severity counts as an error.
+    const bare = parse([init(), `{"type":"error","timestamp":"${TS}","message":"boom"}`], 1);
+    expect(bare.result.error).toBe('boom');
+  });
+
+  it('shows warnings as stderr, but never takes one for why the run failed', () => {
+    const loop = 'Loop detected, stopping execution';
+    const alone = parse([init(), warning(loop)], 1);
+    expect(alone.events).toContainEqual({ type: 'stderr', text: loop });
+    expect(alone.result.status).toBe('failed');
+    // No reason of its own: the adapter takes stderr's.
+    expect(alone.result.error).toBeUndefined();
+    expect(alone.result).not.toHaveProperty('errorKind');
+
+    // A warning that talks of a rate limit or a network, before the error or after it: the error
+    // is why, and of no kind.
+    for (const lines of [
+      [init(), warning('status 429 Too Many Requests, retrying'), errorEvent(MAX_TURNS)],
+      [init(), errorEvent(MAX_TURNS), warning('fetch failed: ECONNREFUSED, retrying')],
+    ]) {
+      const { result } = parse(lines, 1);
+      expect(result.error).toBe(MAX_TURNS);
+      expect(result).not.toHaveProperty('errorKind');
+    }
+    // Nor does one stand for the result's error.
+    const quota = parse([init(), warning('fetch failed, retrying'), failed(QUOTA)], 1).result;
+    expect(quota).toMatchObject({ error: QUOTA, errorKind: 'rate_limited' });
   });
 
   it('reads an exhausted quota as a rate limit, with the time it comes back', () => {
@@ -495,6 +526,20 @@ describe('GeminiAdapter', () => {
     expect(login.error).toContain('Authentication cancelled by user.');
     expect(login.exitCode).toBe(42);
     expect(login).not.toHaveProperty('errorKind');
+
+    // A warning on the way is not why: stderr says it.
+    const warned = await adapter.start(
+      input({
+        lines: [init(), warning('[API Error: exception TypeError: fetch failed], retrying')],
+        stderr: 'Error authenticating: FatalCancellationError: Authentication cancelled by user.\n',
+        exit: 42,
+      }),
+    ).result;
+    expect(warned).toMatchObject({
+      status: 'failed',
+      error: 'Error authenticating: FatalCancellationError: Authentication cancelled by user.',
+    });
+    expect(warned).not.toHaveProperty('errorKind');
 
     const silent = await adapter.start(input({ exit: 1 })).result;
     expect(silent.error).toBe('进程退出码 1，没有输出结果');

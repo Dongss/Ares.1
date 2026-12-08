@@ -106,7 +106,7 @@ export class OpenCodeAdapter implements AgentAdapter {
           });
           await lookup.done;
         }
-        return this.finish(parser, outcome, resumed);
+        return this.finish(parser, outcome, resumed, stopping);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -129,14 +129,19 @@ export class OpenCodeAdapter implements AgentAdapter {
     parser: OpenCodeJsonParser,
     outcome: ProcessOutcome,
     resumed: string | undefined,
+    /** Whether it was asked to stop: maybe after the run had ended, while reading the session. */
+    stopping: boolean,
   ): AgentResult {
     const parsed = parser.toResult(outcome.exitCode);
     if (!parsed.sessionId && resumed) parsed.sessionId = resumed;
+    // Stopped once the run had ended on its own (while its session was read, say): stopped all
+    // the same, as whoever stopped it expects.
+    const how = stopping && outcome.ended === 'exit' ? 'stopped' : outcome.ended;
     // Not started, stopped or timed out: a limit or a network error the CLI reported on the way
     // is not why it ended.
     const { errorKind: _kind, retryAt: _at, ...ended } = parsed;
-    const base = outcome.ended === 'exit' ? parsed : ended;
-    if (outcome.ended === 'spawn_error') {
+    const base = how === 'exit' ? parsed : ended;
+    if (how === 'spawn_error') {
       return {
         ...base,
         status: 'failed',
@@ -147,11 +152,11 @@ export class OpenCodeAdapter implements AgentAdapter {
         ...(outcome.spawnErrorCode === 'ENOENT' ? { notInstalled: true as const } : {}),
       };
     }
-    if (outcome.ended === 'stopped') {
+    if (how === 'stopped') {
       const { error: _error, ...stopped } = base;
       return { ...stopped, status: 'stopped' };
     }
-    if (outcome.ended === 'timeout') {
+    if (how === 'timeout') {
       return { ...base, status: 'timeout', error: t({ zh: '执行超时', en: 'Timed out' }) };
     }
     if (base.status === 'failed' && !base.error) {

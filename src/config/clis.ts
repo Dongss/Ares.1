@@ -20,7 +20,11 @@ interface CliTraitsBase {
   bin: string;
   /** Whether the CLI itself enforces a read-only run (the adapter's `supportsReadOnly`). */
   readOnly: boolean;
-  /** Whether it reports what a run cost; otherwise the Master estimates it from the agent's price. */
+  /**
+   * Whether it reports what a run cost; otherwise the Master estimates it from the agent's price.
+   * A description only: the Master goes by the cost a run's result has, whatever the CLI. Tests
+   * hold it to what the adapter's parser makes of a run, and to the documents' table of CLIs.
+   */
   reportsCost: boolean;
 }
 

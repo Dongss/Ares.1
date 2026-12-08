@@ -133,7 +133,7 @@ gemini --output-format stream-json --model <model> --approval-mode <yolo | auto_
 - 不加载你装的扩展和 MCP 服务器（`--extensions none` 关掉所有扩展；`--allowed-mcp-server-names` 只允许一个谁都没有的 `ares1-none`，CLI 不接受空的名字，这样一个 MCP 服务器也不启动），理由和 Codex 的 `--ignore-user-config` 一样：个人的扩展、MCP 服务器可能带着凭据，或者添加工具和钩子。CLI 没有参数能不读 `~/.gemini` 里你自己的设置、策略和钩子，它们照样生效，不想带进 Agent 的执行就别配在那里。
 - `--skip-trust`：Gemini CLI 开了文件夹信任时，在没信任过的目录里（每个 Run 的工作目录都是新的）无交互地运行会被拒绝，或者退回逐个询问的审批模式；这个参数让这一次运行信任工作目录。
 - `args` 原样加在最后。`--model`、`--approval-mode`、`--output-format` 由上面的规则决定，不要写在 `args` 里。
-- Master 解析它的 stream-json 输出（每行一个 JSON）：`init` 的 `session_id` 是会话 id；助手的 `message`（分段发来）拼成回复，`tool_use` 显示成工具调用；`error` 事件是警告，显示在 stderr 一栏，这一轮最后成功了就不算失败；`result` 的 `status` 为 `success` 算正常结束，否则是失败，`stats` 是 token 用量。它没有按 JSON Schema 输出的参数，Master 和 cursor-agent 一样从最后一条回复里读 JSON 报告。
+- Master 解析它的 stream-json 输出（每行一个 JSON）：`init` 的 `session_id` 是会话 id；助手的 `message`（分段发来）拼成回复，`tool_use` 显示成工具调用；`error` 事件显示在 stderr 一栏，这一轮最后成功了就不算失败；`result` 的 `status` 为 `success` 算正常结束，否则是失败，`stats` 是 token 用量。失败的原因（也据此判断是不是限流、连不上 API）先看 `result` 的 `error.message`，没有就看最后一个不是警告（`severity` 不是 `warning`）的 `error` 事件，再没有就看 stderr 的末尾：警告之后这一轮照样往下跑，失败往往和它无关，所以不拿它当原因。它没有按 JSON Schema 输出的参数，Master 和 cursor-agent 一样从最后一条回复里读 JSON 报告。
 - 登录用 Gemini CLI 自己的，以[它的文档](https://www.geminicli.com/docs/get-started/authentication)为准，Master 不另外给它凭据：
   - Google 账号：在终端运行一次 `gemini`，选 Sign in with Google，在浏览器里登录，凭据存在 `~/.gemini` 里；用公司的 Gemini Code Assist 许可时还要设 `GOOGLE_CLOUD_PROJECT`。
   - Gemini API key：设 `GEMINI_API_KEY`。

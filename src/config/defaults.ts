@@ -29,7 +29,7 @@ port: 4870
 #   glab: /usr/local/bin/glab
 
 defaults:
-  timeout_minutes: 60        # 单次 Agent 执行的超时
+  timeout_minutes: 60          # 单次 Agent 执行的超时
   command_timeout_minutes: 20  # 单条检查 / 准备命令的超时
 
 # 同一仓库最多同时执行几个 Run，各在自己的工作目录里做，合并时一个一个来；大于 1 时更容易出现合并冲突，

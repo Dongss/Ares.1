@@ -1,6 +1,13 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { AgentAdapter } from '../src/adapters/types.js';
-import { CLI_TRAITS, cliTraits } from '../src/config/clis.js';
+import { StreamJsonParser } from '../src/adapters/claude-code.js';
+import { CodexJsonParser } from '../src/adapters/codex.js';
+import { CursorStreamParser } from '../src/adapters/cursor-agent.js';
+import { GeminiStreamParser } from '../src/adapters/gemini.js';
+import { OpenCodeJsonParser } from '../src/adapters/opencode.js';
+import type { AgentAdapter, AgentResult } from '../src/adapters/types.js';
+import { CLI_TRAITS, cliTraits, type KnownCli } from '../src/config/clis.js';
 import { effortFieldProblem, effortInModelName } from '../src/config/effort.js';
 import { agentSettingWarnings } from '../src/config/flow.js';
 import { setLang } from '../src/i18n.js';
@@ -9,6 +16,88 @@ import { BUILTIN_READ_ONLY_CLIS, builtinAdapters } from '../src/master.js';
 afterEach(() => setLang('zh'));
 
 const hasChinese = (s: string) => /[一-鿿]/.test(s);
+
+/** Feeds the lines to a parser, then its result. */
+function feed(
+  parser: { feed(line: string): void; toResult(exitCode: number | null): AgentResult },
+  lines: object[],
+): AgentResult {
+  for (const line of lines) parser.feed(JSON.stringify(line));
+  return parser.toResult(0);
+}
+
+/**
+ * A run that went well, in each CLI's output, with all it says of tokens and cost (shapes as each
+ * adapter's own tests have them), through the adapter's parser. A new CLI needs one.
+ */
+const SUCCESSFUL_RUN = {
+  'claude-code': () =>
+    feed(new StreamJsonParser(), [
+      { type: 'system', subtype: 'init', session_id: 's1', model: 'claude-sonnet-4-5' },
+      { type: 'assistant', session_id: 's1', message: { content: [{ type: 'text', text: 'ok' }] } },
+      {
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        result: 'ok',
+        session_id: 's1',
+        total_cost_usd: 0.0123,
+        usage: { input_tokens: 10, cache_read_input_tokens: 100, output_tokens: 20 },
+      },
+    ]),
+  'cursor-agent': () =>
+    feed(new CursorStreamParser(), [
+      { type: 'system', subtype: 'init', session_id: 's1', model: 'gpt-5' },
+      { type: 'assistant', session_id: 's1', message: { content: [{ type: 'text', text: 'ok' }] } },
+      {
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        result: 'ok',
+        session_id: 's1',
+        usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 50, cacheWriteTokens: 5 },
+      },
+    ]),
+  codex: () =>
+    feed(new CodexJsonParser(), [
+      { type: 'thread.started', thread_id: 't1' },
+      { type: 'item.completed', item: { id: 'i1', type: 'agent_message', text: 'ok' } },
+      {
+        type: 'turn.completed',
+        usage: { input_tokens: 1200, cached_input_tokens: 1000, output_tokens: 80 },
+      },
+    ]),
+  gemini: () =>
+    feed(new GeminiStreamParser(), [
+      { type: 'init', session_id: 's1', model: 'gemini-2.5-pro' },
+      { type: 'message', role: 'assistant', content: 'ok', delta: true },
+      {
+        type: 'result',
+        status: 'success',
+        stats: {
+          total_tokens: 150,
+          input_tokens: 100,
+          output_tokens: 50,
+          cached: 0,
+          input: 100,
+          models: { 'gemini-2.5-pro': { total_tokens: 150 } },
+        },
+      },
+    ]),
+  opencode: () => {
+    const parser = new OpenCodeJsonParser();
+    const tokens = { input: 100, output: 20, reasoning: 5, cache: { read: 50, write: 0 } };
+    for (const line of [
+      { type: 'step_start', sessionID: 's1', part: { messageID: 'm1' } },
+      { type: 'text', sessionID: 's1', part: { messageID: 'm1', text: 'ok' } },
+      { type: 'step_finish', sessionID: 's1', part: { messageID: 'm1', cost: 0.002, tokens } },
+    ]) {
+      parser.feed(JSON.stringify(line));
+    }
+    parser.readSession(JSON.stringify({ data: { id: 's1', cost: 0.0021, tokens } }));
+    return parser.toResult(0);
+  },
+} satisfies Record<KnownCli, () => AgentResult>;
 
 describe('CLI traits', () => {
   for (const adapter of builtinAdapters()) {
@@ -111,6 +200,42 @@ describe('CLI traits', () => {
       reportsCost: true,
       strictSafe: true,
     });
+  });
+
+  it('reports a cost exactly where the description says the CLI does', () => {
+    for (const [cli, traits] of Object.entries(CLI_TRAITS)) {
+      const result = SUCCESSFUL_RUN[cli as KnownCli]();
+      expect(result.status, cli).toBe('completed');
+      expect(result.usage.inputTokens + result.usage.outputTokens, cli).toBeGreaterThan(0);
+      expect(result.costUsd !== undefined, cli).toBe(traits.reportsCost);
+      if (traits.reportsCost) expect(result.costUsd, cli).toBeGreaterThan(0);
+    }
+  });
+
+  it("matches the documents' table of CLIs: executable, read-only and cost", () => {
+    const doc = readFileSync(
+      join(import.meta.dirname, '..', 'docs', 'running', 'agents.md'),
+      'utf8',
+    );
+    const header = '| `cli` | 默认的可执行文件 |';
+    expect(doc).toContain(header);
+    const table = doc.slice(doc.indexOf(header) + header.length).split('\n\n')[0] ?? '';
+    /** The table's rows by `cli`: its cells after the first. */
+    const rows = new Map(
+      [...table.matchAll(/^\| `([\w-]+)` \|(.*)\|$/gm)].map(([, cli, rest]) => [
+        cli,
+        (rest ?? '').split('|').map((cell) => cell.trim()),
+      ]),
+    );
+    expect([...rows.keys()]).toEqual(Object.keys(CLI_TRAITS));
+    for (const [cli, traits] of Object.entries(CLI_TRAITS)) {
+      const [bin, readOnly, , cost] = rows.get(cli) ?? [];
+      expect(bin, cli).toBe(`\`${traits.bin}\``);
+      expect(readOnly, cli).toBe(traits.readOnly ? '能' : '不能');
+      expect(cost, cli).toBe(
+        traits.reportsCost ? 'CLI 自己报' : '不报，配了 `price` 由 Master 估算',
+      );
+    }
   });
 
   it('knows no CLI by a key of the prototype, nor an unknown one', () => {

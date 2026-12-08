@@ -113,8 +113,8 @@ export class GeminiAdapter implements AgentAdapter {
         return { ...base, status: 'timeout', error: t({ zh: '执行超时', en: 'Timed out' }) };
       }
       if (base.status === 'failed' && !base.error) {
-        // No result and no error event: e.g. a bad argument or a failed login, the reason on
-        // stderr.
+        // No result and no error event but warnings: e.g. a bad argument or a failed login, the
+        // reason on stderr.
         const stderr = outcome.stderrTail.trim();
         return {
           ...base,
@@ -149,10 +149,10 @@ const count = (v: unknown): number => (typeof v === 'number' && Number.isFinite(
  * Parses `gemini --output-format stream-json` output (one JSON object per line). Event shapes as
  * Gemini CLI 0.46.0 writes them: init (session_id, model), message (role user or assistant,
  * content; the assistant's in pieces with delta: true), tool_use (tool_name, tool_id,
- * parameters), tool_result (tool_id, status, output), error (severity, message: a warning the run
- * goes on after), and result (status success or error, error.message, stats with the tokens:
- * input_tokens, which has the cached ones, cached, input = input_tokens - cached, output_tokens,
- * total_tokens, and the same per model in models).
+ * parameters), tool_result (tool_id, status, output), error (severity: warning, which the run
+ * goes on after, or error; message), and result (status success or error, error.message, stats
+ * with the tokens: input_tokens, which has the cached ones, cached, input = input_tokens - cached,
+ * output_tokens, total_tokens, and the same per model in models).
  */
 export class GeminiStreamParser {
   sessionId: string | undefined;
@@ -163,7 +163,7 @@ export class GeminiStreamParser {
   private usage: AgentUsage | undefined;
   /** The result's status; undefined until it came. */
   private status: string | undefined;
-  /** The CLI's own error texts: of the result, and the last error event. */
+  /** The CLI's own error texts: of the result, and the last error event that is no warning. */
   private failure: string | undefined;
   private lastError: string | undefined;
   /** Tool calls already shown. */
@@ -211,7 +211,9 @@ export class GeminiStreamParser {
       case 'error': {
         const message = text(event.message)?.trim();
         if (!message) break;
-        this.lastError = message;
+        // A warning (a loop detected, say) is shown but is no reason the run failed: the run
+        // goes on after it, and what failed it later may be something else altogether.
+        if (event.severity !== 'warning') this.lastError = message;
         this.onEvent?.({ type: 'stderr', text: message });
         break;
       }
@@ -274,8 +276,8 @@ export class GeminiStreamParser {
     this.flush();
     const failed = this.status !== 'success';
     // The CLI's own error text, the result's first; the agent's replies are never looked at, they
-    // may well talk about rate limits or networks. Warnings of a run that succeeded are not
-    // looked at either.
+    // may well talk about rate limits or networks. Warnings are not looked at either, nor the
+    // errors of a run that succeeded.
     const errorText = failed ? (this.failure ?? this.lastError) : undefined;
     return {
       status: failed ? 'failed' : 'completed',

@@ -61,7 +61,10 @@ export interface AgentResult {
   /** Structured result as reported by the CLI (schema-validated by the caller). */
   structured?: unknown;
   usage: AgentUsage;
-  /** Only CLIs that report cost (Claude Code); otherwise estimated by the Master. */
+  /**
+   * Only CLIs that report cost (`reportsCost` in src/config/clis.ts); otherwise estimated by the
+   * Master.
+   */
   costUsd?: number;
   permissionDenials: string[];
   /** Human readable error when status is failed. */

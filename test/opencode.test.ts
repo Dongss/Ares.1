@@ -478,7 +478,7 @@ describe('the config OpenCode runs with', () => {
 // A stand-in `opencode` that records how it was called (outside the workdir), with what its
 // config directory held then, writes the database it is told to use, prints the lines of
 // FAKE_OPENCODE_RUN_OUT (for `run`) or FAKE_OPENCODE_API_OUT (for `api`) and their _STDERR, then
-// exits with their _EXIT, or never with FAKE_OPENCODE_HANG.
+// exits with their _EXIT, or never with their _HANG.
 const FAKE_OPENCODE = `#!/usr/bin/env node
 const fs = require('fs');
 let input = '';
@@ -497,7 +497,7 @@ process.stdin.on('end', () => {
   if (out) process.stdout.write(fs.readFileSync(out, 'utf8'));
   const stderr = env['FAKE_OPENCODE_' + kind + '_STDERR'];
   if (stderr) process.stderr.write(stderr);
-  if (kind === 'RUN' && env.FAKE_OPENCODE_HANG) {
+  if (env['FAKE_OPENCODE_' + kind + '_HANG']) {
     setInterval(() => {}, 1000);
     return;
   }
@@ -513,6 +513,8 @@ interface Fake {
   /** What `opencode api session.get` prints; its exit code. */
   session?: string;
   sessionExit?: number;
+  /** `opencode api session.get` never ends. */
+  sessionHang?: boolean;
 }
 
 interface Call {
@@ -550,7 +552,8 @@ function setup() {
     FAKE_OPENCODE_RUN_OUT: out(fake.lines ?? []),
     FAKE_OPENCODE_RUN_STDERR: fake.stderr,
     FAKE_OPENCODE_RUN_EXIT: String(fake.exit ?? 0),
-    FAKE_OPENCODE_HANG: fake.hang ? '1' : undefined,
+    FAKE_OPENCODE_RUN_HANG: fake.hang ? '1' : undefined,
+    FAKE_OPENCODE_API_HANG: fake.sessionHang ? '1' : undefined,
     FAKE_OPENCODE_API_OUT: fake.session === undefined ? undefined : out([fake.session]),
     FAKE_OPENCODE_API_STDERR:
       fake.session === undefined ? 'Error: Operation not found: session.get\n' : undefined,
@@ -848,6 +851,51 @@ describe('OpenCodeAdapter', () => {
     expect(slow.error).toBe('执行超时');
     expect(slow).not.toHaveProperty('errorKind');
     expect(calls().map((c) => c.args[0])).toEqual(['run']);
+  });
+
+  it('is stopped when stopped while reading the session, after the run ended', async () => {
+    const { adapter, input, calls, leftovers } = setup();
+    /** Starts a run whose session lookup never ends, and stops it once the lookup started. */
+    const stopInLookup = async (fake: Fake) => {
+      const exec = adapter.start(input({ ...fake, session: sessionInfo(), sessionHang: true }));
+      const seen: string[] = [];
+      await vi.waitFor(
+        () => {
+          seen.push(...calls().map((c) => c.args[0] ?? ''));
+          expect(seen).toEqual(['run', 'api']);
+        },
+        { timeout: 10_000 },
+      );
+      await exec.stop();
+      return exec.result;
+    };
+
+    // A run that went well: stopped, not completed, with what was read of it (the fake prints
+    // the session before it hangs).
+    const done = await stopInLookup({ lines: RUN });
+    expect(done).toMatchObject({
+      status: 'stopped',
+      sessionId: SESSION,
+      finalMessage: '全部\n\n完成。',
+      usage: { inputTokens: 2600, outputTokens: 430, cachedTokens: 1792 },
+      costUsd: 0.0123,
+      exitCode: 0,
+    });
+    expect(done).not.toHaveProperty('error');
+
+    // A run that failed: stopped too, its error not why it ended.
+    const failed = await stopInLookup({
+      lines: [
+        stepStart(STEP1),
+        errorLine({ type: 'provider.rate-limit', message: 'Rate limit exceeded', status: 429 }),
+      ],
+      exit: 1,
+    });
+    expect(failed).toMatchObject({ status: 'stopped', sessionId: SESSION, exitCode: 1 });
+    expect(failed).not.toHaveProperty('error');
+    expect(failed).not.toHaveProperty('errorKind');
+    expect(failed).not.toHaveProperty('retryAt');
+    expect(leftovers()).toEqual([]);
   });
 
   it('fails cleanly when the CLI is not installed', async () => {

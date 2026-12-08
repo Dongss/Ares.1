@@ -158,6 +158,39 @@ describe('rateLimitFromText', () => {
     expect(rateLimitFromText('HTTP 429, Retry-After: 30s', NOW)).toEqual({});
   });
 
+  it('reads "after <duration>" in any CLI\'s text as it reads "in <duration>"', () => {
+    const back = (ms: number) => ({ retryAt: new Date(NOW + ms).toISOString() });
+    // Without "in", as other CLIs and their providers may put it.
+    expect(
+      rateLimitFromText('429 Too Many Requests: rate limited, retry after 30 seconds', NOW),
+    ).toEqual(back(30_000));
+    expect(
+      rateLimitFromText("You've hit your usage limit. Try again after 2 hours 5 minutes.", NOW),
+    ).toEqual(back((2 * 60 + 5) * 60_000));
+    expect(
+      rateLimitFromText('Rate limit exceeded; your limit resets after 1 day, 3h.', NOW),
+    ).toEqual(back(27 * 3_600_000));
+    expect(
+      rateLimitFromText('usage limit reached, retry after 2 minutes and 30 seconds', NOW),
+    ).toEqual(back(150_000));
+    // The first that says one counts, "in" or "after".
+    expect(rateLimitFromText('rate limited, retry after 10s; the quota resets in 1h', NOW)).toEqual(
+      back(10_000),
+    );
+    // No duration after it, a number with no unit, a time of day, or the CLI retrying by itself:
+    // no reset time, rather than a wrong one.
+    for (const text of [
+      'Rate limit exceeded. Retry after the current window ends.',
+      'usage limit reached, retry after 3 attempts failed',
+      'Rate limit exceeded; retry after 60',
+      "You've hit your limit · resets after 3pm",
+      'rate limited (HTTP 429), retrying after 10s',
+      'Too many requests: retry after a while',
+    ]) {
+      expect(rateLimitFromText(text, NOW), text).toEqual({});
+    }
+  });
+
   it('reads Codex\'s "try again at <time>" in local time, the next time the clock shows it', () => {
     /** "3:05 PM" for a local time. */
     const clock = (d: Date) =>
