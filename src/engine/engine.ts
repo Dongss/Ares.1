@@ -449,6 +449,14 @@ interface RepoTargetHealth {
 }
 
 /**
+ * What the recheck of a Run's failed command on its base commit (`recheckBaseline`) concluded:
+ * broken, the target branch fails it by itself, so the Run waits for the fix rather than fail;
+ * passed, it passed there, so the failure is the Run's own; undecided, the recheck could not tell,
+ * and the Run goes on as if there had been none.
+ */
+type BaselineVerdict = 'broken' | 'passed' | 'undecided';
+
+/**
  * A merge in the worktree that a task's agent resolves (`conflictMerge`): of the target branch, or
  * of the commit from the code host or git remote the Run merges.
  */
@@ -927,10 +935,10 @@ export class Engine {
    */
   readonly rechecks: BaselineRechecks;
   /**
-   * The rechecks the engine started in the background for its Runs (`recheckBaseline`): each
-   * settles, never rejecting, once its recheck is over and what it found is recorded.
+   * The rechecks the engine started for its Runs (`recheckBaseline`): each settles, never
+   * rejecting, once its recheck is over and what it found is recorded.
    */
-  private readonly targetChecks = new Set<Promise<void>>();
+  private readonly targetChecks = new Set<Promise<BaselineVerdict>>();
 
   constructor(private readonly deps: EngineDeps) {
     this.store = deps.store;
@@ -2819,8 +2827,11 @@ export class Engine {
   /**
    * Create the Run's worktree + branch from the target branch and run setup commands. A setup
    * command that fails for the environment blocks the Run (`environment`) without recording the
-   * worktree, so that going on starts over here. Creating the worktree holds the repo's merge
-   * lock (`withMergeLock`); the setup commands run in the Run's own worktree without it.
+   * worktree, so that going on starts over here. One that fails otherwise is rechecked on the
+   * base commit first (`recheckBaseline`): when the target branch fails it by itself, the Run goes
+   * back to the queue to wait for the fix (`waitForTargetAfterSetup`), else it fails. Creating the
+   * worktree holds the repo's merge lock (`withMergeLock`); the setup commands run in the Run's
+   * own worktree without it.
    */
   private async prepareWorkspace(run: Run, signal: AbortSignal): Promise<void> {
     // No worktree or setup for a merge of GitHub's commit the target branch has by now.
@@ -2865,6 +2876,15 @@ export class Engine {
       const missing = environmentBlock(failed, runEnv.env);
       if (failed && missing) return this.blockOnEnvironment(run, failed.command, missing, 'setup');
       if (failed) {
+        // Whether the target branch fails it by itself. A pause or cancel takes over at once;
+        // the recheck goes on and records what it found all the same.
+        const recheck = this.recheckBaseline(run, 'setup', base, failed.command);
+        await untilAborted(recheck, signal);
+        this.checkAbort(signal);
+        if ((await recheck) === 'broken') {
+          const workspace = { path, branch, base };
+          return this.waitForTargetAfterSetup(run, repo, workspace, failed.command, signal);
+        }
         // Mostly passing or due to the environment (a registry down, a flaky install): end the
         // Run instead of waiting for a human, so that a Run from an issue is redone in a fresh
         // worktree. The workspace is recorded to be kept and shown like any failed Run's.
@@ -2883,8 +2903,6 @@ export class Engine {
             }),
           );
         });
-        // Whether the target branch fails it by itself; the Run has ended all the same.
-        this.recheckBaseline(run, 'setup', base, failed.command);
         return;
       }
     }
@@ -2893,6 +2911,55 @@ export class Engine {
       worktreePath: path,
       baseCommit: base,
       headCommit: base,
+    });
+  }
+
+  /**
+   * The setup command `command` failed in the Run's new worktree (`workspace`, made from `base`),
+   * and the recheck found the target branch failing it by itself: whatever the Run did would
+   * fail the same way, so it does not fail, which would spend one of its requirement's attempts
+   * and put its issue or proposal in the redo's wait. Its worktree and branch are removed instead
+   * and none recorded, as for a retry of a setup that failed (`setup_failed`), and it goes back to
+   * the head of the queue, recording that it waits for the branch to be fixed
+   * (`run.waiting_target`): what the branch is broken by, as `targetBranchHealth` says now, so
+   * that `kick` passes it by until the fix and records the wait no second time. When the branch
+   * is no longer broken (found fixed on a later commit meanwhile), the wait names this base
+   * commit and command without a time: `kick` finds nothing to wait for, and the Run starts
+   * again from the branch's head at once.
+   */
+  private async waitForTargetAfterSetup(
+    run: Run,
+    repo: Repo,
+    workspace: { path: string; branch: string; base: string },
+    command: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    await this.withMergeLock(run, signal, () =>
+      removeWorktree(repo.path, workspace.path, workspace.branch),
+    );
+    this.checkAbort(signal);
+    this.store.tx(() => {
+      this.store.updateRun(run.id, {
+        worktreePath: null,
+        branch: null,
+        baseCommit: null,
+        headCommit: null,
+      });
+      const health = this.targetHealth(repo.name);
+      const wait: Omit<TargetWaitEventData, 'since'> & { since?: string } =
+        health.status === 'broken'
+          ? {
+              repo: repo.name,
+              commit: health.commit,
+              phase: health.phase,
+              command: health.command,
+              since: health.since,
+            }
+          : { repo: repo.name, commit: workspace.base, phase: 'setup', command };
+      // Before the status changes: a listener of its event may kick, which must find the wait
+      // recorded already.
+      this.store.event(run.id, TARGET_WAIT_EVENT, { ...wait });
+      this.setStatus(run.id, 'queued', { queuePos: this.store.queueHead() });
     });
   }
 
@@ -2939,36 +3006,44 @@ export class Engine {
   }
 
   /**
-   * In the background, without holding the Run up: `command`, which failed in `run` for its code
-   * and not for the environment (a setup command, `phase` 'setup', or a task's verify command,
-   * 'verify'), runs again on `commit`, the commit of the target branch the Run started from, in a
-   * clean worktree of it (`rechecks`), to tell whether the target branch is broken by itself.
-   * When it fails there as well, `repo.target_broken` is recorded (`recordTargetBroken`). Nothing
-   * is recorded when it passes there (the rechecks keep that), nor when the recheck cannot tell
-   * or the Master stops, nor when the branch was found fixed on a later commit while the Run
-   * went on from the broken one (`fixedSince`). Not rechecked when the repo is known broken on
-   * that commit by that command already (`targetBranchHealth`), so that a Master that restarted
-   * does not recheck it. The Run goes on as it would without it. Never rejects: what goes wrong
-   * is only warned of. Nothing at all when rechecks are turned off (`recheckBaseline` of the deps).
+   * `command`, which failed in `run` for its code and not for the environment (a setup command,
+   * `phase` 'setup', or a task's verify command, 'verify'), runs again on `commit`, the commit of
+   * the target branch the Run started from, in a clean worktree of it (`rechecks`), to tell
+   * whether the target branch is broken by itself. Resolves to what it concluded
+   * (`BaselineVerdict`); the recheck goes on and records what it found however long the Run
+   * waits for it, so that a Run paused meanwhile leaves it to finish.
+   *
+   * broken: it fails there as well, and `repo.target_broken` is recorded (`recordTargetBroken`);
+   * also when the repo is known broken on that commit by that command already
+   * (`targetBranchHealth`), which is not rechecked then, so that a Master that restarted does not
+   * recheck it; and when the branch was found fixed on a later commit while the Run went on from
+   * the broken one (`fixedSince`), which records nothing: the Run waits, and finding the branch
+   * fixed, starts again from its head at once. passed: it passed there (the rechecks keep that),
+   * nothing recorded. undecided: the recheck cannot tell (`BaselineRecheckUndecided`, warned of
+   * unless the Master stopped it), something else went wrong (warned of), or the Master stops;
+   * nothing recorded. Never rejects. Always undecided when rechecks are turned off
+   * (`recheckBaseline` of the deps).
    */
   private recheckBaseline(
     run: Pick<Run, 'id' | 'repoId'>,
     phase: TargetBrokenPhase,
     commit: string,
     command: string,
-  ): void {
-    if (this.deps.recheckBaseline === false) return;
+  ): Promise<BaselineVerdict> {
+    if (this.deps.recheckBaseline === false) return Promise.resolve('undecided');
     const check = this.recheckBaselineNow(run.repoId, phase, commit, command)
-      .catch((err: unknown) => {
+      .catch((err: unknown): BaselineVerdict => {
         console.warn(
           t({
             zh: `[复核] Run ${run.id} 失败的命令 \`${command}\` 没能在基线提交 ${commit} 上复核：${errorMessage(err)}`,
             en: `[recheck] The command \`${command}\` that failed in Run ${run.id} could not be rechecked on its base commit ${commit}: ${errorMessage(err)}`,
           }),
         );
+        return 'undecided';
       })
       .finally(() => this.targetChecks.delete(check));
     this.targetChecks.add(check);
+    return check;
   }
 
   private async recheckBaselineNow(
@@ -2976,24 +3051,28 @@ export class Engine {
     phase: TargetBrokenPhase,
     commit: string,
     command: string,
-  ): Promise<void> {
-    if (this.stopping) return;
+  ): Promise<BaselineVerdict> {
+    if (this.stopping) return 'undecided';
     const repo = this.store.findRepo(repoId);
-    if (!repo) return;
+    if (!repo) return 'undecided';
     const known = this.targetHealth(repo.name);
-    if (known.status === 'broken' && known.commit === commit && known.command === command) return;
+    if (known.status === 'broken' && known.commit === commit && known.command === command) {
+      return 'broken';
+    }
     let result: BaselineRecheckResult;
     try {
       result = await this.rechecks.recheck(repo, { commit, phase, command });
     } catch (err) {
       // Cut short by the Master stopping: that tells nothing.
-      if (err instanceof BaselineRecheckUndecided && err.reason === 'stopped') return;
+      if (err instanceof BaselineRecheckUndecided && err.reason === 'stopped') return 'undecided';
       throw err;
     }
-    if (this.stopping || result.passed) return;
-    if (await this.fixedSince(repo, commit)) return;
-    if (this.stopping) return;
+    if (this.stopping) return 'undecided';
+    if (result.passed) return 'passed';
+    if (await this.fixedSince(repo, commit)) return 'broken';
+    if (this.stopping) return 'undecided';
     this.recordTargetBroken(repoId, commit, result);
+    return 'broken';
   }
 
   /**
@@ -3855,8 +3934,9 @@ export class Engine {
     if (failed) {
       const missing = environmentBlock(failed, env);
       if (missing) return this.blockOnEnvironment(run, failed.command, missing, 'verify', sr.id);
-      // Whether the target branch fails it by itself; the task is sent back all the same.
-      if (run.baseCommit) this.recheckBaseline(run, 'verify', run.baseCommit, failed.command);
+      // Whether the target branch fails it by itself, in the background; the task is sent back
+      // all the same.
+      if (run.baseCommit) void this.recheckBaseline(run, 'verify', run.baseCommit, failed.command);
       return this.rework(run, eff, task, attempt, formatCommandFailure(failed));
     }
 

@@ -4168,18 +4168,60 @@ describe('engine: a target branch broken by itself', () => {
     expect(brokenEvents(h).map((e) => e.data.commit)).toEqual([first]);
   });
 
-  it('records repo.target_broken of the setup when a setup command fails on the base commit as well', async () => {
-    h = await rechecking({ setupCommands: [CHECK] });
-    const base = commitOnMain(h.repoDir, 'broken', 'main is broken\n');
-    const run = h.run();
-    const failed = await h.waitStatus(run.id, 'failed');
-    await h.master.engine.targetChecksIdle();
+  /** Lets whatever a kick started get going, so that a Run that would start has. */
+  const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  /** How many times the Run started executing. */
+  const starts = (t: Harness, run: Run) =>
+    t.master.store
+      .listEvents(run.id)
+      .filter((e) => e.type === 'run.status' && e.data.status === 'running').length;
+  /** The Run's `workspace.created` events' data: each worktree it made, oldest first. */
+  const workspaces = (t: Harness, run: Run) =>
+    t.master.store
+      .listEvents(run.id)
+      .filter((e) => e.type === 'workspace.created')
+      .map((e) => e.data as { path: string; branch: string; base: string });
+  /** The statuses the Run went through, oldest first. */
+  const statuses = (t: Harness, run: Run) =>
+    t.master.store
+      .listEvents(run.id)
+      .filter((e) => e.type === 'run.status')
+      .map((e) => e.data.status);
+  /** Waits until the Run went back to the queue to wait for main to be fixed. */
+  const waitedForFix = async (t: Harness, run: Run) => {
+    await waitFor(() => targetWaits(t, run).length > 0, 'the Run to wait for main to be fixed');
+    await t.master.engine.targetChecksIdle();
+    // Its drive loop has ended too.
+    await delay(20);
+    return t.master.store.getRun(run.id);
+  };
 
-    // The Run ended as it would have.
-    expect(failed.error).toContain(`准备命令 \`${CHECK}\` 失败`);
-    expect(failed.baseCommit).toBe(base);
-    expect(h.fake.calls).toEqual([]);
-    expect(brokenEvents(h).map((e) => e.data)).toEqual([
+  it('puts a Run back in the queue to wait for main when a setup command fails on the base commit as well', async () => {
+    h = await rechecking({ setupCommands: [CHECK] });
+    const t = h;
+    const { engine, store } = t.master;
+    const base = commitOnMain(t.repoDir, 'broken', 'main is broken\n');
+    const run = t.run();
+    const waiting = await waitedForFix(t, run);
+
+    // Not failed: back in the queue, its worktree and branch removed and none recorded.
+    expect(waiting).toMatchObject({
+      status: 'queued',
+      error: null,
+      worktreePath: null,
+      branch: null,
+      baseCommit: null,
+      headCommit: null,
+    });
+    expect(statuses(t, run)).toEqual(['running', 'queued']);
+    const [made] = workspaces(t, run);
+    expect(made?.base).toBe(base);
+    expect(existsSync(made?.path ?? '')).toBe(false);
+    expect(git(t.repoDir, 'branch', '--list', made?.branch ?? '')).toBe('');
+    expect(t.fake.calls).toEqual([]);
+    // main is recorded broken by the setup command, and the Run waits on that.
+    const broken = brokenEvents(t);
+    expect(broken.map((e) => e.data)).toEqual([
       {
         repo: 'demo',
         commit: base,
@@ -4188,8 +4230,185 @@ describe('engine: a target branch broken by itself', () => {
         outputTail: 'main is broken\n',
       },
     ]);
-    expect(health(h)).toMatchObject({ status: 'broken', phase: 'setup', command: CHECK });
-    expect(leftovers(h)).toEqual([]);
+    expect(health(t)).toMatchObject({ status: 'broken', phase: 'setup', command: CHECK });
+    const wait = {
+      repo: 'demo',
+      commit: base,
+      phase: 'setup',
+      command: CHECK,
+      since: broken[0]?.ts,
+    };
+    expect(targetWaits(t, run).map((e) => e.data)).toEqual([wait]);
+    expect(engine.waitingForTarget(waiting)).toEqual(wait);
+    expect(leftovers(t)).toEqual([]);
+
+    // It stays in the queue, its wait recorded no second time.
+    engine.kick();
+    await delay(50);
+    expect(store.getRun(run.id).status).toBe('queued');
+    expect(starts(t, run)).toBe(1);
+    expect(targetWaits(t, run)).toHaveLength(1);
+  });
+
+  it('starts the waiting Run over in a new worktree from the fix once main is found fixed, across a restart', async () => {
+    h = await rechecking({ setupCommands: [CHECK] });
+    const first = h;
+    const base = commitOnMain(first.repoDir, 'broken', 'main is broken\n');
+    const run = first.run();
+    await waitedForFix(first, run);
+
+    // A Master that restarted goes on waiting, recording it no second time.
+    await first.close();
+    h = await rechecking({ setupCommands: [CHECK], home: first.home, repoDir: first.repoDir });
+    const t = h;
+    const { engine, store } = t.master;
+    expect(await engine.checkTargetHealth()).toEqual([]);
+    await delay(50);
+    expect(store.getRun(run.id).status).toBe('queued');
+    expect(engine.waitingForTarget(store.getRun(run.id))).toMatchObject({ commit: base });
+    expect(targetWaits(t, run)).toHaveLength(1);
+    expect(starts(t, run)).toBe(1);
+
+    const fixed = fixMain(t.repoDir);
+    expect(await engine.checkTargetHealth()).toEqual(['demo']);
+    const done = await t.waitStatus(run.id, 'waiting_approval');
+    expect(done.baseCommit).toBe(fixed);
+    expect(workspaces(t, run).map((w) => w.base)).toEqual([base, fixed]);
+    expect(existsSync(done.worktreePath ?? '')).toBe(true);
+    expect(readFileSync(join(done.worktreePath ?? '', 'feature.txt'), 'utf8')).toBe('ok\n');
+    expect(outcomes(t, run)).toEqual(['passed']);
+    expect(starts(t, run)).toBe(2);
+    expect(statuses(t, run)).not.toContain('failed');
+    expect(store.getRun(run.id).error).toBeNull();
+    // Its wait ended when it started again.
+    const spans = targetWaitSpans(store.listEvents(run.id));
+    expect(spans).toHaveLength(1);
+    expect(spans[0]?.to).not.toBeNull();
+  });
+
+  it("keeps an issue's attempt when its Run waits for main: no failure, no redo", async () => {
+    const gh = new FakeGitHub();
+    h = await rechecking({
+      config: 'github:\n  repos:\n    demo:\n      template: dev\n',
+      github: gh,
+      setupCommands: [CHECK],
+    });
+    const t = h;
+    const { engine, store, issues } = t.master;
+    commitOnMain(t.repoDir, 'broken', 'main is broken\n');
+    gh.add({ title: '加 feature', body: '写 feature.txt', labels: [LABELS.ready] });
+    await issues.poll();
+    const issueRuns = () => store.listRuns().filter((r) => r.issue?.number === 1);
+    const [run] = issueRuns() as [Run];
+    expect(run.issue?.attempt).toBe(1);
+    await waitedForFix(t, run);
+    await issues.sync();
+    await issues.poll();
+
+    const waiting = store.getRun(run.id);
+    expect(waiting.status).toBe('queued');
+    expect(waiting.issue?.attempt).toBe(1);
+    expect(waiting.issue?.redo).toBeUndefined();
+    expect(waiting.issue?.earlier).toBeUndefined();
+    expect(issueRuns()).toHaveLength(1);
+    expect(gh.get(1).labels).not.toContain(LABELS.failed);
+
+    // Once main is fixed, the same Run gets through at its first attempt.
+    fixMain(t.repoDir);
+    expect(await engine.checkTargetHealth()).toEqual(['demo']);
+    const done = await t.waitStatus(run.id, 'waiting_approval');
+    await issues.sync();
+    expect(done.issue?.attempt).toBe(1);
+    expect(store.getRun(run.id).issue?.redo).toBeUndefined();
+    expect(issueRuns()).toHaveLength(1);
+  });
+
+  it("keeps a local proposal's attempt when its Run waits for main: no failure, no redo", async () => {
+    h = await rechecking({
+      config: 'backlog:\n  repos:\n    demo:\n      template: dev\n',
+      setupCommands: [CHECK],
+    });
+    const t = h;
+    const { engine, store, backlog } = t.master;
+    commitOnMain(t.repoDir, 'broken', 'main is broken\n');
+    const p = backlog.write('demo', {
+      title: '人写的需求',
+      what: '写一个 feature.txt',
+      acceptance: ['有 feature.txt'],
+    });
+    expect(p).toMatchObject({ status: 'accepted', attempt: 1 });
+    const run = store.getRun(p.runId ?? '');
+    await waitedForFix(t, run);
+    await backlog.poll();
+
+    expect(store.getRun(run.id).status).toBe('queued');
+    expect(store.getProposal(p.id)).toMatchObject({
+      status: 'accepted',
+      runId: run.id,
+      attempt: 1,
+      failures: [],
+      redo: null,
+    });
+    expect(store.listRuns()).toHaveLength(1);
+    expect(store.listEventsOfType('proposal.redo_scheduled', '')).toEqual([]);
+
+    // Once main is fixed, the same Run gets through at its first attempt.
+    fixMain(t.repoDir);
+    expect(await engine.checkTargetHealth()).toEqual(['demo']);
+    await t.waitStatus(run.id, 'waiting_approval');
+    await backlog.poll();
+    expect(store.getProposal(p.id)).toMatchObject({ runId: run.id, attempt: 1, redo: null });
+    expect(store.listRuns()).toHaveLength(1);
+  });
+
+  it('fails the Run as before when its setup command passes on the base commit', async () => {
+    const log = join(tmpDir(), 'checks.log');
+    // Fails the first time only, as a flaky install would: in the Run, not in the recheck.
+    const once = join(tmpDir(), 'failed-once');
+    const command = logged(log, `test -f '${once}' || { touch '${once}'; echo flaky; false; }`);
+    h = await rechecking({ setupCommands: [command] });
+    const t = h;
+    const run = t.run();
+    const failed = await t.waitStatus(run.id, 'failed');
+    await t.master.engine.targetChecksIdle();
+
+    expect(failed.error).toContain(`准备命令 \`${command}\` 失败`);
+    expect(failed.baseCommit).toBe(git(t.repoDir, 'rev-parse', 'HEAD'));
+    expect(existsSync(failed.worktreePath ?? '')).toBe(true);
+    expect(t.fake.calls).toEqual([]);
+    // Rechecked on the base commit, where it passed: main is fine.
+    expect(rechecksLogged(log)).toHaveLength(1);
+    expect(brokenEvents(t)).toEqual([]);
+    expect(health(t)).toEqual({ status: 'ok' });
+    expect(targetWaits(t, run)).toEqual([]);
+    expect(leftovers(t)).toEqual([]);
+  });
+
+  it('cancels a Run at once while its failed setup command is rechecked, the recheck recording all the same', async () => {
+    const gate = join(tmpDir(), 'gate');
+    // In the recheck's worktree, holds until the test opens the gate.
+    const command = `case "$(basename "$PWD")" in trial-*) while [ ! -f '${gate}' ]; do sleep 0.02; done;; esac; ${CHECK}`;
+    h = await rechecking({ setupCommands: [command] });
+    const t = h;
+    const { engine, store } = t.master;
+    const base = commitOnMain(t.repoDir, 'broken', 'main is broken\n');
+    const run = t.run();
+    await waitFor(
+      () => store.listChecks(run.id).some((c) => !c.passed),
+      'the setup command to fail',
+    );
+
+    const cancelled = await engine.cancel(run.id);
+    expect(cancelled.status).toBe('cancelled');
+    writeFile(gate, '');
+    await engine.targetChecksIdle();
+    expect(brokenEvents(t).map((e) => e.data.commit)).toEqual([base]);
+    // Cancelled it stays, waiting for nothing.
+    await delay(50);
+    expect(store.getRun(run.id).status).toBe('cancelled');
+    expect(targetWaits(t, run)).toEqual([]);
+    expect(statuses(t, run)).toEqual(['running', 'cancelled']);
+    expect(leftovers(t)).toEqual([]);
   });
 
   it('records repo.target_fixed once the target branch moves on to a commit the command passes on', async () => {
@@ -4332,13 +4551,6 @@ describe('engine: a target branch broken by itself', () => {
     command: CHECK,
     since: broken.ts,
   });
-  /** Lets whatever a kick started get going, so that a Run that would start has. */
-  const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-  /** How many times the Run started executing. */
-  const starts = (t: Harness, run: Run) =>
-    t.master.store
-      .listEvents(run.id)
-      .filter((e) => e.type === 'run.status' && e.data.status === 'running').length;
 
   it('starts no Run queued while main is broken, and starts it by itself once main is fixed', async () => {
     h = await rechecking({ verifyCommands: [CHECK] });
