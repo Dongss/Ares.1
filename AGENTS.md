@@ -138,6 +138,8 @@ src/
   verify/trial.ts     trial runs of a repo's setup and verify commands and of its service from the
                       dashboard, kept in memory, and the sweep of the worktrees and temporary
                       directories they leave behind
+  verify/recheck.ts   baseline rechecks: a Run's failed setup or verify command run again on its
+                      base commit in a clean temporary worktree, once per repo, commit and command
   verify/run-script.ts `ares1-run`, with which the coding, review and acceptance agents of a repo
                       with an image run the project's commands in its container: the script and
                       its env-file of names, in the Run's directory under the data directory

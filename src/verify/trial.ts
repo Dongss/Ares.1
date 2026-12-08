@@ -64,6 +64,12 @@ export interface RepoTrialsDeps {
   store: Store;
   paths: HomePaths;
   config: () => LoadedConfig;
+  /**
+   * Ids of the repos whose worktrees and temporary directories named like a trial's are in use by
+   * other work than the trials: the baseline rechecks of the Runs' failed commands
+   * (`BaselineRechecks.rechecking`). The sweep leaves theirs alone, as it does a trying repo's.
+   */
+  busy?: () => ReadonlySet<string>;
 }
 
 type Kind = RepoTrialResult['kind'];
@@ -200,6 +206,16 @@ export class RepoTrials {
   }
 
   /**
+   * Ids of the repos whose worktrees and temporary directories named like a trial's may be in
+   * use: those trying now, and those busy otherwise (`RepoTrialsDeps.busy`, rechecking).
+   */
+  private inUse(): Set<string> {
+    const ids = this.trying();
+    for (const id of this.deps.busy?.() ?? []) ids.add(id);
+    return ids;
+  }
+
+  /**
    * Forgets the latest trial of the repo with id `repoId`, when the repo is removed. A trial
    * under way runs to its end and deletes its worktree and temporary directory, but is not kept.
    */
@@ -212,7 +228,8 @@ export class RepoTrials {
    * got to (`leftoverTrialWorktrees`), and has git forget them, and the trials' temporary
    * directories it left under tmp/, which go by the same names and the same rule. Called with the
    * other leftover worktrees: at start and then daily. The worktrees and temporary directories of
-   * trials under way stay. A call while one is in progress joins it. A directory that cannot be
+   * trials under way stay, and so do all those of a repo busy otherwise (`RepoTrialsDeps.busy`:
+   * the baseline rechecks, named like a trial's). A call while one is in progress joins it. A directory that cannot be
    * removed does not stop the others: once each has been tried, the call rejects naming those
    * left, which the next sweep tries again.
    */
@@ -472,7 +489,8 @@ export class RepoTrials {
 
   /**
    * Removes the trials' temporary directories left under tmp/, by the rule of their worktrees
-   * (`leftoverTrialWorktrees`): those of the repos not trying now. Pushes onto `failed` each it
+   * (`leftoverTrialWorktrees`): those of the repos neither trying nor busy now (`inUse`). Pushes
+   * onto `failed` each it
    * could not remove. Synchronous from reading the directory to the last removal, so that no trial
    * starts meanwhile and makes one this would take for a leftover.
    */
@@ -484,7 +502,7 @@ export class RepoTrials {
     } catch {
       return; // no temporary directory made yet
     }
-    for (const name of leftoverTrialWorktrees(names, this.trying())) {
+    for (const name of leftoverTrialWorktrees(names, this.inUse())) {
       const dir = join(root, name);
       try {
         rmSync(dir, { recursive: true, force: true });
@@ -495,8 +513,9 @@ export class RepoTrials {
   }
 
   /**
-   * Deletes the trial worktrees left under worktrees/ (`leftoverTrialWorktrees`) and has git forget
-   * them. Pushes onto `failed` each it could not remove; ends early when the Master stops.
+   * Deletes the trial worktrees left under worktrees/ (`leftoverTrialWorktrees`: of the repos
+   * neither trying nor busy now, `inUse`) and has git forget them. Pushes onto `failed` each it
+   * could not remove; ends early when the Master stops.
    */
   private async sweepWorktrees(failed: string[]): Promise<void> {
     const { worktreesDir } = this.deps.paths;
@@ -507,7 +526,7 @@ export class RepoTrials {
       return; // no worktree made yet
     }
     let unknown = false;
-    for (const name of leftoverTrialWorktrees(names, this.trying())) {
+    for (const name of leftoverTrialWorktrees(names, this.inUse())) {
       if (this.stopped.signal.aborted) return;
       const dir = join(worktreesDir, name);
       try {

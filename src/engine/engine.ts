@@ -145,6 +145,7 @@ import {
   removeContainersNamed,
   runCommands,
 } from '../verify/commands.js';
+import { BaselineRechecks } from '../verify/recheck.js';
 import {
   type RunScript,
   removeRunScript,
@@ -866,6 +867,12 @@ export class Engine {
    * its attempts that completed there, and so do the scouts (src/backlog/scouting.ts).
    */
   readonly quotas: AgentQuotas;
+  /**
+   * The Runs' failed setup and verify commands run again on their base commit, to tell whether
+   * the target branch is broken by itself: each repo, commit, phase and command once. Stopped
+   * with the engine; the repos rechecking keep their worktrees from the trials' sweep.
+   */
+  readonly rechecks: BaselineRechecks;
 
   constructor(private readonly deps: EngineDeps) {
     this.store = deps.store;
@@ -875,6 +882,11 @@ export class Engine {
     this.unreachableWait = deps.unreachableWait ?? UNREACHABLE_WAIT;
     this.outages = new AgentOutages(deps.store, deps.agentUnreachableNotifyAfterMs);
     this.quotas = new AgentQuotas(deps.store, this.now, deps.agentQuotaNotifyAfterMs);
+    this.rechecks = new BaselineRechecks({
+      store: deps.store,
+      paths: deps.paths,
+      config: deps.config,
+    });
   }
 
   private get cfg(): LoadedConfig {
@@ -1015,9 +1027,10 @@ export class Engine {
     this.conflictWaits.clear();
     this.outlasted.clear();
     // A sweep ends after the removal in progress, or the process group it is ending; the store
-    // must stay open until it has.
+    // must stay open until it has. The rechecks' commands are killed and their worktrees deleted.
     await Promise.all([
       this.stopActive(),
+      this.rechecks.stop(),
       this.sweeping?.catch(() => {}),
       this.sweepingGroups?.catch(() => {}),
       this.sweepingTmpDirs?.catch(() => {}),

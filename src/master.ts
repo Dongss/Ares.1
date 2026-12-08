@@ -524,7 +524,14 @@ export class Master {
       },
     });
     const version = installDir ? await revParse(installDir, 'HEAD').catch(() => null) : null;
-    const trials = new RepoTrials({ store, paths, config });
+    // The baseline rechecks' worktrees and temporary directories are named like a trial's: the
+    // trials' sweep leaves those of the repos rechecking alone.
+    const trials = new RepoTrials({
+      store,
+      paths,
+      config,
+      busy: () => engine.rechecks.rechecking(),
+    });
     // The engine's adapters, and what the checks found of their CLIs: a CLI known missing is not
     // started.
     const agentTrials = new AgentTrials({
