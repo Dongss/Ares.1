@@ -245,7 +245,8 @@ test/
     repo's target branch is broken by itself, by its `repo.target_broken` / `repo.target_fixed`
     events (`targetBranchHealth`), and how a Run's failed command is rechecked on its base commit:
     the recheck's worktree, what tells one recheck from another, how much output is kept
-    (`baselineRecheckWorktreeName` / `baselineRecheckKey` / `targetBrokenTail`), which template a repo's
+    (`baselineRecheckWorktreeName` / `baselineRecheckKey` / `targetBrokenTail` /
+    `TARGET_BROKEN_TAIL_MAX`), which template a repo's
     Runs get by id, the home directory's or the repo's own (`resolveTemplate`), where a repo's
     requirements come from, GitHub, GitLab or the local backlog (`requirementSource`: a name in
     more than one of `github.repos`, `gitlab.repos`, `backlog.repos` is the first's), and how
