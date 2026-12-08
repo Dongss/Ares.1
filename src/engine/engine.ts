@@ -2921,11 +2921,10 @@ export class Engine {
    * and put its issue or proposal in the redo's wait. Its worktree and branch are removed instead
    * and none recorded, as for a retry of a setup that failed (`setup_failed`), and it goes back to
    * the head of the queue, recording that it waits for the branch to be fixed
-   * (`run.waiting_target`): what the branch is broken by, as `targetBranchHealth` says now, so
-   * that `kick` passes it by until the fix and records the wait no second time. When the branch
-   * is no longer broken (found fixed on a later commit meanwhile), the wait names this base
-   * commit and command without a time: `kick` finds nothing to wait for, and the Run starts
-   * again from the branch's head at once.
+   * (`run.waiting_target`, `targetWaitFor`), so that `kick` passes it by until the fix and
+   * records the wait no second time. When the branch is no longer broken (found fixed on a later
+   * commit meanwhile), `kick` finds nothing to wait for, and the Run starts again from the
+   * branch's head at once.
    */
   private async waitForTargetAfterSetup(
     run: Run,
@@ -2945,22 +2944,37 @@ export class Engine {
         baseCommit: null,
         headCommit: null,
       });
-      const health = this.targetHealth(repo.name);
-      const wait: Omit<TargetWaitEventData, 'since'> & { since?: string } =
-        health.status === 'broken'
-          ? {
-              repo: repo.name,
-              commit: health.commit,
-              phase: health.phase,
-              command: health.command,
-              since: health.since,
-            }
-          : { repo: repo.name, commit: workspace.base, phase: 'setup', command };
+      const wait = this.targetWaitFor(repo, 'setup', workspace.base, command);
       // Before the status changes: a listener of its event may kick, which must find the wait
       // recorded already.
       this.store.event(run.id, TARGET_WAIT_EVENT, { ...wait });
       this.setStatus(run.id, 'queued', { queuePos: this.store.queueHead() });
     });
+  }
+
+  /**
+   * What a Run that goes back to the queue to wait for `repo`'s target branch to be fixed records
+   * (`run.waiting_target`), its `phase` command `command` having failed on the target commit
+   * `commit` as on the branch by itself: what the branch is broken by, as `targetBranchHealth`
+   * says now. When the branch is no longer broken (found fixed on a later commit than `commit`
+   * meanwhile, `fixedSince`), that commit and command without a time: `kick` finds nothing to
+   * wait for then, and the Run goes on at once, with the fix.
+   */
+  private targetWaitFor(
+    repo: Pick<Repo, 'name'>,
+    phase: TargetBrokenPhase,
+    commit: string,
+    command: string,
+  ): Omit<TargetWaitEventData, 'since'> & { since?: string } {
+    const health = this.targetHealth(repo.name);
+    if (health.status !== 'broken') return { repo: repo.name, commit, phase, command };
+    return {
+      repo: repo.name,
+      commit: health.commit,
+      phase: health.phase,
+      command: health.command,
+      since: health.since,
+    };
   }
 
   /**
@@ -3008,10 +3022,10 @@ export class Engine {
   /**
    * `command`, which failed in `run` for its code and not for the environment (a setup command,
    * `phase` 'setup', or a task's verify command, 'verify'), runs again on `commit`, the commit of
-   * the target branch the Run started from, in a clean worktree of it (`rechecks`), to tell
-   * whether the target branch is broken by itself. Resolves to what it concluded
-   * (`BaselineVerdict`); the recheck goes on and records what it found however long the Run
-   * waits for it, so that a Run paused meanwhile leaves it to finish.
+   * the target branch the Run's work is based on (`targetBaseline`), in a clean worktree of it
+   * (`rechecks`), to tell whether the target branch is broken by itself. Resolves to what it
+   * concluded (`BaselineVerdict`); the recheck goes on and records what it found however long the
+   * Run waits for it, so that a Run paused meanwhile leaves it to finish.
    *
    * broken: it fails there as well, and `repo.target_broken` is recorded (`recordTargetBroken`);
    * also when the repo is known broken on that commit by that command already
@@ -3739,6 +3753,8 @@ export class Engine {
       task = this.store.updateTask(task.id, { baseCommit: await revParse(workdir, 'HEAD') });
       this.checkAbort(signal);
     }
+    // Back from a wait for the target branch to be fixed: the fix first.
+    task = await this.syncTargetBeforeTask(run, task, workdir, signal);
     const merge = await this.conflictMerge(run, sr, task, workdir, signal);
     const verify = stageVerifyCommands(eff.def, repo.verifyCommands);
     const ctx: PromptContext = {
@@ -3889,7 +3905,10 @@ export class Engine {
    * then the task's commit. A command that fails for the environment (`environmentProblem`), or a
    * node gone from under the Master, blocks the Run instead of sending the task back: the agent's
    * work stays in the worktree and the task stays `verifying`, so that once the Run goes on only
-   * these checks run again (`resumeVerify`).
+   * these checks run again (`resumeVerify`). One that fails otherwise is rechecked first on the
+   * target commit the work is based on (`recheckBaseline`, `targetBaseline`): when the target
+   * branch fails it by itself, the Run waits for the fix before this task
+   * (`waitForTargetBeforeTask`) rather than spend a rework; else the task is sent back.
    */
   private async verifyTask(
     run: Run,
@@ -3934,9 +3953,29 @@ export class Engine {
     if (failed) {
       const missing = environmentBlock(failed, env);
       if (missing) return this.blockOnEnvironment(run, failed.command, missing, 'verify', sr.id);
-      // Whether the target branch fails it by itself, in the background; the task is sent back
+      // Whether the target branch fails it by itself, on the target commit the work is based on
+      // now. A pause or cancel takes over at once; the recheck goes on and records what it found
       // all the same.
-      if (run.baseCommit) void this.recheckBaseline(run, 'verify', run.baseCommit, failed.command);
+      const baseline = this.targetBaseline(run, merge);
+      if (baseline) {
+        const recheck = this.recheckBaseline(run, 'verify', baseline, failed.command);
+        await untilAborted(recheck, signal);
+        this.checkAbort(signal);
+        if (
+          (await recheck) === 'broken' &&
+          (await this.waitForTargetBeforeTask(
+            run,
+            sr,
+            task,
+            merge,
+            baseline,
+            failed.command,
+            signal,
+          ))
+        ) {
+          return;
+        }
+      }
       return this.rework(run, eff, task, attempt, formatCommandFailure(failed));
     }
 
@@ -3982,6 +4021,152 @@ export class Engine {
   }
 
   /**
+   * The target branch's commit the Run's work is based on now, on which a failed verify command
+   * is rechecked (`recheckBaseline`): the one a merge of the target branch in progress brings in
+   * (`merge`, which the agent resolved), else the latest the Run synced with (`merge.synced`: the
+   * merge stage's, or a task's), else its base commit. So a Run that merged in the fixed branch
+   * is not found broken again by the commit it started from. Null when it has none.
+   */
+  private targetBaseline(run: Run, merge: ConflictMerge | null): string | null {
+    if (merge?.source === 'target') return merge.targetHead;
+    const synced = this.store
+      .listEvents(run.id)
+      .findLast((e) => e.type === 'merge.synced' && typeof e.data.targetHead === 'string');
+    return typeof synced?.data.targetHead === 'string' ? synced.data.targetHead : run.baseCommit;
+  }
+
+  /**
+   * The verify command `command` of the task failed, and the recheck on `baseline`, the target
+   * commit the work is based on (`targetBaseline`), found the target branch failing it by itself:
+   * no rework would help, so none is spent and no feedback given. The attempt's changes are
+   * undone (back to the task's base commit) and the task goes back to `pending` without its
+   * session, as when its Run blocks on the environment (`blockIncompleteOnEnvironment`); the Run
+   * goes back to the head of the queue, recording that it waits for the branch to be fixed
+   * before this task (`run.waiting_target` with the task and its stage round, `targetWaitFor`).
+   * Once the branch is fixed the task starts over, on the branch's latest commit
+   * (`syncTargetBeforeTask`).
+   *
+   * Returns whether the Run waits. It does not when the branch is found fixed already (on a later
+   * commit than `baseline`, `fixedSince`) and the task, back from a wait, has not synced with the
+   * branch yet, as a commit from the code host merged first leaves it (`targetSyncPending`):
+   * waiting again would bring it back the same, again and again. The task is sent back then.
+   */
+  private async waitForTargetBeforeTask(
+    run: Run,
+    sr: StageRun,
+    task: Task,
+    merge: ConflictMerge | null,
+    baseline: string,
+    command: string,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const repo = this.store.getRepo(run.repoId);
+    if (
+      this.targetHealth(repo.name).status !== 'broken' &&
+      merge?.source !== 'target' &&
+      this.targetSyncPending(run, task.id)
+    ) {
+      return false;
+    }
+    if (task.baseCommit) await this.resetWorkdir(run, this.workdir(run), task.baseCommit);
+    this.checkAbort(signal);
+    this.store.tx(() => {
+      this.store.updateTask(task.id, {
+        status: 'pending',
+        sessionId: null,
+        sessionAgentId: null,
+        pendingFeedback: null,
+      });
+      this.store.event(run.id, 'task.discarded', { taskId: task.id });
+      const wait = this.targetWaitFor(repo, 'verify', baseline, command);
+      // Before the status changes: a listener of its event may kick, which must find the wait
+      // recorded already.
+      this.store.event(run.id, TARGET_WAIT_EVENT, {
+        ...wait,
+        taskId: task.id,
+        stageRunId: sr.id,
+      });
+      this.setStatus(run.id, 'queued', { queuePos: this.store.queueHead() });
+    });
+    return true;
+  }
+
+  /**
+   * Whether the task is to start on the target branch's latest commit: its Run stopped before it
+   * to wait for the branch to be fixed (the latest `run.waiting_target` naming a task names this
+   * one; `kick` records those of queued Runs without one), and since then the task has neither
+   * synced with the branch (`merge.synced` of the task) nor passed. Read from the store, so it
+   * holds across a restart.
+   */
+  private targetSyncPending(run: Pick<Run, 'id'>, taskId: string): boolean {
+    const events = this.store.listEvents(run.id);
+    const waited = events.findLastIndex(
+      (e) => e.type === TARGET_WAIT_EVENT && typeof e.data.taskId === 'string',
+    );
+    if (waited < 0 || events[waited]?.data.taskId !== taskId) return false;
+    return !events
+      .slice(waited + 1)
+      .some(
+        (e) => (e.type === 'task.passed' || e.type === 'merge.synced') && e.data.taskId === taskId,
+      );
+  }
+
+  /**
+   * Before the agent of a task its Run stopped before to wait for the target branch to be fixed
+   * starts again (`targetSyncPending`), the branch's latest commit, which has the fix, is merged
+   * into the worktree as the merge stage syncs (`mergeOrAbort`), holding the repo's merge lock.
+   * Merged cleanly, the task starts from the merge commit: its base commit and the Run's head
+   * commit move there, and `merge.synced` is recorded with the task; so it is when the worktree
+   * has that commit already, merging nothing. On a conflict nothing is merged: the merge is left
+   * to the task's agent as one of the target branch (`mergeToResolve`, `conflictMerge`), and
+   * `merge.synced` recorded once the task passes. Nothing is done while a merge is in progress:
+   * the agent's, on a rework. Returns the task as it is now.
+   */
+  private async syncTargetBeforeTask(
+    run: Run,
+    task: Task,
+    workdir: string,
+    signal: AbortSignal,
+  ): Promise<Task> {
+    if (!this.targetSyncPending(run, task.id)) return task;
+    const merging = await isMerging(workdir);
+    this.checkAbort(signal);
+    if (merging) return task;
+    const repo = this.store.getRepo(run.repoId);
+    const target = repo.targetBranch;
+    const synced = await this.withMergeLock(run, signal, async () => {
+      const targetHead = await revParse(repo.path, target);
+      if (!(await isAncestor(workdir, targetHead, 'HEAD'))) {
+        this.checkAbort(signal);
+        // Only changes an agent left without committing can be in the way; the task starts over
+        // without them all the same.
+        if (await this.workdirChanged(run, workdir)) await this.resetWorkdir(run, workdir, 'HEAD');
+        const message = redactForGitHub(
+          `Merge ${target} into ${run.branch}`,
+          undefined,
+          this.runSecrets(run),
+        );
+        const merged = await this.mergeInto(run, workdir, () =>
+          mergeOrAbort(workdir, targetHead, message),
+        );
+        if (!merged.ok) return null;
+      }
+      return { targetHead, head: await revParse(workdir, 'HEAD') };
+    });
+    this.checkAbort(signal);
+    if (!synced) return task;
+    return this.store.tx(() => {
+      this.store.updateRun(run.id, { headCommit: synced.head });
+      this.store.event(run.id, 'merge.synced', {
+        target,
+        targetHead: synced.targetHead,
+        taskId: task.id,
+      });
+      return this.store.updateTask(task.id, { baseCommit: synced.head });
+    });
+  }
+
+  /**
    * An agent task left `verifying` because its Run was blocked on the environment: the agent's
    * work is still in the worktree, so only the verify commands run again, with the report of the
    * agent's last attempt. When that cannot be done (no finished attempt with a valid report, or
@@ -4006,7 +4191,7 @@ export class Engine {
     if (usable) {
       // A merge the agent resolved has to be in progress still. When a reset gave it up, only an
       // agent can resolve it again: the task starts over.
-      const wanted = await this.mergeToResolve(run, sr, workdir);
+      const wanted = await this.mergeToResolve(run, sr, workdir, task);
       this.checkAbort(signal);
       if (wanted?.merging) merge = await this.conflictMerge(run, sr, task, workdir, signal);
       else if (wanted) usable = false;
@@ -4052,7 +4237,7 @@ export class Engine {
     workdir: string,
     signal: AbortSignal,
   ): Promise<ConflictMerge | null> {
-    const wanted = await this.mergeToResolve(run, sr, workdir);
+    const wanted = await this.mergeToResolve(run, sr, workdir, task);
     this.checkAbort(signal);
     if (!wanted) return null;
     const { source, targetHead } = wanted;
@@ -4094,17 +4279,42 @@ export class Engine {
    * a merge conflict rolled back to (`resolvesConflict`) merges the target branch's latest commit.
    * Otherwise a Run the Master created to merge a commit from GitHub (`mergeRemote`) merges that
    * commit, from its first agent task on: once a task committed the merge, that commit is in HEAD
-   * and later tasks, reworks, rounds and stages have nothing to merge. Null when there is nothing,
-   * or once the commit is in HEAD. A merge in progress in the worktree is the one to go on with.
-   * Throws `MergeCommitMissing` when the commit from GitHub is not in the repo.
+   * and later tasks, reworks, rounds and stages have nothing to merge. And a task back from a wait
+   * for the target branch to be fixed, whose merge of the branch's latest commit conflicted
+   * (`syncTargetBeforeTask`), merges that branch until it passes (`targetSyncPending`); after the
+   * commit from GitHub, when its Run merges one. Null when there is nothing, or once the commit is
+   * in HEAD. A merge in progress in the worktree is the one to go on with. Throws
+   * `MergeCommitMissing` when the commit from GitHub is not in the repo.
    */
   private async mergeToResolve(
     run: Run,
     sr: StageRun,
     workdir: string,
+    task: Pick<Task, 'id'>,
   ): Promise<MergeToResolve | null> {
-    const source = this.resolvesConflict(run, sr) ? 'target' : run.mergeRemote ? 'remote' : null;
-    if (!source) return null;
+    if (this.resolvesConflict(run, sr)) return this.pendingMerge(run, 'target', workdir);
+    const syncs = this.targetSyncPending(run, task.id);
+    if (run.mergeRemote) {
+      const remote = await this.pendingMerge(run, 'remote', workdir);
+      if (!remote) return syncs ? this.pendingMerge(run, 'target', workdir) : null;
+      if (!syncs || !remote.merging) return remote;
+      // Either may be in progress then: the target branch's, once the commit is in HEAD.
+      const commit = await revParse(workdir, run.mergeRemote).catch(() => null);
+      return remote.targetHead === commit ? remote : { ...remote, source: 'target' };
+    }
+    return syncs ? this.pendingMerge(run, 'target', workdir) : null;
+  }
+
+  /**
+   * The merge of `source`'s commit (`mergeToResolve`): the one in progress in the worktree, else
+   * the commit when HEAD does not have it yet, else null. Throws `MergeCommitMissing` when the
+   * commit from GitHub is not in the repo.
+   */
+  private async pendingMerge(
+    run: Run,
+    source: MergeToResolve['source'],
+    workdir: string,
+  ): Promise<MergeToResolve | null> {
     if (await isMerging(workdir)) {
       return { source, targetHead: await revParse(workdir, 'MERGE_HEAD'), merging: true };
     }

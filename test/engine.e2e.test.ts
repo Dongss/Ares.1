@@ -4061,18 +4061,75 @@ describe('engine: a target branch broken by itself', () => {
           .filter((line) => line.startsWith('trial-'))
       : [];
 
-  it('records repo.target_broken when a verify command fails on the base commit as well', async () => {
-    h = await rechecking({ verifyCommands: [CHECK] });
-    const base = commitOnMain(h.repoDir, 'broken', 'main is broken\n');
-    h.scripts.coder = fixingCoder(false);
-    const run = h.run();
-    await h.waitStatus(run.id, 'waiting_approval');
-    await h.master.engine.targetChecksIdle();
+  /** Lets whatever a kick started get going, so that a Run that would start has. */
+  const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  /** How many times the Run started executing. */
+  const starts = (t: Harness, run: Run) =>
+    t.master.store
+      .listEvents(run.id)
+      .filter((e) => e.type === 'run.status' && e.data.status === 'running').length;
+  /** The Run's `workspace.created` events' data: each worktree it made, oldest first. */
+  const workspaces = (t: Harness, run: Run) =>
+    t.master.store
+      .listEvents(run.id)
+      .filter((e) => e.type === 'workspace.created')
+      .map((e) => e.data as { path: string; branch: string; base: string });
+  /** The statuses the Run went through, oldest first. */
+  const statuses = (t: Harness, run: Run) =>
+    t.master.store
+      .listEvents(run.id)
+      .filter((e) => e.type === 'run.status')
+      .map((e) => e.data.status);
+  /**
+   * Waits until the Run went back to the queue to wait for main to be fixed, its `waits`th wait
+   * recorded.
+   */
+  const waitedForFix = async (t: Harness, run: Run, waits = 1) => {
+    await waitFor(
+      () => targetWaits(t, run).length >= waits,
+      'the Run to wait for main to be fixed',
+    );
+    await t.master.engine.targetChecksIdle();
+    // Its drive loop has ended too.
+    await delay(20);
+    return t.master.store.getRun(run.id);
+  };
+  /** The Run's events of `type`, their data, oldest first. */
+  const eventsOf = (t: Harness, run: Run, type: string) =>
+    t.master.store
+      .listEvents(run.id)
+      .filter((e) => e.type === type)
+      .map((e) => e.data);
+  /** The Run's coding task: its only one of an agent stage's round. */
+  const codingTask = (t: Harness, run: Run) =>
+    t.master.store.listRunTasks(run.id).find((task) => task.agentId === 'coder') as Task;
 
-    // The Run went on as it would have: sent back once, then passed.
-    expect(outcomes(h, run)).toEqual(['rework', 'passed']);
-    expect(h.master.store.getRun(run.id).baseCommit).toBe(base);
-    const events = brokenEvents(h);
+  it('records repo.target_broken when a verify command fails on the base commit as well, the Run waiting before its task', async () => {
+    h = await rechecking({ verifyCommands: [CHECK] });
+    const t = h;
+    const { engine, store } = t.master;
+    const base = commitOnMain(t.repoDir, 'broken', 'main is broken\n');
+    const run = t.run();
+    const waiting = await waitedForFix(t, run);
+
+    // Not sent back: back in the queue, the task to start over once main is fixed.
+    expect(waiting).toMatchObject({ status: 'queued', error: null, baseCommit: base });
+    expect(statuses(t, run)).toEqual(['running', 'queued']);
+    const task = codingTask(t, run);
+    expect(task).toMatchObject({
+      status: 'pending',
+      retries: 0,
+      sessionId: null,
+      sessionAgentId: null,
+      pendingFeedback: null,
+    });
+    expect(outcomes(t, run)).toEqual([null]);
+    expect(eventsOf(t, run, 'task.rework')).toEqual([]);
+    expect(eventsOf(t, run, 'task.discarded')).toEqual([{ taskId: task.id }]);
+    // The attempt's changes are undone.
+    expect(existsSync(join(waiting.worktreePath ?? '', 'feature.txt'))).toBe(false);
+    expect(git(waiting.worktreePath ?? '', 'rev-parse', 'HEAD')).toBe(base);
+    const events = brokenEvents(t);
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({
       runId: null,
@@ -4084,31 +4141,55 @@ describe('engine: a target branch broken by itself', () => {
         outputTail: expect.stringContaining('main is broken'),
       },
     });
-    expect(health(h)).toMatchObject({
+    expect(health(t)).toMatchObject({
       status: 'broken',
       commit: base,
       phase: 'verify',
       command: CHECK,
       since: events[0]?.ts,
     });
+    // It waits on that, before its task.
+    const wait = {
+      repo: 'demo',
+      commit: base,
+      phase: 'verify',
+      command: CHECK,
+      since: events[0]?.ts,
+    };
+    expect(targetWaits(t, run).map((e) => e.data)).toEqual([
+      { ...wait, taskId: task.id, stageRunId: task.stageRunId },
+    ]);
+    expect(engine.waitingForTarget(waiting)).toEqual(wait);
     // The recheck's worktree and temporary directory are gone.
-    expect(leftovers(h)).toEqual([]);
+    expect(leftovers(t)).toEqual([]);
+
+    // It stays in the queue, its wait recorded no second time.
+    engine.kick();
+    await delay(50);
+    expect(store.getRun(run.id).status).toBe('queued');
+    expect(starts(t, run)).toBe(1);
+    expect(targetWaits(t, run)).toHaveLength(1);
   });
 
-  it("records nothing when only the Run's changes break the command", async () => {
+  it("records nothing when only the Run's changes break the command, and sends the task back", async () => {
     const log = join(tmpDir(), 'checks.log');
     h = await rechecking({ verifyCommands: [logged(log, CHECK)] });
-    h.scripts.coder = fixingCoder(true);
-    const run = h.run();
-    await h.waitStatus(run.id, 'waiting_approval');
-    await h.master.engine.targetChecksIdle();
+    const t = h;
+    t.scripts.coder = fixingCoder(true);
+    const run = t.run();
+    await t.waitStatus(run.id, 'waiting_approval');
+    await t.master.engine.targetChecksIdle();
 
-    expect(outcomes(h, run)).toEqual(['rework', 'passed']);
-    // Rechecked on the base commit, where it passed.
+    expect(outcomes(t, run)).toEqual(['rework', 'passed']);
+    expect(codingTask(t, run)).toMatchObject({ status: 'passed', retries: 1 });
+    expect(eventsOf(t, run, 'task.rework')).toHaveLength(1);
+    // Rechecked on the base commit, where it passed: nothing to wait for.
     expect(rechecksLogged(log)).toHaveLength(1);
-    expect(brokenEvents(h)).toEqual([]);
-    expect(health(h)).toEqual({ status: 'ok' });
-    expect(leftovers(h)).toEqual([]);
+    expect(brokenEvents(t)).toEqual([]);
+    expect(health(t)).toEqual({ status: 'ok' });
+    expect(targetWaits(t, run)).toEqual([]);
+    expect(statuses(t, run)).not.toContain('queued');
+    expect(leftovers(t)).toEqual([]);
   });
 
   it('rechecks a commit and a command once for two Runs failing alike', async () => {
@@ -4133,14 +4214,12 @@ describe('engine: a target branch broken by itself', () => {
     const b = t.run('第二个');
     await waitFor(() => started === 2, 'both coders to start');
     release();
-    await t.waitStatus(a.id, 'waiting_approval');
-    await t.waitStatus(b.id, 'waiting_approval');
-    await t.master.engine.targetChecksIdle();
+    // Both wait for main before their task, neither sent back.
+    expect(await waitedForFix(t, a)).toMatchObject({ status: 'queued', baseCommit: base });
+    expect(await waitedForFix(t, b)).toMatchObject({ status: 'queued', baseCommit: base });
 
-    expect(outcomes(t, a)).toEqual(['rework', 'passed']);
-    expect(outcomes(t, b)).toEqual(['rework', 'passed']);
-    expect(t.master.store.getRun(a.id).baseCommit).toBe(base);
-    expect(t.master.store.getRun(b.id).baseCommit).toBe(base);
+    expect(outcomes(t, a)).toEqual([null]);
+    expect(outcomes(t, b)).toEqual([null]);
     expect(rechecksLogged(log)).toHaveLength(1);
     expect(brokenEvents(t).map((e) => e.data)).toEqual([
       { repo: 'demo', commit: base, phase: 'verify', command, outputTail: 'main is broken\n' },
@@ -4149,52 +4228,28 @@ describe('engine: a target branch broken by itself', () => {
 
   it('records it once for a repo broken by the same command on a later commit', async () => {
     h = await rechecking({ verifyCommands: [CHECK] });
-    const first = commitOnMain(h.repoDir, 'broken', 'main is broken\n');
-    h.scripts.coder = fixingCoder(false);
-    const a = h.run('第一个');
-    await h.waitStatus(a.id, 'waiting_approval');
-    await h.master.engine.targetChecksIdle();
+    const t = h;
+    const first = commitOnMain(t.repoDir, 'broken', 'main is broken\n');
+    const a = t.run('第一个');
+    await waitedForFix(t, a);
     // main moves on, still broken: the next Run's base commit is another one. It waits for main
     // to be fixed, until a human lets it through.
-    commitOnMain(h.repoDir, 'other.txt', 'other\n');
-    await h.master.engine.cancel(a.id);
-    const b = h.run('第二个');
-    await letThrough(h, b);
-    await h.waitStatus(b.id, 'waiting_approval');
-    await h.master.engine.targetChecksIdle();
+    commitOnMain(t.repoDir, 'other.txt', 'other\n');
+    await t.master.engine.cancel(a.id);
+    const b = t.run('第二个');
+    await letThrough(t, b);
+    // Its check fails there as well: it waits again, before its task this time.
+    const waiting = await waitedForFix(t, b, 2);
 
-    expect(h.master.store.getRun(b.id).baseCommit).not.toBe(first);
-    expect(outcomes(h, b)).toEqual(['rework', 'passed']);
-    expect(brokenEvents(h).map((e) => e.data.commit)).toEqual([first]);
+    expect(waiting.status).toBe('queued');
+    expect(waiting.baseCommit).not.toBe(first);
+    expect(outcomes(t, b)).toEqual([null]);
+    expect(brokenEvents(t).map((e) => e.data.commit)).toEqual([first]);
+    expect(targetWaits(t, b).at(-1)?.data).toMatchObject({
+      commit: first,
+      taskId: codingTask(t, b).id,
+    });
   });
-
-  /** Lets whatever a kick started get going, so that a Run that would start has. */
-  const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-  /** How many times the Run started executing. */
-  const starts = (t: Harness, run: Run) =>
-    t.master.store
-      .listEvents(run.id)
-      .filter((e) => e.type === 'run.status' && e.data.status === 'running').length;
-  /** The Run's `workspace.created` events' data: each worktree it made, oldest first. */
-  const workspaces = (t: Harness, run: Run) =>
-    t.master.store
-      .listEvents(run.id)
-      .filter((e) => e.type === 'workspace.created')
-      .map((e) => e.data as { path: string; branch: string; base: string });
-  /** The statuses the Run went through, oldest first. */
-  const statuses = (t: Harness, run: Run) =>
-    t.master.store
-      .listEvents(run.id)
-      .filter((e) => e.type === 'run.status')
-      .map((e) => e.data.status);
-  /** Waits until the Run went back to the queue to wait for main to be fixed. */
-  const waitedForFix = async (t: Harness, run: Run) => {
-    await waitFor(() => targetWaits(t, run).length > 0, 'the Run to wait for main to be fixed');
-    await t.master.engine.targetChecksIdle();
-    // Its drive loop has ended too.
-    await delay(20);
-    return t.master.store.getRun(run.id);
-  };
 
   it('puts a Run back in the queue to wait for main when a setup command fails on the base commit as well', async () => {
     h = await rechecking({ setupCommands: [CHECK] });
@@ -4416,10 +4471,8 @@ describe('engine: a target branch broken by itself', () => {
     const command = logged(log, CHECK);
     h = await rechecking({ verifyCommands: [command] });
     const base = commitOnMain(h.repoDir, 'broken', 'main is broken\n');
-    h.scripts.coder = fixingCoder(false);
     const run = h.run();
-    await h.waitStatus(run.id, 'waiting_approval');
-    await h.master.engine.targetChecksIdle();
+    await waitedForFix(h, run);
     const [broken] = brokenEvents(h);
     expect(broken?.data.commit).toBe(base);
     expect(rechecksLogged(log)).toHaveLength(1);
@@ -4439,6 +4492,9 @@ describe('engine: a target branch broken by itself', () => {
       data: { repo: 'demo', commit: fixed, brokenAt: broken?.ts },
     });
     expect(health(h)).toEqual({ status: 'ok' });
+    // The Run that waited goes on by itself.
+    await h.waitStatus(run.id, 'waiting_approval');
+    expect(outcomes(h, run)).toEqual([null, 'passed']);
     expect(leftovers(h)).toEqual([]);
 
     // Once fixed, nothing is rechecked any more, and nothing more recorded.
@@ -4454,10 +4510,8 @@ describe('engine: a target branch broken by itself', () => {
     const command = logged(log, CHECK);
     h = await rechecking({ verifyCommands: [command] });
     const base = commitOnMain(h.repoDir, 'broken', 'main is broken\n');
-    h.scripts.coder = fixingCoder(false);
     const run = h.run();
-    await h.waitStatus(run.id, 'waiting_approval');
-    await h.master.engine.targetChecksIdle();
+    await waitedForFix(h, run);
     expect(rechecksLogged(log)).toHaveLength(1);
 
     // main moves on, still broken: rechecked there, and still broken as it was found.
@@ -4472,32 +4526,34 @@ describe('engine: a target branch broken by itself', () => {
     expect(fixedEvents(h)).toEqual([]);
     expect(health(h)).toMatchObject({ status: 'broken', commit: base, command });
     expect(leftovers(h)).toEqual([]);
+    // The Run waits on.
+    await delay(50);
+    expect(h.master.store.getRun(run.id).status).toBe('queued');
+    expect(starts(h, run)).toBe(1);
   });
 
   it('looks again by itself while a target branch is broken', async () => {
     h = await rechecking({ verifyCommands: [CHECK], master: { targetHealthCheckMs: 20 } });
     const t = h;
     commitOnMain(t.repoDir, 'broken', 'main is broken\n');
-    t.scripts.coder = fixingCoder(false);
     const run = t.run();
-    await t.waitStatus(run.id, 'waiting_approval');
-    await t.master.engine.targetChecksIdle();
+    await waitedForFix(t, run);
     expect(brokenEvents(t)).toHaveLength(1);
 
     const fixed = fixMain(t.repoDir);
     await waitFor(() => fixedEvents(t).length > 0, 'repo.target_fixed');
     expect(fixedEvents(t).map((e) => e.data.commit)).toEqual([fixed]);
     expect(health(t)).toEqual({ status: 'ok' });
+    // The Run that waited goes on by itself.
+    await t.waitStatus(run.id, 'waiting_approval');
   });
 
-  it('records no repo.target_broken for a Run that went on from a commit since fixed', async () => {
+  it('records no repo.target_broken for a Run that went on from a commit since fixed, which goes on with the fix at once', async () => {
     h = await rechecking({ verifyCommands: [CHECK] });
     const t = h;
     const base = commitOnMain(t.repoDir, 'broken', 'main is broken\n');
-    t.scripts.coder = fixingCoder(false);
     const a = t.run('第一个');
-    await t.waitStatus(a.id, 'waiting_approval');
-    await t.master.engine.targetChecksIdle();
+    await waitedForFix(t, a);
     expect(brokenEvents(t)).toHaveLength(1);
     await t.master.engine.cancel(a.id);
 
@@ -4518,17 +4574,240 @@ describe('engine: a target branch broken by itself', () => {
     await letThrough(t, b);
     await waitFor(() => started, 'the coder to start');
     expect(t.master.store.getRun(b.id).baseCommit).toBe(base);
-    fixMain(t.repoDir);
+    const fixed = fixMain(t.repoDir);
     expect(await t.master.engine.checkTargetHealth()).toEqual(['demo']);
     release();
-    await t.waitStatus(b.id, 'waiting_approval');
+    const done = await t.waitStatus(b.id, 'waiting_approval');
     await t.master.engine.targetChecksIdle();
 
     // Its check failed on what was broken then, which says nothing of main now.
-    expect(outcomes(t, b)).toEqual(['rework', 'passed']);
     expect(brokenEvents(t)).toHaveLength(1);
     expect(fixedEvents(t)).toHaveLength(1);
     expect(health(t)).toEqual({ status: 'ok' });
+    // No rework spent: the task started over at once, with the fix merged in, and passed.
+    const task = codingTask(t, b);
+    expect(outcomes(t, b)).toEqual([null, 'passed']);
+    expect(task).toMatchObject({ status: 'passed', retries: 0 });
+    expect(targetWaits(t, b).at(-1)?.data).toEqual({
+      repo: 'demo',
+      commit: base,
+      phase: 'verify',
+      command: CHECK,
+      taskId: task.id,
+      stageRunId: task.stageRunId,
+    });
+    expect(eventsOf(t, b, 'merge.synced')).toEqual([
+      { target: 'main', targetHead: fixed, taskId: task.id },
+    ]);
+    expect(git(done.worktreePath ?? '', 'log', '--format=%H')).toContain(fixed);
+  });
+
+  it('goes on from the task it waited before once main is fixed, the fix merged in first', async () => {
+    h = await rechecking({ verifyCommands: [CHECK] });
+    const t = h;
+    const { engine, store } = t.master;
+    const base = commitOnMain(t.repoDir, 'broken', 'main is broken\n');
+    const run = t.run();
+    expect(await waitedForFix(t, run)).toMatchObject({ status: 'queued' });
+    const task = codingTask(t, run);
+    expect(task).toMatchObject({ status: 'pending', retries: 0 });
+    expect(outcomes(t, run)).toEqual([null]);
+
+    const fixed = fixMain(t.repoDir);
+    expect(await engine.checkTargetHealth()).toEqual(['demo']);
+    const waiting = await t.waitStatus(run.id, 'waiting_approval');
+    const wt = waiting.worktreePath ?? '';
+
+    // The fix was merged into the worktree before the task started over, from that merge on.
+    expect(eventsOf(t, run, 'merge.synced')).toEqual([
+      { target: 'main', targetHead: fixed, taskId: task.id },
+    ]);
+    const passed = store.getTask(task.id);
+    expect(passed).toMatchObject({ status: 'passed', retries: 0 });
+    expect(git(wt, 'rev-parse', `${passed.baseCommit}^1`)).toBe(base);
+    expect(git(wt, 'rev-parse', `${passed.baseCommit}^2`)).toBe(fixed);
+    expect(git(wt, 'rev-parse', `${passed.commitSha}^`)).toBe(passed.baseCommit);
+    expect(existsSync(join(wt, 'broken'))).toBe(false);
+    expect(readFileSync(join(wt, 'feature.txt'), 'utf8')).toBe('ok\n');
+    // No rework spent, nothing failed.
+    expect(outcomes(t, run)).toEqual([null, 'passed']);
+    expect(eventsOf(t, run, 'task.rework')).toEqual([]);
+    expect(waiting).toMatchObject({ baseCommit: base, error: null });
+    expect(statuses(t, run)).not.toContain('failed');
+    expect(starts(t, run)).toBe(2);
+    expect(engine.waitingForTarget(waiting)).toBeNull();
+    // Its wait ended when it started again.
+    const spans = targetWaitSpans(store.listEvents(run.id));
+    expect(spans).toHaveLength(1);
+    expect(spans[0]).toMatchObject({ taskId: task.id, stageRunId: task.stageRunId });
+    expect(spans[0]?.to).not.toBeNull();
+
+    // Merged, main has the fix and the Run's work.
+    engine.approve(run.id);
+    await t.waitStatus(run.id, 'completed');
+    expect(git(t.repoDir, 'show', 'main:feature.txt')).toBe('ok');
+    expect(git(t.repoDir, 'log', '--format=%H', 'main')).toContain(fixed);
+  });
+
+  it('keeps waiting before the task across a restart, and goes on from it once main is fixed', async () => {
+    h = await rechecking({ verifyCommands: [CHECK] });
+    const first = h;
+    commitOnMain(first.repoDir, 'broken', 'main is broken\n');
+    const run = first.run();
+    await waitedForFix(first, run);
+    const task = codingTask(first, run);
+
+    await first.close();
+    h = await rechecking({ verifyCommands: [CHECK], home: first.home, repoDir: first.repoDir });
+    const t = h;
+    const { engine, store } = t.master;
+    // main has not moved: still broken, nothing rechecked, the Run waiting on as it was.
+    expect(await engine.checkTargetHealth()).toEqual([]);
+    await delay(50);
+    expect(store.getRun(run.id).status).toBe('queued');
+    expect(t.fake.calls).toEqual([]);
+    expect(targetWaits(t, run)).toHaveLength(1);
+    expect(engine.waitingForTarget(store.getRun(run.id))).toMatchObject({
+      phase: 'verify',
+      command: CHECK,
+    });
+
+    const fixed = fixMain(t.repoDir);
+    expect(await engine.checkTargetHealth()).toEqual(['demo']);
+    await t.waitStatus(run.id, 'waiting_approval');
+    expect(eventsOf(t, run, 'merge.synced')).toEqual([
+      { target: 'main', targetHead: fixed, taskId: task.id },
+    ]);
+    expect(store.getTask(task.id)).toMatchObject({ status: 'passed', retries: 0 });
+    expect(t.fake.calls.filter((c) => c.model === 'coder')).toHaveLength(1);
+    expect(starts(t, run)).toBe(2);
+  });
+
+  it("leaves a conflict between the fix and the Run's work to the agent of the task it waited before", async () => {
+    h = await rechecking({
+      // Fails while state.txt says main is broken.
+      verifyCommands: ['! grep -q broken state.txt'],
+      // A first stage notes something where main's fix goes too.
+      workflow: `
+id: dev
+name: 测试流程
+stages:
+  - id: notes
+    name: 记录
+    kind: agent
+    agent: coder2
+    verify:
+      commands: ["true"]
+  - id: implement
+    name: 编码
+    kind: agent
+    agent: coder
+  - id: review
+    name: 评审
+    kind: review
+    agent: reviewer
+    inputs: [diff]
+    on_fail: implement
+  - id: merge
+    name: 合并
+    kind: merge
+    gate: true
+    on_reject: implement
+`,
+    });
+    const t = h;
+    const { engine, store } = t.master;
+    const base = commitOnMain(t.repoDir, 'state.txt', 'broken\n');
+    t.scripts.coder2 = (ctx) => {
+      writeFile(join(ctx.input.workdir, 'state.txt'), 'broken, noted by the Run\n');
+      return done();
+    };
+    // Resolves a conflict on state.txt it finds.
+    t.scripts.coder = (ctx) => {
+      const { workdir } = ctx.input;
+      writeFile(join(workdir, 'feature.txt'), 'ok\n');
+      if (readFileSync(join(workdir, 'state.txt'), 'utf8').includes('<<<<<<<')) {
+        writeFile(join(workdir, 'state.txt'), 'fixed, noted by the Run\n');
+      }
+      return done();
+    };
+    const run = t.run();
+    await waitedForFix(t, run);
+    const task = codingTask(t, run);
+    expect(targetWaits(t, run).at(-1)?.data).toMatchObject({ commit: base, taskId: task.id });
+
+    // main is fixed where the Run noted something: merging it conflicts.
+    writeFile(join(t.repoDir, 'state.txt'), 'fixed\n');
+    git(t.repoDir, 'commit', '-q', '-am', 'fix main');
+    const fixed = git(t.repoDir, 'rev-parse', 'HEAD');
+    expect(await engine.checkTargetHealth()).toEqual(['demo']);
+    const waiting = await t.waitStatus(run.id, 'waiting_approval');
+    const wt = waiting.worktreePath ?? '';
+
+    // Left to the coding agent as a conflict of a merge of main, which it resolved.
+    expect(eventsOf(t, run, 'merge.started')).toEqual([
+      {
+        taskId: task.id,
+        source: 'target',
+        target: 'main',
+        targetHead: fixed,
+        files: ['state.txt'],
+      },
+    ]);
+    const calls = t.fake.calls.filter((c) => c.model === 'coder');
+    expect(calls).toHaveLength(2);
+    expect(calls[1]?.prompt).toContain('state.txt');
+    expect(store.getTask(task.id)).toMatchObject({ status: 'passed', retries: 0 });
+    expect(outcomes(t, run)).toEqual([null, 'passed']);
+    expect(
+      store
+        .listChecks(run.id)
+        .filter((c) => c.kind === 'merge')
+        .map((c) => c.passed),
+    ).toEqual([true]);
+    // The task's commit is the merge of the fix, recorded as the Run's sync with main.
+    expect(eventsOf(t, run, 'merge.synced')).toEqual([
+      { target: 'main', targetHead: fixed, taskId: task.id },
+    ]);
+    expect(git(wt, 'rev-parse', 'HEAD^2')).toBe(fixed);
+    expect(readFileSync(join(wt, 'state.txt'), 'utf8')).toBe('fixed, noted by the Run\n');
+  });
+
+  it('pauses a Run at once while its failed verify command is rechecked, the recheck recording all the same', async () => {
+    const gate = join(tmpDir(), 'gate');
+    // In the recheck's worktree, holds until the test opens the gate.
+    const command = `case "$(basename "$PWD")" in trial-*) while [ ! -f '${gate}' ]; do sleep 0.02; done;; esac; ${CHECK}`;
+    h = await rechecking({ verifyCommands: [command] });
+    const t = h;
+    const { engine, store } = t.master;
+    const base = commitOnMain(t.repoDir, 'broken', 'main is broken\n');
+    const run = t.run();
+    await waitFor(
+      () => store.listChecks(run.id).some((c) => !c.passed),
+      'the verify command to fail',
+    );
+
+    const paused = await engine.pause(run.id);
+    expect(paused.status).toBe('paused');
+    writeFile(gate, '');
+    await engine.targetChecksIdle();
+    expect(brokenEvents(t).map((e) => e.data.commit)).toEqual([base]);
+    // Paused it stays, waiting for nothing, its task not sent back.
+    await delay(50);
+    expect(store.getRun(run.id).status).toBe('paused');
+    expect(targetWaits(t, run)).toEqual([]);
+    expect(eventsOf(t, run, 'task.rework')).toEqual([]);
+
+    // Resumed, it waits for main in the queue like any Run of the repo, then goes on, no rework
+    // spent.
+    engine.resume(run.id);
+    expect(await waitedForFix(t, run)).toMatchObject({ status: 'queued' });
+    fixMain(t.repoDir);
+    expect(await engine.checkTargetHealth()).toEqual(['demo']);
+    await t.waitStatus(run.id, 'waiting_approval');
+    expect(codingTask(t, run)).toMatchObject({ status: 'passed', retries: 0 });
+    expect(outcomes(t, run)).not.toContain('rework');
+    expect(leftovers(t)).toEqual([]);
   });
 
   /**
@@ -5977,6 +6256,12 @@ describe("engine: commands in a container of the repo's image", () => {
       verifyCommands: ['grep -q ok feature.txt || exit 125'],
       master: { recheckBaseline: true },
     });
+    // main passes the command, so that its recheck on the base commit finds the failure the
+    // Run's own, which a rework fixes.
+    const { repoDir } = h as Harness;
+    writeFile(join(repoDir, 'feature.txt'), 'ok\n');
+    git(repoDir, 'add', '-A');
+    git(repoDir, 'commit', '-q', '-m', 'main has feature.txt');
     let calls = 0;
     (h as Harness).scripts.coder = (ctx) => {
       writeFile(join(ctx.input.workdir, 'feature.txt'), ++calls === 1 ? 'wrong\n' : 'ok\n');
