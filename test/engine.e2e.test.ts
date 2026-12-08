@@ -4006,6 +4006,13 @@ describe('engine: a target branch broken by itself', () => {
   };
 
   const brokenEvents = (t: Harness) => t.master.store.listEventsOfType('repo.target_broken', '');
+  const fixedEvents = (t: Harness) => t.master.store.listEventsOfType('repo.target_fixed', '');
+  /** Commits main without `broken`, as a human fixing it would, and returns the commit. */
+  const fixMain = (repoDir: string) => {
+    git(repoDir, 'rm', '-q', 'broken');
+    git(repoDir, 'commit', '-q', '-m', 'fix main');
+    return git(repoDir, 'rev-parse', 'HEAD');
+  };
   const health = (t: Harness) =>
     targetBranchHealth(
       TARGET_HEALTH_EVENTS.flatMap((type) => t.master.store.listEventsOfType(type, '')),
@@ -4163,6 +4170,124 @@ describe('engine: a target branch broken by itself', () => {
     ]);
     expect(health(h)).toMatchObject({ status: 'broken', phase: 'setup', command: CHECK });
     expect(leftovers(h)).toEqual([]);
+  });
+
+  it('records repo.target_fixed once the target branch moves on to a commit the command passes on', async () => {
+    const log = join(tmpDir(), 'checks.log');
+    const command = logged(log, CHECK);
+    h = await harness({ verifyCommands: [command] });
+    const base = commitOnMain(h.repoDir, 'broken', 'main is broken\n');
+    h.scripts.coder = fixingCoder(false);
+    const run = h.run();
+    await h.waitStatus(run.id, 'waiting_approval');
+    await h.master.engine.targetChecksIdle();
+    const [broken] = brokenEvents(h);
+    expect(broken?.data.commit).toBe(base);
+    expect(rechecksLogged(log)).toHaveLength(1);
+
+    // main has not moved: nothing is rechecked.
+    expect(await h.master.engine.checkTargetHealth()).toEqual([]);
+    expect(rechecksLogged(log)).toHaveLength(1);
+
+    // A human fixes main: the command runs again on its new head, and passes.
+    const fixed = fixMain(h.repoDir);
+    expect(await h.master.engine.checkTargetHealth()).toEqual(['demo']);
+    expect(rechecksLogged(log)).toHaveLength(2);
+    const events = fixedEvents(h);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      runId: null,
+      data: { repo: 'demo', commit: fixed, brokenAt: broken?.ts },
+    });
+    expect(health(h)).toEqual({ status: 'ok' });
+    expect(leftovers(h)).toEqual([]);
+
+    // Once fixed, nothing is rechecked any more, and nothing more recorded.
+    commitOnMain(h.repoDir, 'other.txt', 'other\n');
+    expect(await h.master.engine.checkTargetHealth()).toEqual([]);
+    expect(rechecksLogged(log)).toHaveLength(2);
+    expect(fixedEvents(h)).toHaveLength(1);
+    expect(brokenEvents(h)).toHaveLength(1);
+  });
+
+  it('records nothing more while the target branch moves on still broken, rechecking each head once', async () => {
+    const log = join(tmpDir(), 'checks.log');
+    const command = logged(log, CHECK);
+    h = await harness({ verifyCommands: [command] });
+    const base = commitOnMain(h.repoDir, 'broken', 'main is broken\n');
+    h.scripts.coder = fixingCoder(false);
+    const run = h.run();
+    await h.waitStatus(run.id, 'waiting_approval');
+    await h.master.engine.targetChecksIdle();
+    expect(rechecksLogged(log)).toHaveLength(1);
+
+    // main moves on, still broken: rechecked there, and still broken as it was found.
+    commitOnMain(h.repoDir, 'other.txt', 'other\n');
+    expect(await h.master.engine.checkTargetHealth()).toEqual([]);
+    expect(rechecksLogged(log)).toHaveLength(2);
+    // The same head is not rechecked again.
+    expect(await h.master.engine.checkTargetHealth()).toEqual([]);
+    expect(rechecksLogged(log)).toHaveLength(2);
+
+    expect(brokenEvents(h).map((e) => e.data.commit)).toEqual([base]);
+    expect(fixedEvents(h)).toEqual([]);
+    expect(health(h)).toMatchObject({ status: 'broken', commit: base, command });
+    expect(leftovers(h)).toEqual([]);
+  });
+
+  it('looks again by itself while a target branch is broken', async () => {
+    h = await harness({ verifyCommands: [CHECK], master: { targetHealthCheckMs: 20 } });
+    const t = h;
+    commitOnMain(t.repoDir, 'broken', 'main is broken\n');
+    t.scripts.coder = fixingCoder(false);
+    const run = t.run();
+    await t.waitStatus(run.id, 'waiting_approval');
+    await t.master.engine.targetChecksIdle();
+    expect(brokenEvents(t)).toHaveLength(1);
+
+    const fixed = fixMain(t.repoDir);
+    await waitFor(() => fixedEvents(t).length > 0, 'repo.target_fixed');
+    expect(fixedEvents(t).map((e) => e.data.commit)).toEqual([fixed]);
+    expect(health(t)).toEqual({ status: 'ok' });
+  });
+
+  it('records no repo.target_broken for a Run that went on from a commit since fixed', async () => {
+    h = await harness({ verifyCommands: [CHECK] });
+    const t = h;
+    const base = commitOnMain(t.repoDir, 'broken', 'main is broken\n');
+    t.scripts.coder = fixingCoder(false);
+    const a = t.run('第一个');
+    await t.waitStatus(a.id, 'waiting_approval');
+    await t.master.engine.targetChecksIdle();
+    expect(brokenEvents(t)).toHaveLength(1);
+    await t.master.engine.cancel(a.id);
+
+    // The next Run starts from the broken commit; main is fixed while it codes.
+    const fixing = fixingCoder(false);
+    let started = false;
+    let release = () => {};
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    t.scripts.coder = async (ctx) => {
+      started = true;
+      await released;
+      return fixing(ctx);
+    };
+    const b = t.run('第二个');
+    await waitFor(() => started, 'the coder to start');
+    expect(t.master.store.getRun(b.id).baseCommit).toBe(base);
+    fixMain(t.repoDir);
+    expect(await t.master.engine.checkTargetHealth()).toEqual(['demo']);
+    release();
+    await t.waitStatus(b.id, 'waiting_approval');
+    await t.master.engine.targetChecksIdle();
+
+    // Its check failed on what was broken then, which says nothing of main now.
+    expect(outcomes(t, b)).toEqual(['rework', 'passed']);
+    expect(brokenEvents(t)).toHaveLength(1);
+    expect(fixedEvents(t)).toHaveLength(1);
+    expect(health(t)).toEqual({ status: 'ok' });
   });
 });
 

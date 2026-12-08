@@ -165,6 +165,11 @@ export interface MasterOptions {
    */
   dirtyTargetCheckMs?: number;
   /**
+   * How often, while a repo's target branch is broken by itself, the engine looks whether it has
+   * moved on to a commit that fixes it (tests shorten it).
+   */
+  targetHealthCheckMs?: number;
+  /**
    * Language of the default config files written on first start (the CLI passes the system's);
    * omitted = the default. After that, config.yaml's `language` is the one in use.
    */
@@ -467,6 +472,7 @@ export class Master {
       agentUnreachableNotifyAfterMs: opts.agentUnreachableNotifyAfterMs,
       agentQuotaNotifyAfterMs: opts.agentQuotaNotifyAfterMs,
       dirtyTargetCheckMs: opts.dirtyTargetCheckMs,
+      targetHealthCheckMs: opts.targetHealthCheckMs,
       nodeMissing,
     });
     const installDir = opts.installDir ?? null;

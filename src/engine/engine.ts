@@ -68,6 +68,7 @@ import {
   TARGET_HEALTH_EVENTS,
   type TargetBrokenEventData,
   type TargetBrokenPhase,
+  type TargetFixedEventData,
   type TargetHealth,
   targetBranchHealth,
   targetBrokenTail,
@@ -125,6 +126,7 @@ import {
   type BlockInfo,
   type ContainerProblemKind,
   type DiscussionEntry,
+  type EventRow,
   FINISHED_RUN_STATUSES,
   type HostPlatform,
   type ReplyEntry,
@@ -293,6 +295,12 @@ export interface EngineDeps {
    */
   dirtyTargetCheckMs?: number;
   /**
+   * How often, while a repo's target branch is broken by itself, the engine looks whether it has
+   * moved on, to run the command that broke it again on its new head; default
+   * `TARGET_HEALTH_CHECK_MS`.
+   */
+  targetHealthCheckMs?: number;
+  /**
    * Whether the node the Master runs on is gone (deleted by a version manager); checked before
    * setup and verify commands run. Default: never.
    */
@@ -340,6 +348,13 @@ const MAX_TIMER_MS = 3_600_000;
  * again whether a human has committed or discarded them, to go on merging by themselves.
  */
 export const DIRTY_TARGET_CHECK_MS = 60_000;
+
+/**
+ * How often, while a repo's target branch is broken by itself (`targetBranchHealth`), the engine
+ * looks whether the branch has moved on (a merge, a pull, a pull request merged on the platform)
+ * and runs the command that broke it again on its new head (`checkTargetHealth`).
+ */
+export const TARGET_HEALTH_CHECK_MS = 60_000;
 
 /**
  * How often Runs blocked on the environment (`environment`: a command could not find its
@@ -821,6 +836,17 @@ export class Engine {
   private dirtyTimer: ReturnType<typeof setTimeout> | undefined;
   /** The `checkDirtyTargets` in progress (or the last one); the next waits for it. */
   private dirtyCheck: Promise<unknown> = Promise.resolve();
+  /** Wakes `checkTargetHealth` while some repo's target branch is broken by itself. */
+  private healthTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The `checkTargetHealth` in progress (or the last one); the next waits for it. */
+  private healthCheck: Promise<unknown> = Promise.resolve();
+  /**
+   * What `checkTargetHealth` last rechecked of each broken repo, by repo id: the command that
+   * broke it on the head its target branch had then (`baselineRecheckKey`), and whether that told
+   * anything. A told one is not rechecked until the branch moves on or the repo breaks otherwise;
+   * one that could not tell is rechecked at the next check, and warned of once.
+   */
+  private readonly healthChecked = new Map<string, { key: string; told: boolean }>();
   /** Wakes `checkEnvironment` while Runs wait for a program missing from the environment. */
   private envTimer: ReturnType<typeof setTimeout> | undefined;
   /** `checkEnvironment({ all: true })` could not run yet (the work switch was off). */
@@ -959,6 +985,8 @@ export class Engine {
     this.checkEnvironment({ all: true });
     this.kick();
     void this.checkDirtyTargets();
+    // A target branch broken when the last Master stopped may have moved on since.
+    void this.checkTargetHealth();
   }
 
   /**
@@ -1033,6 +1061,8 @@ export class Engine {
     this.replyTimer = undefined;
     clearTimeout(this.dirtyTimer);
     this.dirtyTimer = undefined;
+    clearTimeout(this.healthTimer);
+    this.healthTimer = undefined;
     clearTimeout(this.envTimer);
     this.envTimer = undefined;
     clearTimeout(this.limitTimer);
@@ -1049,6 +1079,7 @@ export class Engine {
       this.stopActive(),
       this.rechecks.stop(),
       this.targetChecksIdle(),
+      this.healthCheck,
       this.sweeping?.catch(() => {}),
       this.sweepingGroups?.catch(() => {}),
       this.sweepingTmpDirs?.catch(() => {}),
@@ -1503,6 +1534,7 @@ export class Engine {
       this.checkEnvironment();
       this.kick();
       void this.checkDirtyTargets();
+      void this.checkTargetHealth();
     }
     return this.store.working;
   }
@@ -2777,9 +2809,42 @@ export class Engine {
    * Whether the target branch of the repo named `repoName` is broken by itself now: by its
    * `repo.target_broken` and `repo.target_fixed` (`targetBranchHealth`), read from the store.
    */
-  private targetHealth(repoName: string): TargetHealth {
-    const events = TARGET_HEALTH_EVENTS.flatMap((type) => this.store.listEventsOfType(type, ''));
+  private targetHealth(repoName: string, events = this.targetHealthEvents()): TargetHealth {
     return targetBranchHealth(events, repoName);
+  }
+
+  /** Every repo's `repo.target_broken` and `repo.target_fixed` (`TARGET_HEALTH_EVENTS`). */
+  private targetHealthEvents(): EventRow[] {
+    return TARGET_HEALTH_EVENTS.flatMap((type) => this.store.listEventsOfType(type, ''));
+  }
+
+  /**
+   * Whether the target branch of `repo` was found fixed (`repo.target_fixed`, the latest of its
+   * health events) on a later commit than `commit`, one still on the branch: a Run that started
+   * from `commit` before that failed on what was fixed since, and its recheck says nothing of the
+   * branch now. False when git cannot tell.
+   */
+  private async fixedSince(repo: Repo, commit: string): Promise<boolean> {
+    const events = this.targetHealthEvents();
+    if (this.targetHealth(repo.name, events).status !== 'ok') return false;
+    let fixedOn: string | undefined;
+    let latest = -1;
+    for (const e of events) {
+      if (e.type !== 'repo.target_fixed' || e.id <= latest || e.data.repo !== repo.name) continue;
+      if (typeof e.data.commit !== 'string') continue;
+      fixedOn = e.data.commit;
+      latest = e.id;
+    }
+    if (!fixedOn || fixedOn === commit) return false;
+    try {
+      const head = await revParse(repo.path, repo.targetBranch);
+      return (
+        (await isAncestor(repo.path, commit, fixedOn)) &&
+        (await isAncestor(repo.path, fixedOn, head))
+      );
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -2789,9 +2854,11 @@ export class Engine {
    * clean worktree of it (`rechecks`), to tell whether the target branch is broken by itself.
    * When it fails there as well, `repo.target_broken` is recorded (`recordTargetBroken`). Nothing
    * is recorded when it passes there (the rechecks keep that), nor when the recheck cannot tell
-   * or the Master stops. Not rechecked when the repo is known broken on that commit by that
-   * command already (`targetBranchHealth`), so that a Master that restarted does not recheck it.
-   * The Run goes on as it would without it. Never rejects: what goes wrong is only warned of.
+   * or the Master stops, nor when the branch was found fixed on a later commit while the Run
+   * went on from the broken one (`fixedSince`). Not rechecked when the repo is known broken on
+   * that commit by that command already (`targetBranchHealth`), so that a Master that restarted
+   * does not recheck it. The Run goes on as it would without it. Never rejects: what goes wrong
+   * is only warned of.
    */
   private recheckBaseline(
     run: Pick<Run, 'id' | 'repoId'>,
@@ -2832,6 +2899,8 @@ export class Engine {
       throw err;
     }
     if (this.stopping || result.passed) return;
+    if (await this.fixedSince(repo, commit)) return;
+    if (this.stopping) return;
     this.recordTargetBroken(repoId, commit, result);
   }
 
@@ -2862,6 +2931,135 @@ export class Engine {
       };
       this.store.event(null, 'repo.target_broken', { ...data });
     });
+    // From now on, whether the branch moves on to a commit that fixes it.
+    this.scheduleTargetHealthCheck();
+  }
+
+  /**
+   * Whether the target branches broken by themselves have been fixed. For each registered repo
+   * whose target branch is broken (`targetBranchHealth`), once the branch has moved on (a Run's
+   * merge, a pull, a pull request merged on the platform: whatever moved it), the command that
+   * broke it runs again on the branch's new head (`rechecks`: all setup commands, then a verify
+   * command when they passed). When it passes there, `repo.target_fixed` is recorded with that
+   * head and the time the branch was found broken. When it fails there still, nothing is recorded
+   * (the repo stays broken as it was found) and that head is not rechecked for it again. Not
+   * rechecked on the commit it was found broken on, nor while the work switch is off; switching
+   * it on checks again. While some repo stays broken, it checks again every
+   * `TARGET_HEALTH_CHECK_MS`. One check at a time: a call during a check runs after it. Returns
+   * the names of the repos found fixed. Never rejects.
+   */
+  checkTargetHealth(): Promise<string[]> {
+    const check = this.healthCheck.then(() => this.recheckTargetHealth());
+    this.healthCheck = check;
+    return check;
+  }
+
+  /** `checkTargetHealth` itself; never rejects, so that a timer can start it. */
+  private async recheckTargetHealth(): Promise<string[]> {
+    clearTimeout(this.healthTimer);
+    this.healthTimer = undefined;
+    const fixed: string[] = [];
+    try {
+      for (const repo of this.store.listRepos()) {
+        if (this.stopping || !this.store.working) break;
+        if (await this.recheckTargetOf(repo)) fixed.push(repo.name);
+      }
+      // Forget the repos removed meanwhile.
+      const ids = new Set(this.store.listRepos().map((r) => r.id));
+      for (const id of this.healthChecked.keys()) if (!ids.has(id)) this.healthChecked.delete(id);
+      this.scheduleTargetHealthCheck();
+    } catch {
+      // The store failed (e.g. the Master is shutting down): the next Master checks again.
+    }
+    return fixed;
+  }
+
+  /**
+   * `checkTargetHealth` of one repo: whether its target branch was found fixed now. A recheck
+   * that cannot tell (`BaselineRecheckUndecided`: a program missing, the worktree not made, ...)
+   * is warned of once, and runs again at the next check. Throws only when the store fails.
+   */
+  private async recheckTargetOf(repo: Repo): Promise<boolean> {
+    const health = this.targetHealth(repo.name);
+    if (health.status !== 'broken') {
+      this.healthChecked.delete(repo.id);
+      return false;
+    }
+    // When git cannot read the branch (gone, or the repo moved), the next check tries again.
+    const head = await revParse(repo.path, repo.targetBranch).catch(() => null);
+    if (this.stopping || !head || head === health.commit) return false;
+    const { phase, command } = health;
+    // What was found broken, and on which head it is rechecked: the repo found broken otherwise
+    // since is rechecked anew, on the same head too.
+    const key = JSON.stringify([health.since, health.commit, phase, command, head]);
+    const last = this.healthChecked.get(repo.id);
+    if (last?.key === key && last.told) return false;
+    let result: BaselineRecheckResult;
+    try {
+      result = await this.rechecks.recheck(repo, { commit: head, phase, command });
+    } catch (err) {
+      if (this.stopping) return false;
+      if (last?.key !== key) {
+        console.warn(
+          t({
+            zh: `[复核] 仓库 ${repo.name} 的目标分支 ${repo.targetBranch} 坏着，没能在它新的头提交 ${head} 上复跑 \`${command}\`，之后的检查会再试：${errorMessage(err)}`,
+            en: `[recheck] Repo ${repo.name}'s target branch ${repo.targetBranch} is broken, and \`${command}\` could not run again on its new head ${head}; the next checks will try again: ${errorMessage(err)}`,
+          }),
+        );
+      }
+      this.healthChecked.set(repo.id, { key, told: false });
+      return false;
+    }
+    if (this.stopping) return false;
+    this.healthChecked.set(repo.id, { key, told: true });
+    // Still broken on the new head: as it was found, nothing more to record.
+    if (!result.passed) return false;
+    return this.recordTargetFixed(repo, head, health);
+  }
+
+  /**
+   * Records `repo.target_fixed`: the command that broke `repo`'s target branch, as `broken` says
+   * (read by `checkTargetHealth` before it rechecked), passed on `commit`, the branch's new head.
+   * Not recorded when the repo's health changed meanwhile: found fixed already, or broken
+   * otherwise since (a Run's recheck recorded another `repo.target_broken`), of which the recheck
+   * says nothing. Whether it was recorded.
+   */
+  private recordTargetFixed(
+    repo: Repo,
+    commit: string,
+    broken: Extract<TargetHealth, { status: 'broken' }>,
+  ): boolean {
+    return this.store.tx(() => {
+      const now = this.targetHealth(repo.name);
+      if (
+        now.status !== 'broken' ||
+        now.since !== broken.since ||
+        now.commit !== broken.commit ||
+        now.phase !== broken.phase ||
+        now.command !== broken.command
+      ) {
+        return false;
+      }
+      const data: TargetFixedEventData = { repo: repo.name, commit, brokenAt: broken.since };
+      this.store.event(null, 'repo.target_fixed', { ...data });
+      return true;
+    });
+  }
+
+  /** Check again in `TARGET_HEALTH_CHECK_MS` while some repo's target branch is broken. */
+  private scheduleTargetHealthCheck(): void {
+    if (this.stopping || this.healthTimer) return;
+    const events = this.targetHealthEvents();
+    const broken = this.store
+      .listRepos()
+      .some((r) => this.targetHealth(r.name, events).status === 'broken');
+    if (!broken) return;
+    const timer = setTimeout(
+      () => void this.checkTargetHealth(),
+      this.deps.targetHealthCheckMs ?? TARGET_HEALTH_CHECK_MS,
+    );
+    timer.unref();
+    this.healthTimer = timer;
   }
 
   private startStage(run: Run, stageId: string, feedback: string | null): StageRun {
