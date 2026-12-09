@@ -40,10 +40,16 @@ import {
 } from '../src/engine/contracts.js';
 import { AGENT_RETRY_BACKOFF, attemptEventsPath, InvalidStateError } from '../src/engine/engine.js';
 import { targetWaitSpans } from '../src/engine/times.js';
-import { LABELS, RETRIES_EXHAUSTED_MARKER } from '../src/github/issues.js';
+import {
+  codeBlock,
+  LABELS,
+  parseTargetRepair,
+  RETRIES_EXHAUSTED_MARKER,
+} from '../src/github/issues.js';
 import type { PrReworkKind } from '../src/github/pr-rework.js';
 import { MIN_SECRET_LENGTH } from '../src/github/redact.js';
 import { runDigest } from '../src/github/scout.js';
+import type { HostCheck } from '../src/host/code-host.js';
 import { setLang } from '../src/i18n.js';
 import { noticeFor } from '../src/notify/notice.js';
 import { NotFoundError } from '../src/store/store.js';
@@ -67,6 +73,7 @@ import {
   FAKE_DOCKER_MISSING_IMAGE,
   type FakeDocker,
   FakeGitHub,
+  FakeGitLab,
   fakeDocker,
   git,
   type Harness,
@@ -6026,6 +6033,363 @@ ${source}:
 
       it('heals itself all the same when the Master restarts while the Runs wait', () =>
         selfHeals(name, true));
+    });
+
+    describe.each(['github', 'gitlab'] as const)('broken by its CI on %s', (platform) => {
+      const hostName = platform === 'github' ? 'GitHub' : 'GitLab';
+      /**
+       * demo's requirements from `platform`: its target branch pushed there (deliver: push), the CI
+       * of the commit it points at followed as the branch's health (watch_ci), auto-accept taking
+       * low risks, Runs merging without a human, and the system channel on, so that what is
+       * notified shows.
+       */
+      const config = `
+notify:
+  system: true
+${platform}:
+  repos:
+    demo:
+${platform === 'gitlab' ? '      issues_repo: grp/sub/demo\n' : ''}      template: dev
+      push: true
+      deliver: push
+      watch_ci: true
+      auto_accept:
+        max_risk: low
+      auto_merge: true
+`;
+      /** A CI check of the commit, as the platform words and links it. */
+      const check = (name: string, state: 'passed' | 'failed' | 'running'): HostCheck => {
+        const words =
+          platform === 'github'
+            ? { passed: 'SUCCESS', failed: 'FAILURE' }
+            : { passed: 'success', failed: 'failed' };
+        return {
+          name,
+          done: state !== 'running',
+          failed: state === 'failed',
+          conclusion: state === 'running' ? null : words[state],
+          url:
+            platform === 'github'
+              ? `https://github.com/me/demo/actions/runs/${name}`
+              : `https://gitlab.com/grp/sub/demo/-/jobs/${name}`,
+        };
+      };
+      const red = [check('lint', 'passed'), check('test', 'failed')];
+      const green = [check('lint', 'passed'), check('test', 'passed')];
+      /** The failed check as the records, the waits and the notices link it. */
+      const { name, url, conclusion } = check('test', 'failed');
+      const failedCheck = { name, url, conclusion };
+      /** What CI wrote in the failed check's log, and the end of it the records keep. */
+      const LOG = '> npm test\nFAIL test/main.test.ts\nmain must not have the file broken\n';
+      const outputTail = `test: ${failedCheck.conclusion} ${failedCheck.url}\n${LOG.trimEnd()}`;
+      /** What the platform's CI recorded of the target branch, oldest first. */
+      const ciRecorded = (t: Harness) =>
+        t.master.store
+          .listGlobalEventsOfType('repo.target_ci')
+          .map((e) => [e.data.commit, e.data.state]);
+
+      /**
+       * A Master whose repo's requirements come from a fake `platform`, the fixing Run's coder held
+       * until `fixing` opens. One requirement is queued, accepted by a human; then a commit lands
+       * on main that its CI on the platform fails, though no command on this machine does (its
+       * verify command passes); a second requirement is taken while it is red. Returns once both
+       * Runs wait for main to be fixed and the Run of the requirement filed to fix it is at work.
+       */
+      const brokenByCi = async () => {
+        const host = platform === 'github' ? new FakeGitHub() : new FakeGitLab();
+        const sent: string[] = [];
+        const told = () => sent.filter((title) => title.startsWith('目标分支'));
+        let ready = (_: Harness) => {};
+        const opened = new Promise<Harness>((resolve) => {
+          ready = resolve;
+        });
+        const fixing = gate();
+        const t = await rechecking({
+          config,
+          ...(platform === 'github' ? { github: host } : { gitlab: host }),
+          verifyCommands: ['true'],
+          scripts: { coder: coder(opened, fixing.opened), reviewer: () => review() },
+          master: { notice: (title) => sent.push(title) },
+        });
+        ready(t);
+        h = t;
+        const bridge = platform === 'github' ? t.master.issues : t.master.gitlabIssues;
+        /** Looks at the platform as the bridge's timer would. */
+        const poll = async () => {
+          await bridge.sync();
+          await bridge.poll();
+        };
+        const take = async (title: string) => {
+          const issue = host.add({ title, body: `加一个文件：${title}`, labels: [LABELS.ready] });
+          await poll();
+          return issueRun(t, issue.number);
+        };
+
+        // The first requirement is queued; then main gets a commit its CI fails.
+        t.master.engine.hold(true);
+        const a = await take('加第一个文件');
+        const brokenCommit = commitOnMain(t.repoDir, 'broken', 'main is broken\n');
+        host.setCommitChecks(brokenCommit, red);
+        host.setCheckLog('test', LOG);
+        await poll();
+        expect(host.pushes.at(-1)).toBe(brokenCommit);
+        await waitFor(() => fixOf(t) !== undefined, 'the Run of the issue to fix main');
+        t.master.engine.hold(false);
+        const fix = fixOf(t) as Run;
+        await waitFor(() => targetWaits(t, a).length > 0, 'the first Run to wait for main');
+        await waitFor(() => outcomes(t, fix).length === 1, "the fixing Run's coder to start");
+        // Another requirement taken while it is red waits too.
+        const b = await take('加第二个文件');
+        await waitFor(() => targetWaits(t, b).length > 0, 'the second Run to wait for main');
+        await t.master.engine.targetChecksIdle();
+
+        const [broken] = brokenEvents(t);
+        const since = broken?.ts as string;
+        const { engine, store } = t.master;
+        // Found broken once, by the platform's CI: its failed check, linked, and its log's end.
+        expect(brokenEvents(t).map((e) => e.data)).toEqual([
+          {
+            repo: 'demo',
+            commit: brokenCommit,
+            phase: 'ci',
+            command: 'test',
+            outputTail,
+            platform,
+            checks: [failedCheck],
+          },
+        ]);
+        expect(ciRecorded(t).at(-1)).toEqual([brokenCommit, 'failed']);
+        expect(health(t)).toMatchObject({
+          status: 'broken',
+          commit: brokenCommit,
+          phase: 'ci',
+          since,
+        });
+        expect(fixedEvents(t)).toEqual([]);
+        // Neither Run started: each waits for the fix in the queue, its wait recorded once with
+        // the platform and the failed check.
+        const wait = {
+          repo: 'demo',
+          commit: brokenCommit,
+          phase: 'ci',
+          command: 'test',
+          since,
+          platform,
+          checks: [failedCheck],
+        };
+        for (const run of [a, b]) {
+          expect(store.getRun(run.id)).toMatchObject({ status: 'queued', error: null });
+          expect(starts(t, run)).toBe(0);
+          expect(outcomes(t, run)).toEqual([]);
+          expect(targetWaits(t, run).map((e) => e.data)).toEqual([wait]);
+          expect(engine.waitingForTarget(store.getRun(run.id))).toEqual(wait);
+        }
+        // The issue to fix it, filed once and accepted without a human: its Run is at work, waiting
+        // for nothing, and is told what the CI said.
+        expect(store.getRun(fix.id)).toMatchObject({ fixesTarget: true, status: 'running' });
+        expect(fix.issue).toMatchObject({ auto: true, attempt: 1 });
+        expect(targetWaits(t, fix)).toEqual([]);
+        const repair = host.get(fix.issue?.number ?? 0);
+        expect(filed(t)).toEqual([
+          {
+            repo: 'demo',
+            brokenAt: since,
+            commit: brokenCommit,
+            phase: 'ci',
+            command: 'test',
+            source: platform,
+            issue: { number: repair.number, url: repair.url },
+            auto: true,
+            platform,
+            checks: [failedCheck],
+          },
+        ]);
+        expect(repair.labels).toEqual(expect.arrayContaining([LABELS.proposal, LABELS.auto]));
+        expect(repair.title).toBe(`修复目标分支：CI 在 ${brokenCommit.slice(0, 8)} 上失败（test）`);
+        expect(parseTargetRepair(repair.body)).toEqual({ brokenAt: since, commit: brokenCommit });
+        expect(repair.body).toContain(codeBlock(outputTail));
+        expect(repair.body).toContain('这是代码平台（GitHub 或 GitLab）上跑的 CI 失败了');
+        expect(host.issues.size).toBe(3);
+        expect(store.listRuns()).toHaveLength(3);
+        // Told once that main's CI failed; the issue accepted at once asks nothing of a human.
+        expect(told()).toEqual([`目标分支在 ${hostName} 上的 CI 没通过：demo`]);
+        const [filedEvent] = store.listEventsOfType('repo.target_repair_filed', '');
+        expect(filedEvent && noticeFor(filedEvent, undefined)).toBeNull();
+        return { t, host, poll, fixing, told, a, b, fix, repair, brokenCommit, since };
+      };
+
+      it('heals itself: the Runs wait, the issue to fix main is filed and its Run merged and pushed, the CI passes on it, they go on, each way told once', async () => {
+        const { t, host, poll, fixing, told, a, b, fix, repair, brokenCommit, since } =
+          await brokenByCi();
+        const { store } = t.master;
+
+        // The fix is merged and pushed; the platform's CI has yet to pass on it: main is broken
+        // still, and the Runs wait on.
+        fixing.open();
+        await t.waitStatus(fix.id, 'completed');
+        await poll();
+        const fixed = git(t.repoDir, 'rev-parse', 'main');
+        expect(fixed).not.toBe(brokenCommit);
+        expect(host.pushes.at(-1)).toBe(fixed);
+        host.setCommitChecks(fixed, [check('lint', 'passed'), check('test', 'running')]);
+        await poll();
+        expect(ciRecorded(t).at(-1)).toEqual([fixed, 'pending']);
+        expect(fixedEvents(t)).toEqual([]);
+        expect(health(t)).toMatchObject({ status: 'broken', commit: brokenCommit, since });
+        for (const run of [a, b]) {
+          expect(store.getRun(run.id).status).toBe('queued');
+          expect(starts(t, run)).toBe(0);
+        }
+        // Its issue is closed as done, by its Run that merged and pushed the fix.
+        await waitFor(() => host.get(repair.number).state === 'closed', 'the issue to fix main');
+        expect(host.get(repair.number).stateReason).toBe('completed');
+
+        // The CI passes on it: main is found fixed and told so, and both Runs go on from it.
+        host.setCommitChecks(fixed, green);
+        await poll();
+        expect(fixedEvents(t).map((e) => e.data)).toEqual([
+          { repo: 'demo', commit: fixed, brokenAt: since, phase: 'ci', platform, waiting: 2 },
+        ]);
+        expect(health(t)).toEqual({ status: 'ok' });
+        for (const run of [a, b]) await t.waitStatus(run.id, 'completed');
+        await t.master.engine.targetChecksIdle();
+        await poll();
+
+        expect(brokenEvents(t)).toHaveLength(1);
+        expect(fixedEvents(t)).toHaveLength(1);
+        expect(ciRecorded(t).at(-1)).toEqual([git(t.repoDir, 'rev-parse', 'main'), 'none']);
+        // Fixed by the fixing Run's merge, before either Run's work: nothing cancelled or closed
+        // as no longer needed.
+        const filesOn = (commit: string) =>
+          git(t.repoDir, 'ls-tree', '--name-only', commit).split('\n');
+        expect(filesOn(fixed)).not.toContain('broken');
+        expect(filesOn(fixed)).not.toContain(featureOf(a));
+        expect(filesOn(fixed)).not.toContain(featureOf(b));
+        expect(git(t.repoDir, 'merge-base', brokenCommit, fixed)).toBe(brokenCommit);
+        expect(store.listEventsOfType(TARGET_REPAIR_CANCELLED_EVENT, '')).toEqual([]);
+        expect(store.listEventsOfType(TARGET_REPAIR_CLOSED_EVENT, '')).toEqual([]);
+        expect(outcomes(t, fix)).toEqual(['passed']);
+        // Both started from main fixed, neither spending a rework, and merged.
+        for (const run of [a, b]) {
+          const now = store.getRun(run.id);
+          expect(now.error).toBeNull();
+          expect(git(t.repoDir, 'merge-base', fixed, now.baseCommit ?? '')).toBe(fixed);
+          expect(starts(t, run)).toBe(1);
+          expect(outcomes(t, run)).toEqual(['passed']);
+          expect(codingTask(t, run)).toMatchObject({ status: 'passed', retries: 0 });
+          expect(statuses(t, run)).not.toContain('failed');
+          expect(targetWaits(t, run)).toHaveLength(1);
+        }
+        const onMain = filesOn('main');
+        expect(onMain).toEqual(expect.arrayContaining([featureOf(a), featureOf(b)]));
+        expect(onMain).not.toContain('broken');
+        expect(host.pushes.at(-1)).toBe(git(t.repoDir, 'rev-parse', 'main'));
+
+        // Every issue got through at its first attempt and is closed as done, the one to fix main
+        // filed once.
+        await waitFor(
+          () => [...host.issues.values()].every((issue) => issue.state === 'closed'),
+          'every issue to close',
+        );
+        for (const issue of host.issues.values()) expect(issue.stateReason).toBe('completed');
+        for (const run of [a, b, fix]) {
+          expect(store.listRuns().filter((r) => r.issue?.number === run.issue?.number)).toEqual([
+            expect.objectContaining({ id: run.id, issue: expect.objectContaining({ attempt: 1 }) }),
+          ]);
+        }
+        expect(filed(t)).toHaveLength(1);
+        expect(host.issues.size).toBe(3);
+        expect(store.listRuns()).toHaveLength(3);
+        // Told once each way.
+        expect(told()).toEqual([
+          `目标分支在 ${hostName} 上的 CI 没通过：demo`,
+          '目标分支又好了：demo',
+        ]);
+        expect(leftovers(t)).toEqual([]);
+      });
+
+      it('cancels the fixing Run and closes its issue when a human pushes a fix that the CI passes, and the Runs go on', async () => {
+        const { t, host, poll, told, a, b, fix, repair, brokenCommit, since } = await brokenByCi();
+        const { store } = t.master;
+
+        // A human pushes a fix to the platform themselves, which its CI passes, while the fixing
+        // Run is still at work.
+        git(t.repoDir, 'checkout', '-q', '-b', 'hotfix');
+        git(t.repoDir, 'rm', '-q', 'broken');
+        git(t.repoDir, 'commit', '-q', '-m', 'fix the CI');
+        const fixed = git(t.repoDir, 'rev-parse', 'HEAD');
+        git(t.repoDir, 'checkout', '-q', 'main');
+        host.remoteHead = fixed;
+        host.setCommitChecks(fixed, green);
+        await poll();
+
+        // Pulled, and found fixed by the CI on it: the fixing Run, no longer needed, is cancelled
+        // before the Runs waiting go on.
+        expect(git(t.repoDir, 'rev-parse', 'main')).toBe(fixed);
+        expect(ciRecorded(t).at(-1)).toEqual([fixed, 'passed']);
+        expect(fixedEvents(t).map((e) => e.data)).toEqual([
+          { repo: 'demo', commit: fixed, brokenAt: since, phase: 'ci', platform, waiting: 2 },
+        ]);
+        expect(health(t)).toEqual({ status: 'ok' });
+        expect(store.getRun(fix.id).status).toBe('cancelled');
+        expect(eventsOf(t, fix, TARGET_REPAIR_CANCELLED_EVENT)).toEqual([
+          { repo: 'demo', reason: 'target_fixed', brokenAt: since, commit: fixed },
+        ]);
+
+        // Its issue is closed as no longer needed, saying so and that its Run was cancelled.
+        await waitFor(() => host.get(repair.number).state === 'closed', 'the issue to fix main');
+        expect(host.get(repair.number).stateReason).toBe('not_planned');
+        const said = host.get(repair.number).comments.at(-1) ?? '';
+        expect(said).toContain(`已经在提交 \`${fixed.slice(0, 8)}\` 上修好了`);
+        expect(said).toContain(`它的 Run \`${fix.id}\` 已取消`);
+        const closed = store.listEventsOfType(TARGET_REPAIR_CLOSED_EVENT, '');
+        expect(closed.map((e) => e.data)).toEqual([
+          expect.objectContaining({
+            repo: 'demo',
+            brokenAt: since,
+            commit: fixed,
+            issue: { number: repair.number, url: repair.url },
+            runId: fix.id,
+          }),
+        ]);
+
+        // Both Runs start from the human's fix and merge.
+        for (const run of [a, b]) await t.waitStatus(run.id, 'completed');
+        await t.master.engine.targetChecksIdle();
+        await poll();
+        for (const run of [a, b]) {
+          const now = store.getRun(run.id);
+          expect(now.error).toBeNull();
+          expect(git(t.repoDir, 'merge-base', fixed, now.baseCommit ?? '')).toBe(fixed);
+          expect(starts(t, run)).toBe(1);
+          expect(outcomes(t, run)).toEqual(['passed']);
+          expect(targetWaits(t, run)).toHaveLength(1);
+        }
+        const onMain = git(t.repoDir, 'ls-tree', '--name-only', 'main').split('\n');
+        expect(onMain).toEqual(expect.arrayContaining([featureOf(a), featureOf(b)]));
+        expect(onMain).not.toContain('broken');
+        expect(git(t.repoDir, 'merge-base', brokenCommit, 'main')).toBe(brokenCommit);
+        expect(host.pushes.at(-1)).toBe(git(t.repoDir, 'rev-parse', 'main'));
+        for (const run of [a, b]) {
+          await waitFor(
+            () => host.get(run.issue?.number ?? 0).state === 'closed',
+            "the Run's issue to close",
+          );
+          expect(host.get(run.issue?.number ?? 0).stateReason).toBe('completed');
+        }
+        // Found broken and fixed once each, nothing filed again, and told once each way: closing
+        // the issue no longer needed tells nobody more.
+        expect(brokenEvents(t)).toHaveLength(1);
+        expect(fixedEvents(t)).toHaveLength(1);
+        expect(filed(t)).toHaveLength(1);
+        expect(store.listRuns()).toHaveLength(3);
+        expect(told()).toEqual([
+          `目标分支在 ${hostName} 上的 CI 没通过：demo`,
+          '目标分支又好了：demo',
+        ]);
+        expect(closed[0] && noticeFor(closed[0], undefined)).toBeNull();
+        expect(leftovers(t)).toEqual([]);
+      });
     });
   });
 });
