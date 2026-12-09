@@ -270,7 +270,10 @@ test/
     as a whole (`targetCiState`), which repos' the Master follows and on which code host
     (`targetCiPlatform`), what the latest `repo.target_ci` says of it, which the API's
     `RepoView.targetCi` shows (`targetCiOf`), and when a change of it is recorded
-    (`targetCiChanged`), which template a repo's
+    (`targetCiChanged`), when that CI records the target branch broken (phase ci, a repo with
+    `watch_ci`) or fixed (passing on a newer commit) (`targetCiHealthChange`), and which
+    `repo.target_broken` a failure found, by a recheck or the CI, records, if any, `repeated` or
+    not (`targetBrokenToRecord`), which template a repo's
     Runs get by id, the home directory's or the repo's own (`resolveTemplate`), where a repo's
     requirements come from, GitHub, GitLab or the local backlog (`requirementSource`: a name in
     more than one of `github.repos`, `gitlab.repos`, `backlog.repos` is the first's), and how

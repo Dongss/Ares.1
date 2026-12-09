@@ -47,6 +47,7 @@
   - `template`、`scout`、`auto_accept`、`auto_merge`、`daily_budget_usd`、`max_run_attempts`：含义、默认值和校验都和 `github.repos` 里的同名字段一样（三种来源用同一份格式定义）；模板也一样先在数据目录的 `workflows/` 里找，再在仓库自带的 `.ares1/workflows/` 里找。
   - `push`：默认 `false`。`true` 时合并后把目标分支推送到 GitLab（`deliver: mr` 时改为推送 Run 分支、开 MR），每轮检查时先从 GitLab 拉取目标分支，规则和「拉取 GitHub 上的新提交」一样（包括分叉时自动合并、交给 Run 合并）。`false` 时只合并到本地目标分支，也不拉取，issue 照样关闭并注明。
   - `deliver`：Run 的代码怎么交到 GitLab 上，对应 GitHub 的 `deliver`。`push`（默认）：合并阶段把 Run 合并进本地目标分支，`push: true` 时之后推送目标分支。`mr`：给目标分支受保护、只能走 MR、要过流水线或审批的项目用，不动本地目标分支，推送 Run 分支、开 MR，MR 在 GitLab 上合并后 Run 才完成，见下面的「通过 MR 交付」；要求 `push: true`。GitLab 这里写 `mr`，不写 GitHub 的 `pr`；写 `pr` 或别的值时 `config.yaml` 校验不通过。
+  - `watch_ci`：默认 `false`。`true` 时目标分支在 GitLab 上的流水线失败也记为目标分支本身坏了（`phase` 为 `ci`），流水线在更新的提交上通过时记为修好，见下面的「目标分支在 GitLab 上的 CI」。要求 `push: true`，没开时不起作用，加载配置时给一条警告。
 
 `config.yaml` 校验不通过时，整个文件不生效：Master 运行中改坏的，继续用上一份有效的配置，事件列表里记一条 `config.reload_failed`，看板「配置」页写明原因；启动时就不通过的，Master 打印原因后退出。某个仓库配置有误（比如模板不存在、侦察用的 Agent 或后备 Agent 不存在、没启用或 CLI 不能只读运行）时只停用这个仓库，看板「配置」页在 `config.yaml#gitlab.repos.<仓库名>` 下写明原因，别的仓库照常工作。
 
@@ -92,11 +93,11 @@
 
 - **什么时候建**：工作开关打开时，记下 `repo.target_broken` 后马上建，不等下一轮检查，没建成的下一轮检查再建；带 `repeated: true` 的不另建；工作开关关着时不建，打开后马上补建。
 - **只建一条**：同一次坏只建一条，建好后记 `repo.target_repair_filed`，按它判重，Master 重启后、人关掉之后都不再建；建之前还看一遍项目里打开着、带 `ares1:proposal` 的 issue（最近的 100 条；修复 issue 一直带着这个标签），已经开着一条修复 issue 时不再建，把它补记成这次坏的。同一个仓库同时最多开着一条。
-- **标题和正文**：标题是「修复目标分支：<命令> 在 <短提交号> 上失败」，正文写坏了的提交、准备命令还是检查命令、失败的命令和输出末尾，并要求只修复让这条命令在目标分支上通过所需的改动，和 GitHub 上的一样。
+- **标题和正文**：标题是「修复目标分支：<命令> 在 <短提交号> 上失败」，正文写坏了的提交、准备命令还是检查命令、失败的命令和输出末尾，并要求只修复让这条命令在目标分支上通过所需的改动，和 GitHub 上的一样。坏在流水线上时（`phase` 为 `ci`，开了 `watch_ci` 的仓库），标题是「修复目标分支：CI 在 <短提交号> 上失败（<job 名>）」，正文列出失败的 job、它们的状态和链接，验收标准是它们在目标分支的新提交上通过，也和 GitHub 上的一样。
 - **隐藏标记**：页脚里的 `<!-- ares1:target-repair <这次坏的开始时间> <提交号> -->`，只认页脚里、受信任的人（项目的 Developer 及以上和 Master 自己用的账号）写的 issue 上的。
 - **打码**：标题和正文发出前把仓库的环境变量的值、私密文件的内容换成 `***`，用户主目录换成 `~`，先打码再截断。
 - **采纳**：开了自动采纳（`auto_accept.max_risk` 不是 `none`）、当天的自动花费也没到上限时，建好就带 `ares1:proposal`、`ares1:ready` 和 `ares1:auto` 直接采纳，不看 `max_risk`、`max_size`，不占当天的自动采纳条数（`max_per_day`）；之后才开自动采纳的，下一轮检查直接采纳还在等人的。没开时只带 `ares1:proposal`，等人加 `ares1:ready`；不做就关闭，同时加上 `ares1:not-planned`（见上面的「和 GitHub 不一样的地方」）。等人采纳时的通知和看板首页的提示和 GitHub 上一样。
-- **修复 Run**：从它建的 Run 不等目标分支修好，排在这个仓库其他 Run 的前面，重做和改了 issue 后重来的也一样；它合并（`deliver: mr` 时是 MR 合并后拉取到本地）后 Master 马上按 [「目标分支本身坏了时」](runs.md#目标分支本身坏了时)里的恢复判定复查目标分支，通过就记 `repo.target_fixed`，等着的 Run 接着做，issue 按完成关闭。
+- **修复 Run**：从它建的 Run 不等目标分支修好，排在这个仓库其他 Run 的前面，重做和改了 issue 后重来的也一样；它合并（`deliver: mr` 时是 MR 合并后拉取到本地）后 Master 马上按 [「目标分支本身坏了时」](runs.md#目标分支本身坏了时)里的恢复判定复查目标分支，通过就记 `repo.target_fixed`，等着的 Run 接着做，issue 按完成关闭。坏在 `ci` 上时不在本机复查，等 GitLab 上的流水线在目标分支新的头提交上通过，之后的检查读到时记 `repo.target_fixed`。
 - **被别的方式修好时**：和 GitHub 上一样（见 [「目标分支坏了时的修复需求」](github.md#目标分支坏了时的修复需求)里的「被别的方式修好时」）。修复 issue 还没做完，目标分支就被别的方式修好了（记下 `repo.target_fixed`），Master 马上（之后每轮检查也看一遍）先取消它没结束的修复 Run（在 Run 上记 `run.target_repair_cancelled`；`deliver: mr` 时等着 MR 的，先看过 MR 没合并才取消，MR 随后由 Master 关掉），再在 issue 上评论说明目标分支已经在哪个提交上修好、不是这条需求的 Run 修的、这条需求不再需要，去掉状态标签，关闭 issue 并加上 `ares1:not-planned`，记 `repo.target_repair_closed`。不另发「Run 已终止」的评论，不当成失败去重做；修复 Run 自己合并修好的，照常按完成关闭。
 - **事件**：`repo.target_repair_filed` 和 `repo.target_repair_closed` 的数据和 GitHub 的一样，`source` 是 `gitlab`，另外多一个 `platform: 'gitlab'`；`issue` 的 `number` 是项目里的编号。
 
@@ -108,6 +109,7 @@
 - **读哪些接口**：用 glab 的登录调用 REST API，先读这个提交最新的一条流水线（`GET /projects/<项目>/pipelines?sha=<提交>&order_by=id&sort=desc&per_page=1`，不管它是推送、MR 还是定时触发的），再按页读它的 job（`GET /projects/<项目>/pipelines/<id>/jobs`），这个提交没有流水线时就是没有检查。哪些算失败、算还在跑，和 MR 的 head 流水线一样（见上面「通过 MR 交付」里的「流水线没通过」）：失败、被取消的 job 算失败，允许失败的 job 失败了不算；跳过的算通过；等人手动触发的 job，允许失败的算通过，不允许失败的算还在跑；重试过的 job 只看最近一次；GitLab 新加、Master 不认识的状态的 job 不算。结论记的是 job 的状态，比如 `failed`。子流水线（trigger job 触发的）里的 job 不读。
 - **要什么权限**：glab 登录的账号能看这个项目的流水线就够，Reporter 及以上即可；项目把 CI/CD 设成只有成员可见时，不是成员的账号读不到。
 - **汇总、记事件、打码、出错时、看板和 API**：和 GitHub 的一样。`repo.target_ci` 的数据里多一个 `platform: 'gitlab'`，「事件」页说 GitLab；读不到时警告「没能读到 <仓库> 的目标分支在 GitLab 上的 CI」，不记 `github.error`，GitLab 一侧的这一轮检查照常。
+- **`watch_ci`**：和 GitHub 的一样（见 [「目标分支在 GitHub 上的 CI」](github.md#目标分支在-github-上的-ci)里的 `watch_ci`）。`gitlab.repos.<name>.watch_ci: true` 的仓库，流水线读成 `failed` 时还记为目标分支本身坏了（`repo.target_broken`，`phase` 为 `ci`，`command` 是失败 job 的名称，`outputTail` 是每个 job 的状态和链接）：这个仓库排队的 Run 停下来等，Master 在 `issues_repo` 里开一条修复 issue（见上面的「目标分支坏了时的修复需求」）；流水线在更新的头提交上读成 `passed` 时记为修好（`repo.target_fixed`），等着的 Run 接着做。同一个提交上重跑流水线通过不算，`pending` 和没有流水线时什么也不做。默认关着，免得流水线偶发失败的项目被卡住；要求 `push: true`，没开时不起作用，加载配置时给一条警告；看板「仓库」页的需求来源表单里能开关。细节见 [「平台上的 CI 失败时」](runs.md#平台上的-ci-失败时)。没开 `watch_ci` 时只记 `repo.target_ci`，不改「目标分支本身坏了」的判定。
 
 ### 看板
 
@@ -121,6 +123,6 @@
 
 - `GET /api/gitlab`：GitLab 一侧的状态，格式和 `GET /api/github` 相同：`platform` 是 `gitlab`，`host` 是 `gitlab.host`（GitHub 的 `platform` 是 `github`，`host` 为 `null`），`enabled` 表示 `config.yaml` 有 `gitlab` 一节，`account` 是 `gitlab.account`，`pollMinutes` 是 `gitlab.poll_minutes`，`lastPollAt`、`lastError` 是这一侧上一轮检查的时间和最近一次失败，`repos` 按 `gitlab.repos` 的顺序列出每个仓库（`issuesRepo` 是 `issues_repo`，`deliver` 是 `push` 或 `mr`，其余字段和 `GET /api/github` 的一样）。
 - `POST /api/gitlab/poll`：马上检查一轮 GitLab，不等下一轮；返回检查后的状态，格式同上。
-- `GET /api/config` 的 `repoSources` 按仓库名给出需求来源：`{ source: 'github', issuesRepo, settings }`（`issuesRepo` 没写时为 `null`）、`{ source: 'gitlab', host, issuesRepo, settings }` 或 `{ source: 'backlog', settings }`；同一个仓库名出现在多个来源时取第一个（github → gitlab → backlog），不在其中的仓库没有需求来源。`settings` 是这个仓库在生效来源里的条目，按加载后的值给出（没写的项已经补上默认值），字段名和 `config.yaml` 一样：`template`、`scout`（`{ agent, fallback_agents, auto, interval_minutes, max_proposals }`，`fallback_agents` 没写时为空数组，不侦察时为 `null`）、`auto_accept`（`{ max_risk, max_size, max_per_day }`，`max_per_day` 没写时为 `null`）、`auto_merge`、`max_run_attempts`、`daily_budget_usd`（没写时为 `null`）；github 和 gitlab 的还有 `push`、`deliver`，backlog 的还有 `push`、`remote`。看板「仓库」页的设置表单从它预填。条目有错误（比如模板不存在）时也照样给出，错误在 `errors` 里。
+- `GET /api/config` 的 `repoSources` 按仓库名给出需求来源：`{ source: 'github', issuesRepo, settings }`（`issuesRepo` 没写时为 `null`）、`{ source: 'gitlab', host, issuesRepo, settings }` 或 `{ source: 'backlog', settings }`；同一个仓库名出现在多个来源时取第一个（github → gitlab → backlog），不在其中的仓库没有需求来源。`settings` 是这个仓库在生效来源里的条目，按加载后的值给出（没写的项已经补上默认值），字段名和 `config.yaml` 一样：`template`、`scout`（`{ agent, fallback_agents, auto, interval_minutes, max_proposals }`，`fallback_agents` 没写时为空数组，不侦察时为 `null`）、`auto_accept`（`{ max_risk, max_size, max_per_day }`，`max_per_day` 没写时为 `null`）、`auto_merge`、`max_run_attempts`、`daily_budget_usd`（没写时为 `null`）；github 和 gitlab 的还有 `push`、`deliver`、`watch_ci`，backlog 的还有 `push`、`remote`。看板「仓库」页的设置表单从它预填。条目有错误（比如模板不存在）时也照样给出，错误在 `errors` 里。
 - `POST /api/scouts`：手动侦察，`gitlab.repos` 里的仓库在 GitLab 上建 issue（见「本地提案池的 API」）。
 - 从 GitLab issue 建的 Run，`issue` 里多一个 `platform: 'gitlab'`，`repo` 是项目路径；`deliver: mr` 的 Run，`pr` 是它的 MR（`{ number, url }`，`number` 是 MR 在项目里的编号，也就是 `!N` 里的 N）。GitLab 的迭代 `source` 是 `gitlab`（GitHub 的是 `github`，本地提案池的是 `local`）。
