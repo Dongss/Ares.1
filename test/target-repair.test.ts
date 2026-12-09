@@ -630,28 +630,39 @@ describe('the requirement to fix a target branch', () => {
   });
 
   describe('of a target branch broken by its CI on the code host (phase ci)', () => {
+    // As targetCiOutput writes it: the build's log was read, the test's was not.
     const ci: TargetRepairBasis = {
       ...basis,
       phase: 'ci',
       command: 'build, test',
       outputTail:
-        'build: FAILURE https://github.com/acme/app/runs/1\ntest: FAILURE https://github.com/acme/app/runs/2',
+        'build: FAILURE https://github.com/acme/app/runs/1\n…src/a.ts(3,1): error TS2304\nnpm ERR! build failed\n\ntest: FAILURE https://github.com/acme/app/runs/2',
     };
 
-    it('names the failed checks and gives their conclusions and links, in Chinese', () => {
+    it('names the failed checks and gives their conclusions, links and logs, in Chinese', () => {
       const r = targetRepairRequirement(ci, at);
       const all = text(r);
       expect(r.title).toBe('修复目标分支：CI 在 c0ffee01 上失败（build, test）');
       expect([r.category, r.size, r.risk]).toEqual(['bug', 'S', 'low']);
       expect(all).toContain(ci.commit);
       expect(r.why).toContain('平台上的 CI 检查');
+      expect(r.why).toContain(
+        '这是代码平台（GitHub 或 GitLab）上跑的 CI 失败了，不是本机的哪条命令失败了',
+      );
       expect(r.evidence).toContain('失败的 CI 检查：build, test');
+      expect(r.what).toContain(`它们在提交 ${ci.commit} 上的结论、链接和日志末尾`);
       expect(r.what).toContain(codeBlock(ci.outputTail));
+      // A check whose log could not be read: look behind its link.
+      expect(r.what).toContain('完整的日志要到它的链接里去看');
+      // How to go about it: reproduce here first, else by the log; the CI tells it fixed.
+      expect(r.what).toContain('先在本机用仓库自己的命令');
+      expect(r.what).toContain('本机复现不了的');
+      expect(r.what).toContain('就按日志里的报错修');
+      expect(r.what).toContain('由平台上的 CI 判断修好没有');
       expect(r.acceptance[0]).toBe('这些 CI 检查（build, test）在目标分支 main 的新提交上通过');
-      // The checks ran on the code host: nothing of a command run again on this machine.
+      // The checks ran on the code host: nothing of a command run again in a clean worktree.
       expect(all).not.toContain('重跑');
       expect(all).not.toContain('干净的工作目录');
-      expect(all).not.toContain('命令');
     });
 
     it('reads the same in English, with no Chinese left nor a rerun in a clean worktree', () => {
@@ -660,24 +671,59 @@ describe('the requirement to fix a target branch', () => {
       const all = text(r);
       expect(r.title).toBe('Fix the target branch: CI fails on c0ffee01 (build, test)');
       expect(r.why).toContain('CI checks on the code host');
+      expect(r.why).toContain(
+        'It is the CI on the code host (GitHub or GitLab) that fails, not a command on this machine.',
+      );
       expect(r.evidence).toContain('Failed CI checks: build, test');
+      expect(r.what).toContain(
+        `Their conclusions, links and the end of their logs on commit ${ci.commit}`,
+      );
       expect(r.what).toContain(codeBlock(ci.outputTail));
+      expect(r.what).toContain('its full log is behind its link');
+      expect(r.what).toContain("first reproduce it on this machine with the repo's own commands");
+      expect(r.what).toContain('fix it by the errors in the log');
+      expect(r.what).toContain('the CI on the code host tells whether it is fixed');
       expect(r.acceptance[0]).toBe(
         'These CI checks (build, test) pass on a new commit of the target branch main',
       );
       expect(all).not.toMatch(HAN);
-      expect(all).not.toMatch(/clean worktree|run again|command/i);
+      expect(all).not.toMatch(/clean worktree|run again/i);
       const silent = text(targetRepairRequirement({ ...ci, outputTail: '' }, at));
-      expect(silent).toContain('gave no conclusion or link');
+      expect(silent).toContain('gave no conclusion, link or log');
+      expect(silent).toContain('see the CI page of that commit on the code host');
       expect(silent).not.toContain('```');
       expect(silent).not.toMatch(HAN);
     });
 
-    it('masks the checks and their links', () => {
+    it('says to look on the code host when it gave nothing of them', () => {
+      const r = targetRepairRequirement({ ...ci, outputTail: ' \n' }, at);
+      expect(r.what).toContain('代码平台没有给出它们在提交');
+      expect(r.what).toContain('到平台上这个提交的 CI 页面去看');
+      expect(r.what).not.toContain('```');
+    });
+
+    it('masks the checks, their links and their logs', () => {
       const mask = (s: string) => s.replaceAll('acme', '***');
-      const r = targetRepairRequirement({ ...ci, command: 'acme-build' }, at, mask);
+      const r = targetRepairRequirement(
+        { ...ci, command: 'acme-build', outputTail: `${ci.outputTail}\nlogin acme failed` },
+        at,
+        mask,
+      );
       expect(r.title).toContain('***-build');
-      expect([r.what, ...r.evidence].join('\n')).not.toContain('github.com/acme');
+      expect([r.what, ...r.evidence].join('\n')).not.toContain('acme');
+      expect(r.what).toContain('login *** failed');
+    });
+
+    it('is an issue whose text has the checks, links and logs, in English with no Chinese left', () => {
+      setLang('en');
+      const ref = { brokenAt: ci.brokenAt, commit: ci.commit };
+      for (const auto of [true, false]) {
+        const body = targetRepairBody(targetRepairRequirement(ci, at), ref, auto);
+        expect(body).not.toMatch(HAN);
+        expect(body).toContain(codeBlock(ci.outputTail));
+        expect(body).toContain('Failed CI checks: build, test');
+        expect(parseTargetRepair(body)).toEqual(ref);
+      }
     });
   });
 

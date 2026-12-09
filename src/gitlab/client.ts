@@ -12,6 +12,7 @@ import {
   type HostIssue,
   type HostReview,
   type LabelDef,
+  logTail,
   type ReviewVerdict,
 } from '../host/code-host.js';
 import { t } from '../i18n.js';
@@ -468,6 +469,8 @@ const JOB_STATUSES: ReadonlyMap<string, JobOutcome> = new Map([
 
 /** A job of a pipeline, of a status the client knows. */
 const RawJob = z.object({
+  /** What its trace is read by (`checkLogTail`). */
+  id: z.number().int().positive().nullish(),
   name: z.string(),
   status: z.string().refine((status) => JOB_STATUSES.has(status)),
   /** A job that may fail: its failure fails nothing. */
@@ -484,13 +487,15 @@ function fromRawJob(raw: RawJob): HostCheck {
   const outcome = jobOutcome(raw);
   const done = outcome !== 'running';
   const allowed = raw.status === 'failed' && raw.allow_failure === true;
-  return {
+  const check: HostCheck = {
     name: raw.name,
     done,
     failed: outcome === 'failed' && !allowed,
     conclusion: done ? raw.status : null,
     url: raw.web_url || null,
   };
+  if (raw.id) check.logRef = String(raw.id);
+  return check;
 }
 
 /**
@@ -1000,6 +1005,13 @@ export class GlabCli implements CodeHost {
       skippable(RawJob),
     );
     return jobs.flatMap((j) => (j ? [fromRawJob(j)] : []));
+  }
+
+  /** The trace of the job the check is (`logRef`): what the job wrote, as plain text. */
+  async checkLogTail(repo: string, check: HostCheck): Promise<string | null> {
+    if (!check.logRef || !/^\d+$/.test(check.logRef)) return null;
+    const trace = await this.api('GET', `projects/${projectId(repo)}/jobs/${check.logRef}/trace`);
+    return logTail(trace);
   }
 
   /**

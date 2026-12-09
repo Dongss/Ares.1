@@ -25,6 +25,7 @@ import {
   type HostComment,
   type HostIssue,
   type LabelDef,
+  logTail,
   type ReviewState,
   type ReviewVerdict,
 } from '../src/host/code-host.js';
@@ -1367,6 +1368,24 @@ export class FakeGitHub implements CodeHost {
   async commitChecks(repo: string, sha: string): Promise<HostCheck[]> {
     this.call(`commitChecks ${sha}`, repo);
     return (this.commitCheckResults.get(sha) ?? []).map((c) => ({ ...c }));
+  }
+
+  /** The logs of checks by their names, as CI wrote them (`setCheckLog`). */
+  private readonly checkLogs = new Map<string, string>();
+
+  /**
+   * The log CI wrote for the checks named `name`, whose end `checkLogTail` gives as the clients
+   * do (`logTail`); null: none the client can read, as for a commit status.
+   */
+  setCheckLog(name: string, log: string | null): void {
+    if (log === null) this.checkLogs.delete(name);
+    else this.checkLogs.set(name, log);
+  }
+
+  async checkLogTail(repo: string, check: HostCheck): Promise<string | null> {
+    this.call(`checkLogTail ${check.name}`, repo);
+    const log = this.checkLogs.get(check.name);
+    return log === undefined ? null : logTail(log);
   }
 
   /** What GitHub makes of the reviews, e.g. after a human dismissed one. */

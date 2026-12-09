@@ -90,7 +90,8 @@ src/
     target-repair.ts  the requirement to fix a repo's broken target branch, whatever the source:
                       its title, kind and text in each language
   host/               the code host, whatever the platform, and the machine the Master runs on:
-    code-host.ts      the platform-neutral code host interface (CodeHost) and its types
+    code-host.ts      the platform-neutral code host interface (CodeHost) and its types, and how
+                      much of a check's log the clients give (`logTail`)
     factory.ts        the code host's client for the config, by platform: GhCli for GitHub, GlabCli
                       for GitLab
     keep-awake.ts     the lock against the machine sleeping while work is switched on (keep_awake):
@@ -271,7 +272,9 @@ test/
     (`targetCiPlatform`), what the latest `repo.target_ci` says of it, which the API's
     `RepoView.targetCi` shows (`targetCiOf`), and when a change of it is recorded
     (`targetCiChanged`), when that CI records the target branch broken (phase ci, a repo with
-    `watch_ci`) or fixed (passing on a newer commit) (`targetCiHealthChange`), and which
+    `watch_ci`) or fixed (passing on a newer commit) (`targetCiHealthChange`), what the output
+    of one broken by the CI says: the failed checks' lines and the end of their logs, sharing the
+    room there is (`targetCiOutput` / `TARGET_CI_LOGS_MAX`), and which
     `repo.target_broken` a failure found, by a recheck or the CI, records, if any, `repeated` or
     not (`targetBrokenToRecord`), which template a repo's
     Runs get by id, the home directory's or the repo's own (`resolveTemplate`), where a repo's

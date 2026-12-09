@@ -36,6 +36,7 @@ import {
   checkPlanItem,
   clockText,
   closedWithIterationComment,
+  codeBlock,
   dependsOnMarker,
   discussionComment,
   FOOTER_MARKER,
@@ -5855,6 +5856,113 @@ describe('issues: the CI of the target branch on GitHub', () => {
       expect(healthEvents(t, 'repo.target_fixed')).toHaveLength(1);
       expect(healthEvents(t, 'repo.target_broken')).toHaveLength(1);
       expect(t.master.issues.status().lastError).toBeNull();
+    });
+
+    describe("with the end of the failed checks' logs", () => {
+      afterEach(() => setLang('zh'));
+      const secret = 'ci-s3cr3t-value';
+      const checkLogs = () => gh.calls.filter((c) => c.startsWith('checkLogTail'));
+
+      it('records them masked and puts them in the issue to fix main, a check without one left to its link', async () => {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const t = await start(config({ push: true, watchCi: true, maxRisk: 'none' }));
+        const red = head(t);
+        writeRepoEnv(t.master.paths, t.repo.id, { TOKEN: secret });
+        gh.setCommitChecks(red, [
+          passing('lint'),
+          failing('test'),
+          failing('deploy'),
+          failing('e2e'),
+        ]);
+        gh.setCheckLog('lint', 'never read: it passed');
+        gh.setCheckLog(
+          'test',
+          `> vitest run\nFAIL test/a.test.ts\nexpected ${secret} to be ok\nsee ${homedir()}/out.txt\n`,
+        );
+        // Its log could not be read; e2e has none the client can read, as a commit status.
+        gh.failing.set('checkLogTail deploy', 'HTTP 410: Gone');
+        await t.master.issues.poll();
+
+        const [broken] = healthEvents(t, 'repo.target_broken');
+        if (!broken) throw new Error('not broken');
+        const outputTail = [
+          'test: FAILURE https://github.com/me/demo/runs/test\n> vitest run\nFAIL test/a.test.ts\nexpected *** to be ok\nsee ~/out.txt',
+          'deploy: FAILURE https://github.com/me/demo/runs/deploy',
+          'e2e: FAILURE https://github.com/me/demo/runs/e2e',
+        ].join('\n\n');
+        expect(broken.data).toEqual({
+          repo: 'demo',
+          commit: red,
+          phase: 'ci',
+          command: 'test、deploy、e2e',
+          outputTail,
+        });
+        // The failed checks' logs only, and a failure to read one only warned of.
+        expect(checkLogs()).toEqual([
+          'checkLogTail test',
+          'checkLogTail deploy',
+          'checkLogTail e2e',
+        ]);
+        expect(warn.mock.calls.map(([message]) => String(message))).toContain(
+          '没能读到 demo 的目标分支在 GitHub 上失败的 CI 检查 deploy 的日志，修复需求里只写它的链接：HTTP 410: Gone',
+        );
+        expect(t.master.store.listGlobalEventsOfType('github.error')).toEqual([]);
+        expect(t.master.issues.status().lastError).toBeNull();
+
+        await waitFor(() => gh.issues.size === 1, 'the issue to fix main');
+        const body = gh.get(1).body;
+        expect(gh.get(1).title).toBe(
+          `修复目标分支：CI 在 ${red.slice(0, 8)} 上失败（test、deploy、e2e）`,
+        );
+        expect(body).toContain(codeBlock(outputTail));
+        expect(body).toContain('这是代码平台（GitHub 或 GitLab）上跑的 CI 失败了');
+        expect(body).toContain('完整的日志要到它的链接里去看');
+        expect(body).toContain('先在本机用仓库自己的命令');
+        expect(body).not.toContain(secret);
+        expect(body).not.toContain(homedir());
+
+        // Read again, nothing more recorded: the logs are read once, as the branch is found broken.
+        await t.master.issues.poll();
+        expect(checkLogs()).toHaveLength(3);
+        expect(healthEvents(t, 'repo.target_broken')).toHaveLength(1);
+      });
+
+      it('builds the issue as it is when no log can be read', async () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const t = await start(config({ push: true, watchCi: true, maxRisk: 'none' }));
+        gh.setCommitChecks(head(t), [failing('test')]);
+        gh.failing.set('checkLogTail test', 'HTTP 403: Resource not accessible by integration');
+        await t.master.issues.poll();
+        expect(healthEvents(t, 'repo.target_broken').map((e) => e.data.outputTail)).toEqual([
+          'test: FAILURE https://github.com/me/demo/runs/test',
+        ]);
+        await waitFor(() => gh.issues.size === 1, 'the issue to fix main');
+        const body = gh.get(1).body;
+        expect(body).toContain(codeBlock('test: FAILURE https://github.com/me/demo/runs/test'));
+        expect(body).toContain('完整的日志要到它的链接里去看');
+      });
+
+      it('writes the issue in English with no Chinese left', async () => {
+        const t = await start(config({ push: true, watchCi: true, maxRisk: 'none' }));
+        setLang('en'); // after the Master started: it applies config.yaml's language
+        writeRepoEnv(t.master.paths, t.repo.id, { TOKEN: secret });
+        gh.setCommitChecks(head(t), [failing('test')]);
+        gh.setCheckLog('test', `FAIL test/a.test.ts\nexpected ${secret} to be ok`);
+        await t.master.issues.poll();
+        const outputTail =
+          'test: FAILURE https://github.com/me/demo/runs/test\nFAIL test/a.test.ts\nexpected *** to be ok';
+        expect(healthEvents(t, 'repo.target_broken').map((e) => e.data.outputTail)).toEqual([
+          outputTail,
+        ]);
+        await waitFor(() => gh.issues.size === 1, 'the issue to fix main');
+        const { title, body } = gh.get(1);
+        expect(title).toBe(`Fix the target branch: CI fails on ${head(t).slice(0, 8)} (test)`);
+        expect(`${title}\n${body}`).not.toMatch(/\p{Script=Han}/u);
+        expect(body).toContain(codeBlock(outputTail));
+        expect(body).toContain('Failed CI checks: test');
+        expect(body).toContain('not a command on this machine');
+        expect(body).not.toContain(secret);
+      });
     });
 
     it('records nothing of the health without watch_ci: the Runs go on with the CI red', async () => {

@@ -18,6 +18,7 @@ import {
 } from '../src/config/flow.js';
 import { writeRepoEnv } from '../src/config/repo-env.js';
 import {
+  codeBlock,
   goalFromIssue,
   hasReviewSuggestions,
   ITERATION_SUMMARY_MARKER,
@@ -1952,6 +1953,74 @@ gitlab:
       expect(healthEvents(t, 'repo.target_fixed')).toHaveLength(1);
       expect(healthEvents(t, 'repo.target_broken')).toHaveLength(1);
       expect(t.master.gitlabIssues.status().lastError).toBeNull();
+    });
+
+    it("puts the end of the failed jobs' traces, masked, into the record and the issue to fix main", async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const t = await start(WATCHING);
+      const red = head(t);
+      const secret = 'ci-s3cr3t-value';
+      writeRepoEnv(t.master.paths, t.repo.id, { TOKEN: secret });
+      gl.setCommitChecks(red, [
+        job('build', 'success'),
+        job('test', 'failed'),
+        job('e2e', 'failed'),
+      ]);
+      gl.setCheckLog('test', `$ npm test\nFAIL test/a.test.ts\nexpected ${secret} to be ok\n`);
+      gl.failing.set('checkLogTail e2e', 'glab api: 403 Forbidden');
+      await t.master.gitlabIssues.poll();
+
+      const [broken] = healthEvents(t, 'repo.target_broken');
+      if (!broken) throw new Error('not broken');
+      const outputTail = [
+        'test: failed https://gitlab.com/grp/sub/demo/-/jobs/test\n$ npm test\nFAIL test/a.test.ts\nexpected *** to be ok',
+        'e2e: failed https://gitlab.com/grp/sub/demo/-/jobs/e2e',
+      ].join('\n\n');
+      expect(broken.data).toEqual({
+        repo: 'demo',
+        commit: red,
+        phase: 'ci',
+        command: 'test、e2e',
+        outputTail,
+      });
+      expect(gl.calls.filter((c) => c.startsWith('checkLogTail'))).toEqual([
+        'checkLogTail test',
+        'checkLogTail e2e',
+      ]);
+      expect([...gl.projects]).toEqual(['grp/sub/demo']);
+      expect(warn.mock.calls.map(([message]) => String(message))).toContain(
+        '没能读到 demo 的目标分支在 GitLab 上失败的 CI 检查 e2e 的日志，修复需求里只写它的链接：glab api: 403 Forbidden',
+      );
+      expect(t.master.gitlabIssues.status().lastError).toBeNull();
+
+      await waitFor(() => gl.issues.size === 1, 'the issue to fix main');
+      const body = gl.get(1).body;
+      expect(body).toContain(codeBlock(outputTail));
+      expect(body).toContain('完整的日志要到它的链接里去看');
+      expect(body).not.toContain(secret);
+    });
+
+    it('writes the issue with the traces in English with no Chinese left', async () => {
+      const t = await start(WATCHING);
+      setLang('en'); // after the Master started: it applies config.yaml's language
+      try {
+        gl.setCommitChecks(head(t), [job('test', 'failed')]);
+        gl.setCheckLog('test', `$ npm test\nFAIL test/a.test.ts\nsee ${homedir()}/out.txt`);
+        await t.master.gitlabIssues.poll();
+        const outputTail =
+          'test: failed https://gitlab.com/grp/sub/demo/-/jobs/test\n$ npm test\nFAIL test/a.test.ts\nsee ~/out.txt';
+        expect(healthEvents(t, 'repo.target_broken').map((e) => e.data.outputTail)).toEqual([
+          outputTail,
+        ]);
+        await waitFor(() => gl.issues.size === 1, 'the issue to fix main');
+        const { title, body } = gl.get(1);
+        expect(`${title}\n${body}`).not.toMatch(/\p{Script=Han}/u);
+        expect(body).toContain(codeBlock(outputTail));
+        expect(body).toContain("first reproduce it on this machine with the repo's own commands");
+        expect(body).not.toContain(homedir());
+      } finally {
+        setLang('zh');
+      }
     });
 
     it('records nothing of the health without watch_ci: the Runs go on with the pipeline red', async () => {

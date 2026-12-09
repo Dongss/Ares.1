@@ -108,6 +108,7 @@ import {
   startOrder,
   TARGET_BROKEN_TAIL_MAX,
   TARGET_CI_EVENT,
+  TARGET_CI_LOGS_MAX,
   TARGET_CI_STATES,
   TARGET_HEALTH_EVENTS,
   TARGET_WAIT_EVENT,
@@ -122,6 +123,7 @@ import {
   targetCiData,
   targetCiHealthChange,
   targetCiOf,
+  targetCiOutput,
   targetCiPlatform,
   targetCiState,
   targetWaitData,
@@ -5682,6 +5684,119 @@ describe('targetCiHealthChange', () => {
     const result = change([], red());
     expect(result).toMatchObject({ change: 'broken', data: { command: 'lint, test' } });
     expect(JSON.stringify(result)).not.toMatch(/\p{Script=Han}/u);
+  });
+
+  describe("with the end of the failed checks' logs (targetCiOutput)", () => {
+    const e2e = { name: 'e2e', url: null, conclusion: 'FAILURE' };
+    /** A log of `n` numbered lines, each starting with `c`. */
+    const numbered = (c: string, n = 1000) =>
+      Array.from({ length: n }, (_, i) => `${c}${i}`).join('\n');
+
+    it('puts the end of each log under its check, a blank line between checks', () => {
+      const logs = new Map([
+        ['lint', 'src/a.ts:1 error\nlint failed\n\n'],
+        ['test', '\n  \nFAIL a.test.ts'],
+      ]);
+      const result = targetCiHealthChange('acme/app', true, [], red(), asIs, logs);
+      expect(result).toEqual({
+        change: 'broken',
+        data: {
+          repo: 'acme/app',
+          commit: 'c0ffee',
+          phase: 'ci',
+          command: 'lint、test',
+          outputTail:
+            'lint: FAILURE https://ci.example/1\nsrc/a.ts:1 error\nlint failed\n\ntest: TIMED_OUT\nFAIL a.test.ts',
+        },
+      });
+    });
+
+    it('is the lines as they are without a log, whatever logs of other checks there are', () => {
+      const lines = 'lint: FAILURE https://ci.example/1\ntest: TIMED_OUT';
+      expect(targetCiOutput([lint, test], new Map(), asIs)).toBe(lines);
+      expect(targetCiOutput([lint, test], new Map([['e2e', 'boom']]), asIs)).toBe(lines);
+      expect(targetCiOutput([lint, test], new Map([['lint', ' \n\t\n']]), asIs)).toBe(lines);
+    });
+
+    it('keeps every line whole and shares the rest out, the first log not crowding the others out', () => {
+      const logs = new Map([
+        ['lint', numbered('a')],
+        ['test', numbered('b')],
+        ['e2e', 'short end'],
+      ]);
+      const output = targetCiOutput([lint, test, e2e], logs, asIs);
+      expect(output).toHaveLength(TARGET_BROKEN_TAIL_MAX);
+      const [first, second, third, ...more] = output.split('\n\n');
+      expect(more).toEqual([]);
+      // Each log cut at its start, its end kept.
+      expect(first?.startsWith('lint: FAILURE https://ci.example/1\n…')).toBe(true);
+      expect(first?.endsWith('\na999')).toBe(true);
+      expect(second?.startsWith('test: TIMED_OUT\n…')).toBe(true);
+      expect(second?.endsWith('\nb999')).toBe(true);
+      // A short log keeps all of it; the long ones share the rest alike.
+      expect(third).toBe('e2e: FAILURE\nshort end');
+      const firstLog = (first?.length ?? 0) - 'lint: FAILURE https://ci.example/1\n'.length;
+      const secondLog = (second?.length ?? 0) - 'test: TIMED_OUT\n'.length;
+      expect(Math.abs(firstLog - secondLog)).toBeLessThanOrEqual(1);
+    });
+
+    it('masks each line and log before cutting it', () => {
+      const secret = 'TOPSECRETVALUE';
+      const mask = (text: string) => text.split(secret).join('***');
+      // Cut before masking, the end of the value would be left at the start of what is kept.
+      const log = `head ${secret}${'z'.repeat(1955)}`;
+      const shown = { ...lint, url: `https://ci.example/${secret}/1` };
+      const output = targetCiOutput([shown], new Map([['lint', log]]), mask);
+      expect(output).toHaveLength(TARGET_BROKEN_TAIL_MAX);
+      expect(output.startsWith('lint: FAILURE https://ci.example/***/1\n…')).toBe(true);
+      expect(output).toContain('***zzz');
+      expect(output).not.toContain('ALUE');
+    });
+
+    it(`gives each name its log once, to the first ${TARGET_CI_LOGS_MAX} checks with one`, () => {
+      const check = (name: string, conclusion = 'FAILURE') => ({ name, url: null, conclusion });
+      const names = ['a', 'b', 'c', 'd', 'e'];
+      const logs = new Map(names.slice(1).map((n) => [n, `${n} log`]));
+      const output = targetCiOutput(
+        [...names.map((n) => check(n)), check('b', 'CANCELLED')],
+        logs,
+        asIs,
+      );
+      expect(TARGET_CI_LOGS_MAX).toBe(3);
+      expect(output).toBe(
+        [
+          'a: FAILURE',
+          'b: FAILURE\nb log',
+          'c: FAILURE\nc log',
+          'd: FAILURE\nd log',
+          'e: FAILURE',
+          'b: CANCELLED',
+        ].join('\n\n'),
+      );
+    });
+
+    it('leaves the logs out when the lines leave them too little room', () => {
+      const many = Array.from({ length: 60 }, (_, i) => ({
+        name: `job-${i}`,
+        url: `https://ci.example/jobs/${i}`,
+        conclusion: 'failed',
+      }));
+      const output = targetCiOutput(many, new Map([['job-0', 'boom']]), asIs);
+      expect(output).toBe(targetCiOutput(many, new Map(), asIs));
+      expect(output).toHaveLength(TARGET_BROKEN_TAIL_MAX);
+      expect(output).not.toContain('boom');
+      expect(output).not.toContain('\n\n');
+      // Room left, but less than a log is worth: the lines alone, one under the other.
+      const tight = targetCiOutput(
+        many.slice(0, 2),
+        new Map([['job-0', numbered('x')]]),
+        asIs,
+        100,
+      );
+      expect(tight).toBe(
+        'job-0: failed https://ci.example/jobs/0\njob-1: failed https://ci.example/jobs/1',
+      );
+    });
   });
 
   describe('targetBrokenToRecord', () => {
