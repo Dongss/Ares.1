@@ -6,6 +6,10 @@ import {
   AGENT_UNREACHABLE_NOTIFY_AFTER_MS,
   changeRequestTerms,
   SCOUT_FAILURE_NOTIFY_AFTER,
+  TARGET_REPAIR_CLOSED_EVENT,
+  TARGET_REPAIR_FILED_EVENT,
+  type TargetRepairFiledEventData,
+  targetRepairFiledData,
 } from '../config/flow.js';
 import { join, type Lang, t } from '../i18n.js';
 import type { BlockKind, ContainerProblemKind, EventRow, HostPlatform } from '../store/types.js';
@@ -255,11 +259,11 @@ export const NOTICE_KINDS: Record<NoticeKind, { label: string; when: string }> =
   target: {
     zh: {
       label: '目标分支坏了',
-      when: 'Run 的准备命令或检查命令失败后，Master 在 Run 出发的基线提交上另建干净的工作目录重跑，同样失败，说明目标分支本身就坏了，不是 Run 的改动弄坏的，标题后面写着仓库名，正文写明哪个提交、准备命令还是检查命令、哪条命令和输出里的一行；这个仓库的 Run 随后停下来等它修好。之后目标分支前进到这条命令又通过的提交上时，再通知一次「目标分支又好了」，写明坏了多久、几个等着的 Run 接着做。每次坏只通知这一对：修好之前，同一个仓库又有别的命令在目标分支上失败，只记在「事件」页，不再通知',
+      when: 'Run 的准备命令或检查命令失败后，Master 在 Run 出发的基线提交上另建干净的工作目录重跑，同样失败，说明目标分支本身就坏了，不是 Run 的改动弄坏的，标题后面写着仓库名，正文写明哪个提交、准备命令还是检查命令、哪条命令和输出里的一行；这个仓库的 Run 随后停下来等它修好。之后目标分支前进到这条命令又通过的提交上时，再通知一次「目标分支又好了」，写明坏了多久、几个等着的 Run 接着做。坏了、修好每次各只通知一次：修好之前，同一个仓库又有别的命令在目标分支上失败，只记在「事件」页，不再通知。Master 还会为每次坏建一条修复需求（GitHub、GitLab 上是 issue，本地提案池里是提案）交给 Agent 去修：仓库开了自动采纳、当天的自动花费也没用完时直接采纳，不另外通知；否则通知一次「修复目标分支的需求等你采纳」，标题后面写着仓库名，正文写明哪条命令在哪个提交上失败、需求在哪、怎么采纳。修复需求因为目标分支被别的方式修好而关掉时不另外通知',
     },
     en: {
       label: 'Target branch broken',
-      when: "A setup or verify command that failed in a Run failed as well when run again on the Run's base commit in a clean worktree, so the target branch is broken by itself and no Run's changes broke it, with the repo after the title, and the commit, whether a setup or a verify command, the command and a line of its output in the body; the repo's Runs then stop and wait for it to be fixed. Once the branch moves on to a commit the command passes on, \"Target branch fixed\" says how long it was broken and how many waiting Runs go on. Each time it breaks is notified only this pair of times: other commands of the repo found failing on the target branch before it is fixed are only recorded on the Events page",
+      when: "A setup or verify command that failed in a Run failed as well when run again on the Run's base commit in a clean worktree, so the target branch is broken by itself and no Run's changes broke it, with the repo after the title, and the commit, whether a setup or a verify command, the command and a line of its output in the body; the repo's Runs then stop and wait for it to be fixed. Once the branch moves on to a commit the command passes on, \"Target branch fixed\" says how long it was broken and how many waiting Runs go on. Breaking and getting fixed are each notified once a time: other commands of the repo found failing on the target branch before it is fixed are only recorded on the Events page. The Master also files a requirement for an agent to fix each breakage (an issue on GitHub or GitLab, a proposal in the local backlog): accepted at once without a notification when the repo's auto-accept is on and today's automatic spending is not used up; otherwise \"Requirement to fix the target branch waits for you\" is notified once, with the repo after the title, and which command fails on which commit, where the requirement is and how to accept it in the body. A requirement closed because the branch was fixed another way is not notified",
     },
   },
   upgrade: {
@@ -299,8 +303,9 @@ export interface Notice {
 
 /**
  * The dashboard's page a notification leads to, as its hash route: the Run it is about, the
- * iteration's page for an event of an iteration that names it, the Issues page, the Agents page,
- * the Repos page, or Home. A click on the browser's notification opens it, and the webhook's
+ * iteration's page for an event of an iteration that names it, the local proposal to fix a target
+ * branch on the Issues page for the event that filed it, the Issues page, the Agents page, the
+ * Repos page, or Home. A click on the browser's notification opens it, and the webhook's
  * notifications link to it (`dashboardLink`). The routes are the dashboard's
  * (web/src/lib/router.ts).
  */
@@ -312,6 +317,10 @@ export function noticePath(
   const iterationId = event.data.iterationId;
   if (event.type.startsWith('iteration.') && typeof iterationId === 'string' && iterationId) {
     return `#/iterations/${encodeURIComponent(iterationId)}`;
+  }
+  const proposalId = event.data.proposalId;
+  if (event.type === TARGET_REPAIR_FILED_EVENT && typeof proposalId === 'string' && proposalId) {
+    return `#/issues/proposals/${encodeURIComponent(proposalId)}`;
   }
   switch (notice.about) {
     case 'issues':
@@ -891,11 +900,54 @@ function targetBrokenNotice(event: EventRow): Notice {
     kind: 'target',
     title: titleOf('target', repo ?? undefined),
     body: t({
-      zh: `${branch}${on}本身就坏了：${zhWhat}在干净的工作目录里重跑也失败，不是 Run 的改动弄坏的。修好之前，这个仓库的 Run 停下来等它修好，不算失败，也不消耗重做次数。目标分支前进后，Master 会在新提交上再跑这条命令，通过了再通知你，等着的 Run 随后自动接着做。${said}`,
-      en: `${branch} is broken by itself${on}: ${enWhat} fails as well when run again in a clean worktree, so no Run's changes broke it. Until it is fixed, the repo's Runs stop and wait for it, neither failing nor using up their redos. Once the branch moves on, the Master runs the command again on the new commit and tells you when it passes, and the waiting Runs then go on by themselves.${said}`,
+      zh: `${branch}${on}本身就坏了：${zhWhat}在干净的工作目录里重跑也失败，不是 Run 的改动弄坏的。修好之前，这个仓库的 Run 停下来等它修好，不算失败，也不消耗重做次数。Master 会建一条修复需求交给 Agent 去修，它的 Run 不用等，排在最前。目标分支前进后，Master 会在新提交上再跑这条命令，通过了再通知你，等着的 Run 随后自动接着做。${said}`,
+      en: `${branch} is broken by itself${on}: ${enWhat} fails as well when run again in a clean worktree, so no Run's changes broke it. Until it is fixed, the repo's Runs stop and wait for it, neither failing nor using up their redos. The Master files a requirement for an agent to fix it, whose Run waits for nothing and goes first. Once the branch moves on, the Master runs the command again on the new commit and tells you when it passes, and the waiting Runs then go on by themselves.${said}`,
     }),
     runId: null,
     about: 'repos',
+  };
+}
+
+/**
+ * The Master filed a requirement to fix a repo's target branch that waits for a human to accept it
+ * (`repo.target_repair_filed` with `auto: false`: the repo's auto-accept is off, or the day's
+ * automatic spending was used up): titled as such with the repo; the body says which command
+ * failed on which commit, where the requirement is (the issue's number and link, or the local
+ * proposal) and how to accept it. Leads to the Issues page, at the proposal for a local one
+ * (`noticePath`).
+ */
+function targetRepairFiledNotice(filed: TargetRepairFiledEventData): Notice {
+  const phase = targetPhaseText(filed.phase);
+  const sha = shortCommit(filed.commit);
+  const broken = t({
+    zh: `${filed.repo} 的目标分支在提交 ${sha} 上本身就坏了（${phase} \`${filed.command}\` 失败）`,
+    en: `The target branch of ${filed.repo} is broken by itself on commit ${sha} (the ${phase} \`${filed.command}\` fails)`,
+  });
+  const host = filed.source === 'gitlab' ? 'GitLab' : 'GitHub';
+  const where = filed.issue
+    ? t({
+        zh: `，Master 在 ${host} 上开了修复它的 issue #${filed.issue.number}（${filed.issue.url}）。这个仓库没开自动采纳，或者当天的自动花费用完了，所以要你采纳：给它加上 ares1:ready 标签`,
+        en: `, so the Master opened issue #${filed.issue.number} on ${host} to fix it (${filed.issue.url}). The repo's auto-accept is off, or today's automatic spending was used up, so it waits for you: label it ares1:ready to accept it`,
+      })
+    : t({
+        zh: '，Master 在本地提案池里建了修复它的提案。这个仓库没开自动采纳，或者当天的自动花费用完了，所以要你在看板「需求」页采纳它',
+        en: ", so the Master filed a local proposal to fix it. The repo's auto-accept is off, or today's automatic spending was used up, so it waits for you to accept it on the dashboard's Issues page",
+      });
+  return {
+    kind: 'target',
+    title: withDetail(
+      t({
+        zh: '修复目标分支的需求等你采纳',
+        en: 'Requirement to fix the target branch waits for you',
+      }),
+      filed.repo,
+    ),
+    body: `${broken}${where}${t({
+      zh: '。采纳后它的 Run 排在这个仓库其他 Run 前面，修好后等着的 Run 接着做',
+      en: ". Once accepted, its Run goes before the repo's other Runs, and the waiting Runs go on once it is fixed",
+    })}`,
+    runId: null,
+    about: 'issues',
   };
 }
 
@@ -996,8 +1048,9 @@ function proposalsOnHostText(host: string): string {
  * failing), an agent that has not reached its API for long (and once more when it does again),
  * an agent out of quota for long with work waiting for it (and once more when it is back),
  * a target branch that cannot take the new commits on its code host or git remote by itself, a
- * target branch broken by itself (and once more when it is fixed), and a source address that
- * keeps giving wrong access tokens.
+ * target branch broken by itself (and once more when it is fixed), the requirement to fix it
+ * when it waits for a human to accept it, and a source address that keeps giving wrong access
+ * tokens.
  * Finished Runs are not announced.
  */
 export function noticeFor(event: EventRow, goal: string | undefined): Notice | null {
@@ -1224,6 +1277,14 @@ export function noticeFor(event: EventRow, goal: string | undefined): Notice | n
       return targetBrokenNotice(event);
     case 'repo.target_fixed':
       return targetFixedNotice(event);
+    case TARGET_REPAIR_FILED_EVENT: {
+      // Accepted at once under the repo's auto-accept: its Run goes at it, nobody has to act.
+      const filed = targetRepairFiledData(event.data);
+      return filed && !filed.auto ? targetRepairFiledNotice(filed) : null;
+    }
+    case TARGET_REPAIR_CLOSED_EVENT:
+      // Closed because the branch was fixed another way, which "Target branch fixed" told.
+      return null;
     case 'upgrade.failed':
       // The same environment problem failing the same target again: told the first time.
       if (event.data.repeated === true) return null;

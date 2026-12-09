@@ -256,8 +256,10 @@ test/
     a local proposal to fix it is still open (`targetRepairProposalOpen`), when a requirement to
     fix it or its Run is no longer needed, the branch fixed another way (`targetRepairObsolete`
     by `TargetRepairRunState`, with the `repo.target_fixed` that ended its time broken:
-    `targetFixedOf`), and the events that record filing and
-    closing one (`repo.target_repair_filed` / `repo.target_repair_closed`:
+    `targetFixedOf`), where the requirement filed for the time broken now stands: its issue or
+    proposal, accepted without a human or waiting for one, its Run, which the API's
+    `RepoView.targetRepair` and the Home page show (`targetRepairOf`), and the events that record
+    filing and closing one (`repo.target_repair_filed` / `repo.target_repair_closed`:
     `targetRepairFiledData` / `targetRepairClosedData` / `targetRepairsFiled`) and cancelling its
     Run (`run.target_repair_cancelled`: `targetRepairCancelledData`), and how a Run's
     failed command is rechecked on its

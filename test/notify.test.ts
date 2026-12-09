@@ -1122,7 +1122,7 @@ describe('a target branch broken by itself', () => {
     expect(noticeFor(broken(), undefined)).toEqual({
       kind: 'target',
       title: '目标分支坏了：demo',
-      body: 'demo 的目标分支在提交 abc12345 上本身就坏了：检查命令 `npm test` 在干净的工作目录里重跑也失败，不是 Run 的改动弄坏的。修好之前，这个仓库的 Run 停下来等它修好，不算失败，也不消耗重做次数。目标分支前进后，Master 会在新提交上再跑这条命令，通过了再通知你，等着的 Run 随后自动接着做。输出里写着：Test Files  1 failed (1)',
+      body: 'demo 的目标分支在提交 abc12345 上本身就坏了：检查命令 `npm test` 在干净的工作目录里重跑也失败，不是 Run 的改动弄坏的。修好之前，这个仓库的 Run 停下来等它修好，不算失败，也不消耗重做次数。Master 会建一条修复需求交给 Agent 去修，它的 Run 不用等，排在最前。目标分支前进后，Master 会在新提交上再跑这条命令，通过了再通知你，等着的 Run 随后自动接着做。输出里写着：Test Files  1 failed (1)',
       runId: null,
       about: 'repos',
     });
@@ -1183,7 +1183,7 @@ describe('a target branch broken by itself', () => {
     setLang('en');
     expect(noticeFor(broken(), undefined)).toMatchObject({
       title: 'Target branch broken: demo',
-      body: "The target branch of demo is broken by itself on commit abc12345: the verify command `npm test` fails as well when run again in a clean worktree, so no Run's changes broke it. Until it is fixed, the repo's Runs stop and wait for it, neither failing nor using up their redos. Once the branch moves on, the Master runs the command again on the new commit and tells you when it passes, and the waiting Runs then go on by themselves. Its output says: Test Files  1 failed (1)",
+      body: "The target branch of demo is broken by itself on commit abc12345: the verify command `npm test` fails as well when run again in a clean worktree, so no Run's changes broke it. Until it is fixed, the repo's Runs stop and wait for it, neither failing nor using up their redos. The Master files a requirement for an agent to fix it, whose Run waits for nothing and goes first. Once the branch moves on, the Master runs the command again on the new commit and tells you when it passes, and the waiting Runs then go on by themselves. Its output says: Test Files  1 failed (1)",
     });
     expect(noticeFor(fixed(), undefined)).toMatchObject({
       title: 'Target branch fixed: demo',
@@ -1213,7 +1213,10 @@ describe('a target branch broken by itself', () => {
 
   it('says when it is sent: once each way, not again before it is fixed', () => {
     expect(NOTICE_KINDS.target.when).toContain('目标分支又好了');
-    expect(NOTICE_KINDS.target.when).toContain('每次坏只通知这一对');
+    expect(NOTICE_KINDS.target.when).toContain('坏了、修好每次各只通知一次');
+    // The requirement to fix it, when it waits for a human; not when closed.
+    expect(NOTICE_KINDS.target.when).toContain('修复目标分支的需求等你采纳');
+    expect(NOTICE_KINDS.target.when).toContain('因为目标分支被别的方式修好而关掉时不另外通知');
   });
 
   it('goes to the webhook once each way, linked to the Repos page and masked', async () => {
@@ -1262,6 +1265,126 @@ describe('a target branch broken by itself', () => {
       expect(r.body).not.toContain(secret.slice(0, MIN_SECRET_LENGTH));
       expect(r.body).not.toContain(home);
     }
+  });
+});
+
+describe('a requirement to fix the target branch', () => {
+  afterEach(() => setLang('zh'));
+  const brokenAt = '2026-12-02T13:25:00.000Z';
+  const issue = { number: 7, url: 'https://github.com/me/demo/issues/7' };
+  const event = (type: string, data: Record<string, unknown>) => ({
+    id: 20,
+    runId: null,
+    ts: brokenAt,
+    type,
+    data: {
+      repo: 'demo',
+      brokenAt,
+      commit: 'abc12345def67890',
+      phase: 'verify',
+      command: 'npm test',
+      ...data,
+    },
+  });
+  const filed = (data: Record<string, unknown>) => event('repo.target_repair_filed', data);
+  const onGitHub = filed({ source: 'github', issue, auto: false });
+  const onGitLab = filed({
+    source: 'gitlab',
+    issue: { number: 3, url: 'https://gitlab.com/me/demo/-/issues/3' },
+    auto: false,
+  });
+  const local = filed({ source: 'backlog', proposalId: 'proposal-1', auto: false });
+
+  it('is told when it waits for a human: which command fails where, the issue and how to accept it', () => {
+    expect(noticeFor(onGitHub, undefined)).toEqual({
+      kind: 'target',
+      title: '修复目标分支的需求等你采纳：demo',
+      body: 'demo 的目标分支在提交 abc12345 上本身就坏了（检查命令 `npm test` 失败），Master 在 GitHub 上开了修复它的 issue #7（https://github.com/me/demo/issues/7）。这个仓库没开自动采纳，或者当天的自动花费用完了，所以要你采纳：给它加上 ares1:ready 标签。采纳后它的 Run 排在这个仓库其他 Run 前面，修好后等着的 Run 接着做',
+      runId: null,
+      about: 'issues',
+    });
+    expect(noticeFor(onGitLab, undefined)?.body).toContain(
+      'Master 在 GitLab 上开了修复它的 issue #3（https://gitlab.com/me/demo/-/issues/3）',
+    );
+    expect(noticeFor(local, undefined)).toEqual({
+      kind: 'target',
+      title: '修复目标分支的需求等你采纳：demo',
+      body: 'demo 的目标分支在提交 abc12345 上本身就坏了（检查命令 `npm test` 失败），Master 在本地提案池里建了修复它的提案。这个仓库没开自动采纳，或者当天的自动花费用完了，所以要你在看板「需求」页采纳它。采纳后它的 Run 排在这个仓库其他 Run 前面，修好后等着的 Run 接着做',
+      runId: null,
+      about: 'issues',
+    });
+    expect(
+      noticeFor(
+        filed({ source: 'backlog', proposalId: 'p', auto: false, phase: 'setup' }),
+        undefined,
+      )?.body,
+    ).toContain('（准备命令 `npm test` 失败）');
+  });
+
+  it('is not told when accepted at once, closed, or recorded without its fields', () => {
+    expect(noticeFor(filed({ source: 'github', issue, auto: true }), undefined)).toBeNull();
+    expect(
+      noticeFor(filed({ source: 'backlog', proposalId: 'proposal-1', auto: true }), undefined),
+    ).toBeNull();
+    expect(noticeFor(filed({ source: 'github', auto: false }), undefined)).toBeNull();
+    expect(
+      noticeFor(event('repo.target_repair_closed', { issue, runId: 'run-1' }), undefined),
+    ).toBeNull();
+    expect(
+      noticeFor(event('repo.target_repair_closed', { proposalId: 'proposal-1' }), undefined),
+    ).toBeNull();
+  });
+
+  it('leads to the proposal on the Issues page, or to the Issues page for an issue', () => {
+    for (const [e, path] of [
+      [local, '#/issues/proposals/proposal-1'],
+      [onGitHub, '#/issues'],
+      [onGitLab, '#/issues'],
+    ] as const) {
+      const notice = noticeFor(e, undefined);
+      expect(notice && noticePath(e, notice)).toBe(path);
+    }
+  });
+
+  it('is told in English without Chinese', () => {
+    setLang('en');
+    expect(noticeFor(onGitHub, undefined)).toMatchObject({
+      title: 'Requirement to fix the target branch waits for you: demo',
+      body: "The target branch of demo is broken by itself on commit abc12345 (the verify command `npm test` fails), so the Master opened issue #7 on GitHub to fix it (https://github.com/me/demo/issues/7). The repo's auto-accept is off, or today's automatic spending was used up, so it waits for you: label it ares1:ready to accept it. Once accepted, its Run goes before the repo's other Runs, and the waiting Runs go on once it is fixed",
+    });
+    expect(noticeFor(local, undefined)?.body).toBe(
+      "The target branch of demo is broken by itself on commit abc12345 (the verify command `npm test` fails), so the Master filed a local proposal to fix it. The repo's auto-accept is off, or today's automatic spending was used up, so it waits for you to accept it on the dashboard's Issues page. Once accepted, its Run goes before the repo's other Runs, and the waiting Runs go on once it is fixed",
+    );
+    for (const e of [onGitHub, onGitLab, local]) {
+      const n = noticeFor(e, undefined);
+      expect(`${n?.title}\n${n?.body}`).not.toMatch(/\p{Script=Han}/u);
+    }
+  });
+
+  it('goes to the webhook only while it waits for a human, linked to the proposal', async () => {
+    const hook = await startHook();
+    h = await harness({
+      config: `dashboard_url: https://ares.example.com\n${webhookYaml(hook.url)}`,
+    });
+    const { store, webhook } = h.master;
+    store.event(
+      null,
+      'repo.target_repair_filed',
+      filed({ source: 'github', issue, auto: true }).data,
+    );
+    store.event(null, 'repo.target_repair_filed', local.data);
+    store.event(null, 'repo.target_repair_closed', event('x', { proposalId: 'proposal-1' }).data);
+    await webhook.idle();
+    const sent = hook.received.map((r) => JSON.parse(r.body) as WebhookPayload);
+    expect(sent).toEqual([
+      expect.objectContaining({
+        kind: 'target',
+        title: '修复目标分支的需求等你采纳：demo',
+        about: 'issues',
+        eventType: 'repo.target_repair_filed',
+        url: 'https://ares.example.com/#/issues/proposals/proposal-1',
+      }),
+    ]);
   });
 });
 

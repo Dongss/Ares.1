@@ -48,6 +48,8 @@ import {
   scoutProposalFiled,
   sortProposals,
   stepRestartBlocker,
+  targetRepairMark,
+  targetRepairOpen,
   writeBlocker,
   writtenText,
 } from './proposals.js';
@@ -136,6 +138,75 @@ describe('the order of local proposals', () => {
     ]);
     // The input is left alone.
     expect(ps[0]?.id).toBe('accepted-early');
+  });
+
+  it('puts the proposals to fix the target branch not over yet before all others', () => {
+    const repair = {
+      brokenAt: '2026-11-24T07:00:00.000Z',
+      commit: 'abcdef1234567890',
+      phase: 'verify',
+      command: 'npm test',
+    } as const;
+    const ps = [
+      proposal({ id: 'pending-new', createdAt: '2026-11-24T09:00:00.000Z' }),
+      proposal({
+        id: 'repair-done',
+        targetRepair: repair,
+        status: 'accepted',
+        runId: 'run-0',
+        runStatus: 'completed',
+        createdAt: '2026-11-20T08:00:00.000Z',
+        decidedAt: '2026-11-20T08:00:00.000Z',
+      }),
+      proposal({
+        id: 'repair-pending',
+        targetRepair: repair,
+        createdAt: '2026-11-19T08:00:00.000Z',
+      }),
+      proposal({
+        id: 'repair-running',
+        targetRepair: repair,
+        status: 'accepted',
+        runId: 'run-1',
+        runStatus: 'running',
+        createdAt: '2026-11-18T08:00:00.000Z',
+        decidedAt: '2026-11-18T09:00:00.000Z',
+      }),
+      proposal({
+        id: 'repair-obsolete',
+        targetRepair: repair,
+        status: 'obsolete',
+        createdAt: '2026-11-17T08:00:00.000Z',
+        decidedAt: '2026-11-25T08:00:00.000Z',
+      }),
+    ];
+    expect(sortProposals(ps).map((p) => p.id)).toEqual([
+      // Not over: the repo's other Runs wait for them.
+      'repair-pending',
+      'repair-running',
+      'pending-new',
+      // Over: with the decided ones.
+      'repair-obsolete',
+      'repair-done',
+    ]);
+    expect(ps.map((p) => targetRepairOpen(p))).toEqual([false, false, true, true, false]);
+    // Failed with a redo to come: not over.
+    expect(
+      targetRepairOpen({
+        targetRepair: repair,
+        status: 'accepted',
+        redo: 'pending',
+        runStatus: 'failed',
+      }),
+    ).toBe(true);
+    expect(
+      targetRepairOpen({
+        targetRepair: repair,
+        status: 'accepted',
+        redo: 'exhausted',
+        runStatus: 'failed',
+      }),
+    ).toBe(false);
   });
 
   it('merges the pending and the recent lists, each proposal once', () => {
@@ -235,6 +306,44 @@ describe('deciding a proposal', () => {
       'A requirement you wrote and kept for later: it is never accepted automatically and does not hold the automatic scout back; accept it to start, or reject it',
     );
     expect(humanMark(draft)).toBe('Human-written');
+  });
+
+  it('marks a proposal to fix the target branch and says what it waits for', () => {
+    const fix = proposal({
+      id: 'p',
+      author: 'master',
+      scoutId: null,
+      category: 'bug',
+      size: 'S',
+      targetRepair: {
+        brokenAt: '2026-11-24T07:00:00.000Z',
+        commit: 'abcdef1234567890',
+        phase: 'verify',
+        command: 'npm test',
+      },
+    });
+    expect(targetRepairMark(fix)).toBe('修复目标分支');
+    // Marked whatever became of it.
+    const accepted: ProposalView = { ...fix, status: 'accepted' };
+    expect(targetRepairMark(accepted)).toBe('修复目标分支');
+    expect(targetRepairMark(proposal({ id: 'q' }))).toBeNull();
+    const off = { maxRisk: 'none', maxSize: 'L' } as const;
+    const on = { maxRisk: 'low', maxSize: 'S' } as const;
+    expect(pendingText(fix, off)).toBe(
+      'Master 发现目标分支坏了建的修复提案：这个仓库没开自动采纳，等你采纳；采纳后它的 Run 排在这个仓库其他 Run 前面，其他 Run 都在等它修好',
+    );
+    // Whatever its risk and size under auto-accept.
+    expect(pendingText({ ...fix, risk: 'high', size: 'L' }, on)).toMatch(
+      /^Master 发现目标分支坏了建的修复提案：开了自动采纳时不看风险、大小和当天条数直接采纳/,
+    );
+    expect(pendingText({ ...fix, status: 'accepted' }, on)).toBeNull();
+    setLang('en');
+    expect(targetRepairMark(fix)).toBe('Fixes the target branch');
+    const english = [pendingText(fix, off), pendingText(fix, on), targetRepairMark(fix)];
+    expect(english[0]).toBe(
+      "The Master filed it on finding the target branch broken: the repo's auto-accept is off, so it waits for you to accept it; once accepted, its Run goes before the repo's other Runs, which all wait for the fix",
+    );
+    for (const s of english) expect(s).not.toMatch(CHINESE);
   });
 
   it('says how and when a proposal was decided', () => {
@@ -1000,6 +1109,7 @@ describe('backlogOutdatedBy', () => {
       'run.created',
       'run.status',
       'config.reloaded',
+      'repo.target_repair_filed',
       'repo.target_repair_closed',
     ]) {
       expect(backlogOutdatedBy(type), type).toBe(true);

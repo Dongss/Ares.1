@@ -116,6 +116,25 @@ export function queueRanks(runs: readonly RunSummary[]): Map<string, number> {
 }
 
 /**
+ * The badge of a Run that fixes its repo's target branch (`Run.fixesTarget`), on its card, and of
+ * the proposal it came from: 「修复目标分支」 / "Fixes the target branch".
+ */
+export function fixesTargetLabel(): string {
+  return t({ zh: '修复目标分支', en: 'Fixes the target branch' });
+}
+
+/**
+ * What the badge of a Run that fixes its repo's target branch says on hover: it does not wait for
+ * the fix like the repo's other Runs, and starts before them.
+ */
+export function fixesTargetHint(): string {
+  return t({
+    zh: 'Master 为目标分支本身坏了建的修复需求的 Run：它不等目标分支修好，排在这个仓库其他 Run 的前面；它合并后目标分支修好，等着的 Run 接着做',
+    en: "The Run of the requirement the Master filed for the target branch broken by itself: it does not wait for the fix and starts before the repo's other Runs; once it merges and the branch is fixed, the waiting Runs go on",
+  });
+}
+
+/**
  * Whether the Run detail offers to remove the worktree and branch kept for inspection:
  * only for failed or cancelled Runs, and only while one of them is still there.
  */

@@ -311,6 +311,32 @@ const SAMPLES: [string, Record<string, unknown>][] = [
     { repo: 'demo', commit: '1234567890abcdef', brokenAt: '2026-11-23T10:00:00Z' },
   ],
   [
+    'repo.target_repair_filed',
+    {
+      repo: 'demo',
+      brokenAt: '2026-11-23T10:00:00Z',
+      commit: 'abcdef1234567890',
+      phase: 'verify',
+      command: 'npm test',
+      source: 'github',
+      issue: { number: 7, url: 'https://github.com/me/demo/issues/7' },
+      auto: false,
+    },
+  ],
+  [
+    'repo.target_repair_filed',
+    {
+      repo: 'demo',
+      brokenAt: '2026-11-23T10:00:00Z',
+      commit: 'abcdef1234567890',
+      phase: 'setup',
+      command: 'npm ci',
+      source: 'backlog',
+      proposalId: 'proposal-1',
+      auto: true,
+    },
+  ],
+  [
     'repo.target_repair_closed',
     {
       repo: 'demo',
@@ -1125,6 +1151,59 @@ describe('globalEventText', () => {
     expect(globalEventLink(ev('repo.target_fixed', fixed))?.label).toBe('See the repos');
   });
 
+  it('says the Master filed a requirement to fix a target branch, where, and whether it waits', () => {
+    const base = {
+      repo: 'demo',
+      brokenAt: '2026-11-23T10:00:00Z',
+      commit: 'abcdef1234567890',
+      phase: 'verify',
+      command: 'npm test',
+    };
+    const issue = { ...base, source: 'github', issue: { number: 7, url: 'u' }, auto: false };
+    const gitlab = { ...base, source: 'gitlab', issue: { number: 3, url: 'u' }, auto: true };
+    const proposal = { ...base, source: 'backlog', proposalId: 'proposal-1', auto: true };
+    expect(text('repo.target_repair_filed', issue)).toBe(
+      'demo 的目标分支在提交 abcdef12 上本身就坏了（检查命令 `npm test` 失败），Master 在 GitHub 上开了修复它的 issue #7：没有自动采纳（仓库没开自动采纳，或当天的自动花费用完了），等人采纳，已通知你',
+    );
+    expect(text('repo.target_repair_filed', gitlab)).toBe(
+      'demo 的目标分支在提交 abcdef12 上本身就坏了（检查命令 `npm test` 失败），Master 在 GitLab 上开了修复它的 issue #3：仓库开了自动采纳，直接采纳，不占当天的自动采纳额度',
+    );
+    expect(text('repo.target_repair_filed', { ...proposal, phase: 'setup' })).toBe(
+      'demo 的目标分支在提交 abcdef12 上本身就坏了（准备命令 `npm test` 失败），Master 在本地提案池里建了修复它的提案：仓库开了自动采纳，直接采纳，不占当天的自动采纳额度',
+    );
+    expect(text('repo.target_repair_filed', { repo: 'demo' })).toBe(
+      '为demo 的目标分支建了一条修复需求',
+    );
+    // One waiting for a human is worth a look; it leads to where the requirement is.
+    expect(globalEventTone(ev('repo.target_repair_filed', issue))).toBe('attention');
+    expect(globalEventTone(ev('repo.target_repair_filed', proposal))).toBe('neutral');
+    expect(globalEventLink(ev('repo.target_repair_filed', issue))).toEqual({
+      href: '#/issues',
+      label: '查看需求',
+    });
+    expect(globalEventLink(ev('repo.target_repair_filed', proposal))).toEqual({
+      href: '#/issues/proposals/proposal-1',
+      label: '查看提案',
+    });
+    setLang('en');
+    const english = [
+      text('repo.target_repair_filed', issue),
+      text('repo.target_repair_filed', gitlab),
+      text('repo.target_repair_filed', proposal),
+      text('repo.target_repair_filed', { repo: 'demo' }),
+    ];
+    expect(english).toEqual([
+      "The target branch of demo is broken by itself on commit abcdef12 (the verify command `npm test` fails), so the Master opened issue #7 on GitHub to fix it; not accepted automatically (the repo's auto-accept is off, or today's automatic spending was used up), it waits for a human, and you were told",
+      "The target branch of demo is broken by itself on commit abcdef12 (the verify command `npm test` fails), so the Master opened issue #3 on GitLab to fix it: accepted at once under the repo's auto-accept, not counted toward today's auto-accept limit",
+      "The target branch of demo is broken by itself on commit abcdef12 (the verify command `npm test` fails), so the Master filed a local proposal to fix it: accepted at once under the repo's auto-accept, not counted toward today's auto-accept limit",
+      'Filed a requirement to fix the target branch of demo',
+    ]);
+    expect(globalEventLink(ev('repo.target_repair_filed', proposal))?.label).toBe(
+      'See the proposal',
+    );
+    expect(english.join('\n')).not.toMatch(/\p{Script=Han}/u);
+  });
+
   it('says the requirement to fix a target branch fixed another way was closed, and its Run cancelled', () => {
     const base = { repo: 'demo', brokenAt: '2026-11-23T10:00:00Z', commit: '1234567890abcdef' };
     const issue = { ...base, issue: { number: 7, url: 'u' }, runId: 'run-1' };
@@ -1135,10 +1214,14 @@ describe('globalEventText', () => {
     expect(text('repo.target_repair_closed', proposal)).toBe(
       'demo 的目标分支已经在提交 12345678 上被别的方式修好，修复它的本地提案不再需要，已标为不再需要',
     );
-    // It leads to the Issues page, where the requirement is.
+    // It leads to the Issues page, where the requirement is: at the proposal for a local one.
     const issues = { href: '#/issues', label: '查看需求' };
     expect(globalEventLink(ev('repo.target_repair_closed', issue))).toEqual(issues);
-    expect(globalEventLink(ev('repo.target_repair_closed', proposal))).toEqual(issues);
+    expect(globalEventLink(ev('repo.target_repair_closed', proposal))).toEqual({
+      href: '#/issues/proposals/proposal-1',
+      label: '查看提案',
+    });
+    expect(globalEventTone(ev('repo.target_repair_closed', proposal))).toBe('neutral');
     setLang('en');
     const english = [
       text('repo.target_repair_closed', issue),

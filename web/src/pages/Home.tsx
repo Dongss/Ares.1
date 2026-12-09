@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import type { AgentOutageView, ConfigView, RepoView, RunSummary } from '../../../src/api/types.js';
-import { ITERATION_OPEN_STATUSES } from '../../../src/config/flow.js';
+import { ITERATION_OPEN_STATUSES, type TargetRepairState } from '../../../src/config/flow.js';
 import { t } from '../../../src/i18n.js';
 import type { HostPlatform, Repo } from '../../../src/store/types.js';
 import { AgentProblemsPanel } from '../components/AgentProblems.js';
@@ -34,6 +34,7 @@ import {
   formatTime,
   goalTitle,
   messageExcerpt,
+  RUN_STATUS,
 } from '../lib/format.js';
 import { useReloadOn, useResource, useTick } from '../lib/hooks.js';
 import { iterationsOutdatedBy, openIterations } from '../lib/iterations.js';
@@ -56,6 +57,8 @@ import {
 import { href } from '../lib/router.js';
 import {
   conflictWaitText,
+  fixesTargetHint,
+  fixesTargetLabel,
   maxRunsWaitText,
   prWaitHint,
   prWaitTitle,
@@ -72,6 +75,7 @@ import {
   brokenReposNote,
   brokenReposTitle,
   targetBrokenSince,
+  targetRepairLine,
 } from '../lib/target-health.js';
 
 export function HomePage({
@@ -109,7 +113,7 @@ export function HomePage({
     return (
       <div className="home">
         <AgentProblemsPanel />
-        <TargetBrokenPanel repos={repos} />
+        <TargetBrokenPanel repos={repos} runs={runs} />
         <OutagesPanel />
         <QuotasPanel />
         <SleepPanel />
@@ -163,7 +167,7 @@ export function HomePage({
   return (
     <div className="home">
       <AgentProblemsPanel />
-      <TargetBrokenPanel repos={repos} />
+      <TargetBrokenPanel repos={repos} runs={runs} />
       <OutagesPanel />
       <QuotasPanel />
       <SleepPanel />
@@ -203,10 +207,15 @@ export function HomePage({
 
 /**
  * The repos whose target branch is broken by itself now, each with the commit and the command
- * that fails on it, since when, leading to the Repos page; nothing when every one's is ok.
+ * that fails on it, since when, leading to the Repos page, and the requirement the Master filed to
+ * fix it: those waiting for a human to accept it first. Nothing when every one's is ok.
  */
-function TargetBrokenPanel({ repos }: { repos: readonly RepoView[] }) {
-  const broken = brokenRepos(repos);
+function TargetBrokenPanel(props: {
+  repos: readonly RepoView[];
+  /** Every Run, for the status of a repair's Run. */
+  runs: readonly RunSummary[];
+}) {
+  const broken = brokenRepos(props.repos);
   // How long each has lasted goes on counting between events.
   useTick(30_000, broken.length > 0);
   if (broken.length === 0) return null;
@@ -218,11 +227,45 @@ function TargetBrokenPanel({ repos }: { repos: readonly RepoView[] }) {
           <li key={repo.repoId} className="target-broken-row">
             <a href={href.repos}>{brokenRepoLine(repo)}</a>
             <span className="hint"> {targetBrokenSince(repo.health)}</span>
+            {repo.repair && <TargetRepairNote repair={repo.repair} runs={props.runs} />}
           </li>
         ))}
       </ul>
       <p className="hint">{brokenReposNote()}</p>
     </section>
+  );
+}
+
+/**
+ * The requirement to fix a broken repo's target branch, under the repo: its issue or proposal,
+ * linked, and whether it waits for you to accept it (catching the eye) or its Run is at it.
+ */
+function TargetRepairNote(props: { repair: TargetRepairState; runs: readonly RunSummary[] }) {
+  const line = targetRepairLine(props.repair);
+  const run = line.runId ? props.runs.find((r) => r.id === line.runId) : undefined;
+  return (
+    <div className={line.waiting ? 'target-repair target-repair-waiting' : 'target-repair'}>
+      {line.external ? (
+        <a href={line.href} target="_blank" rel="noreferrer">
+          {line.name}
+        </a>
+      ) : (
+        <a href={line.href}>{line.name}</a>
+      )}{' '}
+      {line.status}
+      {line.runId && (
+        <>
+          {' '}
+          <a href={href.run(line.runId)}>Run {line.runId}</a>
+          {run && (
+            <>
+              {' '}
+              <Badge tone={RUN_STATUS[run.status].tone}>{RUN_STATUS[run.status].label}</Badge>
+            </>
+          )}
+        </>
+      )}
+    </div>
   );
 }
 
@@ -547,6 +590,11 @@ function RunCard(props: {
       <a className="run-card-link" href={href.run(run.id)}>
         <div className="run-card-top">
           <Badge tone={status.tone}>{status.label}</Badge>
+          {run.fixesTarget && (
+            <span title={fixesTargetHint()}>
+              <Badge tone="attention">{fixesTargetLabel()}</Badge>
+            </span>
+          )}
           <span className="run-card-goal">{goalTitle(run.goal)}</span>
         </div>
         <div className="run-card-meta">

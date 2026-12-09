@@ -3271,6 +3271,113 @@ export function targetRepairProposalOpen(
 }
 
 /**
+ * The types of the events what a repo's requirement to fix its target branch is now goes by
+ * (`targetRepairOf`): its health, the requirements filed (`TARGET_REPAIR_DUE_EVENTS`), and those
+ * the Master closed as no longer needed (`repo.target_repair_closed`).
+ */
+export const TARGET_REPAIR_STATE_EVENTS = [
+  ...TARGET_REPAIR_DUE_EVENTS,
+  TARGET_REPAIR_CLOSED_EVENT,
+] as const;
+
+/**
+ * The requirement to fix a repo's target branch filed for the time it has been broken now, and
+ * where it stands (`targetRepairOf`): the API's `RepoView.targetRepair`, which the dashboard's
+ * Home page tells under the broken repo.
+ */
+export interface TargetRepairState {
+  /** Where it was filed: an issue on GitHub or GitLab, a proposal of the local backlog. */
+  source: RequirementSource;
+  /** The issue on GitHub or GitLab; null for a proposal of the local backlog. */
+  issue: TargetRepairIssue | null;
+  /** The proposal of the local backlog (`Proposal.id`); null for an issue. */
+  proposalId: string | null;
+  /**
+   * Accepted without a human: at once when it was filed, the repo's auto-accept being on, or by
+   * auto-accept later (its Run's issue, or its proposal, says so).
+   */
+  auto: boolean;
+  /**
+   * It waits for a human to accept it. An issue: not accepted without a human, and no Run was
+   * created from it yet (the Master follows no issue without Runs, so one a human closed unaccepted
+   * still counts as waiting). A proposal: not filed under auto-accept and still pending (one a
+   * human rejected no longer waits).
+   */
+  waiting: boolean;
+  /** Its latest Run (`Run.fixesTarget`); null while none was created from it. */
+  runId: string | null;
+}
+
+/**
+ * The requirement to fix the target branch of the repo named `repo` filed for the time it has
+ * been broken now, and where it stands; null while the branch is ok, while none was filed for this
+ * time broken yet (or none is, another still open from an earlier one), or once the Master closed
+ * it as no longer needed. Read from the repo's events (`TARGET_REPAIR_STATE_EVENTS`): when the
+ * time broken began (`targetBrokenStart`), the latest `repo.target_repair_filed` for it, and a
+ * `repo.target_repair_closed` of the same issue (by its URL) or proposal recorded after it. Then
+ * an issue's latest Run among `runs` (those fixing the target branch, created from an issue of
+ * the same number on the same code host), or the proposal among `proposals` (by id) and its Run.
+ * The API (`RepoView.targetRepair`) and the dashboard both go by it.
+ */
+export function targetRepairOf(
+  events: readonly Pick<EventRow, 'id' | 'type' | 'data' | 'ts'>[],
+  repo: string,
+  runs: readonly Pick<Run, 'id' | 'fixesTarget' | 'issue' | 'createdAt'>[],
+  proposals: readonly Pick<Proposal, 'id' | 'status' | 'auto' | 'runId'>[],
+): TargetRepairState | null {
+  const brokenAt = targetBrokenStart(events, repo);
+  if (brokenAt === null) return null;
+  let filed: { id: number; data: TargetRepairFiledEventData } | null = null;
+  for (const e of events) {
+    if (e.type !== TARGET_REPAIR_FILED_EVENT || (filed && e.id <= filed.id)) continue;
+    const data = targetRepairFiledData(e.data);
+    if (data?.repo === repo && data.brokenAt === brokenAt) filed = { id: e.id, data };
+  }
+  if (!filed) return null;
+  const { id: filedId, data } = filed;
+  const closed = events.some((e) => {
+    if (e.type !== TARGET_REPAIR_CLOSED_EVENT || e.id < filedId) return false;
+    const c = targetRepairClosedData(e.data);
+    if (c?.repo !== repo) return false;
+    return data.issue ? c.issue?.url === data.issue.url : c.proposalId === data.proposalId;
+  });
+  if (closed) return null;
+  if (data.issue) {
+    const number = data.issue.number;
+    const run = runs
+      .filter(
+        (r) =>
+          r.fixesTarget &&
+          r.issue?.number === number &&
+          (r.issue.platform ?? 'github') === data.source,
+      )
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .at(-1);
+    const auto = data.auto || run?.issue?.auto === true;
+    return {
+      source: data.source,
+      issue: data.issue,
+      proposalId: null,
+      auto,
+      waiting: !auto && !run,
+      runId: run?.id ?? null,
+    };
+  }
+  const proposalId = data.proposalId ?? '';
+  const proposal = proposals.find((p) => p.id === proposalId);
+  const auto = data.auto || proposal?.auto === true;
+  return {
+    source: data.source,
+    issue: null,
+    proposalId,
+    auto,
+    // Filed under auto-accept, it is pending only until the backlog accepts it, right after.
+    waiting: !auto && proposal?.status === 'pending',
+    runId: proposal?.runId ?? null,
+  };
+}
+
+/**
  * The `repo.target_fixed` of the repo named `repo` that ended the time broken since `brokenAt`
  * (its `brokenAt`, `targetBrokenStart`), the latest if there are several; null while that time
  * broken has not ended, or its end is not among `events`.

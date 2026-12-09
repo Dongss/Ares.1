@@ -604,6 +604,19 @@ textarea:focus {
 .targets-broken p.hint {
   margin: 0;
 }
+/* The requirement to fix a broken repo's target branch, under the repo. */
+.target-repair {
+  margin: 4px 0 0 12px;
+}
+/* One waiting for a human to accept it: nothing moves until somebody does. */
+.target-repair-waiting {
+  padding: 6px 10px;
+  border-radius: 6px;
+  border-left: 3px solid var(--attention);
+  background: var(--attention-bg);
+  color: var(--attention);
+  font-weight: 600;
+}
 
 /* A queued Run waiting for its repo's target branch to be fixed: what fails, whose, since when. */
 .target-wait {
@@ -2152,6 +2165,14 @@ button.flow-stage-body:hover:not(:disabled) {
 .proposal:last-child {
   border-bottom: none;
   padding-bottom: 0;
+}
+/* The proposal a link led to (the Home page's requirement to fix a target branch, say). */
+.proposal-focused {
+  margin: 0 -8px;
+  padding-left: 8px;
+  padding-right: 8px;
+  border-left: 3px solid var(--attention);
+  background: var(--attention-bg);
 }
 .proposal summary {
   cursor: pointer;

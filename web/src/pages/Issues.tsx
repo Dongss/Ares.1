@@ -1,4 +1,4 @@
-import { type ReactNode, useState } from 'react';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
 import type {
   BacklogRepoStatus,
   BacklogStatus,
@@ -89,6 +89,7 @@ import {
   restartHint,
   saveEditBlocker,
   scoutProposalFiled,
+  targetRepairMark,
   writeBlocker,
   writtenText,
 } from '../lib/proposals.js';
@@ -107,9 +108,15 @@ async function loadProposals(): Promise<ProposalView[]> {
  * Where requirements come from and the AI scouts that propose them: the issues of GitHub and of
  * GitLab, each platform with its own section, and the local backlog of the repos on neither.
  * `config`: the configuration in use (reloaded by the app), for where each repo's template comes
- * from.
+ * from; `proposal`: a local proposal to scroll to and open (`href.proposal`).
  */
-export function IssuesPage({ config }: { config: ConfigView | undefined }) {
+export function IssuesPage({
+  config,
+  proposal,
+}: {
+  config: ConfigView | undefined;
+  proposal?: string;
+}) {
   const github = useResource(() => api.github(), 'github');
   const gitlab = useResource(() => api.gitlab(), 'gitlab');
   const backlog = useResource(() => api.backlog(), 'backlog');
@@ -172,6 +179,7 @@ export function IssuesPage({ config }: { config: ConfigView | undefined }) {
         status={backlog.data}
         error={backlog.error ?? proposals.error}
         proposals={proposals.data}
+        target={proposal}
         config={config}
         onChanged={backlogChanged}
         onScoutStarted={scouts.reload}
@@ -700,6 +708,8 @@ function BacklogSection(props: {
   status: BacklogStatus | undefined;
   error: string | undefined;
   proposals: ProposalView[] | undefined;
+  /** The proposal to scroll to and open, by id. */
+  target: string | undefined;
   config: ConfigView | undefined;
   onChanged: () => void;
   onScoutStarted: () => void;
@@ -718,6 +728,7 @@ function BacklogSection(props: {
           key={g.repo}
           group={g}
           loading={proposals === undefined}
+          target={props.target}
           config={props.config}
           onChanged={props.onChanged}
           onScoutStarted={props.onScoutStarted}
@@ -789,6 +800,8 @@ function BacklogRepo(props: {
   group: ProposalGroup;
   /** The proposals are not loaded yet. */
   loading: boolean;
+  /** The proposal to scroll to and open, by id. */
+  target: string | undefined;
   config: ConfigView | undefined;
   onChanged: () => void;
   onScoutStarted: () => void;
@@ -833,7 +846,13 @@ function BacklogRepo(props: {
       {group.proposals.length > 0 ? (
         <ul className="proposal-list">
           {group.proposals.map((p) => (
-            <ProposalItem key={p.id} proposal={p} group={group} onChanged={props.onChanged} />
+            <ProposalItem
+              key={p.id}
+              proposal={p}
+              group={group}
+              focused={p.id === props.target}
+              onChanged={props.onChanged}
+            />
           ))}
         </ul>
       ) : (
@@ -1192,17 +1211,28 @@ function EditProposal(props: {
 function ProposalItem(props: {
   proposal: ProposalView;
   group: ProposalGroup;
+  /** The page was opened at it (`href.proposal`): scrolled to and opened. */
+  focused: boolean;
   onChanged: () => void;
 }) {
-  const { proposal: p, group, onChanged } = props;
+  const { proposal: p, group, focused, onChanged } = props;
   const action = useAction();
   const [reason, setReason] = useState('');
   const [editing, setEditing] = useState(false);
   const [saved, setSaved] = useState<ProposalView | null>(null);
+  const item = useRef<HTMLLIElement>(null);
+  useEffect(() => {
+    const li = item.current;
+    if (!focused || !li) return;
+    const details = li.querySelector('details');
+    if (details) details.open = true;
+    li.scrollIntoView({ block: 'start' });
+  }, [focused]);
   const status = PROPOSAL_STATUS[p.status];
   const blocker = acceptBlocker(p, group.status);
   const cannotEdit = editBlocker(p, group.status);
   const waiting = pendingText(p, group.status?.autoAccept ?? null);
+  const repair = targetRepairMark(p);
   const human = humanMark(p);
   const edited = editedMark(p);
   const decided = decidedText(p);
@@ -1220,10 +1250,15 @@ function ProposalItem(props: {
     }
   };
   return (
-    <li className={`proposal proposal-${p.status}`}>
+    <li ref={item} className={`proposal proposal-${p.status}${focused ? ' proposal-focused' : ''}`}>
       <details>
         <summary>
           <Badge tone={status.tone}>{status.label}</Badge>{' '}
+          {repair && (
+            <>
+              <Badge tone="attention">{repair}</Badge>{' '}
+            </>
+          )}
           {human && (
             <>
               <Badge tone="neutral">{human}</Badge>{' '}

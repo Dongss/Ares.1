@@ -20,6 +20,8 @@ import {
   discussionItems,
   eventText,
   executingOfMaxText,
+  fixesTargetHint,
+  fixesTargetLabel,
   groupRuns,
   ignoredCommentsText,
   issueReplyHint,
@@ -97,6 +99,8 @@ function run(id: string, status: RunSummary['status'], extra: Partial<RunSummary
 }
 
 describe('groupRuns', () => {
+  afterEach(() => setLang('zh'));
+
   it('puts what needs a human first and keeps the queue order', () => {
     const groups = groupRuns([
       run('q2', 'queued', { queuePos: 2 }),
@@ -124,6 +128,15 @@ describe('groupRuns', () => {
       run('fix', 'queued', { queuePos: 4, fixesTarget: true }),
     ]);
     expect(groups.queued.map((r) => r.id)).toEqual(['fix', 'other', 'q1', 'q2']);
+  });
+
+  it("badges a Run fixing its repo's target branch, saying why it goes first", () => {
+    expect(fixesTargetLabel()).toBe('修复目标分支');
+    expect(fixesTargetHint()).toContain('不等目标分支修好，排在这个仓库其他 Run 的前面');
+    setLang('en');
+    expect(fixesTargetLabel()).toBe('Fixes the target branch');
+    expect(fixesTargetHint()).toContain("starts before the repo's other Runs");
+    expect(`${fixesTargetLabel()} ${fixesTargetHint()}`).not.toMatch(/[一-鿿]/);
   });
 
   it('limits the finished list', () => {

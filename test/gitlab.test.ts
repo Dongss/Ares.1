@@ -13,6 +13,8 @@ import {
   startOrder,
   TARGET_REPAIR_CANCELLED_EVENT,
   TARGET_REPAIR_CLOSED_EVENT,
+  TARGET_REPAIR_STATE_EVENTS,
+  targetRepairOf,
 } from '../src/config/flow.js';
 import { writeRepoEnv } from '../src/config/repo-env.js';
 import {
@@ -842,6 +844,22 @@ describe('gitlab: the issue to fix a target branch broken by itself', () => {
     if (!fix) throw new Error('no Run of the issue');
     expect(fix).toMatchObject({ fixesTarget: true, issue: { platform: 'gitlab', auto: true } });
     expect(startOrder(store.queuedRuns()).map((r) => r.id)).toEqual([fix.id, other.id]);
+    // What the API and the Home page tell: accepted at once, its Run told by the platform too.
+    expect(
+      targetRepairOf(
+        TARGET_REPAIR_STATE_EVENTS.flatMap((type) => store.listEventsOfType(type, '')),
+        'demo',
+        store.listRuns(),
+        [],
+      ),
+    ).toEqual({
+      source: 'gitlab',
+      issue: { number: 1, url: gl.get(1).url },
+      proposalId: null,
+      auto: true,
+      waiting: false,
+      runId: fix.id,
+    });
 
     engine.hold(false);
     await t.waitStatus(fix.id, 'waiting_approval');

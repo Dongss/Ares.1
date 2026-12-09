@@ -6,8 +6,8 @@ export type Route =
   | { name: 'home' }
   | { name: 'run'; id: string }
   | { name: 'repos' }
-  /** GitHub issues and AI scouts. */
-  | { name: 'issues' }
+  /** GitHub issues and AI scouts; `proposal`: scroll to that local proposal and open it. */
+  | { name: 'issues'; proposal?: string }
   /** Iterations of every repo, those not over first. */
   | { name: 'iterations' }
   /** One iteration: its goal, criteria, plan with each step's Runs, notes and summary. */
@@ -31,6 +31,7 @@ export const href = {
   run: (id: string) => `#/runs/${encodeURIComponent(id)}`,
   repos: '#/repos',
   issues: '#/issues',
+  proposal: (id: string) => `#/issues/proposals/${encodeURIComponent(id)}`,
   iterations: '#/iterations',
   iteration: (id: string) => `#/iterations/${encodeURIComponent(id)}`,
   stats: '#/stats',
@@ -60,6 +61,8 @@ export function parseRoute(hash: string): Route {
   if (section?.[1]) return { name: 'guide', section: decodeURIComponent(section[1]) };
   const template = /^\/config\/templates\/([^/]+)$/.exec(path);
   if (template?.[1]) return { name: 'config', template: decodeURIComponent(template[1]) };
+  const proposal = /^\/issues\/proposals\/([^/]+)$/.exec(path);
+  if (proposal?.[1]) return { name: 'issues', proposal: decodeURIComponent(proposal[1]) };
   const run = /^\/runs\/([^/]+)$/.exec(path);
   if (run?.[1]) return { name: 'run', id: decodeURIComponent(run[1]) };
   const iteration = /^\/iterations\/([^/]+)$/.exec(path);

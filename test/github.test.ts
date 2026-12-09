@@ -25,6 +25,8 @@ import {
   startOrder,
   TARGET_REPAIR_CANCELLED_EVENT,
   TARGET_REPAIR_CLOSED_EVENT,
+  TARGET_REPAIR_STATE_EVENTS,
+  targetRepairOf,
 } from '../src/config/flow.js';
 import { findTemplate, githubConfigKey } from '../src/config/load.js';
 import { saveRepoFiles, writeRepoEnv } from '../src/config/repo-env.js';
@@ -8626,6 +8628,22 @@ stages:
     await t.master.issues.poll();
     expect(gh.get(1).labels).toEqual([LABELS.proposal]);
     expect(store.listRuns()).toEqual([]);
+    // What the API and the Home page tell: it waits for a human.
+    const repairOf = () =>
+      targetRepairOf(
+        TARGET_REPAIR_STATE_EVENTS.flatMap((type) => store.listEventsOfType(type, '')),
+        'demo',
+        store.listRuns(),
+        store.listProposals(),
+      );
+    expect(repairOf()).toEqual({
+      source: 'github',
+      issue: { number: 1, url: gh.get(1).url },
+      proposalId: null,
+      auto: false,
+      waiting: true,
+      runId: null,
+    });
 
     writeFile(join(t.home, 'config.yaml'), config({ maxRisk: 'low', maxPerDay: 1 }));
     t.master.configWatcher.reload();
@@ -8638,6 +8656,11 @@ stages:
         issue: expect.objectContaining({ auto: true }),
       }),
     ]);
+    expect(repairOf()).toMatchObject({
+      auto: true,
+      waiting: false,
+      runId: store.listRuns()[0]?.id,
+    });
     expect(store.listEventsOfType('issue.auto_accepted', '')).toHaveLength(1);
     expect(t.master.issues.status().repos[0]?.autoAccept.usedToday).toBe(1);
     // Filed once, as waiting for a human.

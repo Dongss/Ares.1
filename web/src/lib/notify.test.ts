@@ -149,6 +149,26 @@ describe('noticeFor automation', () => {
     )?.href;
     expect(blocked).toBe(href.iteration(iteration));
     expect(parseRoute(blocked ?? '')).toEqual({ name: 'iteration', id: iteration });
+    const proposal = 'proposal ?/7';
+    const repair = noticeFor(
+      ev(
+        'repo.target_repair_filed',
+        {
+          repo: 'demo',
+          brokenAt: '2026-12-02T13:25:00.000Z',
+          commit: 'abc12345def67890',
+          phase: 'verify',
+          command: 'npm test',
+          source: 'backlog',
+          proposalId: proposal,
+          auto: false,
+        },
+        null,
+      ),
+      undefined,
+    )?.href;
+    expect(repair).toBe(href.proposal(proposal));
+    expect(parseRoute(repair ?? '')).toEqual({ name: 'issues', proposal });
     const scout = { repo: 'demo', pending: 1, backlog: true };
     expect(noticeFor(ev('scout.completed', scout, null), undefined)?.href).toBe(href.issues);
     expect(noticeFor(ev('upgrade.failed', { message: 'x' }, null), undefined)?.href).toBe(

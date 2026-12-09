@@ -1,12 +1,19 @@
 import type { RepoView } from '../../../src/api/types.js';
-import { TARGET_HEALTH_EVENTS, type TargetHealth } from '../../../src/config/flow.js';
+import {
+  TARGET_HEALTH_EVENTS,
+  TARGET_REPAIR_STATE_EVENTS,
+  type TargetHealth,
+  type TargetRepairState,
+} from '../../../src/config/flow.js';
 import { t } from '../../../src/i18n.js';
-import type { TargetBrokenPhase } from '../../../src/store/types.js';
+import type { EventRow, TargetBrokenPhase } from '../../../src/store/types.js';
 import { formatSpan, formatTime, shortSha } from './format.js';
+import { href } from './router.js';
 
 // A repo's target branch broken by itself (`targetBranchHealth`, the API's `targetHealth`): what
 // the Repos page says under the repo, the Home page's list of such repos and the Events page's
-// texts share these words.
+// texts share these words. So does the requirement the Master filed to fix it (the API's
+// `targetRepair`), which the Home page tells under the repo.
 
 /** How a broken target branch is broken: the `targetHealth` of a repo that is not ok. */
 export type BrokenTarget = Extract<TargetHealth, { status: 'broken' }>;
@@ -16,28 +23,112 @@ export interface BrokenRepo {
   repoId: string;
   name: string;
   health: BrokenTarget;
+  /** The requirement filed to fix it for this time broken; null for none (yet). */
+  repair: TargetRepairState | null;
 }
 
 /**
- * The repos whose target branch is broken by itself now, the one broken longest first, then by
- * name; none when every repo's is ok.
+ * The repos whose target branch is broken by itself now: those whose requirement to fix it waits
+ * for a human to accept it first, since nothing moves until somebody does; then the one broken
+ * longest first, then by name. None when every repo's is ok.
  */
 export function brokenRepos(
-  repos: readonly Pick<RepoView, 'id' | 'name' | 'targetHealth'>[],
+  repos: readonly Pick<RepoView, 'id' | 'name' | 'targetHealth' | 'targetRepair'>[],
 ): BrokenRepo[] {
   const broken: BrokenRepo[] = [];
   for (const repo of repos) {
     const health = repo.targetHealth;
-    if (health.status === 'broken') broken.push({ repoId: repo.id, name: repo.name, health });
+    if (health.status !== 'broken') continue;
+    broken.push({ repoId: repo.id, name: repo.name, health, repair: repo.targetRepair });
   }
+  const waits = (repo: BrokenRepo) => (repo.repair?.waiting ? 0 : 1);
   return broken.sort(
-    (a, b) => a.health.since.localeCompare(b.health.since) || a.name.localeCompare(b.name),
+    (a, b) =>
+      waits(a) - waits(b) ||
+      a.health.since.localeCompare(b.health.since) ||
+      a.name.localeCompare(b.name),
   );
 }
 
 /** Whether an event of this type changes some repo's `targetHealth` (`TARGET_HEALTH_EVENTS`). */
 export function targetHealthOutdatedBy(type: string): boolean {
   return (TARGET_HEALTH_EVENTS as readonly string[]).includes(type);
+}
+
+/**
+ * Whether a live event changes what a repo is (`RepoView`): its target branch's health, the
+ * requirement to fix it filed or closed (`TARGET_REPAIR_STATE_EVENTS`), a Run created to fix it
+ * (`run.created` with `fixesTarget`: accepted, by a human or not), or a local proposal rejected
+ * (the requirement to fix it no longer waits).
+ */
+export function repoViewOutdatedBy(e: Pick<EventRow, 'type' | 'data'>): boolean {
+  if ((TARGET_REPAIR_STATE_EVENTS as readonly string[]).includes(e.type)) return true;
+  if (e.type === 'run.created') return e.data.fixesTarget === true;
+  return e.type === 'proposal.rejected';
+}
+
+/** How the Home page tells the requirement to fix a broken repo's target branch. */
+export interface TargetRepairLine {
+  /** It waits for a human to accept it: told first, and so that it catches the eye. */
+  waiting: boolean;
+  /** 「修复目标分支的需求 #7」 / "Issue #7 to fix the target branch", linked to `href`. */
+  name: string;
+  /** The issue on its code host, or the proposal on the Issues page. */
+  href: string;
+  /** `href` leads off the dashboard: the issue on GitHub or GitLab. */
+  external: boolean;
+  /** What became of it, after the name: waits for you, accepted (with its Run). */
+  status: string;
+  /** Its Run, linked after `status`; null for none. */
+  runId: string | null;
+}
+
+/** The requirement to fix a broken repo's target branch as the Home page tells it. */
+export function targetRepairLine(repair: TargetRepairState): TargetRepairLine {
+  const issue = repair.issue;
+  const name = issue
+    ? t({
+        zh: `修复目标分支的需求 #${issue.number}`,
+        en: `Issue #${issue.number} to fix the target branch`,
+      })
+    : t({ zh: '修复目标分支的提案', en: 'The proposal to fix the target branch' });
+  const link = issue
+    ? { href: issue.url, external: true }
+    : { href: href.proposal(repair.proposalId ?? ''), external: false };
+  return {
+    waiting: repair.waiting,
+    name,
+    ...link,
+    status: targetRepairStatus(repair),
+    runId: repair.waiting ? null : repair.runId,
+  };
+}
+
+/** What became of the requirement to fix a target branch, after its name. */
+function targetRepairStatus(repair: TargetRepairState): string {
+  if (repair.waiting) {
+    // Not accepted at once: the repo's auto-accept is off, or the day's budget was spent.
+    return repair.issue
+      ? t({
+          zh: '等你采纳：给它加上 ares1:ready 标签，修复 Run 就开工',
+          en: 'waits for you to accept it: label it ares1:ready and its Run starts',
+        })
+      : t({
+          zh: '等你采纳：在「需求」页采纳它，修复 Run 就开工',
+          en: 'waits for you to accept it on the Issues page, and its Run starts',
+        });
+  }
+  if (repair.runId) {
+    return repair.auto
+      ? t({ zh: '已自动采纳，修复 Run：', en: 'accepted automatically; its Run:' })
+      : t({ zh: '已采纳，修复 Run：', en: 'accepted; its Run:' });
+  }
+  return repair.auto
+    ? t({
+        zh: '已自动采纳，修复 Run 马上建出来',
+        en: 'accepted automatically; its Run is about to be created',
+      })
+    : t({ zh: '没有被采纳', en: 'was not accepted' });
 }
 
 /** 「准备命令」 / "setup command", 「检查命令」 / "verify command"; a command of neither, 「命令」. */
@@ -79,8 +170,8 @@ export function targetBrokenSince(health: BrokenTarget, now = new Date()): strin
  */
 export function targetBrokenNote(): string {
   return t({
-    zh: 'Run 的这条命令失败后，Master 在它的基线提交上另建干净的工作目录重新跑，同样失败，所以不是 Run 的改动弄坏的。Run 照常返工或结束。目标分支前进后（合并、拉取到新提交），Master 在新的头提交上再跑这条命令，通过就记为修好。',
-    en: "After this command failed in a Run, the Master ran it again on the Run's base commit in a clean worktree, where it failed as well, so no Run's changes broke it. Runs still rework or end as they would. Once the target branch moves on (a merge, new commits pulled), the Master runs the command again on its new head and records the branch fixed when it passes.",
+    zh: 'Run 的这条命令失败后，Master 在它的基线提交上另建干净的工作目录重新跑，同样失败，所以不是 Run 的改动弄坏的。修好之前，这个仓库的 Run 停下来等，只有修复目标分支的 Run 照常做。目标分支前进后（合并、拉取到新提交），Master 在新的头提交上再跑这条命令，通过就记为修好。',
+    en: "After this command failed in a Run, the Master ran it again on the Run's base commit in a clean worktree, where it failed as well, so no Run's changes broke it. Until it is fixed, the repo's Runs stop and wait, except the one fixing the target branch. Once the target branch moves on (a merge, new commits pulled), the Master runs the command again on its new head and records the branch fixed when it passes.",
   });
 }
 
@@ -103,13 +194,13 @@ export function brokenReposTitle(count: number): string {
 /** What the Home page panel says of every repo it lists. */
 export function brokenReposNote(): string {
   return t({
-    zh: '这些命令在目标分支上本身就失败，不是哪个 Run 的改动弄坏的；修好之前，用到它们的 Run 都会碰上同样的失败。目标分支前进后 Master 会再跑一次，通过就从这里消失。',
-    en: "These commands fail on the target branch by themselves, not because of any Run's changes; until they are fixed, the Runs that run them meet the same failure. Once the branch moves on, the Master runs them again, and a repo leaves this list when its command passes.",
+    zh: '这些命令在目标分支上本身就失败，不是哪个 Run 的改动弄坏的。修好之前，这个仓库的 Run 停下来等，只有修复目标分支的 Run 照常做：Master 每次坏建一条修复需求交给 Agent 去修，仓库开了自动采纳时直接采纳，没开时等你采纳。目标分支前进后 Master 会再跑一次，通过就从这里消失。',
+    en: "These commands fail on the target branch by themselves, not because of any Run's changes. Until they are fixed, the repo's Runs stop and wait, except the one fixing the target branch: each time a branch breaks, the Master files a requirement for an agent to fix it, accepted at once under the repo's auto-accept and otherwise waiting for you to accept it. Once the branch moves on, the Master runs the command again, and a repo leaves this list when it passes.",
   });
 }
 
 /** One line of the Home page panel: 「demo：在提交 abc12345 上，检查命令 `npm test` 失败」. */
-export function brokenRepoLine(repo: BrokenRepo): string {
+export function brokenRepoLine(repo: Pick<BrokenRepo, 'name' | 'health'>): string {
   const what = targetBrokenWhat(repo.health);
   return t({
     zh: `${repo.name}：${what}`,

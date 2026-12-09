@@ -56,4 +56,21 @@ describe('parseRoute', () => {
       template: 'self-dev',
     });
   });
+
+  it('leads to a local proposal on the Issues page', () => {
+    expect(parseRoute(href.issues)).toEqual({ name: 'issues' });
+    expect(parseRoute(href.proposal('proposal-1'))).toEqual({
+      name: 'issues',
+      proposal: 'proposal-1',
+    });
+    expect(parseRoute(href.proposal('a/b c'))).toEqual({ name: 'issues', proposal: 'a/b c' });
+    expect(parseRoute('#/issues/proposals/proposal-1/')).toEqual({
+      name: 'issues',
+      proposal: 'proposal-1',
+    });
+    expect(parseRoute('#/issues/proposals')).toEqual({
+      name: 'notFound',
+      path: '/issues/proposals',
+    });
+  });
 });

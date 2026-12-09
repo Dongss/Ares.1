@@ -2,7 +2,7 @@
 // Type declarations only: the dashboard imports this file, so it must not pull in Node modules.
 
 import type { AgentEvent } from '../adapters/types.js';
-import type { TargetHealth } from '../config/flow.js';
+import type { TargetHealth, TargetRepairState } from '../config/flow.js';
 import type {
   AgentConfig,
   AgentEntry,
@@ -133,6 +133,14 @@ export type RepoView = Repo & {
   env: RepoEnvVar[];
   files: RepoFile[];
   targetHealth: TargetHealth;
+  /**
+   * The requirement to fix the target branch the Master filed for the time it has been broken
+   * now (`targetRepairOf`): where it went (an issue's number and link, or a proposal's id),
+   * whether it was accepted without a human, whether it still waits for a human to accept it,
+   * and its Run. null while the branch is ok, before one is filed, or once it was closed as no
+   * longer needed.
+   */
+  targetRepair: TargetRepairState | null;
 };
 
 /**

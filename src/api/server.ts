@@ -38,8 +38,9 @@ import {
   serveReadyPathValid,
   serveReadyTimeoutValid,
   sourcePollMinutes,
-  TARGET_HEALTH_EVENTS,
+  TARGET_REPAIR_STATE_EVENTS,
   targetBranchHealth,
+  targetRepairOf,
 } from '../config/flow.js';
 import type { HomePaths, LoadedConfig } from '../config/load.js';
 import {
@@ -1233,27 +1234,42 @@ export function createApi(deps: ApiDeps): Hono {
 
   // ---- repos ---------------------------------------------------------------
   /**
-   * Every repo's `repo.target_broken` and `repo.target_fixed` (`TARGET_HEALTH_EVENTS`): read once
-   * per request, whatever the number of repos it shows.
+   * Every repo's `repo.target_broken` and `repo.target_fixed`, and the requirements to fix its
+   * target branch filed and closed (`TARGET_REPAIR_STATE_EVENTS`): read once per request, whatever
+   * the number of repos it shows.
    */
   const targetHealthEvents = (): EventRow[] =>
-    TARGET_HEALTH_EVENTS.flatMap((type) => store.listEventsOfType(type, ''));
+    TARGET_REPAIR_STATE_EVENTS.flatMap((type) => store.listEventsOfType(type, ''));
 
   /**
    * A repo with the names of its environment variables and the paths of its secret files,
-   * sorted, never their values or contents; and whether its target branch is broken by itself
-   * now (`targetBranchHealth` of its name, by `events`).
+   * sorted, never their values or contents; whether its target branch is broken by itself now
+   * (`targetBranchHealth` of its name, by `events`), and the requirement to fix it filed for this
+   * time broken (`targetRepairOf`). The repo's Runs and proposals are read only while it is
+   * broken, which a requirement is filed for.
    */
-  const repoView = (repo: Repo, events = targetHealthEvents()): RepoView => ({
-    ...repo,
-    env: Object.keys(readRepoEnv(deps.paths, repo.id))
-      .sort()
-      .map((name) => ({ name, set: true })),
-    files: Object.keys(readRepoFiles(deps.paths, repo.id))
-      .sort()
-      .map((path) => ({ path })),
-    targetHealth: targetBranchHealth(events, repo.name),
-  });
+  const repoView = (repo: Repo, events = targetHealthEvents()): RepoView => {
+    const targetHealth = targetBranchHealth(events, repo.name);
+    return {
+      ...repo,
+      env: Object.keys(readRepoEnv(deps.paths, repo.id))
+        .sort()
+        .map((name) => ({ name, set: true })),
+      files: Object.keys(readRepoFiles(deps.paths, repo.id))
+        .sort()
+        .map((path) => ({ path })),
+      targetHealth,
+      targetRepair:
+        targetHealth.status === 'broken'
+          ? targetRepairOf(
+              events,
+              repo.name,
+              store.listRuns({ repoId: repo.id }).filter((r) => r.fixesTarget),
+              store.listProposals({ repoId: repo.id }).filter((p) => p.targetRepair !== null),
+            )
+          : null,
+    };
+  };
 
   app.get('/api/repos', (c) => {
     const events = targetHealthEvents();

@@ -1,13 +1,15 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import type { TargetHealth } from '../../../src/config/flow.js';
+import type { TargetHealth, TargetRepairState } from '../../../src/config/flow.js';
 import { setLang } from '../../../src/i18n.js';
 import { formatTime } from './format.js';
+import { href } from './router.js';
 import {
   type BrokenTarget,
   brokenRepoLine,
   brokenRepos,
   brokenReposNote,
   brokenReposTitle,
+  repoViewOutdatedBy,
   targetBrokenNote,
   targetBrokenSince,
   targetBrokenTitle,
@@ -15,6 +17,7 @@ import {
   targetHealthOutdatedBy,
   targetOutputLabel,
   targetPhaseLabel,
+  targetRepairLine,
 } from './target-health.js';
 
 afterEach(() => setLang('zh'));
@@ -29,7 +32,29 @@ const BROKEN: BrokenTarget = {
   outputTail: '1 failing',
   since: SINCE,
 };
-const repo = (id: string, name: string, targetHealth: TargetHealth) => ({ id, name, targetHealth });
+const repo = (
+  id: string,
+  name: string,
+  targetHealth: TargetHealth,
+  targetRepair: TargetRepairState | null = null,
+) => ({ id, name, targetHealth, targetRepair });
+
+const ISSUE_REPAIR: TargetRepairState = {
+  source: 'github',
+  issue: { number: 7, url: 'https://github.com/me/demo/issues/7' },
+  proposalId: null,
+  auto: false,
+  waiting: true,
+  runId: null,
+};
+const PROPOSAL_REPAIR: TargetRepairState = {
+  source: 'backlog',
+  issue: null,
+  proposalId: 'proposal-1',
+  auto: false,
+  waiting: true,
+  runId: null,
+};
 
 describe('brokenRepos', () => {
   it('lists the repos whose target branch is broken, the one broken longest first', () => {
@@ -42,13 +67,31 @@ describe('brokenRepos', () => {
         repo('r4', 'app', BROKEN),
       ]),
     ).toEqual([
-      { repoId: 'r3', name: 'cli', health: older },
+      { repoId: 'r3', name: 'cli', health: older, repair: null },
       // Broken since the same time: by name.
-      { repoId: 'r4', name: 'app', health: BROKEN },
-      { repoId: 'r1', name: 'web', health: BROKEN },
+      { repoId: 'r4', name: 'app', health: BROKEN, repair: null },
+      { repoId: 'r1', name: 'web', health: BROKEN, repair: null },
     ]);
     expect(brokenRepos([repo('r2', 'api', { status: 'ok' })])).toEqual([]);
     expect(brokenRepos([])).toEqual([]);
+  });
+
+  it('puts the repos whose requirement to fix it waits for a human first', () => {
+    const older = { ...BROKEN, since: '2026-11-22T08:00:00Z' };
+    const accepted = { ...ISSUE_REPAIR, auto: true, waiting: false, runId: 'run-1' };
+    expect(
+      brokenRepos([
+        repo('r1', 'web', older, accepted),
+        repo('r2', 'api', BROKEN, PROPOSAL_REPAIR),
+        repo('r3', 'cli', older),
+        repo('r4', 'app', BROKEN, ISSUE_REPAIR),
+      ]).map((r) => [r.name, r.repair?.waiting ?? null]),
+    ).toEqual([
+      ['api', true],
+      ['app', true],
+      ['cli', null],
+      ['web', false],
+    ]);
   });
 });
 
@@ -58,6 +101,104 @@ describe('targetHealthOutdatedBy', () => {
     expect(targetHealthOutdatedBy('repo.target_fixed')).toBe(true);
     expect(targetHealthOutdatedBy('run.status')).toBe(false);
     expect(targetHealthOutdatedBy('github.pulled')).toBe(false);
+  });
+});
+
+describe('repoViewOutdatedBy', () => {
+  const e = (type: string, data: Record<string, unknown> = {}) => ({ type, data });
+  it('reloads the repos on their health and the requirement to fix it filed, closed or accepted', () => {
+    expect(repoViewOutdatedBy(e('repo.target_broken'))).toBe(true);
+    expect(repoViewOutdatedBy(e('repo.target_fixed'))).toBe(true);
+    expect(repoViewOutdatedBy(e('repo.target_repair_filed'))).toBe(true);
+    expect(repoViewOutdatedBy(e('repo.target_repair_closed'))).toBe(true);
+    // Its Run created: accepted by a human or by auto-accept.
+    expect(repoViewOutdatedBy(e('run.created', { repo: 'demo', fixesTarget: true }))).toBe(true);
+    // A local proposal rejected: one to fix the branch no longer waits.
+    expect(repoViewOutdatedBy(e('proposal.rejected', { proposalId: 'p' }))).toBe(true);
+  });
+
+  it('leaves them alone on other events', () => {
+    expect(repoViewOutdatedBy(e('run.created', { repo: 'demo' }))).toBe(false);
+    expect(repoViewOutdatedBy(e('run.status', { status: 'running' }))).toBe(false);
+    expect(repoViewOutdatedBy(e('proposal.created'))).toBe(false);
+    expect(repoViewOutdatedBy(e('github.pulled'))).toBe(false);
+  });
+});
+
+describe('targetRepairLine', () => {
+  it('asks a human to accept an issue waiting, linked to it on its code host', () => {
+    expect(targetRepairLine(ISSUE_REPAIR)).toEqual({
+      waiting: true,
+      name: '修复目标分支的需求 #7',
+      href: 'https://github.com/me/demo/issues/7',
+      external: true,
+      status: '等你采纳：给它加上 ares1:ready 标签，修复 Run 就开工',
+      runId: null,
+    });
+    setLang('en');
+    expect(targetRepairLine(ISSUE_REPAIR)).toMatchObject({
+      name: 'Issue #7 to fix the target branch',
+      status: 'waits for you to accept it: label it ares1:ready and its Run starts',
+    });
+  });
+
+  it('asks a human to accept a local proposal waiting, linked to it on the Issues page', () => {
+    expect(targetRepairLine(PROPOSAL_REPAIR)).toEqual({
+      waiting: true,
+      name: '修复目标分支的提案',
+      href: href.proposal('proposal-1'),
+      external: false,
+      status: '等你采纳：在「需求」页采纳它，修复 Run 就开工',
+      runId: null,
+    });
+    setLang('en');
+    expect(targetRepairLine(PROPOSAL_REPAIR)).toMatchObject({
+      name: 'The proposal to fix the target branch',
+      status: 'waits for you to accept it on the Issues page, and its Run starts',
+    });
+  });
+
+  it('names the Run of one accepted, by a human or automatically', () => {
+    const accepted = { ...ISSUE_REPAIR, waiting: false, runId: 'run-1' };
+    expect(targetRepairLine(accepted)).toMatchObject({
+      waiting: false,
+      status: '已采纳，修复 Run：',
+      runId: 'run-1',
+    });
+    expect(targetRepairLine({ ...accepted, auto: true })).toMatchObject({
+      status: '已自动采纳，修复 Run：',
+      runId: 'run-1',
+    });
+    // Accepted automatically, its Run not created yet.
+    const soon = { ...PROPOSAL_REPAIR, auto: true, waiting: false };
+    expect(targetRepairLine(soon)).toMatchObject({
+      status: '已自动采纳，修复 Run 马上建出来',
+      runId: null,
+    });
+    // A local proposal a human rejected.
+    expect(targetRepairLine({ ...PROPOSAL_REPAIR, waiting: false })).toMatchObject({
+      status: '没有被采纳',
+      runId: null,
+    });
+
+    setLang('en');
+    const english = [
+      targetRepairLine(accepted),
+      targetRepairLine({ ...accepted, auto: true }),
+      targetRepairLine(soon),
+      targetRepairLine({ ...PROPOSAL_REPAIR, waiting: false }),
+      targetRepairLine(ISSUE_REPAIR),
+      targetRepairLine(PROPOSAL_REPAIR),
+    ];
+    expect(english.map((l) => l.status)).toEqual([
+      'accepted; its Run:',
+      'accepted automatically; its Run:',
+      'accepted automatically; its Run is about to be created',
+      'was not accepted',
+      'waits for you to accept it: label it ares1:ready and its Run starts',
+      'waits for you to accept it on the Issues page, and its Run starts',
+    ]);
+    for (const l of english) expect(`${l.name} ${l.status}`).not.toMatch(/[一-鿿]/);
   });
 });
 
@@ -78,6 +219,8 @@ describe('the texts of a broken target branch', () => {
     const row = { repoId: 'r1', name: 'demo', health: BROKEN };
     expect(brokenRepoLine(row)).toBe('demo：在提交 abcdef12 上，检查命令 `npm test` 失败');
     expect(targetBrokenNote()).toContain('不是 Run 的改动弄坏的');
+    expect(targetBrokenNote()).toContain('只有修复目标分支的 Run 照常做');
+    expect(brokenReposNote()).toContain('Master 每次坏建一条修复需求交给 Agent 去修');
     expect(targetOutputLabel()).toBe('输出末尾');
 
     setLang('en');

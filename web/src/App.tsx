@@ -15,7 +15,7 @@ import { href, type Route, useRoute } from './lib/router.js';
 import { attentionCount, pageTitle } from './lib/runs.js';
 import { markLoginNeeded, useLoginNeeded } from './lib/session.js';
 import { stopStream, useConnected } from './lib/stream.js';
-import { targetHealthOutdatedBy } from './lib/target-health.js';
+import { repoViewOutdatedBy } from './lib/target-health.js';
 import { AgentsPage } from './pages/Agents.js';
 import { ConfigPage } from './pages/Config.js';
 import { EventsPage } from './pages/Events.js';
@@ -97,8 +97,9 @@ function Dashboard(props: {
     config.reload,
     (e) => e.type === 'config.reloaded' || e.type === 'config.reload_failed',
   );
-  // The Home and Repos pages say which repos' target branches are broken by themselves.
-  useReloadOn(repos.reload, (e) => targetHealthOutdatedBy(e.type));
+  // The Home and Repos pages say which repos' target branches are broken by themselves, and the
+  // Home page what became of the requirement to fix each.
+  useReloadOn(repos.reload, repoViewOutdatedBy);
   useReloadOn(session.reload, () => false);
 
   const masterLang = config.data?.language;
@@ -129,6 +130,7 @@ function Dashboard(props: {
   const routeKey = JSON.stringify(route);
   const scrollsItself =
     (route.name === 'config' && route.template !== undefined) ||
+    (route.name === 'issues' && route.proposal !== undefined) ||
     (route.name === 'guide' && route.section !== undefined);
   useEffect(() => {
     if (routeKey && !scrollsItself) window.scrollTo(0, 0);
@@ -301,7 +303,8 @@ function Page(props: {
   onReposChanged: () => void;
 }) {
   const { route, runs, repos } = props;
-  if (route.name === 'issues') return <IssuesPage config={props.config} />;
+  if (route.name === 'issues')
+    return <IssuesPage config={props.config} proposal={route.proposal} />;
   if (route.name === 'iterations') return <IterationsPage />;
   if (route.name === 'iteration') return <IterationsPage id={route.id} />;
   if (route.name === 'workspaces') return <WorkspacesPage />;

@@ -8,6 +8,8 @@ import {
   startOrder,
   TARGET_REPAIR_CANCELLED_EVENT,
   TARGET_REPAIR_CLOSED_EVENT,
+  TARGET_REPAIR_STATE_EVENTS,
+  targetRepairOf,
 } from '../src/config/flow.js';
 import { backlogConfigKey } from '../src/config/load.js';
 import { writeRepoEnv } from '../src/config/repo-env.js';
@@ -1568,6 +1570,22 @@ describe('local backlog: the proposal to fix a target branch broken by itself', 
     await t.master.backlog.poll();
     expect(onlyRepair(t).status).toBe('pending');
     expect(store.listRuns()).toEqual([]);
+    // What the API and the Home page tell: it waits for a human, at the proposal.
+    const repairOf = () =>
+      targetRepairOf(
+        TARGET_REPAIR_STATE_EVENTS.flatMap((type) => store.listEventsOfType(type, '')),
+        'demo',
+        store.listRuns(),
+        store.listProposals(),
+      );
+    expect(repairOf()).toEqual({
+      source: 'backlog',
+      issue: null,
+      proposalId: onlyRepair(t).id,
+      auto: false,
+      waiting: true,
+      runId: null,
+    });
 
     writeFile(join(t.home, 'config.yaml'), config({ maxRisk: 'low', maxPerDay: 1 }));
     t.master.configWatcher.reload();
@@ -1575,6 +1593,7 @@ describe('local backlog: the proposal to fix a target branch broken by itself', 
     const p = onlyRepair(t);
     expect(p).toMatchObject({ status: 'accepted', auto: true });
     expect(store.getRun(p.runId ?? '')).toMatchObject({ fixesTarget: true });
+    expect(repairOf()).toMatchObject({ auto: true, waiting: false, runId: p.runId });
     expect(demoStatus(t)?.autoAccept.usedToday).toBe(1);
     // Filed once, as waiting for a human.
     expect(filed(t)).toEqual([expect.objectContaining({ auto: false })]);

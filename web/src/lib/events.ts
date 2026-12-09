@@ -1,4 +1,9 @@
-import { TARGET_REPAIR_CLOSED_EVENT, targetRepairClosedData } from '../../../src/config/flow.js';
+import {
+  TARGET_REPAIR_CLOSED_EVENT,
+  TARGET_REPAIR_FILED_EVENT,
+  targetRepairClosedData,
+  targetRepairFiledData,
+} from '../../../src/config/flow.js';
 import { join, t, zhAfter } from '../../../src/i18n.js';
 import {
   divergedCause,
@@ -1167,6 +1172,42 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
         en: `${capitalize(branchOf(event))} is fixed: the command that failed on it by itself passes${on}${lasted}`,
       });
     }
+    case TARGET_REPAIR_FILED_EVENT: {
+      // The Master opened the requirement to fix a target branch broken by itself.
+      const filed = targetRepairFiledData(d);
+      if (!filed) {
+        return t({
+          zh: `为${branchOf(event)}建了一条修复需求`,
+          en: `Filed a requirement to fix ${branchOf(event)}`,
+        });
+      }
+      const label = targetPhaseLabel(filed.phase);
+      const sha = shortSha(filed.commit);
+      const what = t({
+        zh: `${branchOf(event)}在提交 ${sha} 上本身就坏了（${label} \`${filed.command}\` 失败）`,
+        en: `${capitalize(branchOf(event))} is broken by itself on commit ${sha} (the ${label} \`${filed.command}\` fails)`,
+      });
+      const host = filed.source === 'gitlab' ? 'GitLab' : 'GitHub';
+      const where = filed.issue
+        ? t({
+            zh: `，Master 在 ${host} 上开了修复它的 issue #${filed.issue.number}`,
+            en: `, so the Master opened issue #${filed.issue.number} on ${host} to fix it`,
+          })
+        : t({
+            zh: '，Master 在本地提案池里建了修复它的提案',
+            en: ', so the Master filed a local proposal to fix it',
+          });
+      const accepted = filed.auto
+        ? t({
+            zh: '：仓库开了自动采纳，直接采纳，不占当天的自动采纳额度',
+            en: ": accepted at once under the repo's auto-accept, not counted toward today's auto-accept limit",
+          })
+        : t({
+            zh: '：没有自动采纳（仓库没开自动采纳，或当天的自动花费用完了），等人采纳，已通知你',
+            en: "; not accepted automatically (the repo's auto-accept is off, or today's automatic spending was used up), it waits for a human, and you were told",
+          });
+      return `${what}${where}${accepted}`;
+    }
     case TARGET_REPAIR_CLOSED_EVENT: {
       // The branch was fixed another way before the requirement to fix it was done.
       const closed = targetRepairClosedData(d);
@@ -1337,6 +1378,9 @@ export function globalEventTone(event: GlobalEvent): Tone {
       return 'attention';
     case 'repo.target_fixed':
       return 'success';
+    case TARGET_REPAIR_FILED_EVENT:
+      // Nothing moves on the repo until somebody accepts one not accepted at once.
+      return event.data.auto === false ? 'attention' : 'neutral';
     case 'config.reloaded':
       return (num(event.data.errors) ?? 0) > 0 ? 'attention' : 'neutral';
     case 'agent.trialed':
@@ -1382,7 +1426,8 @@ export interface EventLink {
  * redone with when); a divergence handed to a Run, and an accepted, redone or restarted local
  * proposal, on that Run's page; an agent's outage on the Agents page, with its latest error, and
  * its trial, where it can be tried again; a repo's target branch broken or fixed on the Repos
- * page, which says whether it is broken still.
+ * page, which says whether it is broken still; the requirement to fix it filed or closed on the
+ * Issues page, at the proposal for a local one.
  */
 export function globalEventLink(event: GlobalEvent): EventLink | null {
   const iterationId = str(event.data.iterationId);
@@ -1416,11 +1461,22 @@ export function globalEventLink(event: GlobalEvent): EventLink | null {
   if (event.type === 'repo.target_broken' || event.type === 'repo.target_fixed') {
     return { href: href.repos, label: t({ zh: '查看仓库', en: 'See the repos' }) };
   }
+  const proposalId = str(event.data.proposalId);
+  if (
+    (event.type === TARGET_REPAIR_FILED_EVENT || event.type === TARGET_REPAIR_CLOSED_EVENT) &&
+    proposalId
+  ) {
+    return {
+      href: href.proposal(proposalId),
+      label: t({ zh: '查看提案', en: 'See the proposal' }),
+    };
+  }
   if (
     event.type.startsWith('scout.') ||
     event.type.startsWith('proposal.') ||
     event.type.startsWith('iteration.') ||
     event.type === 'issue.auto_accepted' ||
+    event.type === TARGET_REPAIR_FILED_EVENT ||
     event.type === TARGET_REPAIR_CLOSED_EVENT
   ) {
     return { href: href.issues, label: t({ zh: '查看需求', en: 'See issues' }) };

@@ -74,6 +74,7 @@ import {
   SCOUT_FAILURE_NOTIFY_AFTER,
   SCOUT_GOAL_MAX,
   type TargetHealth,
+  type TargetRepairState,
   trialServiceContainerName,
 } from '../src/config/flow.js';
 import {
@@ -100,6 +101,7 @@ import { builtinAdapters } from '../src/master.js';
 import { type ExecFile, noticeScript } from '../src/notify/system.js';
 import { testNoticeText } from '../src/notify/test-notice.js';
 import type { Fetch } from '../src/notify/webhook.js';
+import type { Store } from '../src/store/store.js';
 import type {
   Attempt,
   EventRow,
@@ -7976,6 +7978,199 @@ describe("a repo's targetHealth", () => {
       brokenAt: broken.ts,
     });
     expect(await health()).toEqual({ demo: { status: 'ok' }, other: { status: 'ok' } });
+  });
+});
+
+describe("a repo's targetRepair", () => {
+  const template = TemplateSchema.parse({ id: 'dev', stages: [{ id: 'code', agent: 'coder' }] });
+  const repairs = async () =>
+    Object.fromEntries(
+      ((await call('GET', '/api/repos')).json as RepoView[]).map((r) => [r.name, r.targetRepair]),
+    );
+  const breakTarget = (store: Store, repo = 'demo') =>
+    store.event(null, 'repo.target_broken', {
+      repo,
+      commit: 'abc1234def',
+      phase: 'verify',
+      command: 'npm test',
+      outputTail: '1 failing',
+    });
+  const fixTarget = (store: Store, brokenAt: string, repo = 'demo') =>
+    store.event(null, 'repo.target_fixed', { repo, commit: 'fed4321cba', brokenAt });
+  const fileRepair = (store: Store, brokenAt: string, extra: Record<string, unknown>) =>
+    store.event(null, 'repo.target_repair_filed', {
+      repo: 'demo',
+      brokenAt,
+      commit: 'abc1234def',
+      phase: 'verify',
+      command: 'npm test',
+      ...extra,
+    });
+  const issue = { number: 7, url: 'https://github.com/me/demo/issues/7' };
+
+  it('is null while the branch is ok and before a requirement is filed for this time broken', async () => {
+    h = await harness();
+    const { store } = h.master;
+    const other = initRepo();
+    expect((await call('POST', '/api/repos', { name: 'other', path: other })).status).toBe(201);
+    expect(await repairs()).toEqual({ demo: null, other: null });
+
+    const first = breakTarget(store);
+    expect(await repairs()).toEqual({ demo: null, other: null });
+    fileRepair(store, first.ts, { source: 'github', issue, auto: false });
+    expect((await repairs()).demo).toMatchObject({ issue });
+    // Fixed: the requirement is not shown, though nobody closed it yet.
+    fixTarget(store, first.ts);
+    expect(await repairs()).toEqual({ demo: null, other: null });
+    // Broken again: the requirement of the earlier time broken is not this one's.
+    breakTarget(store);
+    expect(await repairs()).toEqual({ demo: null, other: null });
+  });
+
+  it('says an issue waits for a human until a Run is created from it, and names the Run', async () => {
+    h = await harness();
+    const { store } = h.master;
+    const broken = breakTarget(store);
+    fileRepair(store, broken.ts, { source: 'github', issue, auto: false });
+    expect((await repairs()).demo).toEqual({
+      source: 'github',
+      issue,
+      proposalId: null,
+      auto: false,
+      waiting: true,
+      runId: null,
+    } satisfies TargetRepairState);
+    // Another repo's Run, an issue of the same number on GitLab, and a Run that does not fix the
+    // target branch are not its Run.
+    const runOf = (extra: Partial<Run>) =>
+      store.createRun({
+        repoId: h?.repo.id ?? '',
+        templateId: 'dev',
+        template,
+        goal: 'g',
+        overrides: {},
+        ...extra,
+      });
+    const onHost = { ...issue, repo: 'me/demo', auto: false };
+    runOf({ fixesTarget: true, issue: { ...onHost, platform: 'gitlab' } });
+    runOf({ fixesTarget: false, issue: onHost });
+    expect((await repairs()).demo).toMatchObject({ waiting: true, runId: null });
+
+    // A human labeled it ares1:ready.
+    const run = runOf({ fixesTarget: true, issue: onHost });
+    expect((await repairs()).demo).toEqual({
+      source: 'github',
+      issue,
+      proposalId: null,
+      auto: false,
+      waiting: false,
+      runId: run.id,
+    } satisfies TargetRepairState);
+    // Every answer that is a RepoView has it too.
+    const patched = await call('PATCH', `/api/repos/${h.repo.id}`, { verifyCommands: ['true'] });
+    expect((patched.json as RepoView).targetRepair).toMatchObject({ runId: run.id });
+
+    // Closed by the Master as no longer needed: gone, as it is once the branch is fixed.
+    store.event(null, 'repo.target_repair_closed', {
+      repo: 'demo',
+      brokenAt: broken.ts,
+      commit: 'fed4321cba',
+      issue,
+      runId: run.id,
+    });
+    expect((await repairs()).demo).toBeNull();
+  });
+
+  it('says an issue accepted at once does not wait, and its auto-accepted Run', async () => {
+    h = await harness();
+    const { store } = h.master;
+    const broken = breakTarget(store);
+    const onGitLab = { number: 3, url: 'https://gitlab.com/me/demo/-/issues/3' };
+    fileRepair(store, broken.ts, { source: 'gitlab', issue: onGitLab, auto: true });
+    expect((await repairs()).demo).toEqual({
+      source: 'gitlab',
+      issue: onGitLab,
+      proposalId: null,
+      auto: true,
+      waiting: false,
+      runId: null,
+    } satisfies TargetRepairState);
+    const run = store.createRun({
+      repoId: h.repo.id,
+      templateId: 'dev',
+      template,
+      goal: 'g',
+      overrides: {},
+      fixesTarget: true,
+      issue: { ...onGitLab, repo: 'me/demo', platform: 'gitlab', auto: true },
+    });
+    expect((await repairs()).demo).toMatchObject({ auto: true, waiting: false, runId: run.id });
+  });
+
+  it('follows a local proposal: pending waits, accepted names its Run, rejected waits no more', async () => {
+    h = await harness();
+    const { store } = h.master;
+    const broken = breakTarget(store);
+    const proposal = (title: string) =>
+      store.createProposal({
+        repoId: h?.repo.id ?? '',
+        scoutId: null,
+        author: 'master',
+        title,
+        category: 'bug',
+        size: 'S',
+        risk: 'low',
+        why: 'w',
+        evidence: [],
+        what: 'x',
+        acceptance: [],
+        targetRepair: {
+          brokenAt: broken.ts,
+          commit: 'abc1234def',
+          phase: 'verify',
+          command: 'npm test',
+        },
+      });
+    const p = proposal('修复目标分支');
+    fileRepair(store, broken.ts, { source: 'backlog', proposalId: p.id, auto: false });
+    expect((await repairs()).demo).toEqual({
+      source: 'backlog',
+      issue: null,
+      proposalId: p.id,
+      auto: false,
+      waiting: true,
+      runId: null,
+    } satisfies TargetRepairState);
+
+    const run = store.createRun({
+      repoId: h.repo.id,
+      templateId: 'dev',
+      template,
+      goal: 'g',
+      overrides: {},
+      fixesTarget: true,
+    });
+    store.updateProposal(p.id, { status: 'accepted', runId: run.id, auto: false });
+    expect((await repairs()).demo).toMatchObject({ waiting: false, auto: false, runId: run.id });
+
+    store.updateProposal(p.id, { status: 'rejected', runId: null });
+    expect((await repairs()).demo).toMatchObject({ waiting: false, runId: null });
+
+    // Filed under auto-accept: pending only until the backlog accepts it, which it does at once.
+    const second = proposal('又一条');
+    fileRepair(store, broken.ts, { source: 'backlog', proposalId: second.id, auto: true });
+    expect((await repairs()).demo).toMatchObject({
+      proposalId: second.id,
+      auto: true,
+      waiting: false,
+    });
+    store.event(null, 'repo.target_repair_closed', {
+      repo: 'demo',
+      brokenAt: broken.ts,
+      commit: 'fed4321cba',
+      proposalId: second.id,
+    });
+    expect((await repairs()).demo).toBeNull();
   });
 });
 

@@ -135,14 +135,15 @@ Agent 出错且重试、换 Agent 都用完，Agent 不可用且没有可换的 
 
 **现在坏没坏**：按这个仓库最近一条 `repo.target_broken` 或 `repo.target_fixed` 算（`targetBranchHealth`）：最近一条是 `repo.target_broken` 时坏着，坏在它记的提交和命令上，从它的时间起；是 `repo.target_fixed` 或者两种都没有时是好的。状态从事件里读，Master 重启不会丢；引擎和看板用的是同一个规则。
 
-**通知**：记下 `repo.target_broken` 时通知一次「目标分支坏了：<仓库名>」，正文写明哪个提交、准备命令还是检查命令、哪条命令和输出里的一行；带 `repeated: true` 的不通知，所以同一次坏只通知一次。记下 `repo.target_fixed` 时再通知一次「目标分支又好了：<仓库名>」，写明从几点到几点、坏了多久，以及几个等着的 Run 接着做。两条都点开是「仓库」页，配了 `dashboard_url` 时 webhook 里带着它的直达链接。详见 [通知](notify.md#通知)。
+**通知**：记下 `repo.target_broken` 时通知一次「目标分支坏了：<仓库名>」，正文写明哪个提交、准备命令还是检查命令、哪条命令和输出里的一行；带 `repeated: true` 的不通知，所以同一次坏只通知一次。记下 `repo.target_fixed` 时再通知一次「目标分支又好了：<仓库名>」，写明从几点到几点、坏了多久，以及几个等着的 Run 接着做。两条都点开是「仓库」页，配了 `dashboard_url` 时 webhook 里带着它的直达链接。为这次坏建的修复需求没被直接采纳时（`repo.target_repair_filed` 的 `auto` 为 `false`），再通知一次「修复目标分支的需求等你采纳：<仓库名>」，写明哪条命令在哪个提交上失败、需求在哪、怎么采纳，点开是「需求」页（本地提案直接到那条提案）；直接采纳的、修复需求被收掉时都不另外通知。详见 [通知](notify.md#通知)。
 
 **看板和 API**：
 
 - 「仓库」页：目标分支坏着的仓库，卡片下用橙色的提示写明「目标分支本身坏了」、在哪个提交上哪条准备命令或检查命令失败、从什么时候起坏了多久，以及这是什么意思；命令输出的末尾可以展开看。
-- 首页：有坏着的仓库时列出来，每个仓库一行，写明提交、命令和坏了多久，点进去到「仓库」页。
-- 「事件」页：`repo.target_broken` 标成橙色，说明里写明哪个仓库的目标分支在哪个提交上、哪条命令本身就失败，输出末尾可以展开；`repo.target_fixed` 标成绿色，写明在哪个提交上又通过了、之前坏了多久。两种都带着去「仓库」页的链接。收到这两种事件时，首页和「仓库」页自动刷新。
+- 首页：有坏着的仓库时在最上面一组里列出来，每个仓库一行，写明提交、命令和坏了多久，点进去到「仓库」页。这一行下面写明 Master 为这次坏建的修复需求（见 [Run 停下来等目标分支修好](#run-停下来等目标分支修好)）：还在等人采纳的用橙色底的醒目提示写「修复目标分支的需求 #N 等你采纳：给它加上 ares1:ready 标签，修复 Run 就开工」（本地提案池里是「修复目标分支的提案等你采纳：在「需求」页采纳它……」），这样的仓库排在最前；GitHub、GitLab 上的需求链到 issue，本地的链到「需求」页上的那条提案（`#/issues/proposals/<id>`，打开时滚到这条提案并展开）。已经采纳的写明「已采纳」或「已自动采纳」和修复 Run 的链接、状态；自动采纳了、Run 还没建出来的写「修复 Run 马上建出来」；本地提案被人拒绝了的写「没有被采纳」。还没建修复需求时只有上面那一行。
+- 「事件」页：`repo.target_broken` 标成橙色，说明里写明哪个仓库的目标分支在哪个提交上、哪条命令本身就失败，输出末尾可以展开；`repo.target_fixed` 标成绿色，写明在哪个提交上又通过了、之前坏了多久。两种都带着去「仓库」页的链接。`repo.target_repair_filed` 写明哪条命令在哪个提交上失败、Master 在哪里建了修复需求（GitHub 或 GitLab 上的 issue #N，或本地提案），以及是直接采纳了还是在等人采纳，等人采纳的标成橙色；`repo.target_repair_closed` 写明目标分支已被别的方式修好、修复需求不再需要。这两种带着去「需求」页的链接，本地提案的直接到那条提案。收到这些事件，以及修复 Run 建出来（带 `fixesTarget` 的 `run.created`）、本地提案被拒绝时，首页和「仓库」页自动刷新。
 - `GET /api/repos` 的每一项（以及新增、修改仓库等返回仓库的接口）带 `targetHealth` 字段：好的时候是 `{ status: 'ok' }`，坏着时是 `{ status: 'broken', commit, phase, command, outputTail, since }`，`since` 是那条 `repo.target_broken` 的时间，其余字段和它的数据一样。
+- 还带 `targetRepair` 字段（`targetRepairOf`）：这次坏建的修复需求，`{ source, issue, proposalId, auto, waiting, runId }`。`source` 是 `github`、`gitlab` 或 `backlog`；`issue` 是 GitHub、GitLab 上的 `{ number, url }`，本地提案时为 `null`；`proposalId` 是本地提案的 id，issue 时为 `null`；`auto` 表示没经过人就采纳了（建的时候直接采纳，或者之后被自动采纳）；`waiting` 表示在等人采纳：issue 是没被自动采纳、也还没有从它建出的 Run，本地提案是没被自动采纳、还在「待处理」；`runId` 是从它建出的最近一个修复 Run，还没有时为 `null`。按这个仓库的事件算：这次坏（从最早那条 `repo.target_broken` 起）最近一条 `repo.target_repair_filed`，再看它之后有没有同一条 issue（按链接）或同一条提案的 `repo.target_repair_closed`；issue 的 Run 是这个仓库带 `fixesTarget`、issue 号和平台都对得上的 Run 里最新的一个，本地提案的 Run 看提案的 `runId`。目标分支好的时候、这次坏还没建修复需求（包括上一次坏的修复需求还没结束、这次不另建）时、修复需求被收掉之后，都为 `null`。Master 不跟踪没有 Run 的 issue，所以人在 GitHub、GitLab 上直接把等着的修复 issue 关掉，这里仍算在等人采纳，直到目标分支修好。
 
 ### Run 停下来等目标分支修好
 
@@ -162,6 +163,6 @@ Agent 出错且重试、换 Agent 都用完，Agent 不可用且没有可换的 
 - **侦察**：等着的 Run 仍然是排队的 Run，和别的排队的 Run 一样会让侦察等它们做完（见上面的「Run 什么时候停下来等人」）。
 - **用时**：Run 的用时里，等目标分支修好的时间单独算作「等目标分支修好」（英文为 Waiting for the target branch to be fixed），不算进「排队」，也不算作 Agent 慢：从 `run.waiting_target` 开始，到这个 Run 离开队列（开始执行、暂停、终止等，下一条状态不是排队的 `run.status`）或者记下下一条 `run.waiting_target` 为止；数据读不出的那条不算等待。回到队列之前记下的，从回到队列时算起；目标分支修好了、但名额还满着时，到真正开始执行之前也都算在里面。排队的那段先扣掉机器睡眠（见「记录机器睡眠」），醒着的时间里先分出停工，再分出等目标分支修好，余下的才分出错开等待，都不重复计算。issue 结束评论里的用时分四组，它归在「等人」一组：等的是人修好目标分支，排在前面的 Run 也过不去。看板 Run 详情页的用时和侦察摘要都列出这一项，侦察的提示词里把它算作等人处理的时间。API `GET /api/runs/:id` 的 `times.targetWaitMs` 是它的毫秒数。
 - **看板和 API**：
-  - 首页排队的卡片写明「在等目标分支修好：提交 abc12345 上的检查命令 `npm test` 本身就失败」（准备命令的写准备命令）。
+  - 首页排队的卡片写明「在等目标分支修好：提交 abc12345 上的检查命令 `npm test` 本身就失败」（准备命令的写准备命令）。修复目标分支的 Run（`fixesTarget` 为 `true`）的卡片在状态旁边带一个橙色的「修复目标分支」徽标，鼠标停在上面写明它不等、排在这个仓库其他 Run 前面；「需求」页本地提案列表里的修复提案也带同样的徽标，还没结束的（待处理，或已采纳而 Run 还没做完）排在这个仓库所有提案的最前面。
   - Run 详情页排队时有一块说明：坏在哪个提交上的哪条准备命令或检查命令；哪个仓库的目标分支从什么时候起坏着、坏了多久，点进去到「仓库」页；这是什么意思，修好后怎么接着做；以及出路：觉得目标分支其实没坏时暂停再继续，让它先试一次，不想做了就终止。排队时收到 `repo.target_broken`、`repo.target_fixed`，详情页自动刷新。详情页的事件里有 `run.waiting_target`，写明在等什么，停在 Task 前的写明修好后先合入目标分支的最新代码、再从这个 Task 接着做。
   - `GET /api/runs` 的各项和 `GET /api/runs/:id` 的 `waitingForTarget` 是 `{ repo, commit, phase, command, since }`：这个 Run 在排队，在等仓库 `repo` 的目标分支修好；`commit`、`phase`、`command` 和 `since` 与仓库的 `targetHealth` 一样，`since` 是那条 `repo.target_broken` 的时间。不在等时为 `null`；在等额度恢复或者等 API 能连上时（`rateLimited` 不为 `null`），以及人让它先试一次之后，也为 `null`。在等目标分支修好的 Run，`waitingForMaxRuns` 为 `false`，`waitingForConflict` 为 `null`。

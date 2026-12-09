@@ -12,6 +12,8 @@ import {
   REQUIREMENT_TEXT_MAX,
   REQUIREMENT_TITLE_MAX,
   TARGET_REPAIR_CLOSED_EVENT,
+  TARGET_REPAIR_FILED_EVENT,
+  targetRepairProposalOpen,
 } from '../../../src/config/flow.js';
 import { join, t } from '../../../src/i18n.js';
 import type {
@@ -23,7 +25,7 @@ import type {
 import type { ProposalEdit, RequirementInput } from './api.js';
 import { formatTime, type Tone } from './format.js';
 import { type AcceptLimits, badge } from './issues.js';
-import { redoText } from './runs.js';
+import { fixesTargetLabel, redoText } from './runs.js';
 
 // The local backlog on the Issues page: the proposals of the repos without GitHub
 // (backlog.repos), by repo with the pending ones first, and what a human can do with each.
@@ -56,11 +58,23 @@ export function mergeProposals(...lists: readonly (readonly ProposalView[])[]): 
 const changedAt = (p: ProposalView) => Date.parse(p.decidedAt ?? p.createdAt);
 
 /**
- * The pending proposals first, newest first, since only they wait for anyone; then the decided
- * ones, the most recently decided first.
+ * Whether a proposal is the one the Master filed to fix its repo's target branch and it is not
+ * over yet (`targetRepairProposalOpen`, by its latest Run's status): pending, or accepted with its
+ * Run not done.
+ */
+export function targetRepairOpen(
+  p: Pick<ProposalView, 'targetRepair' | 'status' | 'redo' | 'runStatus'>,
+): boolean {
+  return targetRepairProposalOpen(p, p.runStatus ? { status: p.runStatus } : null);
+}
+
+/**
+ * The proposals to fix the target branch not over yet first (`targetRepairOpen`): the repo's
+ * other Runs wait for them. Then the pending proposals, since only they wait for anyone; then the
+ * decided ones. Within each, the most recently proposed or decided first.
  */
 export function sortProposals(proposals: readonly ProposalView[]): ProposalView[] {
-  const rank = (p: ProposalView) => (p.status === 'pending' ? 0 : 1);
+  const rank = (p: ProposalView) => (targetRepairOpen(p) ? 0 : p.status === 'pending' ? 1 : 2);
   return [...proposals].sort((a, b) => rank(a) - rank(b) || changedAt(b) - changedAt(a));
 }
 
@@ -129,6 +143,14 @@ export function canReject(p: Pick<ProposalView, 'status'>, reason: string): bool
 /** The mark of a proposal a human wrote (POST /api/proposals), beside its status. */
 export function humanMark(p: Pick<ProposalView, 'author'>): string | null {
   return p.author === 'human' ? t({ zh: '人写的', en: 'Human-written' }) : null;
+}
+
+/**
+ * The mark of a proposal the Master filed to fix its repo's target branch (`targetRepair` set),
+ * beside its status, in the words of the badge of its Runs (`fixesTargetLabel`).
+ */
+export function targetRepairMark(p: Pick<ProposalView, 'targetRepair'>): string | null {
+  return p.targetRepair ? fixesTargetLabel() : null;
 }
 
 // ---- writing a requirement ----------------------------------------------------------
@@ -523,10 +545,22 @@ export function writtenText(written: Pick<ProposalWritten, 'proposal' | 'run'>):
  * proposals, and without auto-accept settings (the repo left backlog.repos).
  */
 export function pendingText(
-  p: Pick<ProposalView, 'status' | 'risk' | 'size' | 'author'>,
+  p: Pick<ProposalView, 'status' | 'risk' | 'size' | 'author' | 'targetRepair'>,
   auto: AcceptLimits | null,
 ): string | null {
   if (p.status !== 'pending' || !auto) return null;
+  if (p.targetRepair) {
+    // Accepted whatever its risk, size and today's count while auto-accept is on.
+    return auto.maxRisk === 'none'
+      ? t({
+          zh: 'Master 发现目标分支坏了建的修复提案：这个仓库没开自动采纳，等你采纳；采纳后它的 Run 排在这个仓库其他 Run 前面，其他 Run 都在等它修好',
+          en: "The Master filed it on finding the target branch broken: the repo's auto-accept is off, so it waits for you to accept it; once accepted, its Run goes before the repo's other Runs, which all wait for the fix",
+        })
+      : t({
+          zh: 'Master 发现目标分支坏了建的修复提案：开了自动采纳时不看风险、大小和当天条数直接采纳，现在还没采纳（当天的自动花费用完了，或者工作开关关着），之后的检查会自动采纳；也可以现在就采纳',
+          en: "The Master filed it on finding the target branch broken: under auto-accept it is accepted whatever its risk, size and today's count, but it is not yet (today's automatic spending was used up, or the work switch was off); a later check accepts it by itself, or accept it now",
+        });
+  }
   if (authorDecides(p)) {
     return t({
       zh: '你写下先存着的需求：不会自动采纳，也不挡自动侦察；想开工就采纳，不做了就拒绝',
@@ -808,9 +842,9 @@ export function scoutProposalFiled(p: Pick<ScoutProposal, 'issue' | 'local'>): {
 /**
  * The live events after which the local backlog on the page is out of date: proposals filed,
  * accepted, rejected, redone, failed or started over, on their own or with their iteration, a
- * proposal to fix the target branch found no longer needed, scouts, Runs created or changing
- * status (an accepted proposal shows its Run's status), and configuration reloads (backlog.repos
- * changed).
+ * proposal to fix the target branch filed or found no longer needed, scouts, Runs created or
+ * changing status (an accepted proposal shows its Run's status), and configuration reloads
+ * (backlog.repos changed).
  */
 export function backlogOutdatedBy(type: string): boolean {
   return (
@@ -818,6 +852,7 @@ export function backlogOutdatedBy(type: string): boolean {
     type.startsWith('iteration.') ||
     type.startsWith('scout.') ||
     type.startsWith('config.') ||
+    type === TARGET_REPAIR_FILED_EVENT ||
     type === TARGET_REPAIR_CLOSED_EVENT ||
     type === 'run.created' ||
     type === 'run.status'
