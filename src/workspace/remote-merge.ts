@@ -10,10 +10,8 @@
 import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { prepareAgentEnv } from '../adapters/process.js';
 import { issueRunOverrides } from '../config/flow.js';
 import type { HomePaths, LoadedConfig } from '../config/load.js';
-import { readRepoSecrets } from '../config/repo-env.js';
 import type { WorkflowTemplate } from '../config/schema.js';
 import type { Engine } from '../engine/engine.js';
 import { redactForGitHub } from '../github/redact.js';
@@ -23,9 +21,10 @@ import { type ContainerProblemKind, FINISHED_RUN_STATUSES, type Repo } from '../
 import { nowIso, tail } from '../util.js';
 import {
   type CommandResult,
-  commandContainer,
+  commandOptions,
   environmentProblem,
   firstMissingCommand,
+  repoCommandEnv,
   runCommands,
 } from '../verify/commands.js';
 import {
@@ -607,10 +606,10 @@ export class RemoteMerges {
   /**
    * Merge the remote's commit `remote` into the target branch's `local` (`git merge --no-ff`,
    * with `mergeRemoteMessage`) in a temporary worktree in the system's temp directory, and run the
-   * repo's setup and verify commands there on the result, as the Run's checks would: with the
-   * environment agents get (no GitHub or GitLab credentials) with the repo's variables
-   * (`readRepoSecrets`), in containers of the repo's image when it registered one, through the
-   * docker executable config.yaml names (`commandContainer`): what kept a check from running
+   * repo's setup and verify commands there on the result, as the Run's checks would, their
+   * environment made the same way (`repoCommandEnv`): the one agents get (no GitHub or GitLab
+   * credentials) with the repo's variables, in containers of the repo's image when it registered
+   * one, through the docker executable config.yaml names: what kept a check from running
    * there (no docker, an image docker cannot run, a program the image lacks) is an environment
    * problem like a program missing here, its kind and the image in github.diverged's `failed`.
    * Its secret files are written into the worktree once merged (`writeRepoFiles`: a file not
@@ -631,15 +630,14 @@ export class RemoteMerges {
     }
     const kindOf = (command: string) =>
       repo.setupCommands.includes(command) ? ('setup' as const) : ('verify' as const);
-    // As a Run's checks get them: the repo's variables, which cannot undo the isolation, and what
-    // to mask of them and of its secret files. With an image, the checks run in a container of
-    // it, which gets the variables, and the docker CLI goes without them, so that none of them
-    // (a DOCKER_HOST meant for the project's own tests, say) changes where or how docker runs it.
+    // As a Run's checks get them (`repoCommandEnv`): the repo's variables, which cannot undo the
+    // isolation, and what to mask of them and of its secret files. With an image, the checks run
+    // in a container of it, which gets the variables, and the docker CLI goes without them, so
+    // that none of them (a DOCKER_HOST meant for the project's own tests, say) changes where or
+    // how docker runs it. No temporary directory of their own: the system's.
     const { paths } = this.deps;
-    const cfg = this.deps.config();
-    const { vars, files, secrets } = readRepoSecrets(paths, repo.id);
-    const container = commandContainer(repo.container, cfg.master.bins, vars);
-    const env = prepareAgentEnv(paths.agentGhConfigDir, container ? {} : vars);
+    const repoEnv = repoCommandEnv(paths, repo, this.deps.config().master.bins);
+    const { files, secrets, container, processEnv: env } = repoEnv;
     // With an image, only the docker executable: this machine's PATH says nothing of the image's.
     const missing = firstMissingCommand(commands, env, container);
     if (missing) {
@@ -678,12 +676,10 @@ export class RemoteMerges {
       const opts = {
         timeoutMs: this.deps.config().master.defaults.command_timeout_minutes * 60_000,
         logPath,
-        env,
-        // Masked in the log and in the output tails, which github.diverged and a merge Run's
-        // goal quote.
-        secrets,
+        // `secrets` masked in the log and in the output tails, which github.diverged and a merge
+        // Run's goal quote.
+        ...commandOptions(repoEnv),
         signal: this.stopped.signal,
-        ...(container ? { container } : {}),
       };
       const setup = await runCommands(repo.setupCommands, dir, opts);
       const failedSetup = setup.find((r) => !r.passed);

@@ -14,7 +14,6 @@ import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { appendFileSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { agentEnv, prepareAgentEnv } from '../adapters/process.js';
 import type {
   LiveNotice,
   RepoServeInput,
@@ -32,7 +31,7 @@ import {
   trialWorktreeRepo,
 } from '../config/flow.js';
 import type { HomePaths, LoadedConfig } from '../config/load.js';
-import { type RepoFiles, readRepoSecrets, repoSecretValues } from '../config/repo-env.js';
+import { type RepoFiles, repoSecretValues } from '../config/repo-env.js';
 import { maskSecrets } from '../github/redact.js';
 import { t } from '../i18n.js';
 import { ConflictError, type Store } from '../store/store.js';
@@ -48,9 +47,10 @@ import {
 import {
   type CommandContainer,
   type CommandResult,
-  commandContainer,
+  commandOptions,
   environmentProblem,
   firstMissingCommand,
+  repoCommandEnv,
   runCommands,
 } from './commands.js';
 import {
@@ -127,10 +127,10 @@ export class RepoTrials {
    * would block on it, its result names the program its start command could not find, or in a
    * container the docker executable, the image or the program the image lacks), and the Master
    * not able to start it at all ends the trial with that error. Commands and service run as a
-   * Run's do: with the environment agents get (`prepareAgentEnv`: no GitHub or GitLab
-   * credentials) and the variables the repo has as the trial starts (`readRepoSecrets`); when the
+   * Run's do, their environment made the same way (`repoCommandEnv`): the one agents get (no
+   * GitHub or GitLab credentials) with the variables the repo has as the trial starts; when the
    * repo registered an image, in containers of it through the docker executable config.yaml
-   * names (`commandContainer`), the variables in the container and not the docker CLI's, the
+   * names, the variables in the container and not the docker CLI's, the
    * trial's temporary directory mounted at its own path and their TMPDIR there too, the
    * service's container named after the trial's worktree (`trialServiceContainerName`), labelled
    * as this Master's (`serviceContainerLabels`) and removed as the service stops; the commands
@@ -277,23 +277,16 @@ export class RepoTrials {
       // Named as the worktree is, so that the sweep tells a leftover one by the same rule; made
       // only once there is something to run, before anything may use it.
       const tmpDir = join(paths.tmpDir, trialWorktreeName(repo.id, suffix));
-      // As a Run's commands get them: the repo's variables, which cannot undo the isolation, the
-      // trial's temporary directory as TMPDIR, and what to mask of them and of its secret files.
-      const repoSecrets = readRepoSecrets(paths, repo.id);
-      secrets = repoSecrets.secrets;
-      const env = prepareAgentEnv(paths.agentGhConfigDir, repoSecrets.vars, { tmpDir });
-      // As a Run's: with an image, the setup and verify commands and the service run in
+      // As a Run's commands get them (`repoCommandEnv`): the repo's variables, which cannot undo
+      // the isolation, the trial's temporary directory as TMPDIR, and what to mask of them and of
+      // its secret files. With an image, the setup and verify commands and the service run in
       // containers of it with the repo's variables and the temporary directory mounted, their
       // TMPDIR there too, and the docker CLI without them, so that none of the variables (a
       // DOCKER_HOST meant for the project's own tests, say) changes where or how docker runs
-      // them. Without one, they all run on this machine with `env`.
-      const container = commandContainer(
-        repo.container,
-        this.deps.config().master.bins,
-        repoSecrets.vars,
-        tmpDir,
-      );
-      const commandEnv = container ? agentEnv(process.env, paths.agentGhConfigDir) : env;
+      // them. Without one, they all run on this machine with the repo's variables.
+      const repoEnv = repoCommandEnv(paths, repo, this.deps.config().master.bins, tmpDir);
+      secrets = repoEnv.secrets;
+      const { container, processEnv: commandEnv } = repoEnv;
       const missing = firstMissing(trial, commandEnv, container);
       if (missing) {
         const problem = trialContainerProblem(missing.environment?.kind, container?.image);
@@ -345,14 +338,12 @@ export class RepoTrials {
       writeFileSync(log, `# ${repo.targetBranch} ${trial.sha}\n`);
       trial.log = log;
       // Before the setup commands, which may read them as a Run's do.
-      await writeTrialFiles(dir, repoSecrets.files, log);
+      await writeTrialFiles(dir, repoEnv.files, log);
       const opts = {
         timeoutMs: this.deps.config().master.defaults.command_timeout_minutes * 60_000,
         logPath: log,
-        env: commandEnv,
-        secrets,
+        ...commandOptions(repoEnv),
         signal,
-        ...(container ? { container } : {}),
       };
       const record = (kind: Kind) => (result: CommandResult) => {
         trial.results.push(trialResult(kind, result, commandEnv));

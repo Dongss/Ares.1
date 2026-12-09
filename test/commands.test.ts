@@ -13,10 +13,13 @@ import {
 import { dirname, join, relative } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AGENT_GH_TOKEN, agentEnv } from '../src/adapters/process.js';
+import { homePaths } from '../src/config/load.js';
+import { saveRepoFiles, writeRepoEnv } from '../src/config/repo-env.js';
 import { setLang } from '../src/i18n.js';
 import {
   type CommandContainer,
   commandContainer,
+  commandOptions,
   dockerBin,
   ENV_FILE_DIR_MAX_AGE_MS,
   environmentProblem,
@@ -24,6 +27,7 @@ import {
   firstProgram,
   formatCommandFailure,
   missingProgram,
+  repoCommandEnv,
   runCommand,
   runCommands,
   sweepEnvFileDirs,
@@ -831,6 +835,70 @@ describe('runCommand in a container', () => {
       join(process.cwd(), 'rel/tmp'),
     );
     expect(commandContainer({ image: 'node:24' }, {}, {}, '')).not.toHaveProperty('tmpDir');
+  });
+
+  it("reads how a repo's commands run, on this machine or in its image, as every caller does", () => {
+    const paths = homePaths(tmpDir());
+    writeRepoEnv(paths, 'r1', { TOKEN: 'sk-repo-1234567890' });
+    saveRepoFiles(paths, 'r1', { '.env': 'API_KEY=file-secret-0987\n' });
+    const tmp = tmpDir('ares1-run-tmp-');
+
+    // On this machine: the agents' environment with the repo's variables and TMPDIR, for the
+    // commands themselves; nothing for a container.
+    const here = repoCommandEnv(paths, { id: 'r1', container: null }, {}, tmp);
+    expect(here.container).toBeUndefined();
+    expect(here.processEnv).toBe(here.env);
+    expect(here.env).toMatchObject({ TOKEN: 'sk-repo-1234567890', TMPDIR: tmp });
+    expect(here.env.PATH).toBe(process.env.PATH);
+    expect(here.env.GH_TOKEN).toBe(AGENT_GH_TOKEN);
+    expect(here.secrets).toEqual(
+      expect.arrayContaining(['sk-repo-1234567890', 'file-secret-0987']),
+    );
+    expect(here.files).toEqual({ '.env': 'API_KEY=file-secret-0987\n' });
+    expect(commandOptions(here)).toEqual({ env: here.env, secrets: here.secrets });
+    // A stage's service's variables over the repo's.
+    const service = { env: { PORT: '4000', ARES1_SERVICE_URL: 'http://127.0.0.1:4000' } };
+    expect(commandOptions(here, { ...service, container: null }).env).toMatchObject({
+      TOKEN: 'sk-repo-1234567890',
+      PORT: '4000',
+    });
+
+    // In the image: the variables and the temporary directory go to the container, and the
+    // docker CLI goes without them.
+    const image = repoCommandEnv(
+      paths,
+      { id: 'r1', container: { image: 'node:24' } },
+      {
+        docker: '/opt/docker',
+      },
+      tmp,
+    );
+    expect(image.container).toEqual({
+      image: 'node:24',
+      bin: '/opt/docker',
+      env: { TOKEN: 'sk-repo-1234567890' },
+      tmpDir: tmp,
+    });
+    expect(image.env.TOKEN).toBe('sk-repo-1234567890');
+    expect(image.processEnv.TOKEN).toBeUndefined();
+    expect(image.processEnv.TMPDIR).toBe(process.env.TMPDIR);
+    expect(image.processEnv.GH_TOKEN).toBe(AGENT_GH_TOKEN);
+    expect(commandOptions(image)).toEqual({
+      env: image.processEnv,
+      secrets: image.secrets,
+      container: image.container,
+    });
+    // A service in a container of its own: each command's container joins its network.
+    expect(commandOptions(image, { ...service, container: 'ares1-svc-1' }).container).toEqual({
+      ...image.container,
+      env: { TOKEN: 'sk-repo-1234567890', ...service.env },
+      network: 'ares1-svc-1',
+    });
+
+    // No temporary directory of their own (the checks of a merge from the remote): the system's.
+    const plain = repoCommandEnv(paths, { id: 'r1', container: { image: 'node:24' } }, {});
+    expect(plain.env.TMPDIR).toBe(process.env.TMPDIR);
+    expect(plain.container).not.toHaveProperty('tmpDir');
   });
 
   it("mounts the Run's temporary directory at its own path as the container's TMPDIR, the looks into the image too", async () => {

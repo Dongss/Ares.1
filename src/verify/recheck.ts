@@ -12,14 +12,12 @@
 import { randomBytes } from 'node:crypto';
 import { appendFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { agentEnv, prepareAgentEnv } from '../adapters/process.js';
 import {
   baselineRecheckKey,
   baselineRecheckWorktreeName,
   targetBrokenTail,
 } from '../config/flow.js';
 import type { HomePaths, LoadedConfig } from '../config/load.js';
-import { readRepoSecrets } from '../config/repo-env.js';
 import { maskSecrets } from '../github/redact.js';
 import { t } from '../i18n.js';
 import type { Store } from '../store/store.js';
@@ -28,9 +26,10 @@ import { errorMessage } from '../util.js';
 import { addDetachedWorktree, dropWorktree, writeRepoFiles } from '../workspace/git.js';
 import {
   type CommandResult,
-  commandContainer,
+  commandOptions,
   environmentProblem,
   firstMissingCommand,
+  repoCommandEnv,
   runCommands,
 } from './commands.js';
 
@@ -136,11 +135,11 @@ export class BaselineRechecks {
    * (`HomePaths.tmpDir`), the TMPDIR of the commands; the repo's secret files are written into the
    * worktree (`writeRepoFiles`: a file not written is said in the log and the Master's, by its
    * path); then all the repo's setup commands run, and for a verify command, when they all
-   * passed, that command. They run as a Run's do: with the environment agents get
-   * (`prepareAgentEnv`: no GitHub or GitLab credentials) and the repo's variables
-   * (`readRepoSecrets`); when the repo registered an image, in containers of it through the
-   * docker executable config.yaml names (`commandContainer`), the variables in the container and
-   * not the docker CLI's, the temporary directory mounted; each stopping at the first failure
+   * passed, that command. They run as a Run's do, their environment made the same way
+   * (`repoCommandEnv`): the one agents get (no GitHub or GitLab credentials) with the repo's
+   * variables; when the repo registered an image, in containers of it through the docker
+   * executable config.yaml names, the variables in the container and not the docker CLI's, the
+   * temporary directory mounted; each stopping at the first failure
    * within `defaults.command_timeout_minutes`, all output in `recheck-<repo>.log` under the logs
    * directory (overwritten by each recheck of the repo), killed when the Master stops. The values
    * of the variables and what the secret files hold are masked in the log as it is written and in
@@ -247,21 +246,13 @@ export class BaselineRechecks {
     const name = baselineRecheckWorktreeName(repo.id, randomBytes(4).toString('hex'));
     const tmp = join(paths.tmpDir, name);
     const dir = join(paths.worktreesDir, name);
-    // As a Run's commands get them: the repo's variables, which cannot undo the isolation, the
-    // recheck's temporary directory as TMPDIR, and what to mask of them and of its secret files.
-    const repoSecrets = readRepoSecrets(paths, repo.id);
-    const { secrets } = repoSecrets;
-    const env = prepareAgentEnv(paths.agentGhConfigDir, repoSecrets.vars, { tmpDir: tmp });
-    // With an image, the commands run in containers of it with the repo's variables, and the
+    // As a Run's commands get them (`repoCommandEnv`): the repo's variables, which cannot undo
+    // the isolation, the recheck's temporary directory as TMPDIR, and what to mask of them and
+    // of its secret files; with an image, in containers of it with the repo's variables, and the
     // docker CLI without them, so that none of the variables changes where or how docker runs.
-    const container = commandContainer(
-      repo.container,
-      this.deps.config().master.bins,
-      repoSecrets.vars,
-      tmp,
-    );
-    const commandEnv = container ? agentEnv(process.env, paths.agentGhConfigDir) : env;
-    const missing = firstMissingCommand(commands, commandEnv, container);
+    const commandEnv = repoCommandEnv(paths, repo, this.deps.config().master.bins, tmp);
+    const { env, secrets, files, container } = commandEnv;
+    const missing = firstMissingCommand(commands, commandEnv.processEnv, container);
     if (missing) {
       throw new BaselineRecheckUndecided(
         'environment',
@@ -296,8 +287,8 @@ export class BaselineRechecks {
         `# ${input.commit} ${input.phase}: ${maskSecrets(input.command, secrets)}\n`,
       );
       // Before the setup commands, which may read them as a Run's do.
-      if (Object.keys(repoSecrets.files).length > 0) {
-        await writeRepoFiles(dir, repoSecrets.files, (message) => {
+      if (Object.keys(files).length > 0) {
+        await writeRepoFiles(dir, files, (message) => {
           console.warn(message);
           appendFileSync(log, `# ${message}\n`);
         });
@@ -305,10 +296,8 @@ export class BaselineRechecks {
       const opts = {
         timeoutMs: this.deps.config().master.defaults.command_timeout_minutes * 60_000,
         logPath: log,
-        env: commandEnv,
-        secrets,
+        ...commandOptions(commandEnv),
         signal,
-        ...(container ? { container } : {}),
       };
       const results = await runCommands(setupCommands, dir, opts);
       const setupFailed = results.some((r) => !r.passed);

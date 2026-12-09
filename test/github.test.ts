@@ -8298,6 +8298,29 @@ stages:
     ]);
   });
 
+  it('finds the issue to fix it already open behind more than a page of newer open issues', async () => {
+    const t = await start(config({ maxRisk: 'none' }));
+    t.master.engine.setWorking(false);
+    const broken = breakMain(t);
+    // As if the Master had opened it, then stopped before recording it; since then, more issues
+    // were opened than one page of open issues holds.
+    const own = gh.add({
+      title: '修复目标分支',
+      body: markedBody(broken),
+      labels: [LABELS.proposal],
+    });
+    for (let i = 0; i < 100; i++) gh.add({ title: `别的 issue ${i}`, body: '', labels: [] });
+
+    t.master.engine.setWorking(true);
+    await waitFor(() => filed(t).length === 1, 'the open issue recorded');
+    await t.master.issues.poll();
+    expect(gh.issues.size).toBe(101);
+    expect(filed(t)).toEqual([
+      expect.objectContaining({ issue: { number: own.number, url: own.url }, auto: false }),
+    ]);
+    expect(gh.calls).toContain(`list open ${LABELS.proposal}`);
+  });
+
   it("is not held back by a stranger's copy of the marker, nor takes it for one", async () => {
     const t = await start(config({ maxRisk: 'low' }));
     t.master.engine.setWorking(false);

@@ -4622,11 +4622,20 @@ describe('waiting for the target branch to be fixed', () => {
     outputTail: 'npm ERR! missing script',
     since: '2026-12-01T10:00:00.000Z',
   };
+  const brokenSince = '2026-12-01T10:00:00.000Z';
+  const earlier = '2026-11-30T08:00:00.000Z';
+
+  const plain = { fixesTarget: false, mergeRemote: null };
+  /** A `run.waiting_target` of the time broken since `since`. */
+  const waitEvent = (since: string | undefined) => ({
+    type: TARGET_WAIT_EVENT,
+    data: { repo: 'acme/app', commit: 'c0ffee', phase: 'setup', command: 'npm ci', since },
+  });
 
   it('holds a queued Run back while its target branch is broken', () => {
-    const queued = { status: 'queued' as const, fixesTarget: false };
-    expect(waitsForTargetFix(queued, broken)).toBe(true);
-    expect(waitsForTargetFix(queued, ok)).toBe(false);
+    const queued = { status: 'queued' as const, ...plain };
+    expect(waitsForTargetFix(queued, broken, [])).toBe(true);
+    expect(waitsForTargetFix(queued, ok, [])).toBe(false);
   });
 
   it('holds back only a queued Run', () => {
@@ -4639,14 +4648,36 @@ describe('waiting for the target branch to be fixed', () => {
       'failed',
       'cancelled',
     ] as const) {
-      expect(waitsForTargetFix({ status, fixesTarget: false }, broken), status).toBe(false);
+      expect(waitsForTargetFix({ status, ...plain }, broken, []), status).toBe(false);
     }
   });
 
   it('never holds back a Run that fixes the target branch; any other waits', () => {
-    expect(waitsForTargetFix({ status: 'queued', fixesTarget: true }, broken)).toBe(false);
-    expect(waitsForTargetFix({ status: 'queued', fixesTarget: false }, broken)).toBe(true);
-    expect(waitsForTargetFix({ status: 'queued', fixesTarget: true }, ok)).toBe(false);
+    const fixing = { status: 'queued' as const, fixesTarget: true, mergeRemote: null };
+    expect(waitsForTargetFix(fixing, broken, [])).toBe(false);
+    expect(waitsForTargetFix({ status: 'queued', ...plain }, broken, [])).toBe(true);
+    expect(waitsForTargetFix(fixing, ok, [])).toBe(false);
+    // Not even once it recorded a wait of its own.
+    expect(waitsForTargetFix(fixing, broken, [waitEvent(brokenSince)])).toBe(false);
+  });
+
+  it("lets a Run merging the remote's commit through until it found this breakage itself", () => {
+    const merging = { status: 'queued' as const, fixesTarget: false, mergeRemote: 'abc1234' };
+    // The fix may be in that commit: not held back before it tried.
+    expect(waitsForTargetFix(merging, broken, [])).toBe(false);
+    expect(waitsForTargetFix(merging, ok, [])).toBe(false);
+    // Back in the queue after its own command failed on the broken branch: it waits.
+    expect(waitsForTargetFix(merging, broken, [waitEvent(brokenSince)])).toBe(true);
+    expect(waitsForTargetFix(merging, ok, [waitEvent(brokenSince)])).toBe(false);
+    // A wait of an earlier time broken, or one whose data cannot be read, is not this one.
+    expect(waitsForTargetFix(merging, broken, [waitEvent(earlier)])).toBe(false);
+    expect(waitsForTargetFix(merging, broken, [waitEvent(undefined)])).toBe(false);
+    // Its latest wait decides, whatever came after it.
+    const after = { type: 'run.status', data: { status: 'queued' } };
+    const latest = [waitEvent(earlier), waitEvent(brokenSince), after];
+    expect(waitsForTargetFix(merging, broken, latest)).toBe(true);
+    const stale = [waitEvent(brokenSince), waitEvent(earlier)];
+    expect(waitsForTargetFix(merging, broken, stale)).toBe(false);
   });
 
   describe('startOrder', () => {

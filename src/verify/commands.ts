@@ -15,12 +15,15 @@ import {
 import { lstat, opendir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve as resolvePath } from 'node:path';
-import { groupAlive } from '../adapters/process.js';
+import { agentEnv, groupAlive, prepareAgentEnv } from '../adapters/process.js';
 import { isEnvName, isReservedEnvName } from '../config/flow.js';
+import type { HomePaths } from '../config/load.js';
+import { type RepoFiles, readRepoSecrets } from '../config/repo-env.js';
 import { maskSecrets, secretStream } from '../github/redact.js';
 import { t } from '../i18n.js';
-import type { ContainerProblemKind, RepoContainer } from '../store/types.js';
+import type { ContainerProblemKind, Repo, RepoContainer } from '../store/types.js';
 import { newId, tail } from '../util.js';
+import type { RunningService } from './serve.js';
 
 export interface CommandResult {
   command: string;
@@ -144,6 +147,97 @@ export function commandContainer(
     env,
     // docker takes a relative path for the name of a volume, not a directory.
     ...(tmpDir ? { tmpDir: resolvePath(tmpDir) } : {}),
+  };
+}
+
+/**
+ * How a repo's commands run, as `repoCommandEnv` reads it: the same for a Run's commands and
+ * service, a baseline recheck's, a trial's and the checks of the Master's merge from the remote.
+ */
+export interface RepoCommandEnv {
+  /**
+   * The agents' environment (`prepareAgentEnv`: no GitHub or GitLab credentials) with the repo's
+   * variables, which cannot undo the isolation, and the temporary directory as TMPDIR when there
+   * is one: the commands' own on this machine, and a Run's agents'.
+   */
+  env: NodeJS.ProcessEnv;
+  /**
+   * With an image (`Repo.container`), the container the commands run in (`commandContainer`):
+   * the repo's variables go to it, and the temporary directory, mounted and its TMPDIR there
+   * too; undefined for this machine's /bin/sh with `env`.
+   */
+  container?: CommandContainer;
+  /**
+   * The environment of the process a command or service starts: `env` on this machine; with an
+   * image, the docker CLI's (`dockerCliEnv`), without the repo's variables.
+   */
+  processEnv: NodeJS.ProcessEnv;
+  /**
+   * What to mask in what is kept of the commands: the values of the repo's variables and what
+   * its secret files hold (`readRepoSecrets`).
+   */
+  secrets: string[];
+  /** The repo's secret files, written into the worktree before the commands run. */
+  files: RepoFiles;
+}
+
+/**
+ * How the commands of `repo` run (`RepoCommandEnv`), read anew: its variables and secret files
+ * as it has them now (`readRepoSecrets`), the environment agents get (`prepareAgentEnv`, which
+ * empties the agents' gh config directory first), and with an image, its container through the
+ * docker executable of `bins`. `tmpDir`, when given, is the commands' TMPDIR, mounted in the
+ * container: the Run's, a recheck's or a trial's temporary directory, which the caller makes
+ * before any command or container may use it (docker would make a missing one itself).
+ */
+export function repoCommandEnv(
+  paths: HomePaths,
+  repo: Pick<Repo, 'id' | 'container'>,
+  bins: Readonly<Record<string, string>>,
+  tmpDir?: string,
+): RepoCommandEnv {
+  const { vars, files, secrets } = readRepoSecrets(paths, repo.id);
+  const env = prepareAgentEnv(paths.agentGhConfigDir, vars, tmpDir === undefined ? {} : { tmpDir });
+  const container = commandContainer(repo.container, bins, vars, tmpDir);
+  const processEnv = container ? dockerCliEnv(paths.agentGhConfigDir) : env;
+  return { env, processEnv, secrets, files, ...(container ? { container } : {}) };
+}
+
+/**
+ * The environment of the docker CLI that runs a repo's commands or service in a container of its
+ * image: the agents' (no GitHub or GitLab credentials, `agentEnv` with the gh config directory
+ * `ghConfigDir`) without the repo's variables, so that none of them (a DOCKER_HOST meant for the
+ * project's own tests, say) changes where or how docker runs the container. The repo's variables
+ * go to the container itself.
+ */
+export function dockerCliEnv(ghConfigDir: string): NodeJS.ProcessEnv {
+  return agentEnv(process.env, ghConfigDir);
+}
+
+/**
+ * The environment, values to mask and container `runCommands` takes for commands that run as
+ * `commandEnv` says (`repoCommandEnv`), with a stage's service's variables (`PORT`,
+ * `ARES1_SERVICE_URL`: `service.env`) over the repo's when it has one. On this machine, both in
+ * `env`. In a container, the docker CLI's environment (`processEnv`), and the container gets the
+ * repo's variables and the service's; a service in a container of its own (`service.container`)
+ * has each command's container join its network, where 127.0.0.1 is the service's as it is here
+ * through the port docker publishes: the same address reaches it.
+ */
+export function commandOptions(
+  commandEnv: Pick<RepoCommandEnv, 'env' | 'processEnv' | 'secrets' | 'container'>,
+  service?: Pick<RunningService, 'env' | 'container'> | null,
+): Pick<CommandOptions, 'env' | 'secrets' | 'container'> {
+  const { env, processEnv, secrets, container } = commandEnv;
+  if (!container) return { env: service ? { ...env, ...service.env } : env, secrets };
+  return {
+    env: processEnv,
+    secrets,
+    container: service
+      ? {
+          ...container,
+          env: { ...container.env, ...service.env },
+          ...(service.container ? { network: service.container } : {}),
+        }
+      : container,
   };
 }
 

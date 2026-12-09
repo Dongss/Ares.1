@@ -702,13 +702,14 @@ function agentReachableNotice(event: EventRow): Notice {
   const at = localTime(atIso);
   const agent = text(d.agentId);
   const label = t({ zh: 'Agent 又连上了 API', en: 'Agent reaches its API again' });
-  const lasted =
-    sinceIso && since && at
-      ? t({
-          zh: `从 ${since} 到 ${at}，连不上了 ${outageSpan(Date.parse(atIso) - Date.parse(sinceIso))}`,
-          en: `It could not reach its API from ${since} to ${at}, for ${outageSpan(Date.parse(atIso) - Date.parse(sinceIso))}`,
-        })
-      : t({ zh: '它的 API 又有回应了', en: 'Its API answers again' });
+  const span =
+    sinceIso && since && at ? outageSpan(Date.parse(atIso) - Date.parse(sinceIso)) : null;
+  const lasted = span
+    ? t({
+        zh: `从 ${since} 到 ${at}，连不上了 ${span}`,
+        en: `It could not reach its API from ${since} to ${at}, for ${span}`,
+      })
+    : t({ zh: '它的 API 又有回应了', en: 'Its API answers again' });
   return {
     kind: 'unreachable',
     title: withDetail(label, agent ?? undefined),
@@ -814,13 +815,14 @@ function agentQuotaRestoredNotice(event: EventRow): Notice {
   const atIso = text(d.restoredAt) ?? event.ts;
   const since = localTime(sinceIso);
   const at = localTime(atIso);
-  const lasted =
-    sinceIso && since && at
-      ? t({
-          zh: `从 ${since} 到 ${at}，额度用尽了 ${outageSpan(Date.parse(atIso) - Date.parse(sinceIso))}`,
-          en: `It was out of quota from ${since} to ${at}, for ${outageSpan(Date.parse(atIso) - Date.parse(sinceIso))}`,
-        })
-      : t({ zh: '它的额度又能用了', en: 'Its quota can be used again' });
+  const span =
+    sinceIso && since && at ? outageSpan(Date.parse(atIso) - Date.parse(sinceIso)) : null;
+  const lasted = span
+    ? t({
+        zh: `从 ${since} 到 ${at}，额度用尽了 ${span}`,
+        en: `It was out of quota from ${since} to ${at}, for ${span}`,
+      })
+    : t({ zh: '它的额度又能用了', en: 'Its quota can be used again' });
   return {
     kind: 'quota',
     title: t({ zh: `Agent${name} 额度已恢复`, en: `Agent${name} has its quota back` }),
@@ -841,20 +843,36 @@ const ESCAPES = new RegExp(
   'g',
 );
 
-/** A line of command output that names what failed: a test failure, an error, a failed summary. */
-const FAILURE_LINE = /\bFAIL(ED)?\b|\w*(error|exception)\b|[×✗✘]|\bERR!|\bpanic\b/i;
+/**
+ * A line of command output that says what failed: an error or exception (`AssertionError: …`,
+ * `error TS2345`), a failed test's mark (✗), npm's ERR!, a panic.
+ */
+const ERROR_LINE = /\w*(error|exception)\b|[×✗✘]|\bERR!|\bpanic\b/i;
+/** A test runner's FAIL or FAILED, in capitals only: ` FAIL  test/a.test.ts > adds`. */
+const FAIL_MARK = /\bFAIL(ED)?\b/;
+/**
+ * A line that only counts what failed, as a test runner's summary does (`Test Files  1 failed
+ * (1)`): quoted when no line says what failed.
+ */
+const FAILED_COUNT = /\bfail(ed|ures?)?\b/i;
 
 /**
- * The line of a command's output a notification quotes: the last that names what failed, else
- * the last with anything in it, without terminal escapes, cut to `max` characters with "…";
- * '' for no such line.
+ * The line of a command's output a notification quotes: the last that says what failed (an
+ * error, a failed test, `ERROR_LINE`, `FAIL_MARK`), else the last that counts failures
+ * (`FAILED_COUNT`), which a summary after the failures would otherwise be, else the last with
+ * anything in it; without terminal escapes, cut to `max` characters with "…". '' for no such
+ * line.
  */
 function tellingLine(output: string, max: number): string {
   const lines = output
     .split('\n')
     .map((line) => line.replace(ESCAPES, '').trim())
     .filter((line) => line && line !== '…');
-  const line = lines.findLast((l) => FAILURE_LINE.test(l)) ?? lines.at(-1) ?? '';
+  const line =
+    lines.findLast((l) => ERROR_LINE.test(l) || FAIL_MARK.test(l)) ??
+    lines.findLast((l) => FAILED_COUNT.test(l)) ??
+    lines.at(-1) ??
+    '';
   return line.length > max ? `${line.slice(0, max)}…` : line;
 }
 
@@ -994,13 +1012,14 @@ function targetFixedNotice(event: EventRow): Notice {
     zh: `${zhOn}，弄坏它的那条命令又通过了`,
     en: `the command that broke it passes again ${enOn}`,
   })}${targetWaitersText(d.waiting)}`;
-  const body =
-    sinceIso && since && at
-      ? t({
-          zh: `从 ${since} 到 ${at}，目标分支坏了 ${outageSpan(Date.parse(event.ts) - Date.parse(sinceIso))}；${passes}`,
-          en: `It was broken from ${since} to ${at}, for ${outageSpan(Date.parse(event.ts) - Date.parse(sinceIso))}; ${passes}`,
-        })
-      : capitalize(passes);
+  const span =
+    sinceIso && since && at ? outageSpan(Date.parse(event.ts) - Date.parse(sinceIso)) : null;
+  const body = span
+    ? t({
+        zh: `从 ${since} 到 ${at}，目标分支坏了 ${span}；${passes}`,
+        en: `It was broken from ${since} to ${at}, for ${span}; ${passes}`,
+      })
+    : capitalize(passes);
   return {
     kind: 'target',
     title: withDetail(t({ zh: '目标分支又好了', en: 'Target branch fixed' }), repo ?? undefined),

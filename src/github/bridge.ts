@@ -1286,10 +1286,10 @@ export class IssueBridge {
    * repo.target_repair_filed; its Runs fix the target branch by its marker (`intake`).
    *
    * Whether one was filed for this time broken is read from the store; but the Master may have
-   * stopped between creating the issue and recording it, so the open issues are looked at too: an
-   * open issue to fix the target branch (`targetRepairIssues`), whichever time broken it was
-   * opened for, is recorded as filed for this one rather than another opened. Returns whether it
-   * opened an issue accepted at once.
+   * stopped between creating the issue and recording it, so the open issues labeled
+   * ares1:proposal are looked at too: an open issue to fix the target branch
+   * (`targetRepairIssues`), whichever time broken it was opened for, is recorded as filed for
+   * this one rather than another opened. Returns whether it opened an issue accepted at once.
    */
   private async fileTargetRepair(name: string): Promise<boolean> {
     const { repo, cfg } = this.repoSetup(name);
@@ -1297,8 +1297,11 @@ export class IssueBridge {
     if (!targetRepairDue(this.targetRepairEvents(), name, false)) return false;
     const full = await this.issuesRepo(repo, cfg);
     const host = this.host();
+    // Filed with ares1:proposal, which it keeps whatever it goes through (accepted, its Run):
+    // asked by that label, so that the repo's other open issues, however many, do not crowd it
+    // out of the page, as one filed by a Master that stopped before recording it could be.
     const repairs = await this.targetRepairIssues(
-      await host.listIssues(full, { state: 'open', limit: 100 }),
+      await host.listIssues(full, { state: 'open', label: LABELS.proposal, limit: 100 }),
     );
     if (this.stopping) return false;
     // Read again: the branch may have been found fixed while the platform answered.

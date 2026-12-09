@@ -510,6 +510,28 @@ describe('store', () => {
     expect(store.listEvents(run.id)[0]?.data).toEqual({ a: 1 });
   });
 
+  it("lists a Run's events from its latest of a type on, none without one", () => {
+    const store = new Store(':memory:');
+    const { mk } = seed(store);
+    const run = mk('g');
+    const other = mk('h');
+    store.event(run.id, 'run.waiting_target', { n: 1 });
+    store.event(run.id, 'run.status', { status: 'running' });
+    store.event(run.id, 'run.waiting_target', { n: 2 });
+    // Another Run's of the same type does not count, nor a global one.
+    store.event(other.id, 'run.waiting_target', { n: 3 });
+    store.event(null, 'run.waiting_target', { n: 4 });
+    store.event(run.id, 'run.status', { status: 'queued' });
+    expect(store.listEventsFromLast(run.id, 'run.waiting_target').map((e) => e.data)).toEqual([
+      { n: 2 },
+      { status: 'queued' },
+    ]);
+    expect(store.listEventsFromLast(other.id, 'run.waiting_target').map((e) => e.data)).toEqual([
+      { n: 3 },
+    ]);
+    expect(store.listEventsFromLast(run.id, 'nothing')).toEqual([]);
+  });
+
   it('lists the global events of one type, oldest first', () => {
     const store = new Store(':memory:');
     const { mk } = seed(store);

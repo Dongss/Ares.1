@@ -591,6 +591,19 @@ export class Store {
   }
 
   /**
+   * The Run's events from its latest event of `type` on, that one included, oldest first; none
+   * when it has no event of `type`. For what only its latest event of a type and those after it
+   * decide, without reading and parsing all its events: found from the end of the Run's events
+   * in the index.
+   */
+  listEventsFromLast(runId: string, type: string): EventRow[] {
+    const last = this.db
+      .prepare('SELECT id FROM events WHERE run_id = ? AND type = ? ORDER BY id DESC LIMIT 1')
+      .get(runId, type) as { id: number } | undefined;
+    return last ? this.listEvents(runId, last.id - 1) : [];
+  }
+
+  /**
    * Events that belong to no Run (restarts, pruned logs, upgrades, GitHub errors, scouts...),
    * newest first; `beforeId` pages back to older ones.
    */

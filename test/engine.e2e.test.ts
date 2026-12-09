@@ -5069,6 +5069,112 @@ stages:
     expect(t.fake.calls).toEqual([]);
   });
 
+  describe("a Run that merges the remote's commit", () => {
+    /**
+     * A commit on a branch `github` off main as it is now, `change` made in it, as the remote's
+     * main may have it; main stays checked out.
+     */
+    const remoteCommit = (repoDir: string, change: () => void) => {
+      git(repoDir, 'checkout', '-q', '-b', 'github');
+      change();
+      const sha = git(repoDir, 'rev-parse', 'HEAD');
+      git(repoDir, 'checkout', '-q', 'main');
+      return sha;
+    };
+    /** A queued Run merging `remote`, as the Master creates one when main and the remote's diverge. */
+    const mergeRun = (t: Harness, remote: string) =>
+      t.master.engine.createRun({
+        repo: 'demo',
+        template: 'dev',
+        goal: '合并 GitHub 上的提交',
+        mergeRemote: remote,
+      });
+
+    it('starts while main is broken, and its merge fixes main for the Runs waiting', async () => {
+      h = await rechecking({ verifyCommands: [CHECK] });
+      const t = h;
+      const { engine, store } = t.master;
+      const broken = recordBroken(t, commitOnMain(t.repoDir, 'broken', 'main is broken\n'));
+      // The fix is on the remote.
+      const remote = remoteCommit(t.repoDir, () => fixMain(t.repoDir));
+      engine.hold(true);
+      const other = t.run('别的需求');
+      const merge = mergeRun(t, remote);
+      expect(engine.waitingForTarget(store.getRun(other.id))).toEqual(waitOn(broken));
+      expect(engine.waitingForTarget(store.getRun(merge.id))).toBeNull();
+      // The merging Run's coder only lets the merge through; the other's adds its feature.
+      t.scripts.coder = (ctx) => {
+        const { workdir } = ctx.input;
+        if (workdir !== store.getRun(merge.id).worktreePath) {
+          writeFile(join(workdir, 'feature.txt'), 'ok\n');
+        }
+        return done();
+      };
+      engine.hold(false);
+
+      // Not held back though behind a Run that waits: its check passes with the remote's fix.
+      await t.waitStatus(merge.id, 'waiting_approval');
+      expect(targetWaits(t, merge)).toEqual([]);
+      expect(outcomes(t, merge)).toEqual(['passed']);
+      expect(starts(t, other)).toBe(0);
+      expect(store.getRun(other.id).status).toBe('queued');
+
+      // Merged: main is found fixed at once, and the Run waiting for it goes on.
+      engine.approve(merge.id);
+      await t.waitStatus(merge.id, 'completed');
+      await waitFor(() => fixedEvents(t).length > 0, 'repo.target_fixed');
+      expect(fixedEvents(t).map((e) => e.data)).toEqual([
+        {
+          repo: 'demo',
+          commit: git(t.repoDir, 'rev-parse', 'main'),
+          brokenAt: broken.ts,
+          waiting: 1,
+        },
+      ]);
+      const after = await t.waitStatus(other.id, 'waiting_approval');
+      expect(outcomes(t, other)).toEqual(['passed']);
+      expect(existsSync(join(after.worktreePath ?? '', 'broken'))).toBe(false);
+    });
+
+    it('waits like the others once its own check found main broken, and goes on once fixed', async () => {
+      h = await rechecking({ verifyCommands: [CHECK] });
+      const t = h;
+      const { engine, store } = t.master;
+      const broken = recordBroken(t, commitOnMain(t.repoDir, 'broken', 'main is broken\n'));
+      // The remote's commit does not fix main.
+      const remote = remoteCommit(t.repoDir, () => commitOnMain(t.repoDir, 'remote.txt', 'r\n'));
+      const merge = mergeRun(t, remote);
+
+      // Let through, it merges the commit, whose check fails as main fails it: back in the
+      // queue, recording a wait of its own.
+      const waiting = await waitedForFix(t, merge);
+      expect(waiting.status).toBe('queued');
+      const task = codingTask(t, merge);
+      expect(targetWaits(t, merge).map((e) => e.data)).toEqual([
+        { ...waitOn(broken), taskId: task.id, stageRunId: task.stageRunId },
+      ]);
+      expect(outcomes(t, merge)).toEqual([null]);
+      expect(eventsOf(t, merge, 'task.rework')).toEqual([]);
+
+      // From then on it waits: not started again and again to fail the same way.
+      expect(engine.waitingForTarget(waiting)).toEqual(waitOn(broken));
+      engine.kick();
+      await delay(50);
+      expect(store.getRun(merge.id).status).toBe('queued');
+      expect(starts(t, merge)).toBe(1);
+      expect(targetWaits(t, merge)).toHaveLength(1);
+
+      // Fixed on main: it goes on, main's fix and the remote's commit merged in.
+      fixMain(t.repoDir);
+      expect(await engine.checkTargetHealth()).toEqual(['demo']);
+      const after = await t.waitStatus(merge.id, 'waiting_approval');
+      expect(starts(t, merge)).toBe(2);
+      expect(outcomes(t, merge)).toEqual([null, 'passed']);
+      expect(existsSync(join(after.worktreePath ?? '', 'broken'))).toBe(false);
+      expect(existsSync(join(after.worktreePath ?? '', 'remote.txt'))).toBe(true);
+    });
+  });
+
   describe('a Run that fixes the target branch', () => {
     /** A queued Run of the repo that fixes its target branch, as the Master creates one. */
     const fixRun = (t: Harness, goal = '修复目标分支') =>

@@ -10,12 +10,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import {
-  agentEnv as agentEnvOf,
-  isOurProcess,
-  killProcessGroup,
-  prepareAgentEnv,
-} from '../adapters/process.js';
+import { isOurProcess, killProcessGroup, prepareAgentEnv } from '../adapters/process.js';
 import {
   type AgentAdapter,
   type AgentEvent,
@@ -151,17 +146,18 @@ import {
 } from '../store/types.js';
 import { errorMessage, executionSlot, newId, nowIso } from '../util.js';
 import {
-  type CommandContainer,
-  type CommandOptions,
   type CommandResult,
-  commandContainer,
+  commandOptions,
   DOCKER_FAILED,
   dockerBin,
+  dockerCliEnv,
   environmentProblem,
   firstMissingCommand,
   formatCommandFailure,
   missingProgram,
+  type RepoCommandEnv,
   removeContainersNamed,
+  repoCommandEnv,
   runCommands,
 } from '../verify/commands.js';
 import {
@@ -584,24 +580,6 @@ type Served<T> =
   | { kind: 'ran'; value: T }
   | { kind: 'not_ready'; command: string; failure: ServiceFailure }
   | { kind: 'aborted' };
-
-/**
- * The environment a Run's commands and service run with, its repo's variables in it, and their
- * values with what the repo's secret files hold, masked in what is kept of their output
- * (`Engine.runEnv`).
- */
-interface RunEnv {
-  env: NodeJS.ProcessEnv;
-  secrets: string[];
-  /**
-   * The container the Run's commands (setup, verify, a command stage's, a merge's checks) and a
-   * stage's service run in when its repo registered an image (`Repo.container`), with the repo's
-   * variables and the Run's temporary directory, mounted and its TMPDIR there too
-   * (`commandContainer`); undefined for this machine's /bin/sh with `env`. The agents run on this
-   * machine either way, with `env`.
-   */
-  container?: CommandContainer;
-}
 
 /** How the engine runs an agent (`Engine.execute`). */
 interface ExecuteOptions {
@@ -1480,18 +1458,31 @@ export class Engine {
    * What the queued Run waits on while its repo's target branch is broken by itself
    * (`waitsForTargetFix`) and no human let it through since it began to wait
    * (`targetWaitLifted`): the repo, and the commit, phase, command and time of the breakage, as
-   * `repo` says the branch is now. null when it does not wait for it. `events`: the Run's, read
-   * here when left out and needed. The one rule of `kick` and `waitingForTarget`.
+   * `repo` says the branch is now. null when it does not wait for it. `events`: the Run's from its
+   * latest `run.waiting_target` on (`targetWaitEvents`), read here when left out and needed. The
+   * one rule of `kick` and `waitingForTarget`.
    */
   private targetWaitOf(
     run: Run,
     repo: RepoTargetHealth | null,
     events?: readonly EventRow[],
   ): TargetWaitEventData | null {
-    if (repo?.health.status !== 'broken' || !waitsForTargetFix(run, repo.health)) return null;
-    if (targetWaitLifted(events ?? this.store.listEvents(run.id))) return null;
+    // Only a broken branch makes a Run wait: the Run's events are read only then.
+    if (repo?.health.status !== 'broken' || run.status !== 'queued') return null;
+    const recent = events ?? this.targetWaitEvents(run);
+    if (!waitsForTargetFix(run, repo.health, recent) || targetWaitLifted(recent)) return null;
     const { commit, phase, command, since } = repo.health;
     return { repo: repo.name, commit, phase, command, since };
+  }
+
+  /**
+   * The Run's events from its latest `run.waiting_target` on, none without one: all that whether
+   * it waits for its target branch (`waitsForTargetFix`, `targetWaitLifted`) and whether that
+   * wait is recorded already (`targetWaitSpans`) go by. Not all its events: `kick` asks this of
+   * every queued Run of a broken repo each time it runs.
+   */
+  private targetWaitEvents(run: Pick<Run, 'id'>): EventRow[] {
+    return this.store.listEventsFromLast(run.id, TARGET_WAIT_EVENT);
   }
 
   /**
@@ -1504,7 +1495,7 @@ export class Engine {
   private waitsForTarget(run: Run, repo: RepoTargetHealth | null): boolean {
     // Only a broken branch makes a Run wait: the Run's events are read only then.
     if (repo?.health.status !== 'broken') return false;
-    const events = this.store.listEvents(run.id);
+    const events = this.targetWaitEvents(run);
     const wait = this.targetWaitOf(run, repo, events);
     if (!wait) return false;
     const last = targetWaitSpans(events).at(-1);
@@ -2907,7 +2898,7 @@ export class Engine {
       const results = await runCommands(repo.setupCommands, path, {
         timeoutMs: this.commandTimeoutMs(),
         logPath: join(this.runLogDir(run.id), 'setup.log'),
-        ...this.commandEnv(runEnv),
+        ...commandOptions(runEnv),
         signal,
       });
       this.checkAbort(signal);
@@ -4044,7 +4035,7 @@ export class Engine {
    * `pending`, so that once the Run goes on its agent starts over from the task's base commit; left
    * `verifying`, only the checks would run again (`resumeVerify`) and could pass unfinished work.
    * What the agent wrote is not read: it can say anything, in any language. Returns whether the Run
-   * was blocked. For a repo whose commands run in a container (`RunEnv.container`), neither this
+   * was blocked. For a repo whose commands run in a container (`RepoCommandEnv.container`), neither this
    * machine's node nor its PATH has anything to do with them: only the docker executable is
    * looked for.
    */
@@ -4122,7 +4113,7 @@ export class Engine {
     const results = await runCommands(done.verify, workdir, {
       timeoutMs: this.commandTimeoutMs(),
       logPath: attempt.logPath.replace(/\.jsonl$/, '.verify.log'),
-      ...this.commandEnv(runEnv),
+      ...commandOptions(runEnv),
       signal,
     });
     this.checkAbort(signal);
@@ -5140,8 +5131,8 @@ export class Engine {
    * whose docker CLI was killed. Only when the script left its mark (`RunScript.marker`), which it
    * does before it starts any container, or the last Master left the Run's with one
    * (`leftRunContainers`): an agent that never ran it waits for no docker. Through the same docker
-   * executable, with the environment of the docker CLI of the Run's commands (`commandEnv`): none
-   * of the repo's variables.
+   * executable, with the environment of the docker CLI of the Run's commands (`dockerCliEnv`):
+   * none of the repo's variables.
    */
   private async removeAgentRunScript(run: Run, script: RunScript): Promise<void> {
     const left = this.leftRunContainers.delete(run.id);
@@ -5151,7 +5142,7 @@ export class Engine {
     await removeContainersNamed(
       script.bin,
       script.prefix,
-      agentEnvOf(process.env, this.deps.paths.agentGhConfigDir),
+      dockerCliEnv(this.deps.paths.agentGhConfigDir),
     );
   }
 
@@ -5762,7 +5753,7 @@ export class Engine {
    * answers, each command gets its `PORT` and `ARES1_SERVICE_URL`, and however the commands end
    * the service is gone before anything else happens to the worktree. When the repo registered an
    * image, the service runs in a container of it, and each command's container joins its network
-   * (`commandEnv`), where the same address reaches it. Its container goes as the service ends
+   * (`commandOptions`), where the same address reaches it. Its container goes as the service ends
    * (`--rm`), so a service that exits by itself while the commands run leaves the next command a
    * network it cannot join, and docker exits 125 for it as for an image it cannot run: when the
    * service has ended by itself, that is the code's failure (`serviceExitedUnder`), and the stage
@@ -5802,7 +5793,7 @@ export class Engine {
       const results = await runCommands(commands, workdir, {
         timeoutMs: this.commandTimeoutMs(),
         logPath: join(this.runLogDir(run.id), `command-${sr.id}.log`),
-        ...this.commandEnv(runEnv, service),
+        ...commandOptions(runEnv, service),
         signal,
       });
       // Here, before the service is stopped: after, it never says it ended by itself.
@@ -5897,7 +5888,7 @@ export class Engine {
     run: Run,
     sr: StageRun,
     eff: EffectiveStage,
-    runEnv: RunEnv,
+    runEnv: RepoCommandEnv,
     signal: AbortSignal,
     body: (service: RunningService | null) => Promise<T>,
   ): Promise<Served<T>> {
@@ -5922,7 +5913,7 @@ export class Engine {
       const started = await startService({
         command: serve.command,
         cwd: this.workdir(run),
-        env: container ? this.dockerCliEnv() : runEnv.env,
+        env: runEnv.processEnv,
         ...(container
           ? {
               container: {
@@ -6108,7 +6099,7 @@ export class Engine {
       const results = await runCommands(commands, workdir, {
         timeoutMs: this.commandTimeoutMs(),
         logPath: join(this.runLogDir(run.id), `merge-${sr.id}.log`),
-        ...this.commandEnv(runEnv),
+        ...commandOptions(runEnv),
         signal,
       });
       this.checkAbort(signal);
@@ -7511,67 +7502,27 @@ export class Engine {
 
   /**
    * The environment of the Run's commands (setup, verify, a command stage's, a merge's checks)
-   * and of its service: the agents' (`agentEnv`) with the variables the Run's repo has now, read
-   * anew each time, which cannot undo the agents' isolation from the code hosts
-   * (`prepareAgentEnv`), and the Run's temporary directory as TMPDIR (`runTmpDir`), so that what
-   * they leave there goes with the Run. `secrets`: the values of those variables and what the
-   * repo's secret files hold (`readRepoSecrets`), which a command or service given `env` may
-   * print, masked in its log and in what is stored of its output. When the repo registered an
-   * image, `container`: its commands, and a stage's service, run in a container of it with those
-   * variables, through the docker executable config.yaml names now (`commandContainer`), the
-   * Run's temporary directory mounted at its own path and their TMPDIR there as here (a variable
-   * of the repo cannot be it, being reserved); run the commands with `commandEnv`, the service
-   * with `withStageService`.
+   * and of its service, as a recheck's and a trial's are made (`repoCommandEnv`): the agents'
+   * with the variables the Run's repo has now, read anew each time, which cannot undo the agents'
+   * isolation from the code hosts, and the Run's temporary directory as TMPDIR (`runTmpDir`), so
+   * that what they leave there goes with the Run. `secrets`: the values of those variables and
+   * what the repo's secret files hold, which a command or service given `env` may print, masked
+   * in its log and in what is stored of its output. When the repo registered an image,
+   * `container`: its commands, and a stage's service, run in a container of it with those
+   * variables, through the docker executable config.yaml names now, the Run's temporary
+   * directory mounted at its own path and their TMPDIR there as here (a variable of the repo
+   * cannot be it, being reserved), the docker CLI with `processEnv`; run the commands with
+   * `commandOptions`, the service with `withStageService`.
    */
-  private runEnv(run: Pick<Run, 'id' | 'repoId'>): RunEnv {
-    const { vars, secrets } = readRepoSecrets(this.deps.paths, run.repoId);
+  private runEnv(run: Pick<Run, 'id' | 'repoId'>): RepoCommandEnv {
     // Made before any command or container may use it: docker would make a missing one itself.
     const tmpDir = this.runTmpDir(run);
-    const env = prepareAgentEnv(this.deps.paths.agentGhConfigDir, vars, { tmpDir });
     const repo = this.store.getRepo(run.repoId);
-    const container = commandContainer(repo.container, this.cfg.master.bins, vars, tmpDir);
-    return { env, secrets, ...(container ? { container } : {}) };
+    return repoCommandEnv(this.deps.paths, repo, this.cfg.master.bins, tmpDir);
   }
 
   /**
-   * The environment, values to mask and container of the Run's commands for `runCommands`, from
-   * `runEnv`, with a stage's service's `PORT` and `ARES1_SERVICE_URL` (`service.env`) over them.
-   * On this machine, `runEnv.env`. In a container, the container gets the repo's variables and
-   * the service's, and the docker CLI `dockerCliEnv`. A service in a container of its own
-   * (`service.container`) has each command's container join its network, where 127.0.0.1 is the
-   * service's as it is here through the port docker publishes: the same address reaches it.
-   */
-  private commandEnv(
-    runEnv: RunEnv,
-    service?: Pick<RunningService, 'env' | 'container'> | null,
-  ): Pick<CommandOptions, 'env' | 'secrets' | 'container'> {
-    const { env, secrets, container } = runEnv;
-    if (!container) return { env: service ? { ...env, ...service.env } : env, secrets };
-    return {
-      env: this.dockerCliEnv(),
-      secrets,
-      container: service
-        ? {
-            ...container,
-            env: { ...container.env, ...service.env },
-            ...(service.container ? { network: service.container } : {}),
-          }
-        : container,
-    };
-  }
-
-  /**
-   * The environment of the docker CLI that runs a Run's commands or service in a container of its
-   * repo's image: the agents' (no GitHub or GitLab credentials) without the repo's variables, so
-   * that none of them (a DOCKER_HOST meant for the project's own tests, say) changes where or how
-   * docker runs the container. The repo's variables go to the container itself.
-   */
-  private dockerCliEnv(): NodeJS.ProcessEnv {
-    return agentEnvOf(process.env, this.deps.paths.agentGhConfigDir);
-  }
-
-  /**
-   * What to mask of the Run's repo (`RunEnv.secrets`), read anew, where no environment is
+   * What to mask of the Run's repo (`RepoCommandEnv.secrets`), read anew, where no environment is
    * needed: in a commit message, in what an agent answers. Unlike `runEnv`, it leaves the
    * agents' gh config directory alone, which an agent may be using. Silent: what is wrong with
    * the files is warned about by `runEnv`.

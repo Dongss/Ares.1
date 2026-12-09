@@ -2975,14 +2975,26 @@ export function targetWaitData(data: Record<string, unknown>): TargetWaitEventDa
  * and the branch is broken by itself (`health`, from `targetBranchHealth`), so whatever it did
  * would fail the same way, its Runs and redos spent for nothing. A Run that fixes the target
  * branch (`fixesTarget`: created from the requirement the Master opened for the breakage) never
- * waits: the branch is fixed only by one getting through. A human lets any other through all the
- * same by pausing or retrying it (`targetWaitLifted`); the engine asks that separately.
+ * waits: the branch is fixed only by one getting through. A Run the Master created to merge a
+ * commit of the remote's (`mergeRemote`) does not wait either until it found the branch broken
+ * itself: the fix may be in that commit, and nothing of the branch is pushed until it merges.
+ * Once its own setup or verify command failed and the recheck found the branch failing it by
+ * itself, it went back to the queue recording a wait for this breakage (its latest
+ * `run.waiting_target` in `events` has the `since` of `health`); from then on it waits like the
+ * others, so that it is not started again and again only to fail the same way. A human lets any
+ * Run that waits through all the same by pausing or retrying it (`targetWaitLifted`); the engine
+ * asks that separately. `events`: the Run's, oldest first; those from its latest
+ * `run.waiting_target` on are enough.
  */
 export function waitsForTargetFix(
-  run: Pick<Run, 'status' | 'fixesTarget'>,
+  run: Pick<Run, 'status' | 'fixesTarget' | 'mergeRemote'>,
   health: TargetHealth,
+  events: readonly Pick<EventRow, 'type' | 'data'>[],
 ): boolean {
-  return run.status === 'queued' && health.status === 'broken' && !run.fixesTarget;
+  if (run.status !== 'queued' || health.status !== 'broken' || run.fixesTarget) return false;
+  if (!run.mergeRemote) return true;
+  const waited = events.findLast((e) => e.type === TARGET_WAIT_EVENT);
+  return waited !== undefined && targetWaitData(waited.data)?.since === health.since;
 }
 
 /**

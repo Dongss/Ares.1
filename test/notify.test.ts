@@ -1122,7 +1122,7 @@ describe('a target branch broken by itself', () => {
     expect(noticeFor(broken(), undefined)).toEqual({
       kind: 'target',
       title: '目标分支坏了：demo',
-      body: 'demo 的目标分支在提交 abc12345 上本身就坏了：检查命令 `npm test` 在干净的工作目录里重跑也失败，不是 Run 的改动弄坏的。修好之前，这个仓库的 Run 停下来等它修好，不算失败，也不消耗重做次数。Master 会建一条修复需求交给 Agent 去修，它的 Run 不用等，排在最前。目标分支前进后，Master 会在新提交上再跑这条命令，通过了再通知你，等着的 Run 随后自动接着做。输出里写着：Test Files  1 failed (1)',
+      body: 'demo 的目标分支在提交 abc12345 上本身就坏了：检查命令 `npm test` 在干净的工作目录里重跑也失败，不是 Run 的改动弄坏的。修好之前，这个仓库的 Run 停下来等它修好，不算失败，也不消耗重做次数。Master 会建一条修复需求交给 Agent 去修，它的 Run 不用等，排在最前。目标分支前进后，Master 会在新提交上再跑这条命令，通过了再通知你，等着的 Run 随后自动接着做。输出里写着：AssertionError: expected 3 to be 4',
       runId: null,
       about: 'repos',
     });
@@ -1147,6 +1147,29 @@ describe('a target branch broken by itself', () => {
       title: '目标分支坏了',
       body: expect.stringMatching(/^目标分支本身就坏了：一条检查命令在干净的工作目录里重跑也失败/),
     });
+  });
+
+  it('quotes the line that says what failed before a summary that only counts failures', () => {
+    const quoted = (outputTail: string) =>
+      noticeFor(broken({ outputTail }), undefined)?.body.split('输出里写着：')[1];
+    // The error after the FAIL line, though a summary comes after both.
+    expect(quoted(OUTPUT)).toBe('AssertionError: expected 3 to be 4');
+    // A FAIL line in capitals, a failed test's mark, npm's ERR! and a panic say what failed; the
+    // last of them is quoted.
+    expect(quoted(' FAIL  test/a.test.ts > adds\n Tests  1 failed (1)\n')).toBe(
+      'FAIL  test/a.test.ts > adds',
+    );
+    expect(quoted(' ✗ adds two numbers\nTests: 1 failed, 3 passed\n')).toBe('✗ adds two numbers');
+    expect(quoted('npm ERR! code ELIFECYCLE\n1 failure\n')).toBe('npm ERR! code ELIFECYCLE');
+    expect(quoted('panic: runtime error\ngoroutine 1 [running]:\nexit status 2\n')).toBe(
+      'panic: runtime error',
+    );
+    // With none of those, the last line counting failures, in whatever case; then the last line.
+    expect(quoted('ran 4 tests\nTests: 1 failed, 3 passed\nDone in 2s\n')).toBe(
+      'Tests: 1 failed, 3 passed',
+    );
+    expect(quoted('2 Failures\nsee above\n')).toBe('2 Failures');
+    expect(quoted('compiling\nexited with 1\n')).toBe('exited with 1');
   });
 
   it('is not told again for another command failing before it is fixed', () => {
@@ -1183,7 +1206,7 @@ describe('a target branch broken by itself', () => {
     setLang('en');
     expect(noticeFor(broken(), undefined)).toMatchObject({
       title: 'Target branch broken: demo',
-      body: "The target branch of demo is broken by itself on commit abc12345: the verify command `npm test` fails as well when run again in a clean worktree, so no Run's changes broke it. Until it is fixed, the repo's Runs stop and wait for it, neither failing nor using up their redos. The Master files a requirement for an agent to fix it, whose Run waits for nothing and goes first. Once the branch moves on, the Master runs the command again on the new commit and tells you when it passes, and the waiting Runs then go on by themselves. Its output says: Test Files  1 failed (1)",
+      body: "The target branch of demo is broken by itself on commit abc12345: the verify command `npm test` fails as well when run again in a clean worktree, so no Run's changes broke it. Until it is fixed, the repo's Runs stop and wait for it, neither failing nor using up their redos. The Master files a requirement for an agent to fix it, whose Run waits for nothing and goes first. Once the branch moves on, the Master runs the command again on the new commit and tells you when it passes, and the waiting Runs then go on by themselves. Its output says: AssertionError: expected 3 to be 4",
     });
     expect(noticeFor(fixed(), undefined)).toMatchObject({
       title: 'Target branch fixed: demo',
