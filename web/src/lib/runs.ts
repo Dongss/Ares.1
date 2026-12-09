@@ -16,6 +16,10 @@ import {
   difficultyMeanings,
   discussionReplyWait,
   diskWaitData,
+  ENOSPC_REASON,
+  ENOSPC_REQUEUE_EVENT,
+  type EnospcStep,
+  enospcRequeueData,
   RAW_LOG_KEEP_DAYS,
   runPlatform as runPlatformOf,
   runRawLogsExpired,
@@ -1008,15 +1012,61 @@ export function diskWaitNote(wait: Pick<DiskWait, 'lowBytes' | 'okBytes'>): stri
 }
 
 /**
+ * 「准备命令碰到磁盘写满」: which step of a Run failed for a full disk (`EnospcStep`), the start of
+ * the words of its `run.waiting_disk` with `reason` enospc and of its `run.requeued_enospc`.
+ * Without a step known, the Run's.
+ */
+function enospcStepText(step: EnospcStep | undefined): string {
+  switch (step) {
+    case 'setup':
+      return t({ zh: '准备命令碰到磁盘写满', en: 'The setup commands ran into a full disk' });
+    case 'check':
+      return t({ zh: '检查命令碰到磁盘写满', en: 'The verify commands ran into a full disk' });
+    case 'merge':
+      return t({
+        zh: '合并目标分支时碰到磁盘写满',
+        en: 'Merging the target branch ran into a full disk',
+      });
+    case 'internal':
+      return t({ zh: 'Master 内部碰到磁盘写满', en: 'The Master itself ran into a full disk' });
+    default:
+      return t({ zh: '这个 Run 碰到磁盘写满', en: 'This Run ran into a full disk' });
+  }
+}
+
+/**
  * The words of a `run.waiting_disk` event, from its data (`diskWaitData`): what the Run waits for,
- * and that it goes on by itself. null when its data cannot be read.
+ * and that it goes on by itself. With `reason` enospc, the Run was not passed by in the queue but
+ * sent back to it, a step of it having failed for a full disk: which step first, and that it goes
+ * on from where it stopped. null when its data cannot be read.
  */
 function diskWaitEventText(data: Record<string, unknown>): string | null {
   const wait = diskWaitData(data);
   if (!wait) return null;
+  if (wait.reason === ENOSPC_REASON) {
+    const ok = formatBytes(wait.okBytes);
+    return t({
+      zh: `${enospcStepText(wait.step)}。${diskWaitText(wait)}。这个 Run 已回到队列，不算失败，不返工，不消耗返工、重试和重做次数；磁盘剩余空间回到 ${ok} 以上后从停下的地方自动接着做`,
+      en: `${enospcStepText(wait.step)}. ${diskWaitText(wait)}. This Run went back to the queue, with no rework: this is not a failure, and no rework, retry or redo is used up. It goes on by itself from where it stopped once the disk has ${ok} or more left`,
+    });
+  }
   return t({
     zh: `${diskWaitText(wait)}。这个 Run 在队列里等，不占名额，不算失败，不消耗重试和重做次数；磁盘剩余空间回到 ${formatBytes(wait.okBytes)} 以上后自动接着做`,
     en: `${diskWaitText(wait)}. This Run waits in the queue, taking no place: this is not a failure, and no retry or redo is used up. It goes on by itself once the disk has ${formatBytes(wait.okBytes)} or more left`,
+  });
+}
+
+/**
+ * The words of a `run.requeued_enospc` event, from its data (`enospcRequeueData`): which step
+ * failed for a full disk, that the Master found room on the disks all the same, and that the Run
+ * starts that step again at once, nothing used up. null when its data cannot be read.
+ */
+function enospcRequeueText(data: Record<string, unknown>): string | null {
+  const requeue = enospcRequeueData(data);
+  if (!requeue) return null;
+  return t({
+    zh: `${enospcStepText(requeue.step)}，但马上再查一次，磁盘空间是够的（可能是临时文件一时把磁盘写满了）。这个 Run 回到队列，马上从停下的地方重新开始，不算失败，不返工，不消耗返工、重试和重做次数`,
+    en: `${enospcStepText(requeue.step)}, but a look at the disks right after found room enough (a temporary file may have filled the disk for a moment). This Run went back to the queue and starts again at once from where it stopped, with no rework: this is not a failure, and no rework, retry or redo is used up`,
   });
 }
 
@@ -1739,6 +1789,10 @@ export function eventText(
   }
   if (event.type === DISK_WAIT_EVENT) {
     const text = diskWaitEventText(event.data);
+    if (text !== null) return text;
+  }
+  if (event.type === ENOSPC_REQUEUE_EVENT) {
+    const text = enospcRequeueText(event.data);
     if (text !== null) return text;
   }
   if (event.type === 'run.blocked' && event.data.kind === 'environment') {

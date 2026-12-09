@@ -872,6 +872,39 @@ describe('waiting for room on the disks', () => {
     expect(eventText({ type: 'run.waiting', data: { ...wait } })).toBeNull();
   });
 
+  it('says which step ran into a full disk when the Run went back to the queue for it', () => {
+    expect(eventText(event({ ...wait, reason: 'enospc', step: 'setup' }))).toBe(
+      '准备命令碰到磁盘写满。在等磁盘空间：~/.ares1 所在的磁盘只剩 1.20 GB。这个 Run 已回到队列，不算失败，不返工，不消耗返工、重试和重做次数；磁盘剩余空间回到 5.00 GB 以上后从停下的地方自动接着做',
+    );
+    const start = (step: string) =>
+      eventText(event({ ...wait, reason: 'enospc', step }))?.split('。')[0];
+    expect(start('check')).toBe('检查命令碰到磁盘写满');
+    expect(start('merge')).toBe('合并目标分支时碰到磁盘写满');
+    expect(start('internal')).toBe('Master 内部碰到磁盘写满');
+    // A step not known is left out; the rest is the same.
+    expect(start('deploy')).toBe('这个 Run 碰到磁盘写满');
+    expect(eventText(event({ ...wait, reason: 'enospc' }))).toContain('从停下的地方自动接着做');
+    // Another reason is as if none were there.
+    expect(eventText(event({ ...wait, reason: 'quota', step: 'setup' }))).toBe(
+      eventText(event({ ...wait })),
+    );
+    expect(eventText(event({ ...wait, reason: 'enospc', disks: 0 }))).toBeNull();
+  });
+
+  it('words run.requeued_enospc events from their data, and no others', () => {
+    const requeued = (data: Record<string, unknown>) => ({ type: 'run.requeued_enospc', data });
+    expect(eventText(requeued({ reason: 'enospc', step: 'check' }))).toBe(
+      '检查命令碰到磁盘写满，但马上再查一次，磁盘空间是够的（可能是临时文件一时把磁盘写满了）。这个 Run 回到队列，马上从停下的地方重新开始，不算失败，不返工，不消耗返工、重试和重做次数',
+    );
+    expect(eventText(requeued({ reason: 'enospc', step: 'merge' }))).toMatch(
+      /^合并目标分支时碰到磁盘写满，但马上再查一次，磁盘空间是够的/,
+    );
+    expect(eventText(requeued({ reason: 'enospc', step: 'deploy' }))).toBeNull();
+    expect(eventText(requeued({ reason: 'enospc' }))).toBeNull();
+    expect(eventText(requeued({ step: 'setup' }))).toBeNull();
+    expect(eventText(requeued({ reason: 'quota', step: 'setup' }))).toBeNull();
+  });
+
   it('in English', () => {
     setLang('en');
     const texts = [
@@ -882,6 +915,14 @@ describe('waiting for room on the disks', () => {
       diskWaitCardText(wait, now),
       diskWaitNote(wait),
       eventText(event({ ...wait })),
+      eventText(event({ ...wait, reason: 'enospc', step: 'setup' })),
+      eventText({ type: 'run.requeued_enospc', data: { reason: 'enospc', step: 'internal' } }),
+      ...(['check', 'merge', undefined] as const).map((step) =>
+        eventText(event({ ...wait, reason: 'enospc', step })),
+      ),
+      ...(['setup', 'check', 'merge'] as const).map((step) =>
+        eventText({ type: 'run.requeued_enospc', data: { reason: 'enospc', step } }),
+      ),
     ];
     expect(texts.slice(0, 5)).toEqual([
       'Waiting for disk space: only 1.20 GB left on the disk of ~/.ares1',
@@ -893,7 +934,26 @@ describe('waiting for room on the disks', () => {
     expect(texts[6]).toBe(
       'Waiting for disk space: only 1.20 GB left on the disk of ~/.ares1. This Run waits in the queue, taking no place: this is not a failure, and no retry or redo is used up. It goes on by itself once the disk has 5.00 GB or more left',
     );
-    for (const text of texts) expect(text).not.toMatch(/[一-鿿]/);
+    expect(texts[7]).toBe(
+      'The setup commands ran into a full disk. Waiting for disk space: only 1.20 GB left on the disk of ~/.ares1. This Run went back to the queue, with no rework: this is not a failure, and no rework, retry or redo is used up. It goes on by itself from where it stopped once the disk has 5.00 GB or more left',
+    );
+    expect(texts[8]).toBe(
+      'The Master itself ran into a full disk, but a look at the disks right after found room enough (a temporary file may have filled the disk for a moment). This Run went back to the queue and starts again at once from where it stopped, with no rework: this is not a failure, and no rework, retry or redo is used up',
+    );
+    expect(texts.slice(9, 12).map((text) => text?.split('. ')[0])).toEqual([
+      'The verify commands ran into a full disk',
+      'Merging the target branch ran into a full disk',
+      'This Run ran into a full disk',
+    ]);
+    expect(texts.slice(12).map((text) => text?.split(', but ')[0])).toEqual([
+      'The setup commands ran into a full disk',
+      'The verify commands ran into a full disk',
+      'Merging the target branch ran into a full disk',
+    ]);
+    for (const text of texts) {
+      expect(text).not.toBeNull();
+      expect(text).not.toMatch(/[一-鿿]/);
+    }
   });
 });
 

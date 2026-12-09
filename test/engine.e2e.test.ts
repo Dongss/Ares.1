@@ -6482,6 +6482,14 @@ describe('engine: a disk low on room', () => {
 
   it('keeps a Run queued while a disk is low, records the wait once, starts it once there is room', async () => {
     const { t, disks } = await withDisks();
+    // The fake agents answer at once, so their executions could all end within the millisecond
+    // they began in, and the agents' time be none; the coder takes a moment, as any agent does.
+    const coder = t.scripts.coder;
+    if (!coder) throw new Error('no coder script');
+    t.scripts.coder = async (ctx) => {
+      await delay(5);
+      return coder(ctx);
+    };
     await look(t, disks, GiB);
     const [low] = t.master.store.listGlobalEventsOfType(DISK_LOW_EVENT);
     if (!low) throw new Error('the disk was not recorded low');
