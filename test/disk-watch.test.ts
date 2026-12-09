@@ -117,6 +117,20 @@ describe('diskHealth and diskHealthChange', () => {
     expect(diskEventData({ ...data('/a'), paths: [1] })).toBeNull();
     expect(diskEventData({ ...data('/a'), key: '' })).toBeNull();
     expect(diskEventData({})).toBeNull();
+    // The optional fields when they have their type; else left out, not failing the rest.
+    const optional = { lowSince: '2026-12-02T21:25:00.000Z', waitingRuns: 2, freedBytes: GiB };
+    expect(diskEventData({ ...data('/a'), ...optional })).toEqual({ ...data('/a'), ...optional });
+    expect(diskEventData({ ...data('/a'), waitingRuns: 0, freedBytes: 0 })).toEqual({
+      ...data('/a'),
+      waitingRuns: 0,
+      freedBytes: 0,
+    });
+    for (const bad of [
+      { lowSince: 'yesterday', waitingRuns: 1.5, freedBytes: -1 },
+      { lowSince: 7, waitingRuns: '2', freedBytes: Number.NaN },
+    ]) {
+      expect(diskEventData({ ...data('/a'), ...bad })).toEqual(data('/a'));
+    }
   });
 
   it('records low once below the low mark, and fine again only at the ok mark', () => {
@@ -192,6 +206,17 @@ describe('DiskWatch', () => {
       { type: DISK_LOW_EVENT, free: GiB },
       { type: DISK_OK_EVENT, free: DISK_OK_FREE_BYTES },
     ]);
+    // Fine again, with since when it was low, which its notification counts from.
+    expect(store.listGlobalEventsOfType(DISK_OK_EVENT)[0]?.data).toEqual({
+      key: HOME,
+      path: HOME,
+      paths: [HOME, `${HOME}/worktrees`, `${HOME}/tmp`],
+      freeBytes: DISK_OK_FREE_BYTES,
+      totalBytes: 500 * GiB,
+      lowBytes: DISK_LOW_FREE_BYTES,
+      okBytes: DISK_OK_FREE_BYTES,
+      lowSince: lowEvent?.ts,
+    });
     expect(watch.disks()[0]).toMatchObject({ low: false, lowSince: null });
 
     // Back between the marks from above: not low.

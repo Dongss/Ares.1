@@ -2532,16 +2532,40 @@ export interface DiskEventData {
   lowBytes: number;
   /** A low disk is fine again from this up (DISK_OK_FREE_BYTES when recorded). */
   okBytes: number;
+  /**
+   * Of `master.disk_ok`: since when the disk had been low (the time of the `master.disk_low` it
+   * ends, ISO), so that its notification says how long. Not on events recorded before it was kept.
+   */
+  lowSince?: string;
+  /**
+   * How many Runs wait for room on the disk when it is recorded. Nothing makes a Run wait for a
+   * disk yet, so none is recorded; the notification says it only when an event carries it.
+   */
+  waitingRuns?: number;
+  /**
+   * How much room a cleanup by the Master freed on the disk before it was recorded, in bytes. The
+   * Master cleans up nothing for a low disk yet, so none is recorded; the notification says it only
+   * when an event carries it.
+   */
+  freedBytes?: number;
 }
 
-/** `data` of `master.disk_low` or `master.disk_ok` when every field has its type, else null. */
+/** A size or a count read from an event's data: a finite number from 0 up, else undefined. */
+const nonNegative = (n: unknown): number | undefined =>
+  typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : undefined;
+
+/**
+ * `data` of `master.disk_low` or `master.disk_ok` when every field it must have has its type, else
+ * null. An optional field (`lowSince`, `waitingRuns`, `freedBytes`) of another type is left out,
+ * as if it were not there.
+ */
 export function diskEventData(data: Record<string, unknown>): DiskEventData | null {
   const { key, path, paths, freeBytes, totalBytes, lowBytes, okBytes } = data;
   if (typeof key !== 'string' || key === '' || typeof path !== 'string') return null;
   if (!Array.isArray(paths) || !paths.every((p) => typeof p === 'string')) return null;
   const sizes = [freeBytes, totalBytes, lowBytes, okBytes];
-  if (!sizes.every((n) => typeof n === 'number' && Number.isFinite(n) && n >= 0)) return null;
-  return {
+  if (!sizes.every((n) => nonNegative(n) !== undefined)) return null;
+  const out: DiskEventData = {
     key,
     path,
     paths: paths as string[],
@@ -2550,6 +2574,16 @@ export function diskEventData(data: Record<string, unknown>): DiskEventData | nu
     lowBytes: lowBytes as number,
     okBytes: okBytes as number,
   };
+  const { lowSince, waitingRuns, freedBytes } = data;
+  if (typeof lowSince === 'string' && !Number.isNaN(Date.parse(lowSince))) {
+    out.lowSince = lowSince;
+  }
+  if (Number.isInteger(waitingRuns) && nonNegative(waitingRuns) !== undefined) {
+    out.waitingRuns = waitingRuns as number;
+  }
+  const freed = nonNegative(freedBytes);
+  if (freed !== undefined) out.freedBytes = freed;
+  return out;
 }
 
 /** Whether a disk is low now, and since when (the time of its `master.disk_low`, ISO). */

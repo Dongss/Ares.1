@@ -6,6 +6,11 @@ import {
   AGENT_UNREACHABLE_NOTIFY_AFTER_MS,
   changeRequestTerms,
   ciCheckLink,
+  DISK_LOW_EVENT,
+  DISK_LOW_FREE_BYTES,
+  DISK_OK_EVENT,
+  DISK_OK_FREE_BYTES,
+  diskEventData,
   SCOUT_FAILURE_NOTIFY_AFTER,
   TARGET_REPAIR_CLOSED_EVENT,
   TARGET_REPAIR_FILED_EVENT,
@@ -25,6 +30,16 @@ function outageMinutes(): number {
 /** How long an agent stays out of quota with work waiting before it is told, in minutes. */
 function quotaMinutes(): number {
   return Math.round(AGENT_QUOTA_NOTIFY_AFTER_MS / 60_000);
+}
+
+/**
+ * A size on a disk, in GiB from 1 GiB up (「2 GiB」, 「1.50 GiB」), else in whole MiB (「512 MiB」).
+ * The same in every language.
+ */
+export function sizeText(bytes: number): string {
+  const gib = bytes / 1024 ** 3;
+  if (gib >= 1) return `${Number.isInteger(gib) ? gib : gib.toFixed(2)} GiB`;
+  return `${Math.round(bytes / 1024 ** 2)} MiB`;
 }
 
 /**
@@ -136,6 +151,7 @@ export type NoticeKind =
   | 'github'
   | 'pull'
   | 'target'
+  | 'disk'
   | 'upgrade'
   | 'login';
 
@@ -267,6 +283,16 @@ export const NOTICE_KINDS: Record<NoticeKind, { label: string; when: string }> =
     en: {
       label: 'Target branch broken',
       when: 'A setup or verify command that failed in a Run failed as well when run again on the Run\'s base commit in a clean worktree, so the target branch is broken by itself and no Run\'s changes broke it, with the repo after the title, and the commit, whether a setup or a verify command, the command and a line of its output in the body; the repo\'s Runs then stop and wait for it to be fixed. Once the branch moves on to a commit the command passes on, "Target branch fixed" says how long it was broken and how many waiting Runs go on. For a repo with watch_ci, the CI checks of a commit of the target branch failing on the code host (GitHub, GitLab) break it too, notified as "Target branch CI failed on GitHub" (or GitLab) with the failed checks and their links in the body, no command of this machine, and "Target branch fixed" comes once that CI passes on a newer commit. Breaking and getting fixed are each notified once a time: other commands of the repo found failing on the target branch before it is fixed are only recorded on the Events page. The Master also files a requirement for an agent to fix each breakage (an issue on GitHub or GitLab, a proposal in the local backlog): accepted at once without a notification when the repo\'s auto-accept is on and today\'s automatic spending is not used up; otherwise "Requirement to fix the target branch waits for you" is notified once, with the repo after the title, and which command fails on which commit, where the requirement is and how to accept it in the body. A requirement closed because the branch was fixed another way is not notified',
+    },
+  },
+  disk: {
+    zh: {
+      label: '磁盘空间不足',
+      when: `Master 写东西的一个磁盘（数据目录、它下面的 worktrees/ 和 tmp/、登记仓库所在的磁盘）剩余空间低于 ${sizeText(DISK_LOW_FREE_BYTES)}，标题后面写着是哪个路径所在的磁盘（home 目录在 webhook 里写成 ~），正文写明还剩多少、总共多少、下限多少，这个磁盘上还有哪些路径，并提示你清理 docker 镜像、包管理器缓存这类 Master 管不到的东西，或者给磁盘扩容。剩余空间回到 ${sizeText(DISK_OK_FREE_BYTES)} 以上时，再通知一次「磁盘空间恢复了」，写明偏低了多久。每个磁盘分开算，每次偏低只通知这一对；剩余空间在 ${sizeText(DISK_LOW_FREE_BYTES)} 和 ${sizeText(DISK_OK_FREE_BYTES)} 之间来回时不再通知`,
+    },
+    en: {
+      label: 'Disk running out of room',
+      when: `A disk the Master writes to (its data directory's, that of its worktrees/ and tmp/, a registered repo's) has less than ${sizeText(DISK_LOW_FREE_BYTES)} left, with the path whose disk it is after the title (the home directory written as ~ in the webhook), and how much is left of how much, the low mark, the other paths on the disk and a hint to clean up what is beyond the Master, such as docker images and package managers' caches, or to enlarge the disk in the body. Once it has ${sizeText(DISK_OK_FREE_BYTES)} or more left again, "Disk has room again" says how long it was low. Counted per disk, each time low is notified only this pair of times; room going back and forth between ${sizeText(DISK_LOW_FREE_BYTES)} and ${sizeText(DISK_OK_FREE_BYTES)} is not notified again`,
     },
   },
   upgrade: {
@@ -1183,6 +1209,134 @@ function targetFixedNotice(event: EventRow): Notice {
 }
 
 /**
+ * How many Runs wait for room on a low disk (`waitingRuns` of `master.disk_low`), as a sentence;
+ * '' for an event that does not carry it, as none does while nothing makes Runs wait for a disk.
+ */
+function diskWaitingSentence(waiting: number | undefined): string {
+  if (waiting === undefined) return '';
+  if (waiting === 0) {
+    return t({ zh: '没有 Run 在等它腾出空间。', en: 'No Run is waiting for room on it.' });
+  }
+  return t({
+    zh: `有 ${waiting} 个 Run 在等它腾出空间。`,
+    en:
+      waiting === 1
+        ? '1 Run is waiting for room on it.'
+        : `${waiting} Runs are waiting for room on it.`,
+  });
+}
+
+/**
+ * How much room a cleanup by the Master freed on a low disk (`freedBytes` of `master.disk_low`),
+ * as a sentence; '' for an event that does not carry it, as none does while the Master cleans up
+ * nothing for a low disk.
+ */
+function diskFreedSentence(freed: number | undefined): string {
+  if (freed === undefined) return '';
+  if (freed === 0) {
+    return t({
+      zh: 'Master 清理了自己的东西，没腾出空间。',
+      en: 'The Master cleaned up what is its own and freed no room.',
+    });
+  }
+  return t({
+    zh: `Master 清理自己的东西已经腾出 ${sizeText(freed)}，还不够。`,
+    en: `The Master freed ${sizeText(freed)} cleaning up what is its own, which is not enough.`,
+  });
+}
+
+/**
+ * A disk the Master writes to was found low on room (`master.disk_low`, once each time low): which
+ * disk (the path it is known by, `key`, and the other paths the Master checks on it), how much is
+ * left of how much, the low mark and the mark it is fine again from, how many Runs wait for room
+ * and what a cleanup by the Master freed when the event says, and what a human can do that the
+ * Master cannot: docker images, package managers' caches, a larger disk. Titled with the path;
+ * the webhook writes the home directory in it as ~ (`redactForGitHub`). Leads to Home, which shows
+ * the low disks at its top.
+ */
+function diskLowNotice(event: EventRow): Notice {
+  const disk = diskEventData(event.data);
+  const key = disk?.key ?? text(event.data.key);
+  const head = disk
+    ? t({
+        zh: `${disk.key} 所在的磁盘只剩 ${sizeText(disk.freeBytes)}（共 ${sizeText(disk.totalBytes)}），低于下限 ${sizeText(disk.lowBytes)}，回到 ${sizeText(disk.okBytes)} 以上才算恢复。`,
+        en: `The disk of ${disk.key} has only ${sizeText(disk.freeBytes)} left of ${sizeText(disk.totalBytes)}, below the low mark of ${sizeText(disk.lowBytes)}; it counts as fine again from ${sizeText(disk.okBytes)} up.`,
+      })
+    : key
+      ? t({ zh: `${key} 所在的磁盘空间不足。`, en: `The disk of ${key} is running out of room.` })
+      : t({ zh: '有磁盘空间不足。', en: 'A disk is running out of room.' });
+  const others = disk?.paths.filter((p) => p !== disk.key) ?? [];
+  const also =
+    others.length > 0
+      ? t({
+          zh: `这个磁盘上还有：${join(others)}。`,
+          en: `Also on this disk: ${join(others)}.`,
+        })
+      : '';
+  const advice = t({
+    zh: '磁盘写满后，Run 建工作目录、安装依赖、构建和写日志都会失败。docker 镜像、包管理器缓存这类东西 Master 管不到，要你清理：比如不用的 docker 镜像和容器（docker system df 看占了多少），npm、pnpm、pip、Cargo 等包管理器的缓存，构建缓存和不用的大文件；或者给磁盘扩容。空间恢复后 Master 再通知你。',
+    en: "Once it is full, Runs fail to make their working directories, install, build and write logs. Docker images, package managers' caches and the like are beyond the Master, so free up room yourself: unused docker images and containers (docker system df shows how much they take), the caches of npm, pnpm, pip, Cargo and other package managers, build caches and big files no longer needed; or enlarge the disk. The Master tells you again once it has room enough.",
+  });
+  return {
+    kind: 'disk',
+    title: titleOf('disk', key ?? undefined),
+    body: sentences(
+      head,
+      also,
+      diskWaitingSentence(disk?.waitingRuns),
+      diskFreedSentence(disk?.freedBytes),
+      advice,
+    ),
+    runId: null,
+    about: 'master',
+  };
+}
+
+/**
+ * A low disk has room enough again (`master.disk_ok`): from when to when it was low and how long
+ * (its `lowSince`; an event recorded before it was kept says only how much it has now), and how
+ * much is left of how much. Titled with the path, as the notice of its being low.
+ */
+function diskOkNotice(event: EventRow): Notice {
+  const disk = diskEventData(event.data);
+  const key = disk?.key ?? text(event.data.key);
+  const title = withDetail(
+    t({ zh: '磁盘空间恢复了', en: 'Disk has room again' }),
+    key ?? undefined,
+  );
+  if (!disk) {
+    return {
+      kind: 'disk',
+      title,
+      body: key
+        ? t({ zh: `${key} 所在的磁盘不再偏低。`, en: `The disk of ${key} is no longer low.` })
+        : t({ zh: '偏低的磁盘空间恢复了。', en: 'A disk that was low has room enough again.' }),
+      runId: null,
+      about: 'master',
+    };
+  }
+  const since = localTime(disk.lowSince ?? null);
+  const at = localTime(event.ts);
+  const span =
+    disk.lowSince && since && at
+      ? outageSpan(Date.parse(event.ts) - Date.parse(disk.lowSince))
+      : null;
+  const free = sizeText(disk.freeBytes);
+  const total = sizeText(disk.totalBytes);
+  const ok = sizeText(disk.okBytes);
+  const body = span
+    ? t({
+        zh: `从 ${since} 到 ${at}，${disk.key} 所在的磁盘空间偏低了 ${span}；现在剩 ${free}（共 ${total}），回到了 ${ok} 以上。`,
+        en: `The disk of ${disk.key} was low on room from ${since} to ${at}, for ${span}; it now has ${free} left of ${total}, ${ok} or more.`,
+      })
+    : t({
+        zh: `${disk.key} 所在的磁盘现在剩 ${free}（共 ${total}），回到了 ${ok} 以上，不再偏低。`,
+        en: `The disk of ${disk.key} now has ${free} left of ${total}, ${ok} or more, and is no longer low.`,
+      });
+  return { kind: 'disk', title, body, runId: null, about: 'master' };
+}
+
+/**
  * A source address gave its `LOGIN_FAILURE_NOTIFY_AFTER`-th wrong access token in a row
  * (`api.login_failed`): titled with the address, and what to do if it was not the human. Never
  * the token given, which the event does not carry either.
@@ -1221,7 +1375,8 @@ function proposalsOnHostText(host: string): string {
  * an agent out of quota for long with work waiting for it (and once more when it is back),
  * a target branch that cannot take the new commits on its code host or git remote by itself, a
  * target branch broken by itself (and once more when it is fixed), the requirement to fix it
- * when it waits for a human to accept it, and a source address that keeps giving wrong access
+ * when it waits for a human to accept it, a disk low on room, which only a human can free up
+ * (and once more when it has room again), and a source address that keeps giving wrong access
  * tokens.
  * Finished Runs are not announced.
  */
@@ -1457,6 +1612,13 @@ export function noticeFor(event: EventRow, goal: string | undefined): Notice | n
     case TARGET_REPAIR_CLOSED_EVENT:
       // Closed because the branch was fixed another way, which "Target branch fixed" told.
       return null;
+    case DISK_LOW_EVENT:
+      // Recorded once each time a disk gets low (see diskHealthChange), however many looks find
+      // it low after: told once.
+      return diskLowNotice(event);
+    case DISK_OK_EVENT:
+      // Recorded only for a disk recorded low, once it has room enough again.
+      return diskOkNotice(event);
     case 'upgrade.failed':
       // The same environment problem failing the same target again: told the first time.
       if (event.data.repeated === true) return null;

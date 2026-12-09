@@ -82,11 +82,11 @@ Run 里运行代码的命令和工具（测试、构建、包管理器、Agent C
 - 同一个磁盘只算一次：按路径所在的设备（`stat` 的 `dev`）合并，数据目录和仓库在同一个文件系统上时只算一个磁盘。一个磁盘用它第一个被查看的路径来称呼（事件和看板里的 `key`），所以数据目录所在的磁盘总是叫数据目录的路径。
 - 剩余空间按普通用户实际能用的算（`statfs` 的 `bavail × bsize`），总空间是 `blocks × bsize`。
 - 下限和恢复线：剩余空间低于 2 GiB（`DISK_LOW_FREE_BYTES`）时记为偏低，在事件列表里记一条 `master.disk_low`；之后再查还是偏低不再记。剩余空间回到 5 GiB（`DISK_OK_FREE_BYTES`）以上才算恢复，记一条 `master.disk_ok`；在 2 GiB 和 5 GiB 之间什么都不记，免得剩余空间在下限附近来回时反复记。每个磁盘分开判断。
-- 事件的数据是 `{ key, path, paths, freeBytes, totalBytes, lowBytes, okBytes }`：磁盘的称呼、量空间用的路径（和 `key` 相同）、这个磁盘上 Master 查看的所有路径、剩余字节、总字节、记录时的下限和恢复线。一个磁盘现在是不是偏低、从什么时候起，按它自己最新的一条 `master.disk_low` 或 `master.disk_ok` 判断，所以 Master 重启后既不会重复记，也不会忘掉。
+- 事件的数据是 `{ key, path, paths, freeBytes, totalBytes, lowBytes, okBytes }`：磁盘的称呼、量空间用的路径（和 `key` 相同）、这个磁盘上 Master 查看的所有路径、剩余字节、总字节、记录时的下限和恢复线。`master.disk_ok` 还带 `lowSince`：这个磁盘从什么时候起偏低（结束的那次 `master.disk_low` 的时间），通知用它算偏低了多久。另有两个可选字段 `waitingRuns`（有几个 Run 在等这个磁盘腾出空间）和 `freedBytes`（Master 的清理已经腾出多少字节），留给以后让 Run 等磁盘、由 Master 清理时填，现在都不记。读事件时可选字段的类型不对就当作没有。一个磁盘现在是不是偏低、从什么时候起，按它自己最新的一条 `master.disk_low` 或 `master.disk_ok` 判断，所以 Master 重启后既不会重复记，也不会忘掉。
 - 路径不存在（比如仓库目录被删了）或查看出错时，这次跳过这个路径，在 Master 的输出（`master.out`）里写一行警告（每个路径只写一次，能查看了以后再出错才再写），不记事件，也不影响别的路径。
 - `GET /api/health`（只回答本机和已登录的请求，见「人不在机器前：远程打开看板」）的 `disks` 列出最近一次查看的各个磁盘：`{ key, paths, freeBytes, totalBytes, low, lowSince }`，`low` 是现在是否偏低，`lowSince` 是从什么时候起偏低（不偏低时为 `null`）；Master 刚启动、还没查完时是空数组。
 - 有磁盘偏低时，看板首页最上面显示「磁盘空间不足」的提示：哪个路径所在的磁盘、还剩多少、总共多少、从什么时候起偏低，这个磁盘上还有哪些被查看的路径，以及该做什么（清理这个磁盘）。提示每 60 秒刷新一次剩余空间，回到 5 GiB 以上记了 `master.disk_ok` 后自动消失。「事件」页把 `master.disk_low` 标成橙色，`master.disk_ok` 标成绿色。
-- 目前只记录和提示，不发通知，也不因为磁盘偏低让 Run 停下来等。
+- 偏低和恢复各通知一次「磁盘空间不足」「磁盘空间恢复了」（系统通知、webhook 和浏览器通知都有，正文和去重规则见 [通知](notify.md#通知)）：腾空间要靠人，人不在机器前也能知道工作为什么接连失败。Master 不因为磁盘偏低让 Run 停下来等，也不为偏低的磁盘去清理。
 
 ### 全局事件
 

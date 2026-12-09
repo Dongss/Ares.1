@@ -5,10 +5,11 @@
 // on it (the same device by stat's dev). A disk with less than DISK_LOW_FREE_BYTES left is recorded
 // low once (the global event `master.disk_low`); it is recorded fine again (`master.disk_ok`) only
 // once it has DISK_OK_FREE_BYTES again, so a disk hovering around the low mark is not recorded at
-// every look. Whether a disk is low is read from those events (`diskHealth`), so a restarted Master
-// neither records it again nor forgets it. A path that is missing or cannot be looked at is left
-// out of that look, written down once until it can be again: it fails nothing. The latest look is
-// kept in memory for GET /api/health (`disks`).
+// every look; `master.disk_ok` carries since when it was low (`lowSince`). Each of the two notifies
+// a human once (src/notify/notice.ts). Whether a disk is low is read from those events
+// (`diskHealth`), so a restarted Master neither records it again nor forgets it. A path that is
+// missing or cannot be looked at is left out of that look, written down once until it can be
+// again: it fails nothing. The latest look is kept in memory for GET /api/health (`disks`).
 
 import { stat, statfs } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -221,6 +222,8 @@ export class DiskWatch {
       lowBytes: DISK_LOW_FREE_BYTES,
       okBytes: DISK_OK_FREE_BYTES,
     };
+    // Fine again: since when it was low, so that its notification says how long.
+    if (health.low) data.lowSince = health.since;
     try {
       const event = this.opts.store.event(null, type, { ...data });
       return type === DISK_LOW_EVENT ? { low: true, since: event.ts } : { low: false, since: null };

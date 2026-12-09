@@ -1118,6 +1118,11 @@ function noticeHandling(kind: NoticeKind): string {
         zh: '点开是「仓库」页：这个仓库下面写着坏在哪个提交、哪条命令，可以展开看输出末尾，首页最上面也列着。在目标分支上修好这条命令（自己提交修复，或者写一个需求交给 Run 去修），目标分支前进后 Master 大约每分钟看一次，在新的头提交上再跑这条命令，通过了就通知「目标分支又好了」。修好之前，这个仓库的 Run 停下来排队等，修好后自动接着做；觉得目标分支其实没坏时，在 Run 详情页暂停再继续，让它先试一次',
         en: 'A click opens the Repos page: under the repo it says on which commit and by which command the branch is broken, with the end of the output to unfold, and the top of the Home page lists it too. Fix the command on the target branch (commit a fix yourself, or write a requirement for a Run to fix it); once the branch moves on, the Master, looking about every minute, runs the command again on the new head and notifies "Target branch fixed" when it passes. Until then, the repo\'s Runs wait in the queue and go on by themselves once it is fixed; if you think the branch is not really broken, pause and resume a Run on its page to let it try once',
       });
+    case 'disk':
+      return t({
+        zh: '点开是首页：最上面列着空间不足的磁盘、还剩多少、从什么时候起偏低，以及这个磁盘上还有哪些路径。去这台机器上腾出空间：docker system df 看 docker 占了多少，docker image prune、docker system prune 清掉不用的镜像和容器；清理 npm、pnpm、pip、Cargo 等包管理器的缓存和构建缓存；删掉不用的大文件；「工作区」页可以清理保留着的工作目录。腾不出来就给磁盘扩容。剩余空间回到恢复线以上时会收到「磁盘空间恢复了」',
+        en: 'A click opens Home: its top lists the disks running out of room, how much is left and since when they have been low, and the other paths on each. Free up room on this machine: docker system df shows how much docker takes, and docker image prune or docker system prune removes unused images and containers; clear the caches of npm, pnpm, pip, Cargo and other package managers and build caches; delete big files no longer needed; kept working directories can be cleaned up on the Workspaces page. If that is not enough, enlarge the disk. "Disk has room again" comes once it is back above the mark',
+      });
     case 'upgrade':
       return t({
         zh: '看「需求」页的升级状态和 upgrade.log；安装目录有改动或分叉时手动整理好稳定副本，有新提交时会再试',
