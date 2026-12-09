@@ -7018,6 +7018,170 @@ describe('engine: out of disk space', () => {
       expect(coderCalls(t)).toHaveLength(1);
     });
   }
+
+  /** A write of the Master's that found the disk full, as Node's fs gives it. */
+  const enospc = () =>
+    Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' });
+  /**
+   * A coder that writes half its work, then finds the disk full (`fail`) the first `times` times
+   * it runs, and writes feature.txt after.
+   */
+  const fullDiskCoder = (times: number, fail: () => Error = enospc): Script => {
+    let calls = 0;
+    return (ctx) => {
+      calls++;
+      if (calls <= times) {
+        writeFile(join(ctx.input.workdir, 'half-done.txt'), 'x\n');
+        throw fail();
+      }
+      writeFile(join(ctx.input.workdir, 'feature.txt'), 'ok\n');
+      return done();
+    };
+  };
+
+  it('puts the task back and sends the Run to the queue when an internal error found the disk full, then does the task again', async () => {
+    const gh = new FakeGitHub();
+    const disks = fakeDiskProbe();
+    h = await harness({
+      config: 'github:\n  repos:\n    demo:\n      template: dev\n',
+      github: gh,
+      workflow: TEST_WORKFLOW_YAML.replace('gate: true', 'gate: false'),
+      master: { diskProbe: disks.probe },
+    });
+    const t = h;
+    const { store, engine, diskWatch } = t.master;
+    t.scripts.coder = fullDiskCoder(1);
+    disks.room(GiB);
+    gh.add({ title: '添加 feature.txt', body: '写 feature.txt', labels: [LABELS.ready] });
+    await t.master.issues.poll();
+    const [run] = store.listRuns();
+    if (!run) throw new Error('no Run for #1');
+    await waitFor(() => events(t, run, DISK_WAIT_EVENT).length > 0, 'the Run to wait for room');
+    const queued = await t.waitStatus(run.id, 'queued');
+    expect(events(t, run, DISK_WAIT_EVENT).map((e) => e.data)).toEqual([
+      expect.objectContaining({ key: t.home, freeBytes: GiB, reason: 'enospc', step: 'internal' }),
+    ]);
+    expect(store.listGlobalEventsOfType(DISK_LOW_EVENT)).toHaveLength(1);
+    expect(events(t, run, ENOSPC_REQUEUE_EVENT)).toEqual([]);
+    expect(everFailed(t, run)).toBe(false);
+    expect(queued).toMatchObject({ blocked: null, error: null });
+    // The agent's execution ended as interrupted, saying why; its task waits to start over, no
+    // rework counted, its half-done work gone from the worktree.
+    const { task } = codingTask(t, run);
+    expect(task).toMatchObject({
+      status: 'pending',
+      retries: 0,
+      sessionId: null,
+      pendingFeedback: null,
+    });
+    const [attempt, ...more] = store.listAttempts(task.id);
+    expect(more).toEqual([]);
+    expect(attempt).toMatchObject({
+      status: 'interrupted',
+      error: 'Master 内部错误：ENOSPC: no space left on device, write',
+    });
+    expect(events(t, run, 'task.discarded')).toHaveLength(1);
+    expect(events(t, run, 'task.rework')).toEqual([]);
+    const worktree = queued.worktreePath as string;
+    expect(existsSync(join(worktree, 'half-done.txt'))).toBe(false);
+    expect(git(worktree, 'status', '--porcelain')).toBe('');
+    engine.kick();
+    await delay(30);
+    expect(store.getRun(run.id).status).toBe('queued');
+    expect(coderCalls(t)).toHaveLength(1);
+
+    // Room again: the task runs again from where it began and the Run completes, still its
+    // issue's first attempt, with no Run redoing it.
+    disks.room(10 * GiB);
+    await diskWatch.check();
+    const finished = await t.waitStatus(run.id, 'completed');
+    expect(git(t.repoDir, 'show', 'main:feature.txt')).toBe('ok');
+    expect(git(t.repoDir, 'ls-tree', '--name-only', 'main')).not.toContain('half-done.txt');
+    expect(coderCalls(t)).toHaveLength(2);
+    expect(codingTask(t, run).task).toMatchObject({ status: 'passed', retries: 0 });
+    expect(events(t, run, 'task.rework')).toEqual([]);
+    expect(everFailed(t, run)).toBe(false);
+    expect(store.listRuns()).toHaveLength(1);
+    expect(finished.issue).toMatchObject({ number: 1, attempt: 1 });
+    expect(finished.issue?.redo).toBeUndefined();
+    expect(storedRunTimes(store, finished).diskWaitMs).toBeGreaterThan(0);
+  });
+
+  const fullDiskErrors: [string, () => Error][] = [
+    ['says so only in its message', () => new Error('write /tmp/out.log: No space left on device')],
+    [
+      'has the code only on its cause',
+      () =>
+        new Error('could not save the output', {
+          cause: Object.assign(new Error('write failed'), { code: 'ENOSPC' }),
+        }),
+    ],
+  ];
+  for (const [how, fail] of fullDiskErrors) {
+    it(`starts a Run again at once from the task when an internal error that ${how} found the disk full but a look finds room`, async () => {
+      h = await harness();
+      const t = h;
+      t.scripts.coder = fullDiskCoder(1, fail);
+      const run = t.run('添加 feature.txt', NO_GATE);
+      const finished = await t.waitStatus(run.id, 'completed');
+      expect(events(t, run, ENOSPC_REQUEUE_EVENT).map((e) => e.data)).toEqual([
+        { reason: 'enospc', step: 'internal' },
+      ]);
+      expect(events(t, run, DISK_WAIT_EVENT)).toEqual([]);
+      expect(t.master.store.listAttempts(codingTask(t, run).task.id).map((a) => a.status)).toEqual([
+        'interrupted',
+        'completed',
+      ]);
+      expect(coderCalls(t)).toHaveLength(2);
+      expect(events(t, run, 'task.rework')).toEqual([]);
+      expect(everFailed(t, run)).toBe(false);
+      expect(t.master.store.listRuns()).toHaveLength(1);
+      expect(storedRunTimes(t.master.store, finished).diskWaitMs).toBe(0);
+    });
+  }
+
+  for (const lang of ['zh', 'en'] as const) {
+    it(`fails the Run as before once internal errors found the disk full more times in a row than it may go back (${lang})`, async () => {
+      h = await harness({ config: lang === 'en' ? 'language: en\n' : undefined });
+      const t = h;
+      t.scripts.coder = fullDiskCoder(Number.POSITIVE_INFINITY);
+      const run = t.run('添加 feature.txt', NO_GATE);
+      const failed = await t.waitStatus(run.id, 'failed');
+      expect(events(t, run, ENOSPC_REQUEUE_EVENT).map((e) => e.data)).toEqual(
+        Array(MAX_ENOSPC_REQUEUES).fill({ reason: 'enospc', step: 'internal' }),
+      );
+      expect(coderCalls(t)).toHaveLength(MAX_ENOSPC_REQUEUES + 1);
+      expect(failed.error).toBe(
+        lang === 'zh'
+          ? 'Master 内部错误：ENOSPC: no space left on device, write\nRun 结束，工作目录和分支已保留。\n已连续 3 次因磁盘写满回到队列，这次不再回队列。'
+          : 'Master internal error: ENOSPC: no space left on device, write\nThe Run ended; the working directory and branch are kept.\nIt went back to the queue for a full disk 3 times in a row; this time it does not.',
+      );
+      // As any internal error: the last task's work kept in the worktree, for inspection.
+      expect(existsSync(join(failed.worktreePath as string, 'half-done.txt'))).toBe(true);
+      expect(t.master.store.listRuns()).toHaveLength(1);
+    });
+  }
+
+  it('fails the Run as before when putting the task back fails too, the disk still full', async () => {
+    h = await harness();
+    const t = h;
+    // The worktree's index locked by another git: the reset that puts the task back fails.
+    t.scripts.coder = (ctx) => {
+      const gitDir = git(ctx.input.workdir, 'rev-parse', '--absolute-git-dir');
+      writeFile(join(gitDir, 'index.lock'), '');
+      throw enospc();
+    };
+    const run = t.run('添加 feature.txt', NO_GATE);
+    const failed = await t.waitStatus(run.id, 'failed');
+    expect(failed.error).toBe(
+      'Master 内部错误：ENOSPC: no space left on device, write\nRun 结束，工作目录和分支已保留。',
+    );
+    expect(events(t, run, ENOSPC_REQUEUE_EVENT)).toEqual([]);
+    expect(events(t, run, DISK_WAIT_EVENT)).toEqual([]);
+    expect(t.master.store.listRunAttempts(run.id).map((a) => a.status)).toEqual(['interrupted']);
+    expect(t.master.store.listRunAttempts(run.id, 'running')).toEqual([]);
+    expect(coderCalls(t)).toHaveLength(1);
+  });
 });
 
 describe('engine: a program missing from the environment', () => {
@@ -9616,17 +9780,18 @@ describe('engine: Master internal errors', () => {
 
     it('says "Master internal error" without Chinese', async () => {
       h = await harness({ config: 'language: en\n' });
-      // Not a git error: git's own messages follow the system's locale.
+      // Not a git error: git's own messages follow the system's locale. Nor a full disk, which
+      // sends the Run back to the queue instead.
       h.scripts.coder = () => {
-        throw new Error('disk full');
+        throw new Error('socket hang up');
       };
       const run = h.run('Add feature.txt');
       const failed = await h.waitStatus(run.id, 'failed');
       expect(failed.error).toBe(
-        'Master internal error: disk full\nThe Run ended; the working directory and branch are kept.',
+        'Master internal error: socket hang up\nThe Run ended; the working directory and branch are kept.',
       );
       expect(h.master.store.listRunAttempts(run.id)[0]?.error).toBe(
-        'Master internal error: disk full',
+        'Master internal error: socket hang up',
       );
       expectNothingRunning(run.id);
 

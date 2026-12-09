@@ -681,6 +681,19 @@ function enospcLimitNote(inARow: number): string {
 }
 
 /**
+ * Whether a Master internal error (`Engine.internalError`) says a disk is full: Node's errno code
+ * ENOSPC on the error or on its `cause` (a wrapper of a failed write), or its message in one of the
+ * wordings of a full disk (`outOfDiskSpace`), which git's and other commands' errors give.
+ */
+function fullDiskError(err: unknown): boolean {
+  const codeOf = (e: unknown) =>
+    typeof e === 'object' && e !== null ? (e as { code?: unknown }).code : undefined;
+  if (codeOf(err) === 'ENOSPC') return true;
+  if (err instanceof Error && codeOf(err.cause) === 'ENOSPC') return true;
+  return outOfDiskSpace(errorMessage(err));
+}
+
+/**
  * How long a command stage waits, after a command joining its service's container's network
  * exited 125, to learn whether the service ended by itself (`serviceExitedUnder`): the service's
  * docker CLI may close its output a while after its `--rm` container is gone, which is what made
@@ -2892,12 +2905,22 @@ export class Engine {
   }
 
   /**
-   * Something failed inside the Master while it drove the Run (a git lock, a full disk, a command
-   * that could not start). That is mostly passing or due to the environment, so the Run ends as
-   * failed instead of waiting for a human: a Run from an issue is redone in a fresh worktree, and
-   * once its attempts are used up the issue is closed with the reasons. Whatever was executing is
-   * ended first, so that no task or attempt is left running; the worktree is kept as it is, for
-   * inspection.
+   * Something failed inside the Master while it drove the Run (a git lock, a command that could
+   * not start). That is mostly passing or due to the environment, so the Run ends as failed
+   * instead of waiting for a human: a Run from an issue is redone in a fresh worktree, and once its
+   * attempts are used up the issue is closed with the reasons. Whatever was executing is ended
+   * first, its executions recorded as interrupted, so that no task or attempt is left running; the
+   * worktree is kept as it is, for inspection.
+   *
+   * Unless the error says a disk is full (`fullDiskError`): no fault of the Run's, which a redo
+   * would not fix either, so it goes back to the queue instead (`requeueOnFullDisk`, step
+   * internal), to wait for room when a disk is low. What was in progress is put back first, as a
+   * pause does (`discardInFlight`): the task back to the commit it started on and pending again,
+   * its session dropped and no rework counted, a merge stage's unchecked sync given up; going on
+   * does that task again. With no worktree recorded yet (making it or the setup failed), nothing
+   * is put back: setup removes what it left and starts over. When putting back fails as well (git
+   * may, the disk still full), or once the Run went back for a full disk `MAX_ENOSPC_REQUEUES`
+   * times in a row, it ends as failed all the same, its error then saying how many times.
    */
   private async internalError(runId: string, err: unknown, signal: AbortSignal): Promise<void> {
     const reason = errorMessage(err).trim();
@@ -2915,7 +2938,24 @@ export class Engine {
           endedAt: nowIso(),
         });
       }
-      // Paused or cancelled while the agent was being stopped: that takes the Run over.
+    });
+    // Paused or cancelled while the agent was being stopped: that takes the Run over.
+    if (signal.aborted || this.store.getRun(runId).status !== 'running') return;
+    let fullDiskInARow: number | null = null;
+    if (fullDiskError(err)) {
+      const run = this.store.getRun(runId);
+      try {
+        const requeue = await this.requeueOnFullDisk(run, 'internal', signal, {
+          ...(run.worktreePath ? { undo: () => this.discardInFlight(run) } : {}),
+        });
+        if (requeue.requeued) return;
+        fullDiskInARow = requeue.inARow;
+      } catch (undoErr) {
+        if (signal.aborted || undoErr instanceof Aborted) return;
+        // Putting back what was in progress failed too: the Run ends as it would have.
+      }
+    }
+    this.store.tx(() => {
       const run = this.store.getRun(runId);
       if (signal.aborted || run.status !== 'running') return;
       // Before the setup commands pass, the Run has no worktree recorded to speak of.
@@ -2925,7 +2965,8 @@ export class Engine {
             en: '\nThe Run ended; the working directory and branch are kept.',
           })
         : t({ zh: '\nRun 结束。', en: '\nThe Run ended.' });
-      this.failRun(runId, what + kept);
+      const limit = fullDiskInARow === null ? '' : `\n${enospcLimitNote(fullDiskInARow)}`;
+      this.failRun(runId, what + kept + limit);
     });
   }
 
