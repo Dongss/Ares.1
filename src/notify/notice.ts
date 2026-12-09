@@ -288,11 +288,11 @@ export const NOTICE_KINDS: Record<NoticeKind, { label: string; when: string }> =
   disk: {
     zh: {
       label: '磁盘空间不足',
-      when: `Master 写东西的一个磁盘（数据目录、它下面的 worktrees/ 和 tmp/、登记仓库所在的磁盘）剩余空间低于 ${sizeText(DISK_LOW_FREE_BYTES)}，标题后面写着是哪个路径所在的磁盘（home 目录在 webhook 里写成 ~），正文写明还剩多少、总共多少、下限多少，这个磁盘上还有哪些路径，并提示你清理 docker 镜像、包管理器缓存这类 Master 管不到的东西，或者给磁盘扩容。剩余空间回到 ${sizeText(DISK_OK_FREE_BYTES)} 以上时，再通知一次「磁盘空间恢复了」，写明偏低了多久。每个磁盘分开算，每次偏低只通知这一对；剩余空间在 ${sizeText(DISK_LOW_FREE_BYTES)} 和 ${sizeText(DISK_OK_FREE_BYTES)} 之间来回时不再通知`,
+      when: `Master 写东西的一个磁盘（数据目录、它下面的 worktrees/ 和 tmp/、登记仓库所在的磁盘）剩余空间低于 ${sizeText(DISK_LOW_FREE_BYTES)}，标题后面写着是哪个路径所在的磁盘（home 目录在 webhook 里写成 ~），正文写明还剩多少、总共多少、下限多少，这个磁盘上还有哪些路径，说明 Master 已经开始清理它自己留下的东西，并提示你清理 docker 镜像、包管理器缓存这类 Master 管不到的东西，或者给磁盘扩容。剩余空间回到 ${sizeText(DISK_OK_FREE_BYTES)} 以上时（Master 的清理就够了的话，很快就会），再通知一次「磁盘空间恢复了」，写明偏低了多久。每个磁盘分开算，每次偏低只通知这一对；剩余空间在 ${sizeText(DISK_LOW_FREE_BYTES)} 和 ${sizeText(DISK_OK_FREE_BYTES)} 之间来回时不再通知`,
     },
     en: {
       label: 'Disk running out of room',
-      when: `A disk the Master writes to (its data directory's, that of its worktrees/ and tmp/, a registered repo's) has less than ${sizeText(DISK_LOW_FREE_BYTES)} left, with the path whose disk it is after the title (the home directory written as ~ in the webhook), and how much is left of how much, the low mark, the other paths on the disk and a hint to clean up what is beyond the Master, such as docker images and package managers' caches, or to enlarge the disk in the body. Once it has ${sizeText(DISK_OK_FREE_BYTES)} or more left again, "Disk has room again" says how long it was low. Counted per disk, each time low is notified only this pair of times; room going back and forth between ${sizeText(DISK_LOW_FREE_BYTES)} and ${sizeText(DISK_OK_FREE_BYTES)} is not notified again`,
+      when: `A disk the Master writes to (its data directory's, that of its worktrees/ and tmp/, a registered repo's) has less than ${sizeText(DISK_LOW_FREE_BYTES)} left, with the path whose disk it is after the title (the home directory written as ~ in the webhook), and how much is left of how much, the low mark, the other paths on the disk, that the Master has begun cleaning up what it leaves behind, and a hint to clean up what is beyond the Master, such as docker images and package managers' caches, or to enlarge the disk in the body. Once it has ${sizeText(DISK_OK_FREE_BYTES)} or more left again (soon, if the Master's cleanup is enough), "Disk has room again" says how long it was low. Counted per disk, each time low is notified only this pair of times; room going back and forth between ${sizeText(DISK_LOW_FREE_BYTES)} and ${sizeText(DISK_OK_FREE_BYTES)} is not notified again`,
     },
   },
   upgrade: {
@@ -1228,11 +1228,16 @@ function diskWaitingSentence(waiting: number | undefined): string {
 
 /**
  * How much room a cleanup by the Master freed on a low disk (`freedBytes` of `master.disk_low`),
- * as a sentence; '' for an event that does not carry it, as none does while the Master cleans up
- * nothing for a low disk.
+ * as a sentence. An event that does not carry it, as none does while the Master cleans up only
+ * right after recording the disk low, says the cleanup has begun instead.
  */
 function diskFreedSentence(freed: number | undefined): string {
-  if (freed === undefined) return '';
+  if (freed === undefined) {
+    return t({
+      zh: 'Master 已经开始清理它自己留下的东西（遗留的工作目录和临时目录、原始日志）。',
+      en: 'The Master has begun cleaning up what it leaves behind (leftover working and temporary directories, raw logs).',
+    });
+  }
   if (freed === 0) {
     return t({
       zh: 'Master 清理了自己的东西，没腾出空间。',
@@ -1249,8 +1254,9 @@ function diskFreedSentence(freed: number | undefined): string {
  * A disk the Master writes to was found low on room (`master.disk_low`, once each time low): which
  * disk (the path it is known by, `key`, and the other paths the Master checks on it), how much is
  * left of how much, the low mark and the mark it is fine again from, how many Runs wait for room
- * and what a cleanup by the Master freed when the event says, and what a human can do that the
- * Master cannot: docker images, package managers' caches, a larger disk. Titled with the path;
+ * when the event says, what a cleanup by the Master freed when it says, else that the Master's
+ * cleanup at once has begun, and what a human can do that the Master cannot: docker images,
+ * package managers' caches, a larger disk. Titled with the path;
  * the webhook writes the home directory in it as ~ (`redactForGitHub`). Leads to Home, which shows
  * the low disks at its top.
  */

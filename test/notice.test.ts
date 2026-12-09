@@ -56,6 +56,9 @@ const ok = (data: Record<string, unknown> = {}): EventRow => ({
   data: diskData({ freeBytes: 6 * GiB, lowSince, ...data }),
 });
 
+/** What a low disk's notice says of the Master's cleanup when its event does not say what it freed. */
+const CLEANING = 'Master 已经开始清理它自己留下的东西（遗留的工作目录和临时目录、原始日志）。';
+
 const ADVICE =
   '磁盘写满后，Run 建工作目录、安装依赖、构建和写日志都会失败。docker 镜像、包管理器缓存这类东西 Master 管不到，要你清理：比如不用的 docker 镜像和容器（docker system df 看占了多少），npm、pnpm、pip、Cargo 等包管理器的缓存，构建缓存和不用的大文件；或者给磁盘扩容。空间恢复后 Master 再通知你。';
 
@@ -74,7 +77,7 @@ describe('a disk low on room', () => {
     expect(noticeFor(low(), undefined)).toEqual({
       kind: 'disk',
       title: '磁盘空间不足：/h/.ares1',
-      body: `/h/.ares1 所在的磁盘只剩 1.50 GiB（共 500 GiB），低于下限 2 GiB，回到 5 GiB 以上才算恢复。这个磁盘上还有：/h/.ares1/worktrees、/h/.ares1/tmp、/work/demo。${ADVICE}`,
+      body: `/h/.ares1 所在的磁盘只剩 1.50 GiB（共 500 GiB），低于下限 2 GiB，回到 5 GiB 以上才算恢复。这个磁盘上还有：/h/.ares1/worktrees、/h/.ares1/tmp、/work/demo。${CLEANING}${ADVICE}`,
       runId: null,
       about: 'master',
     });
@@ -92,13 +95,16 @@ describe('a disk low on room', () => {
         undefined,
       )?.body,
     ).toBe(
-      `/mnt/data 所在的磁盘只剩 300 MiB（共 500 GiB），低于下限 2 GiB，回到 5 GiB 以上才算恢复。${ADVICE}`,
+      `/mnt/data 所在的磁盘只剩 300 MiB（共 500 GiB），低于下限 2 GiB，回到 5 GiB 以上才算恢复。${CLEANING}${ADVICE}`,
     );
   });
 
   it('says how many Runs wait and what a cleanup freed only when the event carries them', () => {
     const body = (data: Record<string, unknown>) => noticeFor(low(data), undefined)?.body ?? '';
+    // Not carried, as the Master records none: no number, only that its cleanup has begun.
     expect(body({})).not.toMatch(/在等它腾出空间|清理.*腾出|没腾出空间/);
+    expect(body({})).toContain(`/work/demo。${CLEANING}磁盘写满后`);
+    expect(body({ freedBytes: 0 })).not.toContain(CLEANING);
     expect(body({ waitingRuns: 3, freedBytes: 800 * 1024 ** 2 })).toContain(
       '/work/demo。有 3 个 Run 在等它腾出空间。Master 清理自己的东西已经腾出 800 MiB，还不够。磁盘写满后',
     );
@@ -114,14 +120,14 @@ describe('a disk low on room', () => {
     expect(noticeFor(low({ freeBytes: 'little' }), undefined)).toEqual({
       kind: 'disk',
       title: '磁盘空间不足：/h/.ares1',
-      body: `/h/.ares1 所在的磁盘空间不足。${ADVICE}`,
+      body: `/h/.ares1 所在的磁盘空间不足。${CLEANING}${ADVICE}`,
       runId: null,
       about: 'master',
     });
     const bare: EventRow = { ...low(), data: {} };
     expect(noticeFor(bare, undefined)).toMatchObject({
       title: '磁盘空间不足',
-      body: `有磁盘空间不足。${ADVICE}`,
+      body: `有磁盘空间不足。${CLEANING}${ADVICE}`,
     });
   });
 
@@ -173,6 +179,9 @@ describe('a disk low on room', () => {
     });
     expect(noticeFor(low({ waitingRuns: 2, freedBytes: GiB }), undefined)?.body).toContain(
       '2 Runs are waiting for room on it. The Master freed 1 GiB cleaning up what is its own, which is not enough.',
+    );
+    expect(noticeFor(low(), undefined)?.body).toContain(
+      '/work/demo. The Master has begun cleaning up what it leaves behind (leftover working and temporary directories, raw logs). Once it is full',
     );
     expect(noticeFor(ok(), undefined)).toMatchObject({
       title: 'Disk has room again: /h/.ares1',

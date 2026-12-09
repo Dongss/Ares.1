@@ -1120,8 +1120,8 @@ function noticeHandling(kind: NoticeKind): string {
       });
     case 'disk':
       return t({
-        zh: '点开是首页：最上面列着空间不足的磁盘、还剩多少、从什么时候起偏低，以及这个磁盘上还有哪些路径。去这台机器上腾出空间：docker system df 看 docker 占了多少，docker image prune、docker system prune 清掉不用的镜像和容器；清理 npm、pnpm、pip、Cargo 等包管理器的缓存和构建缓存；删掉不用的大文件；「工作区」页可以清理保留着的工作目录。腾不出来就给磁盘扩容。剩余空间回到恢复线以上时会收到「磁盘空间恢复了」',
-        en: 'A click opens Home: its top lists the disks running out of room, how much is left and since when they have been low, and the other paths on each. Free up room on this machine: docker system df shows how much docker takes, and docker image prune or docker system prune removes unused images and containers; clear the caches of npm, pnpm, pip, Cargo and other package managers and build caches; delete big files no longer needed; kept working directories can be cleaned up on the Workspaces page. If that is not enough, enlarge the disk. "Disk has room again" comes once it is back above the mark',
+        zh: '点开是首页：最上面列着空间不足的磁盘、还剩多少、从什么时候起偏低，以及这个磁盘上还有哪些路径。Master 记下偏低时已经开始清理它自己留下的东西（遗留的工作目录和临时目录、原始日志），仍然不够时去这台机器上腾出空间：docker system df 看 docker 占了多少，docker image prune、docker system prune 清掉不用的镜像和容器；清理 npm、pnpm、pip、Cargo 等包管理器的缓存和构建缓存；删掉不用的大文件；「工作区」页可以清理保留着的工作目录。腾不出来就给磁盘扩容。剩余空间回到恢复线以上时会收到「磁盘空间恢复了」',
+        en: 'A click opens Home: its top lists the disks running out of room, how much is left and since when they have been low, and the other paths on each. The Master began cleaning up what it leaves behind (leftover working and temporary directories, raw logs) when it recorded the disk low; if that is not enough, free up room on this machine: docker system df shows how much docker takes, and docker image prune or docker system prune removes unused images and containers; clear the caches of npm, pnpm, pip, Cargo and other package managers and build caches; delete big files no longer needed; kept working directories can be cleaned up on the Workspaces page. If that is not enough, enlarge the disk. "Disk has room again" comes once it is back above the mark',
       });
     case 'upgrade':
       return t({
@@ -1693,8 +1693,8 @@ export function dataPaths(home: string): { path: string; what: string }[] {
     {
       path: under(home, 'data/logs/'),
       what: t({
-        zh: `每次 Agent 执行的原始输出和事件，侦察的在 scouts/；Run 或侦察结束 ${RAW_LOG_KEEP_DAYS} 天后自动删掉原始输出（.jsonl 和 .stderr），事件、检查和命令的日志一直保留`,
-        en: `Raw output and events of each agent execution; the scouts' are in scouts/. The raw output (.jsonl and .stderr) is deleted automatically ${RAW_LOG_KEEP_DAYS} days after its Run or scout ended; events and the logs of checks and commands are kept`,
+        zh: `每次 Agent 执行的原始输出和事件，侦察的在 scouts/；Run 或侦察结束 ${RAW_LOG_KEEP_DAYS} 天后自动删掉原始输出（.jsonl 和 .stderr），所在磁盘空间偏低时可能更早，事件、检查和命令的日志一直保留`,
+        en: `Raw output and events of each agent execution; the scouts' are in scouts/. The raw output (.jsonl and .stderr) is deleted automatically ${RAW_LOG_KEEP_DAYS} days after its Run or scout ended, or sooner when its disk runs low on room; events and the logs of checks and commands are kept`,
       }),
     },
     {

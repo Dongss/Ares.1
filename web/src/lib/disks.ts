@@ -56,8 +56,8 @@ export function lowDisksNote(): string {
   const low = formatBytes(DISK_LOW_FREE_BYTES);
   const ok = formatBytes(DISK_OK_FREE_BYTES);
   return t({
-    zh: `剩余空间低于 ${low} 记为偏低。磁盘写满后，Run 建工作目录、安装依赖、构建和写日志都会失败。请清理这个磁盘（不用的文件、包管理器和构建的缓存等）；剩余空间回到 ${ok} 以上时，这条提示会自动消失。`,
-    en: `A disk counts as low below ${low} left. Once it is full, Runs fail to make their working directories, install, build and write logs. Free up room on it (unused files, the caches of package managers and builds); this note goes away by itself once it has ${ok} or more left.`,
+    zh: `剩余空间低于 ${low} 记为偏低。磁盘写满后，Run 建工作目录、安装依赖、构建和写日志都会失败。记下偏低时 Master 已经立即清掉了它自己留下的东西（遗留的工作目录和临时目录、原始日志，数据目录所在的磁盘还会从最早结束的 Run 和侦察删起原始日志）；仍然不够时请清理这个磁盘（不用的文件、包管理器和构建的缓存等）。剩余空间回到 ${ok} 以上时，这条提示会自动消失。`,
+    en: `A disk counts as low below ${low} left. Once it is full, Runs fail to make their working directories, install, build and write logs. When it recorded the disk low, the Master cleaned up what it leaves behind at once (leftover working and temporary directories, raw logs; on the disk of its data directory, the raw logs of the Runs and scouts that ended longest ago too). If that is not enough, free up room on it (unused files, the caches of package managers and builds); this note goes away by itself once it has ${ok} or more left.`,
   });
 }
 
