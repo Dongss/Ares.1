@@ -2804,7 +2804,10 @@ export interface TargetBrokenEventData {
   /** The target branch's commit the command, or for phase ci the CI checks, failed on. */
   commit: string;
   phase: TargetBrokenPhase;
-  /** The command that failed; for phase ci, the names of the failed checks joined (`join`). */
+  /**
+   * The command that failed; for phase ci, the names of the failed checks joined (`join`), masked
+   * as `checks` are.
+   */
   command: string;
   /**
    * The end of the command's output, or for phase ci each failed check's conclusion and link
@@ -2828,6 +2831,8 @@ export interface TargetBrokenEventData {
   /**
    * Recorded while the repo was broken already, by another command: the same time broken, which
    * a human was told of, so it notifies nobody (noticeFor). Absent on the first of a time broken.
+   * Never phase ci after a setup or verify command of the same time broken
+   * (`targetBrokenToRecord`).
    */
   repeated?: true;
 }
@@ -3182,24 +3187,30 @@ export type TargetCiHealthChange =
  * as its `repo.target_broken` and `repo.target_fixed` say (`events`, `TARGET_HEALTH_EVENTS`):
  *
  * - broken: only when the repo watches its CI (`follow.watchCi`, its entry's `watch_ci`) and the
- *   CI failed. The data: the CI's commit, phase ci, the names of the failed checks, each once in
- *   the order the code host listed them, joined (`join`, so in the Master's language) as the
- *   command, and as the output a line for each failed check (its name, its conclusion, its link
+ *   CI failed. The data: the CI's commit, phase ci, the names of the failed checks masked by
+ *   `mask`, each once in the order the code host listed them, joined (`join`, so in the Master's
+ *   language) as the command, and as the output a line for each failed check (its name, its conclusion, its link
  *   when it has one) with the end of its log under it where `logs` has one (`targetCiOutput`),
  *   masked by `mask` and then cut, or part of a value would be left; the code host
  *   (`follow.platform`, `targetCiPlatform`) and the failed checks, the first
  *   `TARGET_BROKEN_CHECKS_MAX` of them as listed, their names, links and conclusions masked by
- *   `mask`. As a Run's recheck records it: nothing when the repo is broken by that command already,
- *   whichever commit and phase, and `repeated: true` when it is broken by another (the same time
- *   broken, which a human was told of). Nothing either when phase ci was recorded on that commit
- *   once already, whatever happened since: a time broken that ended (fixed on this machine, say)
- *   is not started again by the same old commit's red CI, and reading it again records nothing.
+ *   `mask`. As a Run's recheck records it: nothing when the repo is broken by those checks
+ *   already, whichever commit and phase, and `repeated: true` when it is broken in phase ci by
+ *   other checks (the same time broken, which a human was told of). Nothing while it is broken by
+ *   a setup or verify command: only the rerun of that command on this machine tells that time
+ *   broken over, and the CI does not run it; recorded, the repo would be broken in phase ci, the
+ *   rerun passed by and the CI passing would end it. Once the command passes again, a CI still red
+ *   starts a time broken of its own at the next read. Nothing either when phase ci was recorded on
+ *   that commit once already, whatever happened since: a time broken that ended (fixed on this
+ *   machine, say) is not started again by the same old commit's red CI, and reading it again
+ *   records nothing.
  * - fixed: when the repo is broken in phase ci now (the latest `repo.target_broken`) and the CI
  *   passed on another commit than the one it was found broken on, a newer head of the branch on
  *   the code host. Whether the repo watches its CI or not, so that a time broken that began with
  *   it is still ended by its CI after `watch_ci` was turned off. A repo broken in another phase
- *   (a command that failed meanwhile, recorded with `repeated: true`) is left to the engine's
- *   rerun of that command on this machine: the CI does not run it.
+ *   (a command found failing first, or meanwhile, recorded with `repeated: true`) is left to the
+ *   engine's rerun of that command on this machine: the CI does not run it. Such a time broken
+ *   stays in that phase to its end, as no phase ci is recorded after it (above).
  * - none otherwise: a CI pending or with no check at all says nothing.
  *
  * Pure, read from the store each time: the bridge goes by it after recording `repo.target_ci`, and
@@ -3229,7 +3240,8 @@ export function targetCiHealthChange(
     repo,
     commit: ci.commit,
     phase: 'ci',
-    command: join([...new Set(ci.failed.map((c) => c.name))]),
+    // Masked as the checks' names are, so that the two name a check alike.
+    command: join([...new Set(ci.failed.map((c) => mask(c.name)))]),
     outputTail: targetCiOutput(ci.failed, logs, mask),
     platform: follow.platform,
     checks: ci.failed.slice(0, TARGET_BROKEN_CHECKS_MAX).map((c) => ({
@@ -3328,11 +3340,13 @@ export function targetCiOutput(
  * (`found.repo`): a Run's command rechecked on its base commit, or (phase ci) the CI checks of the
  * branch's commit on its code host, as the repo's health events say now (`events`,
  * `TARGET_HEALTH_EVENTS`). null when the repo is broken by that command already
- * (`targetBranchHealth`), whichever commit and phase it was found on, and for phase ci when phase
- * ci was recorded on that commit once already (`targetCiHealthChange` says why). Broken by another
- * command, it is `found` with `repeated: true`: the same time broken, which a human was told of
- * already. Otherwise `found` as it is. The engine records it in the transaction that read
- * `events`.
+ * (`targetBranchHealth`), whichever commit and phase it was found on; and for phase ci when phase
+ * ci was recorded on that commit once already, or while the repo is broken by a setup or verify
+ * command (`targetCiHealthChange` says why). Broken by another command, it is `found` with
+ * `repeated: true`: the same time broken, which a human was told of already. Otherwise `found` as
+ * it is. So once a time broken has a setup or verify command in it, its latest `repo.target_broken`
+ * is of such a command until it ends, and only its rerun on this machine ends it. The engine
+ * records it in the transaction that read `events`.
  */
 export function targetBrokenToRecord(
   events: readonly Pick<EventRow, 'id' | 'type' | 'data' | 'ts'>[],
@@ -3349,6 +3363,9 @@ export function targetBrokenToRecord(
   }
   const health = targetBranchHealth(events, repo);
   if (health.status === 'broken' && health.command === command) return null;
+  // Broken by a command the engine reruns: recorded, the CI would be what the repo is broken by
+  // now, so the rerun would be passed by and the CI passing would end a breakage it never ran.
+  if (phase === 'ci' && health.status === 'broken' && health.phase !== 'ci') return null;
   const data: TargetBrokenEventData = {
     repo,
     commit,

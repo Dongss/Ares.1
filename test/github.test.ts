@@ -26,6 +26,7 @@ import {
   TARGET_REPAIR_CANCELLED_EVENT,
   TARGET_REPAIR_CLOSED_EVENT,
   TARGET_REPAIR_STATE_EVENTS,
+  targetBranchHealth,
   targetRepairOf,
 } from '../src/config/flow.js';
 import { findTemplate, githubConfigKey } from '../src/config/load.js';
@@ -5881,6 +5882,44 @@ describe('issues: the CI of the target branch on GitHub', () => {
       await t.master.issues.poll();
       expect(healthEvents(t, 'repo.target_fixed')).toHaveLength(1);
       expect(healthEvents(t, 'repo.target_broken')).toHaveLength(1);
+      expect(t.master.issues.status().lastError).toBeNull();
+    });
+
+    it('leaves main broken by a verify command to the rerun here: its CI red, then green on a newer commit, records nothing', async () => {
+      const t = await start(config({ push: true, watchCi: true, maxRisk: 'none' }));
+      const { store } = t.master;
+      const red = head(t);
+      // Found broken on this machine first, by a recheck of a verify command that fails anywhere.
+      const verify = store.event(null, 'repo.target_broken', {
+        repo: 'demo',
+        commit: red,
+        phase: 'verify',
+        command: 'false',
+        outputTail: '',
+      });
+      gh.setCommitChecks(red, [failing('test')]);
+      await t.master.issues.poll();
+      expect(recorded(t).map((d) => d.state)).toEqual(['failed']);
+      expect(healthEvents(t, 'repo.target_broken').map((e) => e.id)).toEqual([verify.id]);
+      // Nothing to record: the failed check's log is not read either.
+      expect(gh.calls.filter((c) => c.startsWith('checkLogTail'))).toEqual([]);
+
+      // The CI passes on a newer commit: it does not run the verify command, main stays broken.
+      const green = commitOnMain(t, 'other.txt');
+      gh.setCommitChecks(green, [passing('test')]);
+      await t.master.issues.poll();
+      expect(gh.pushes.at(-1)).toBe(green);
+      expect(recorded(t).map((d) => d.state)).toEqual(['failed', 'passed']);
+      expect(healthEvents(t, 'repo.target_fixed')).toEqual([]);
+      const events = [
+        ...healthEvents(t, 'repo.target_broken'),
+        ...healthEvents(t, 'repo.target_fixed'),
+      ];
+      expect(targetBranchHealth(events, 'demo')).toMatchObject({
+        status: 'broken',
+        phase: 'verify',
+        command: 'false',
+      });
       expect(t.master.issues.status().lastError).toBeNull();
     });
 

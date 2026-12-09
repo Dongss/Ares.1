@@ -3161,10 +3161,11 @@ export class Engine {
    * named `repoName` failed on its code host, `data` as `targetCiHealthChange` gave it (phase ci;
    * its output masked and cut already) from the repo's health read then. The repo's health is read
    * again in the transaction that records it, by the same rules (`targetBrokenToRecord`), so that
-   * what changed meanwhile is not recorded over: broken by that command already, or phase ci
-   * recorded on that commit once already, records nothing; broken by another command,
-   * `repeated: true`. Then the queue moves, as after a Run's recheck. Returns whether it recorded
-   * it; false, recording nothing, for data of another phase or repo, a repo not registered (removed
+   * what changed meanwhile is not recorded over: broken by those checks already, by a setup or
+   * verify command (only its rerun here ends that time broken), or phase ci recorded on that
+   * commit once already, records nothing; broken in phase ci by other checks, `repeated: true`.
+   * Then the queue moves, as after a Run's recheck. Returns whether it recorded it; false,
+   * recording nothing, for data of another phase or repo, a repo not registered (removed
    * meanwhile), and once the Master stops.
    */
   recordTargetBrokenFromCi(repoName: string, data: TargetBrokenEventData): boolean {
@@ -3254,7 +3255,8 @@ export class Engine {
       return false;
     }
     // Broken by the code host's CI: whether it is fixed is for that CI to say on a newer commit,
-    // which the bridge follows; nothing runs here.
+    // which the bridge follows; nothing runs here. A time broken with a setup or verify command in
+    // it is never in phase ci (`targetBrokenToRecord`), so its command is rerun here to its end.
     if (health.phase === 'ci') return false;
     // When git cannot read the branch (gone, or the repo moved), the next check tries again.
     const head = await revParse(repo.path, repo.targetBranch).catch(() => null);

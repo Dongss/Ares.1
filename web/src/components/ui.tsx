@@ -111,8 +111,10 @@ export function CheckLinks({ checks }: { checks: readonly CheckLink[] }) {
   return (
     <>
       {checks.map((check, i) => (
-        // A name alone may repeat: two jobs can fail under the same name, with their own links.
-        <Fragment key={`${check.name}\n${check.href ?? ''}`}>
+        // A name, even with its link, may repeat (two jobs failing under one name, or a check
+        // reported twice), so the position keeps the keys apart.
+        // biome-ignore lint/suspicious/noArrayIndexKey: a recorded list that never changes
+        <Fragment key={`${i}\n${check.name}\n${check.href ?? ''}`}>
           {i > 0 && listSep()}
           {check.href ? (
             <a href={check.href} target="_blank" rel="noreferrer">
