@@ -41,6 +41,11 @@ import {
   deliversByPr,
   discussionReplyWait,
   diskWaitOf,
+  ENOSPC_REASON,
+  ENOSPC_REQUEUE_EVENT,
+  type EnospcRequeueEventData,
+  type EnospcStep,
+  enospcRequeuesInARow,
   humanAskedToTry,
   knownQuotaWait,
   LEFTOVER_WORKSPACE_EVENTS,
@@ -50,7 +55,9 @@ import {
   leftoverWorkspaces,
   levelRank,
   lowDisks,
+  MAX_ENOSPC_REQUEUES,
   outcomesInARow,
+  outOfDiskSpace,
   plansStage,
   type QuotaWaiting,
   RATE_LIMIT_WAIT,
@@ -326,6 +333,13 @@ export interface EngineDeps {
    * setup and verify commands run. Default: never.
    */
   nodeMissing?: () => boolean;
+  /**
+   * Looks at the disks now (DiskWatch's `check`), recording one found low (`master.disk_low`) or
+   * fine again; never rejects. Asked when a step of a Run failed for a full disk
+   * (`outOfDiskSpace`), so that the Run going back to the queue waits for room when a disk is low
+   * (`requeueOnFullDisk`). Default: no look, as if no disk were low.
+   */
+  checkDisks?: () => Promise<void>;
 }
 
 /**
@@ -642,6 +656,28 @@ function environmentBlock(
     return { missing, container: failed.environment.kind, image: failed.image };
   }
   return { missing };
+}
+
+/**
+ * What `Engine.requeueOnFullDisk` did with a Run whose step failed for a full disk: sent it back
+ * to the queue (or found it paused or cancelled meanwhile, which took it over), or not, the Run
+ * having gone back for one `inARow` times in a row already (`MAX_ENOSPC_REQUEUES`).
+ */
+type FullDiskRequeue = { requeued: true } | { requeued: false; inARow: number };
+
+/**
+ * The end of the error of a Run that failed for a full disk once more than it may go back to the
+ * queue for one (`MAX_ENOSPC_REQUEUES`): it failed as the step's failure would have without, after
+ * going back `inARow` times in a row.
+ */
+function enospcLimitNote(inARow: number): string {
+  return t({
+    zh: `已连续 ${inARow} 次因磁盘写满回到队列，这次不再回队列。`,
+    en:
+      inARow === 1
+        ? 'It already went back to the queue once for a full disk; this time it does not.'
+        : `It went back to the queue for a full disk ${inARow} times in a row; this time it does not.`,
+  });
 }
 
 /**
@@ -2931,7 +2967,11 @@ export class Engine {
   /**
    * Create the Run's worktree + branch from the target branch and run setup commands. A setup
    * command that fails for the environment blocks the Run (`environment`) without recording the
-   * worktree, so that going on starts over here. One that fails otherwise is rechecked on the
+   * worktree, so that going on starts over here. One whose output says a disk is full
+   * (`outOfDiskSpace`) sends the Run back to the queue (`requeueOnFullDisk`), its worktree and
+   * branch removed and none recorded, so that it starts over here too, once there is room; unless
+   * it went back for that `MAX_ENOSPC_REQUEUES` times in a row, when it goes on as any failure,
+   * its error saying so. One that fails otherwise is rechecked on the
    * base commit first (`recheckBaseline`): when the target branch fails it by itself, the Run goes
    * back to the queue to wait for the fix (`waitForTargetAfterSetup`), else it fails; a Run that
    * fixes the target branch (`fixesTarget`) fails without a recheck. Creating the
@@ -2980,6 +3020,18 @@ export class Engine {
       const failed = results.find((r) => !r.passed);
       const missing = environmentBlock(failed, runEnv.env);
       if (failed && missing) return this.blockOnEnvironment(run, failed.command, missing, 'setup');
+      // A full disk is no fault of the code either: back to the queue, the worktree just made
+      // removed, to make it again once there is room. At the limit, as any failure.
+      let fullDiskInARow: number | null = null;
+      if (failed && outOfDiskSpace(failed.outputTail)) {
+        const requeue = await this.requeueOnFullDisk(run, 'setup', signal, {
+          undo: () =>
+            this.withMergeLock(run, signal, () => removeWorktree(repo.path, path, branch)),
+          patch: { worktreePath: null, branch: null, baseCommit: null, headCommit: null },
+        });
+        if (requeue.requeued) return;
+        fullDiskInARow = requeue.inARow;
+      }
       if (failed) {
         // Whether the target branch fails it by itself. A pause or cancel takes over at once;
         // the recheck goes on and records what it found all the same. Not for a Run that fixes
@@ -2996,6 +3048,7 @@ export class Engine {
         // Mostly passing or due to the environment (a registry down, a flaky install): end the
         // Run instead of waiting for a human, so that a Run from an issue is redone in a fresh
         // worktree. The workspace is recorded to be kept and shown like any failed Run's.
+        const limit = fullDiskInARow === null ? '' : `\n${enospcLimitNote(fullDiskInARow)}`;
         this.store.tx(() => {
           this.store.updateRun(run.id, {
             branch,
@@ -3006,8 +3059,8 @@ export class Engine {
           this.failRun(
             run.id,
             t({
-              zh: `${formatCommandFailure(failed, 'setup')}\nRun 结束，工作目录和分支已保留。`,
-              en: `${formatCommandFailure(failed, 'setup')}\nThe Run ended; the working directory and branch are kept.`,
+              zh: `${formatCommandFailure(failed, 'setup')}\nRun 结束，工作目录和分支已保留。${limit}`,
+              en: `${formatCommandFailure(failed, 'setup')}\nThe Run ended; the working directory and branch are kept.${limit}`,
             }),
           );
         });
@@ -3058,6 +3111,57 @@ export class Engine {
       this.store.event(run.id, TARGET_WAIT_EVENT, { ...wait });
       this.setStatus(run.id, 'queued', { queuePos: this.store.queueHead() });
     });
+  }
+
+  /**
+   * A step of the Run (`step`) failed for a full disk (`outOfDiskSpace`): no fault of its code,
+   * which neither rework nor a redo would fix, so the Run neither fails nor is sent back to an
+   * agent, which would spend its reworks or one of its requirement's attempts and put its issue or
+   * proposal in the redo's wait. It goes back to the head of the queue instead, to do the step
+   * again, as a Run blocked on the environment goes on: `undo` first puts back what the step began
+   * (its worktree, say), then the disks are looked at now (`checkDisks`), recording one found low.
+   * With a disk low, the Run records `run.waiting_disk` with `reason` enospc and the step, before
+   * its status changes so that `kick`, which a listener of the status event may run, finds the
+   * wait recorded and records it no second time (`waitsForRoom`); it then waits for room like any
+   * queued Run (`waitsForDisk`). With none low (a temporary file filled the disk a moment, say),
+   * it records `run.requeued_enospc` and starts again at once. `patch` changes the Run with its
+   * status. Not once it went back for a full disk `MAX_ENOSPC_REQUEUES` times in a row
+   * (`enospcRequeuesInARow`): a failure taken for a full disk by mistake must not keep it going
+   * round, so nothing is undone, and the caller goes on as for any failure, its error ending with
+   * `enospcLimitNote`. A Run paused or cancelled meanwhile is left to that.
+   */
+  private async requeueOnFullDisk(
+    run: Run,
+    step: EnospcStep,
+    signal: AbortSignal,
+    opts: { undo?: () => Promise<unknown>; patch?: Partial<Run> } = {},
+  ): Promise<FullDiskRequeue> {
+    const inARow = enospcRequeuesInARow(this.store.listEvents(run.id));
+    if (inARow >= MAX_ENOSPC_REQUEUES) return { requeued: false, inARow };
+    if (opts.undo) {
+      await opts.undo();
+      this.checkAbort(signal);
+    }
+    await this.deps.checkDisks?.();
+    this.checkAbort(signal);
+    this.store.tx(() => {
+      if (this.store.getRun(run.id).status !== 'running') return;
+      const wait = diskWaitOf(this.lowDisksNow());
+      if (wait) {
+        const data: DiskWaitEventData = { ...wait, reason: ENOSPC_REASON, step };
+        this.store.event(run.id, DISK_WAIT_EVENT, { ...data });
+      } else {
+        const data: EnospcRequeueEventData = { reason: ENOSPC_REASON, step };
+        this.store.event(run.id, ENOSPC_REQUEUE_EVENT, { ...data });
+      }
+      this.setStatus(run.id, 'queued', {
+        ...opts.patch,
+        queuePos: this.store.queueHead(),
+        blocked: null,
+      });
+    });
+    this.limitWaits.delete(run.id);
+    return { requeued: true };
   }
 
   /**

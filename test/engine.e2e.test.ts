@@ -26,6 +26,8 @@ import {
   DISK_OK_EVENT,
   DISK_OK_FREE_BYTES,
   DISK_WAIT_EVENT,
+  ENOSPC_REQUEUE_EVENT,
+  MAX_ENOSPC_REQUEUES,
   RATE_LIMIT_WAIT,
   REDO_BACKOFF_MAX_HOURS,
   rateLimitDelayMs,
@@ -6625,6 +6627,148 @@ describe('engine: a disk low on room', () => {
     await look(restarted, again, 10 * GiB);
     await restarted.waitStatus(run.id, 'completed');
   });
+});
+
+describe('engine: out of disk space', () => {
+  const NO_GATE = { stages: { merge: { gate: false } } };
+  const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  afterEach(() => setLang('zh'));
+  /** The Run's events of `type`. */
+  const events = (t: Harness, run: Run, type: string) =>
+    t.master.store.listEvents(run.id).filter((e) => e.type === type);
+  /** Whether the Run ever ended as failed, by its status events. */
+  const everFailed = (t: Harness, run: Run) =>
+    events(t, run, 'run.status').some((e) => e.data.status === 'failed');
+  /**
+   * A setup command that says the disk is full and fails the first `times` times it runs, and
+   * passes after: it counts its runs in a file of its own.
+   */
+  const fullDiskSetup = (times: number) => {
+    const count = join(tmpDir('ares1-enospc-'), 'runs');
+    return `n=$(cat ${count} 2>/dev/null || echo 0); echo $((n + 1)) > ${count}; if [ "$n" -lt ${times} ]; then echo 'write error: No space left on device' >&2; exit 1; fi`;
+  };
+
+  it('sends a Run whose setup found the disk full back to the queue, waits for room, then goes on', async () => {
+    const gh = new FakeGitHub();
+    const disks = fakeDiskProbe();
+    h = await harness({
+      config: 'github:\n  repos:\n    demo:\n      template: dev\n',
+      github: gh,
+      workflow: TEST_WORKFLOW_YAML.replace('gate: true', 'gate: false'),
+      setupCommands: [fullDiskSetup(1)],
+      master: { diskProbe: disks.probe },
+    });
+    const t = h;
+    const { store, engine, diskWatch } = t.master;
+    // Low already, but not looked at since the Master started: the failure has the disks looked
+    // at, which records the disk low.
+    disks.room(GiB);
+    gh.add({ title: '添加 feature.txt', body: '写 feature.txt', labels: [LABELS.ready] });
+    await t.master.issues.poll();
+    const [run] = store.listRuns();
+    if (!run) throw new Error('no Run for #1');
+    expect(run.issue).toMatchObject({ number: 1, attempt: 1 });
+    await waitFor(() => events(t, run, DISK_WAIT_EVENT).length > 0, 'the Run to wait for room');
+    const [low] = store.listGlobalEventsOfType(DISK_LOW_EVENT);
+    if (!low) throw new Error('the disk was not recorded low');
+    const queued = await t.waitStatus(run.id, 'queued');
+    expect(events(t, run, DISK_WAIT_EVENT).map((e) => e.data)).toEqual([
+      {
+        key: t.home,
+        path: t.home,
+        freeBytes: GiB,
+        totalBytes: 500 * GiB,
+        lowBytes: DISK_LOW_FREE_BYTES,
+        okBytes: DISK_OK_FREE_BYTES,
+        since: low.ts,
+        disks: 1,
+        reason: 'enospc',
+        step: 'setup',
+      },
+    ]);
+    expect(events(t, run, ENOSPC_REQUEUE_EVENT)).toEqual([]);
+    // Neither failed nor kept a worktree: the one it made is gone, to be made again.
+    expect(everFailed(t, run)).toBe(false);
+    expect(queued).toMatchObject({
+      worktreePath: null,
+      branch: null,
+      baseCommit: null,
+      headCommit: null,
+      blocked: null,
+    });
+    const [created] = events(t, run, 'workspace.created');
+    if (!created) throw new Error('no worktree was made');
+    expect(existsSync(created.data.path as string)).toBe(false);
+    expect(git(t.repoDir, 'branch', '--list', created.data.branch as string)).toBe('');
+    expect(engine.waitingForDisk(queued)).toMatchObject({ key: t.home, freeBytes: GiB });
+    // Kicked again and again: still queued, the wait recorded no second time, no agent started.
+    engine.kick();
+    engine.kick();
+    await delay(30);
+    expect(store.getRun(run.id).status).toBe('queued');
+    expect(events(t, run, DISK_WAIT_EVENT)).toHaveLength(1);
+    expect(t.fake.calls).toEqual([]);
+
+    // Room enough again: the Run makes its worktree again, its setup passes, and it completes,
+    // still its issue's first attempt, with no other Run made for the issue.
+    disks.room(10 * GiB);
+    await diskWatch.check();
+    expect(store.listGlobalEventsOfType(DISK_OK_EVENT)).toHaveLength(1);
+    const done = await t.waitStatus(run.id, 'completed');
+    expect(git(t.repoDir, 'show', 'main:feature.txt')).toBe('ok');
+    expect(everFailed(t, run)).toBe(false);
+    expect(store.listRuns()).toHaveLength(1);
+    expect(done.issue).toMatchObject({ number: 1, attempt: 1 });
+    expect(done.issue?.redo).toBeUndefined();
+    expect(events(t, run, DISK_WAIT_EVENT)).toHaveLength(1);
+    expect(events(t, run, 'workspace.created')).toHaveLength(2);
+    // Its time from going back to the queue until the disk had room is the wait for disk space.
+    expect(storedRunTimes(store, done).diskWaitMs).toBeGreaterThan(0);
+  });
+
+  it('starts a Run again at once when its setup found the disk full but a look finds room', async () => {
+    h = await harness({ setupCommands: [fullDiskSetup(1)] });
+    const t = h;
+    const run = t.run('添加 feature.txt', NO_GATE);
+    const done = await t.waitStatus(run.id, 'completed');
+    expect(events(t, run, ENOSPC_REQUEUE_EVENT).map((e) => e.data)).toEqual([
+      { reason: 'enospc', step: 'setup' },
+    ]);
+    // Recorded before it went back to the queue; no disk low, so no wait for room.
+    const all = t.master.store.listEvents(run.id);
+    const requeued = all.findIndex((e) => e.type === ENOSPC_REQUEUE_EVENT);
+    expect(all[requeued + 1]).toMatchObject({ type: 'run.status', data: { status: 'queued' } });
+    expect(events(t, run, DISK_WAIT_EVENT)).toEqual([]);
+    expect(t.master.store.listGlobalEventsOfType(DISK_LOW_EVENT)).toEqual([]);
+    expect(everFailed(t, run)).toBe(false);
+    expect(t.master.store.listRuns()).toHaveLength(1);
+    expect(events(t, run, 'workspace.created')).toHaveLength(2);
+    expect(storedRunTimes(t.master.store, done).diskWaitMs).toBe(0);
+  });
+
+  for (const lang of ['zh', 'en'] as const) {
+    it(`fails the Run as before once its setup found the disk full more times in a row than it may go back (${lang})`, async () => {
+      const setup = "echo 'No space left on device' >&2; exit 1";
+      h = await harness({
+        config: lang === 'en' ? 'language: en\n' : undefined,
+        setupCommands: [setup],
+      });
+      const t = h;
+      const run = t.run('添加 feature.txt', NO_GATE);
+      const failed = await t.waitStatus(run.id, 'failed');
+      expect(events(t, run, ENOSPC_REQUEUE_EVENT)).toHaveLength(MAX_ENOSPC_REQUEUES);
+      expect(events(t, run, 'workspace.created')).toHaveLength(MAX_ENOSPC_REQUEUES + 1);
+      expect(failed.error).toBe(
+        lang === 'zh'
+          ? `准备命令 \`${setup}\` 失败（退出码 1）。输出末尾：\n\`\`\`\nNo space left on device\n\n\`\`\`\nRun 结束，工作目录和分支已保留。\n已连续 3 次因磁盘写满回到队列，这次不再回队列。`
+          : `Setup command \`${setup}\` failed (exit code 1). End of the output:\n\`\`\`\nNo space left on device\n\n\`\`\`\nThe Run ended; the working directory and branch are kept.\nIt went back to the queue for a full disk 3 times in a row; this time it does not.`,
+      );
+      if (lang === 'en') expect(failed.error).not.toMatch(/\p{Script=Han}/u);
+      // As any failed setup: its last worktree kept and on record.
+      expect(existsSync(failed.worktreePath as string)).toBe(true);
+      expect(t.fake.calls).toEqual([]);
+    });
+  }
 });
 
 describe('engine: a program missing from the environment', () => {

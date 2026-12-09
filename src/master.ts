@@ -548,6 +548,9 @@ export class Master {
       targetHealthCheckMs: opts.targetHealthCheckMs,
       recheckBaseline: opts.recheckBaseline,
       nodeMissing,
+      // The DiskWatch is made below: the engine asks for a look only while it drives a Run, which
+      // it starts doing once the Master is open.
+      checkDisks: () => diskWatch.check(),
     });
     const installDir = opts.installDir ?? null;
     // Where the install directory pulls from tells which registered repo is the Master's source.
