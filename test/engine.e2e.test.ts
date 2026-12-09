@@ -26,6 +26,7 @@ import {
   serviceContainerName,
   TARGET_HEALTH_EVENTS,
   TARGET_REPAIR_CANCELLED_EVENT,
+  TARGET_REPAIR_CLOSED_EVENT,
   TARGET_WAIT_EVENT,
   targetBranchHealth,
   trialServiceContainerName,
@@ -5328,6 +5329,362 @@ stages:
       expect(brokenEvents(t)).toHaveLength(1);
       expect(t.fake.calls).toEqual([]);
       expect(store.getRun(fix.id).fixesTarget).toBe(true);
+    });
+  });
+
+  describe('end to end: found broken, the Runs waiting, fixed by its requirement, gone on', () => {
+    type SourceName = 'github' | 'backlog';
+
+    /**
+     * The repo's requirements from `source`: auto-accept takes low risks, as the requirement to
+     * fix main is (a small bug), and Runs merge without a human. The system channel is on, so
+     * that what is notified shows.
+     */
+    const sourceConfig = (source: SourceName) => `
+notify:
+  system: true
+${source}:
+  repos:
+    demo:
+      template: dev
+      auto_accept:
+        max_risk: low
+      auto_merge: true
+`;
+
+    /** The file a Run that does not fix main adds: its own, so that the Runs' merges never meet. */
+    const featureOf = (run: Run) => `feature-${run.id}.txt`;
+
+    /** A promise held until `open` is called. */
+    const gate = () => {
+      let open = () => {};
+      const opened = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      return { opened, open };
+    };
+
+    /**
+     * The coder of the Master `opened` gives once it is open: a restarted Master may start the
+     * Run it had going before the harness is returned. In the Run that fixes main it waits for
+     * `held`, then removes `broken`, unless stopped meanwhile; in any other Run it adds the Run's
+     * file.
+     */
+    const coder =
+      (opened: Promise<Harness>, held: Promise<void>): Script =>
+      async (ctx) => {
+        const { workdir } = ctx.input;
+        const t = await opened;
+        const run = t.master.store.listRuns().find((r) => r.worktreePath === workdir);
+        if (!run) throw new Error(`no Run works in ${workdir}`);
+        if (!run.fixesTarget) {
+          writeFile(join(workdir, featureOf(run)), 'ok\n');
+          return done();
+        }
+        const stopped = new Promise((resolve) => ctx.signal.addEventListener('abort', resolve));
+        await Promise.race([held, stopped]);
+        if (!ctx.signal.aborted) rmSync(join(workdir, 'broken'), { force: true });
+        return done();
+      };
+
+    /** The Run that fixes main, once there is one. */
+    const fixOf = (t: Harness) => t.master.store.listRuns().find((r) => r.fixesTarget);
+    const filed = (t: Harness) =>
+      t.master.store.listEventsOfType('repo.target_repair_filed', '').map((e) => e.data);
+
+    /** What the scenario does with the repo's source of requirements. */
+    interface Source {
+      /** Queues a requirement accepted by a human for each of `titles`: their Runs, in order. */
+      queue(t: Harness, titles: string[]): Promise<Run[]>;
+      /** Looks at the source as its timer would. */
+      poll(t: Harness): Promise<void>;
+      /**
+       * Checks that the source has the requirements of the Runs at their first attempt, nothing
+       * failed or to be redone, the one to fix main accepted without a human for the Run `fix`,
+       * and no other.
+       */
+      expectRequirements(t: Harness, runs: Run[], fix: Run): void;
+      /** Waits until the source has closed the requirements as done, if it closes them. */
+      closed(t: Harness): Promise<void>;
+    }
+
+    /** The Run of the issue numbered `n`: its only one. */
+    const issueRun = (t: Harness, n: number | undefined) => {
+      const runs = t.master.store.listRuns().filter((r) => r.issue?.number === n);
+      expect(runs).toHaveLength(1);
+      return runs[0] as Run;
+    };
+
+    /** Issues on `gh`. */
+    const github = (gh: FakeGitHub): Source => ({
+      queue: async (t, titles) => {
+        const issues = titles.map((title) =>
+          gh.add({ title, body: `加一个文件：${title}`, labels: [LABELS.ready] }),
+        );
+        await t.master.issues.poll();
+        return issues.map((issue) => issueRun(t, issue.number));
+      },
+      poll: async (t) => {
+        await t.master.issues.sync();
+        await t.master.issues.poll();
+      },
+      expectRequirements: (t, runs, fix) => {
+        for (const run of runs) {
+          const now = issueRun(t, run.issue?.number);
+          expect(now.id).toBe(run.id);
+          expect(now.issue).toMatchObject({ attempt: 1 });
+          expect(now.issue?.redo).toBeUndefined();
+          expect(now.issue?.earlier).toBeUndefined();
+          expect(gh.get(now.issue?.number ?? 0).labels).not.toContain(LABELS.failed);
+        }
+        expect(fix.issue).toMatchObject({ auto: true, attempt: 1 });
+        expect(issueRun(t, fix.issue?.number).id).toBe(fix.id);
+        expect(gh.get(fix.issue?.number ?? 0).labels).toEqual(
+          expect.arrayContaining([LABELS.proposal, LABELS.auto]),
+        );
+        expect(filed(t)).toEqual([
+          expect.objectContaining({
+            issue: expect.objectContaining({ number: fix.issue?.number }),
+          }),
+        ]);
+        expect(gh.issues.size).toBe(runs.length + 1);
+        expect(t.master.store.listRuns()).toHaveLength(runs.length + 1);
+      },
+      closed: async () => {
+        await waitFor(
+          () => [...gh.issues.values()].every((issue) => issue.state === 'closed'),
+          'every issue to close',
+        );
+        for (const issue of gh.issues.values()) expect(issue.stateReason).toBe('completed');
+      },
+    });
+
+    /** Proposals of the local backlog. */
+    const backlog: Source = {
+      queue: async (t, titles) =>
+        titles.map((title) => {
+          const p = t.master.backlog.write('demo', {
+            title,
+            what: `加一个文件：${title}`,
+            acceptance: ['有这个文件'],
+          });
+          expect(p).toMatchObject({ status: 'accepted', attempt: 1 });
+          return t.master.store.getRun(p.runId ?? '');
+        }),
+      poll: (t) => t.master.backlog.poll(),
+      expectRequirements: (t, runs, fix) => {
+        const proposals = t.master.store.listProposals({ repoId: t.repo.id });
+        expect(proposals).toHaveLength(runs.length + 1);
+        const first = { status: 'accepted', attempt: 1, failures: [], redo: null };
+        for (const run of runs) {
+          expect(proposals.find((p) => p.runId === run.id)).toMatchObject({
+            ...first,
+            targetRepair: null,
+          });
+        }
+        const repair = proposals.find((p) => p.runId === fix.id);
+        expect(repair).toMatchObject({ ...first, author: 'master', auto: true });
+        expect(repair?.targetRepair).not.toBeNull();
+        expect(filed(t)).toEqual([expect.objectContaining({ proposalId: repair?.id })]);
+        expect(t.master.store.listRuns()).toHaveLength(runs.length + 1);
+      },
+      // Its proposals stay accepted, as expectRequirements checks.
+      closed: async () => {},
+    };
+
+    /**
+     * Two requirements of the repo are queued, then main breaks. The first Run's check fails, and
+     * on main as well: main is recorded broken and told so; both Runs wait for it to be fixed,
+     * their attempts kept; the requirement to fix it is filed, accepted without a human, and its
+     * Run goes first. With `restart`, the Master restarts while they wait. The fix merged, main is
+     * found fixed and told so, and both Runs go on from it to their merge.
+     */
+    const selfHeals = async (name: SourceName, restart: boolean) => {
+      const gh = new FakeGitHub();
+      const source = name === 'github' ? github(gh) : backlog;
+      const sent: string[] = [];
+      const told = () => sent.filter((title) => title.startsWith('目标分支'));
+      /** A Master on `from`'s home and repo, else on new ones, the fix held until `held`. */
+      const open = async (held: Promise<void>, from?: Harness) => {
+        let ready = (_: Harness) => {};
+        const opened = new Promise<Harness>((resolve) => {
+          ready = resolve;
+        });
+        const t = await rechecking({
+          config: sourceConfig(name),
+          github: gh,
+          verifyCommands: [CHECK],
+          home: from?.home,
+          repoDir: from?.repoDir,
+          scripts: { coder: coder(opened, held), reviewer: () => review() },
+          master: { notice: (title) => sent.push(title) },
+        });
+        ready(t);
+        h = t;
+        return t;
+      };
+      let fixing = gate();
+      let t = await open(fixing.opened);
+
+      // Both requirements are queued; then main breaks.
+      t.master.engine.hold(true);
+      const [a, b] = (await source.queue(t, ['加第一个文件', '加第二个文件'])) as [Run, Run];
+      const brokenCommit = commitOnMain(t.repoDir, 'broken', 'main is broken\n');
+      t.master.engine.hold(false);
+
+      await waitFor(
+        () => targetWaits(t, a).length > 0 && targetWaits(t, b).length > 0,
+        'both Runs to wait for main to be fixed',
+      );
+      await waitFor(() => {
+        const fix = fixOf(t);
+        return fix !== undefined && outcomes(t, fix).length === 1;
+      }, "the fixing Run's coder to start");
+      await t.master.engine.targetChecksIdle();
+      await source.poll(t);
+      const [broken] = brokenEvents(t);
+      const since = broken?.ts;
+      const fix = fixOf(t) as Run;
+
+      /** Where things stand while main waits for its fix: the same across a restart. */
+      const expectWaiting = (t: Harness) => {
+        const { engine, store } = t.master;
+        // Found broken once, by the Run's verify command rechecked on its base commit.
+        expect(brokenEvents(t).map((e) => e.data)).toEqual([
+          {
+            repo: 'demo',
+            commit: brokenCommit,
+            phase: 'verify',
+            command: CHECK,
+            outputTail: 'main is broken\n',
+          },
+        ]);
+        expect(health(t)).toMatchObject({ status: 'broken', commit: brokenCommit, since });
+        expect(fixedEvents(t)).toEqual([]);
+        // The first Run went back to the queue before its task, nothing failed or sent back; the
+        // second never started. Each recorded its wait once.
+        expect(store.getRun(a.id)).toMatchObject({
+          status: 'queued',
+          error: null,
+          baseCommit: brokenCommit,
+        });
+        expect(starts(t, a)).toBe(1);
+        expect(outcomes(t, a)).toEqual([null]);
+        expect(codingTask(t, a)).toMatchObject({ status: 'pending', retries: 0 });
+        expect(eventsOf(t, a, 'task.rework')).toEqual([]);
+        expect(store.getRun(b.id)).toMatchObject({ status: 'queued', error: null });
+        expect(starts(t, b)).toBe(0);
+        expect(outcomes(t, b)).toEqual([]);
+        for (const run of [a, b]) {
+          expect(targetWaits(t, run)).toHaveLength(1);
+          expect(engine.waitingForTarget(store.getRun(run.id))).toMatchObject({
+            repo: 'demo',
+            commit: brokenCommit,
+            command: CHECK,
+            since,
+          });
+        }
+        // The requirement to fix it, filed once and accepted without a human: its Run is at work,
+        // waiting for nothing.
+        const now = fixOf(t);
+        expect(now).toMatchObject({ id: fix.id, fixesTarget: true, status: 'running' });
+        expect(targetWaits(t, fix)).toEqual([]);
+        expect(filed(t)).toEqual([
+          expect.objectContaining({
+            repo: 'demo',
+            brokenAt: since,
+            commit: brokenCommit,
+            phase: 'verify',
+            command: CHECK,
+            source: name,
+            auto: true,
+          }),
+        ]);
+        source.expectRequirements(t, [a, b], now as Run);
+        // Told once that main broke, and nothing else of it yet.
+        expect(told()).toEqual(['目标分支坏了：demo']);
+      };
+      expectWaiting(t);
+
+      if (restart) {
+        // The Master stops while they wait, the fixing Run's coder stopped mid-way, and starts
+        // again: the fixing Run goes at it again first, the others wait on as they did.
+        await t.close();
+        h = undefined;
+        fixing = gate();
+        t = await open(fixing.opened, t);
+        await waitFor(() => outcomes(t, fix).length === 2, "the fixing Run's coder to start again");
+        await t.master.engine.targetChecksIdle();
+        await source.poll(t);
+        expectWaiting(t);
+      }
+
+      // The fix is merged: main is found fixed at once and told so, and both Runs go on from it.
+      fixing.open();
+      const { store } = t.master;
+      await t.waitStatus(fix.id, 'completed');
+      await waitFor(() => fixedEvents(t).length > 0, 'repo.target_fixed');
+      for (const run of [a, b]) await t.waitStatus(run.id, 'completed');
+      await t.master.engine.targetChecksIdle();
+      await source.poll(t);
+
+      const fixed = String(fixedEvents(t)[0]?.data.commit);
+      expect(fixedEvents(t).map((e) => e.data)).toEqual([
+        { repo: 'demo', commit: fixed, brokenAt: since, waiting: 2 },
+      ]);
+      expect(brokenEvents(t)).toHaveLength(1);
+      expect(health(t)).toEqual({ status: 'ok' });
+      // Fixed by the fixing Run's merge, before either Run's work: nothing cancelled or closed as
+      // no longer needed.
+      const filesOn = (commit: string) =>
+        git(t.repoDir, 'ls-tree', '--name-only', commit).split('\n');
+      expect(filesOn(fixed)).not.toContain('broken');
+      expect(filesOn(fixed)).not.toContain(featureOf(a));
+      expect(filesOn(fixed)).not.toContain(featureOf(b));
+      expect(git(t.repoDir, 'merge-base', brokenCommit, fixed)).toBe(brokenCommit);
+      expect(store.listEventsOfType(TARGET_REPAIR_CANCELLED_EVENT, '')).toEqual([]);
+      expect(store.listEventsOfType(TARGET_REPAIR_CLOSED_EVENT, '')).toEqual([]);
+      expect(outcomes(t, fix).at(-1)).toBe('passed');
+
+      // The first Run went on from the task it waited before, the fix merged in first; the second
+      // started from main fixed. Neither spent a rework, and both merged.
+      expect(eventsOf(t, a, 'merge.synced')[0]).toEqual({
+        target: 'main',
+        targetHead: fixed,
+        taskId: codingTask(t, a).id,
+      });
+      expect(outcomes(t, a)).toEqual([null, 'passed']);
+      expect(codingTask(t, a)).toMatchObject({ status: 'passed', retries: 0 });
+      expect(starts(t, a)).toBe(2);
+      expect(outcomes(t, b)).toEqual(['passed']);
+      expect(codingTask(t, b)).toMatchObject({ status: 'passed', retries: 0 });
+      expect(starts(t, b)).toBe(1);
+      const bBase = store.getRun(b.id).baseCommit ?? '';
+      expect(git(t.repoDir, 'merge-base', fixed, bBase)).toBe(fixed);
+      for (const run of [a, b]) {
+        expect(store.getRun(run.id).error).toBeNull();
+        expect(statuses(t, run)).not.toContain('failed');
+        expect(targetWaits(t, run)).toHaveLength(1);
+      }
+      const onMain = filesOn('main');
+      expect(onMain).toEqual(expect.arrayContaining([featureOf(a), featureOf(b)]));
+      expect(onMain).not.toContain('broken');
+
+      // The requirements: each got through at its first attempt, the one to fix main filed once.
+      expect(filed(t)).toHaveLength(1);
+      source.expectRequirements(t, [a, b], store.getRun(fix.id));
+      await source.closed(t);
+      // Told once each way, across a restart too.
+      expect(told()).toEqual(['目标分支坏了：demo', '目标分支又好了：demo']);
+      expect(leftovers(t)).toEqual([]);
+    };
+
+    describe.each(['github', 'backlog'] as const)('with requirements from %s', (name) => {
+      it('heals itself: the Runs wait, the requirement to fix main is filed and fixes it, they go on, each way told once', () =>
+        selfHeals(name, false));
+
+      it('heals itself all the same when the Master restarts while the Runs wait', () =>
+        selfHeals(name, true));
     });
   });
 });
