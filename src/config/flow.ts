@@ -2592,6 +2592,120 @@ export function diskHealthChange(
   return probe.freeBytes >= DISK_OK_FREE_BYTES ? DISK_OK_EVENT : null;
 }
 
+/** The events whether a disk is low goes by (`diskHealth`, `lowDisks`), global ones each. */
+export const DISK_HEALTH_EVENTS = [DISK_LOW_EVENT, DISK_OK_EVENT] as const;
+
+/** A disk low now: what its latest `master.disk_low` recorded, and that event's time. */
+export interface LowDisk extends DiskEventData {
+  /** When it was found low (ISO): the time of that `master.disk_low`. */
+  since: string;
+}
+
+/**
+ * The disks low now, each by the latest of its `master.disk_low` and `master.disk_ok` as
+ * `diskHealth` reads them (latest by event id whatever order `events` come in): each with what its
+ * `master.disk_low` recorded and since when, the one found low first first. An event whose data
+ * lacks a field is skipped, as if it were not there. Read from the store, so that a restarted
+ * Master holds the queue for them as the last one did.
+ */
+export function lowDisks(
+  events: readonly Pick<EventRow, 'id' | 'type' | 'data' | 'ts'>[],
+): LowDisk[] {
+  const latest = new Map<string, { id: number; low: LowDisk | null }>();
+  for (const e of events) {
+    if (e.type !== DISK_LOW_EVENT && e.type !== DISK_OK_EVENT) continue;
+    const data = diskEventData(e.data);
+    if (!data) continue;
+    const before = latest.get(data.key);
+    if (before && e.id <= before.id) continue;
+    latest.set(data.key, {
+      id: e.id,
+      low: e.type === DISK_LOW_EVENT ? { ...data, since: e.ts } : null,
+    });
+  }
+  return [...latest.values()]
+    .sort((a, b) => a.id - b.id)
+    .flatMap((disk) => (disk.low ? [disk.low] : []));
+}
+
+/**
+ * The event a queued Run records when it begins to wait for room on the disks the Master writes
+ * to (`waitsForDisk`): once per Run and time a disk is low, naming the disk. The Run's time from
+ * then until it leaves the queue, while a disk is low, is that wait's (`diskWaitSpans` in
+ * src/engine/times.ts), and what the dashboard says of it is read from it (`diskWaitData`), so
+ * that a Master restart loses nothing.
+ */
+export const DISK_WAIT_EVENT = 'run.waiting_disk';
+
+/** The data of `run.waiting_disk` (`DISK_WAIT_EVENT`): the low disk the Run waits on. */
+export interface DiskWaitEventData {
+  /** Which disk (`DiskEventData.key`): of the disks low, the one found low first. */
+  key: string;
+  /** The path whose room was measured. */
+  path: string;
+  /** Room left when the disk was found low, in bytes, as its `master.disk_low` recorded it. */
+  freeBytes: number;
+  /** Size of the disk, in bytes. */
+  totalBytes: number;
+  /** Below this, the disk is low. */
+  lowBytes: number;
+  /** The disk is fine again, and the Run goes on, from this up. */
+  okBytes: number;
+  /**
+   * When the disk was found low: the time of its `master.disk_low`, which tells one time low from
+   * the next.
+   */
+  since: string;
+  /** How many disks were low, this one included. */
+  disks: number;
+}
+
+/** `data` of `run.waiting_disk` when every field is there with its type, else null. */
+export function diskWaitData(data: Record<string, unknown>): DiskWaitEventData | null {
+  const { key, path, freeBytes, totalBytes, lowBytes, okBytes, since, disks } = data;
+  if (typeof key !== 'string' || key === '' || typeof path !== 'string') return null;
+  if (typeof since !== 'string') return null;
+  const sizes = [freeBytes, totalBytes, lowBytes, okBytes];
+  if (!sizes.every((n) => typeof n === 'number' && Number.isFinite(n) && n >= 0)) return null;
+  if (typeof disks !== 'number' || !Number.isInteger(disks) || disks < 1) return null;
+  return {
+    key,
+    path,
+    freeBytes: freeBytes as number,
+    totalBytes: totalBytes as number,
+    lowBytes: lowBytes as number,
+    okBytes: okBytes as number,
+    since,
+    disks,
+  };
+}
+
+/**
+ * Whether a queued Run waits for room on the disks rather than start: a disk the Master writes to
+ * is low (`low`, from `lowDisks`), whichever it is: the data directory, worktrees/, tmp/ and the
+ * repos are all a Run writes to, and a Run started now would most likely fail making its worktree,
+ * installing, building or logging, its money, retries and redos spent for nothing. Every queued
+ * Run waits, one that fixes its target branch or merges a remote's commit too: they need room as
+ * much. A Run already executing goes on: stopping it would lose its work. No human lets a Run
+ * through, as one does a wait for the target branch: room on the disk is what it needs, and the
+ * wait ends by itself once no disk is low (`master.disk_ok`). The engine asks it of a queued Run
+ * before anything else that holds one back but its agent's quota (`kick`).
+ */
+export function waitsForDisk(run: Pick<Run, 'status'>, low: readonly LowDisk[]): boolean {
+  return run.status === 'queued' && low.length > 0;
+}
+
+/**
+ * What a queued Run waits on while disks are low (`waitsForDisk`): the disk found low first of
+ * them, with how many are low. null when none is.
+ */
+export function diskWaitOf(low: readonly LowDisk[]): DiskWaitEventData | null {
+  const disk = low[0];
+  if (!disk) return null;
+  const { key, path, freeBytes, totalBytes, lowBytes, okBytes, since } = disk;
+  return { key, path, freeBytes, totalBytes, lowBytes, okBytes, since, disks: low.length };
+}
+
 /**
  * Days the raw output of agents (the CLI's stream: `<attempt>.jsonl` and its `.stderr` for a
  * Run's executions, `scouts/<scout>.jsonl` for a scout) is kept after the Run or scout ended. It

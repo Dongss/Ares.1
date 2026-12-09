@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import type { RunSummary, TargetWait } from '../../../src/api/types.js';
+import type { DiskWait, RunSummary, TargetWait } from '../../../src/api/types.js';
 import { setLang } from '../../../src/i18n.js';
 import {
   type AssessmentEntry,
@@ -18,6 +18,10 @@ import {
   conflictWaitText,
   difficultyText,
   discussionItems,
+  diskWaitCardText,
+  diskWaitNote,
+  diskWaitSince,
+  diskWaitText,
   eventText,
   executingOfMaxText,
   fixesTargetHint,
@@ -71,6 +75,7 @@ function run(id: string, status: RunSummary['status'], extra: Partial<RunSummary
     waitingForMaxRuns: false,
     waitingForConflict: null,
     waitingForTarget: null,
+    waitingForDisk: null,
     goal: id,
     overrides: {},
     status,
@@ -815,6 +820,80 @@ describe('waiting for a Run expected to change the same places', () => {
     expect(text).not.toMatch(/[一-鿿]/);
     const { before, after } = conflictWaitParts({ runId: 'run-1', paths: many });
     expect(`${before}${after}`).not.toMatch(/[一-鿿]/);
+  });
+});
+
+describe('waiting for room on the disks', () => {
+  afterEach(() => setLang('zh'));
+  const GiB = 1024 ** 3;
+  const now = new Date(2026, 11, 2, 14, 0, 0);
+  const since = new Date(2026, 11, 2, 13, 25, 0).toISOString();
+  const wait: DiskWait = {
+    key: '~/.ares1',
+    path: '~/.ares1',
+    freeBytes: 1.2 * GiB,
+    totalBytes: 500 * GiB,
+    lowBytes: 2 * GiB,
+    okBytes: 5 * GiB,
+    since,
+    disks: 1,
+  };
+  const event = (data: Record<string, unknown>) => ({ type: 'run.waiting_disk', data });
+
+  it('names the disk and the room it had left, and how many more are low', () => {
+    expect(diskWaitText(wait)).toBe('在等磁盘空间：~/.ares1 所在的磁盘只剩 1.20 GB');
+    expect(diskWaitText({ ...wait, disks: 3 })).toBe(
+      '在等磁盘空间：~/.ares1 所在的磁盘只剩 1.20 GB，还有 2 个磁盘也偏低',
+    );
+  });
+
+  it('says since when the disk has been low, and for how long', () => {
+    expect(diskWaitSince(wait, now)).toBe('磁盘从 13:25:00 起偏低，已经 35 分 0 秒');
+    expect(diskWaitCardText(wait, now)).toBe(
+      '在等磁盘空间：~/.ares1 所在的磁盘只剩 1.20 GB，从 13:25:00 起偏低',
+    );
+  });
+
+  it('says what the wait spares, and that the Run goes on once the disk has room again', () => {
+    const note = diskWaitNote(wait);
+    expect(note).toContain('低于 2.00 GB');
+    expect(note).toContain('不算失败，也不消耗重试和重做次数');
+    expect(note).toContain('已经在执行的 Run 照常做完');
+    expect(note).toContain('回到 5.00 GB 以上');
+  });
+
+  it('words run.waiting_disk events from their data, and no others', () => {
+    expect(eventText(event({ ...wait }))).toBe(
+      '在等磁盘空间：~/.ares1 所在的磁盘只剩 1.20 GB。这个 Run 在队列里等，不占名额，不算失败，不消耗重试和重做次数；磁盘剩余空间回到 5.00 GB 以上后自动接着做',
+    );
+    expect(eventText(event({ ...wait, since: undefined }))).toBeNull();
+    expect(eventText(event({ ...wait, freeBytes: '1 GB' }))).toBeNull();
+    expect(eventText(event({ ...wait, disks: 0 }))).toBeNull();
+    expect(eventText({ type: 'run.waiting', data: { ...wait } })).toBeNull();
+  });
+
+  it('in English', () => {
+    setLang('en');
+    const texts = [
+      diskWaitText(wait),
+      diskWaitText({ ...wait, disks: 2 }),
+      diskWaitText({ ...wait, disks: 3 }),
+      diskWaitSince(wait, now),
+      diskWaitCardText(wait, now),
+      diskWaitNote(wait),
+      eventText(event({ ...wait })),
+    ];
+    expect(texts.slice(0, 5)).toEqual([
+      'Waiting for disk space: only 1.20 GB left on the disk of ~/.ares1',
+      'Waiting for disk space: only 1.20 GB left on the disk of ~/.ares1, and 1 more disk is low',
+      'Waiting for disk space: only 1.20 GB left on the disk of ~/.ares1, and 2 more disks are low',
+      'The disk has been low since 13:25:00, for 35m 0s now',
+      'Waiting for disk space: only 1.20 GB left on the disk of ~/.ares1, low since 13:25:00',
+    ]);
+    expect(texts[6]).toBe(
+      'Waiting for disk space: only 1.20 GB left on the disk of ~/.ares1. This Run waits in the queue, taking no place: this is not a failure, and no retry or redo is used up. It goes on by itself once the disk has 5.00 GB or more left',
+    );
+    for (const text of texts) expect(text).not.toMatch(/[一-鿿]/);
   });
 });
 

@@ -4,6 +4,7 @@ import type {
   AcceptanceResultView,
   ConfigView,
   ConflictWait,
+  DiskWait,
   RateLimitedWait,
   RunDetail,
   StageServiceView,
@@ -42,6 +43,7 @@ import {
 import { api, urls } from '../lib/api.js';
 import { newBudget, suggestedBudget } from '../lib/budget.js';
 import { repoSourceOf } from '../lib/config.js';
+import { disksOutdatedBy } from '../lib/disks.js';
 import { buildFlow, stageProgress } from '../lib/flow.js';
 import {
   ACCEPTANCE_RESULT,
@@ -80,6 +82,9 @@ import {
   conflictWaitParts,
   difficultyText,
   discussionItems,
+  diskWaitNote,
+  diskWaitSince,
+  diskWaitText,
   eventText,
   ignoredCommentsText,
   issueReplyHint,
@@ -133,8 +138,9 @@ export function RunDetailPage(props: {
   // While it waits for a Run expected to change the same places, that Run merging or ending
   // (an event of that Run) ends the wait, even when this one then waits for room.
   const conflictWith = detail.data?.waitingForConflict?.runId ?? null;
-  // A queued Run waits for its repo's target branch to be fixed, or begins to, on the repos'
-  // target health events, which are no Run's (its own run.waiting_target is one of its events).
+  // A queued Run waits for its repo's target branch to be fixed, or for room on the disks, or
+  // begins to, on the repos' target health events and the disks' events, which are no Run's (its
+  // own run.waiting_target and run.waiting_disk are among its events).
   const queued = detail.data?.run.status === 'queued';
   useReloadOn(
     detail.reload,
@@ -143,7 +149,7 @@ export function RunDetailPage(props: {
       e.data.failedRunId === id ||
       (conflictWith !== null && e.runId === conflictWith) ||
       (waitsForMaxRuns && (e.type === 'run.status' || e.type === 'config.reloaded')) ||
-      (queued && targetHealthOutdatedBy(e.type)),
+      (queued && (targetHealthOutdatedBy(e.type) || disksOutdatedBy(e.type))),
   );
   // A Run with a pull request: its events tell whether and why it went back for more work. Others
   // load none.
@@ -496,6 +502,9 @@ function RunActions(props: {
       {run.status === 'queued' && props.detail.rateLimited && (
         <AgentWaitPanel wait={props.detail.rateLimited} />
       )}
+      {run.status === 'queued' && props.detail.waitingForDisk && (
+        <DiskWaitPanel wait={props.detail.waitingForDisk} />
+      )}
       {run.status === 'queued' && props.detail.waitingForTarget && (
         <TargetWaitPanel wait={props.detail.waitingForTarget} />
       )}
@@ -627,6 +636,25 @@ function ConflictWaitPanel({ wait }: { wait: ConflictWait }) {
           en: "Both Runs' assessments expect to change the same places, and working on them at once would most likely make the one that merges later conflict and rework. So this Run, already assessed, waits in the queue, taking no place and needing no human. It goes on once that Run has merged or ended, without being assessed again; meanwhile queued Runs behind it that conflict with nothing start first. Runs only wait like this with concurrency.per_repo above 1.",
         })}
       </p>
+    </div>
+  );
+}
+
+/**
+ * A queued Run that does not start while a disk the Master writes to is low on room
+ * (`RunDetail.waitingForDisk`): which disk and the room it had left, since when, leading to the
+ * Home page, where every low disk shows with its room now, and what the wait means.
+ */
+function DiskWaitPanel({ wait }: { wait: DiskWait }) {
+  // How long the disk has been low goes on counting between events.
+  useTick(30_000);
+  return (
+    <div className="panel disk-wait">
+      <h2>{diskWaitText(wait)}</h2>
+      <p>
+        <a href={href.home}>{diskWaitSince(wait)}</a>
+      </p>
+      <p>{diskWaitNote(wait)}</p>
     </div>
   );
 }

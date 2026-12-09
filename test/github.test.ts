@@ -13,6 +13,10 @@ import {
 } from '../src/backlog/iterations.js';
 import {
   acceptSplit,
+  DISK_LOW_EVENT,
+  DISK_LOW_FREE_BYTES,
+  DISK_OK_EVENT,
+  DISK_OK_FREE_BYTES,
   isAutoAcceptable,
   MAX_ITERATION_CHILDREN,
   PROPOSAL_SIZES,
@@ -2587,6 +2591,32 @@ describe('issues: scout', () => {
       spentToday: 500,
       reached: false,
     });
+  });
+
+  it('does not scout by itself while a disk is low, and does once it has room again', async () => {
+    const t = await start(config({ auto: true }));
+    t.scripts.scout = () => ({ structured: { gaps: [], proposals: [] } });
+    const GiB = 1024 ** 3;
+    const disk = {
+      key: '/data/ares1',
+      path: '/data/ares1',
+      paths: ['/data/ares1'],
+      totalBytes: 500 * GiB,
+      lowBytes: DISK_LOW_FREE_BYTES,
+      okBytes: DISK_OK_FREE_BYTES,
+    };
+    t.master.store.event(null, DISK_LOW_EVENT, { ...disk, freeBytes: 1.5 * GiB });
+    await t.master.issues.poll();
+    expect(t.master.store.listScouts()).toHaveLength(0);
+    expect(t.master.issues.status().repos[0]?.scout?.waiting?.reason).toBe(
+      '磁盘空间偏低（/data/ares1 所在的磁盘只剩 1.50 GB），等空间恢复',
+    );
+
+    t.master.store.event(null, DISK_OK_EVENT, { ...disk, freeBytes: 10 * GiB });
+    await t.master.issues.poll();
+    const [scout] = t.master.store.listScouts();
+    expect(scout?.trigger).toBe('auto');
+    await scoutDone(t, scout?.id ?? '');
   });
 
   it('does not scout while an upgrade of the Master waits', async () => {
@@ -9856,6 +9886,7 @@ describe('issues: texts', () => {
       queuedMs: 0,
       conflictWaitMs: 0,
       stoppedMs: 0,
+      diskWaitMs: 0,
       targetWaitMs: 0,
       approvalMs: 0,
       blockedMs: 0,
@@ -9938,6 +9969,13 @@ describe('issues: texts', () => {
     });
     expect(targetWait.comment).toContain('用时 60 分钟（其中 Agent 执行 10 分钟、等人 50 分钟）');
     expect(targetWait.comment).not.toContain('等目标分支修好');
+    // So is waiting for room on a disk: someone has to free it.
+    const diskWait = issueUpdate(completed, {
+      ...ctx,
+      times: { ...none, totalMs: 60 * min, agentMs: 10 * min, diskWaitMs: 50 * min },
+    });
+    expect(diskWait.comment).toContain('用时 60 分钟（其中 Agent 执行 10 分钟、等人 50 分钟）');
+    expect(diskWait.comment).not.toContain('等磁盘空间');
     // The machine asleep is a group of its own: neither the queue nor waiting for a human.
     const slept = issueUpdate(completed, {
       ...ctx,
@@ -10022,6 +10060,7 @@ describe('issues: texts', () => {
         queuedMs: 0,
         conflictWaitMs: 0,
         stoppedMs: 0,
+        diskWaitMs: 0,
         targetWaitMs: 0,
         approvalMs: 0,
         blockedMs: 0,

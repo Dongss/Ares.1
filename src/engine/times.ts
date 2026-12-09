@@ -1,16 +1,27 @@
 // How long a Run took, and how much of that the agents worked, the Run waited in the queue (for
 // any Run ahead of it, or for one it overlaps), it waited for a human (to switch work on, approve,
-// reply, resume, or fix its repo's target branch), or the machine slept. Used for the scout's
-// digest, the issue's closing comment and the Run's page on the dashboard, so that time spent
-// queued behind other Runs, with work switched off, waiting for the target branch to be fixed,
-// paused, waiting for an approval or a reply, or with the machine asleep is not read as slow
-// agents. The machine's sleeps (the global `master.slept` events) are taken out of every other
-// part first: while it slept, nothing waited for a Run, a human or an agent, it was all stopped.
-// By the same records, how much of a stretch of time the Master as a whole could work
-// (`availability`), for the stats and home pages. Pure (type imports, src/i18n.ts and
-// src/config/flow.ts only): the dashboard imports it.
+// reply, resume, free room on a disk, or fix its repo's target branch), or the machine slept. Used
+// for the scout's digest, the issue's closing comment and the Run's page on the dashboard, so that
+// time spent queued behind other Runs, with work switched off, waiting for room on a disk or for
+// the target branch to be fixed, paused, waiting for an approval or a reply, or with the machine
+// asleep is not read as slow agents. The machine's sleeps (the global `master.slept` events) are
+// taken out of every other part first: while it slept, nothing waited for a Run, a human or an
+// agent, it was all stopped. By the same records, how much of a stretch of time the Master as a
+// whole could work (`availability`), for the stats and home pages. Pure (type imports,
+// src/i18n.ts and src/config/flow.ts only): the dashboard imports it.
 
-import { TARGET_WAIT_EVENT, type TargetWaitEventData, targetWaitData } from '../config/flow.js';
+import {
+  DISK_HEALTH_EVENTS,
+  DISK_LOW_EVENT,
+  DISK_OK_EVENT,
+  DISK_WAIT_EVENT,
+  type DiskWaitEventData,
+  diskEventData,
+  diskWaitData,
+  TARGET_WAIT_EVENT,
+  type TargetWaitEventData,
+  targetWaitData,
+} from '../config/flow.js';
 import { t } from '../i18n.js';
 import type { Approval, Attempt, EventRow, Run, RunStatus } from '../store/types.js';
 
@@ -40,14 +51,23 @@ export interface RunTimes {
   /**
    * The part of those stretches in the queue while work was switched off: the Run waited for a
    * human to switch it on, not for the queue. Comes first after the sleeps: none of it counts as
-   * waiting for the target branch to be fixed or for a Run it overlaps either.
+   * waiting for room on a disk, for the target branch to be fixed or for a Run it overlaps either.
    */
   stoppedMs: number;
   /**
+   * The part of those stretches in the queue spent waiting for room on the disks
+   * (`diskWaitSpans`, while a disk was low: `diskLows`): a disk the Master writes to was low, so
+   * the Run waited rather than fail for want of room. Told apart after the time stopped and
+   * before the waits for the target branch and for a Run it overlaps: while a disk was low, no
+   * queued Run started, whatever else it waited for.
+   */
+  diskWaitMs: number;
+  /**
    * The part of those stretches in the queue spent waiting for the repo's target branch to be
    * fixed (`targetWaitSpans`): it was broken by itself, so the Run waited rather than fail the
-   * same way. Told apart after the time stopped and before the wait for a Run it overlaps: while
-   * both, the Run waited for the branch, which no Run ahead of it could get past either.
+   * same way. Told apart after the time stopped and the wait for room on a disk, and before the
+   * wait for a Run it overlaps: while both, the Run waited for the branch, which no Run ahead of
+   * it could get past either.
    */
   targetWaitMs: number;
   /** Approvals that were decided, each from asked to decided. */
@@ -77,6 +97,13 @@ export interface GlobalTimeRecords {
   workSwitches?: readonly WorkSwitch[];
   /** Every time the machine slept (the global `master.slept` events). None means it never did. */
   sleeps?: readonly SleepSpan[];
+  /**
+   * The stretches a disk the Master writes to was low (`diskLowSpans`, from the global
+   * `master.disk_low` and `master.disk_ok` events). A Run's waits for room on the disks count only
+   * within them: a Run still queued once no disk is low waits for something else. None given, they
+   * count as recorded, until the Run left the queue.
+   */
+  diskLows?: readonly DiskLowSpan[];
 }
 
 /** What a Run's times are worked out from: its records as the store has them. */
@@ -99,7 +126,16 @@ export interface SleepSpan {
   to: string;
 }
 
-/** A Run's event, as `runTimes`, `conflictWaitSpans` and `targetWaitSpans` read it. */
+/** A disk was low from `from` (ISO) to `to`; null while it still is. */
+export interface DiskLowSpan {
+  from: string;
+  to: string | null;
+}
+
+/**
+ * A Run's event, as `runTimes`, `conflictWaitSpans`, `diskWaitSpans` and `targetWaitSpans` read
+ * it.
+ */
 type RunEvent = Pick<EventRow, 'id' | 'ts' | 'type' | 'data'>;
 
 /**
@@ -186,12 +222,53 @@ export interface TargetWaitSpan extends TargetWaitEventData {
  * both, read from the store, so a restart loses nothing.
  */
 export function targetWaitSpans(events: readonly RunEvent[]): TargetWaitSpan[] {
-  const waits: TargetWaitSpan[] = [];
-  let current: Omit<TargetWaitSpan, 'toId' | 'to'> | null = null;
+  return recordedWaits(events, TARGET_WAIT_EVENT, targetWaitData);
+}
+
+/**
+ * A wait for room on the disks that a Run's events recorded: the low disk it waited on, as its
+ * `run.waiting_disk` event recorded it (`diskWaitData`), and how long.
+ */
+export interface DiskWaitSpan extends DiskWaitEventData {
+  /** The id and the time of the `run.waiting_disk` event the wait began with. */
+  fromId: number;
+  from: string;
+  /**
+   * The id and the time of the event the wait ended with; Infinity and null while the Run is
+   * still in the queue since.
+   */
+  toId: number;
+  to: string | null;
+}
+
+/**
+ * The waits for room on the disks that a Run's events recorded, oldest first. Each begins with its
+ * `run.waiting_disk` event and lasts until the Run leaves the queue (its next `run.status` event
+ * other than `queued`) or records another such wait (its next `run.waiting_disk`, for a disk
+ * found low later). An event whose data cannot be read ends the wait before it and begins none.
+ * What tells whether a queued Run recorded its wait already (the last span, while `to` is null),
+ * and, within the stretches a disk was low (`diskLows`), what `runTimes` counts as `diskWaitMs`.
+ */
+export function diskWaitSpans(events: readonly RunEvent[]): DiskWaitSpan[] {
+  return recordedWaits(events, DISK_WAIT_EVENT, diskWaitData);
+}
+
+/**
+ * The waits of one kind that a Run's events recorded, oldest first: each from its event of `type`
+ * (its data as `read` reads it) until the Run leaves the queue or records another of them; one
+ * whose data `read` cannot read begins none.
+ */
+function recordedWaits<D extends object>(
+  events: readonly RunEvent[],
+  type: string,
+  read: (data: Record<string, unknown>) => D | null,
+): (D & { fromId: number; from: string; toId: number; to: string | null })[] {
+  const waits: (D & { fromId: number; from: string; toId: number; to: string | null })[] = [];
+  let current: (D & { fromId: number; from: string }) | null = null;
   for (const e of [...events].sort((a, b) => a.id - b.id)) {
-    if (e.type === TARGET_WAIT_EVENT) {
+    if (e.type === type) {
       if (current) waits.push({ ...current, toId: e.id, to: e.ts });
-      const data = targetWaitData(e.data);
+      const data = read(e.data);
       current = data ? { ...data, fromId: e.id, from: e.ts } : null;
     } else if (current && e.type === 'run.status' && e.data.status !== 'queued') {
       waits.push({ ...current, toId: e.id, to: e.ts });
@@ -200,6 +277,35 @@ export function targetWaitSpans(events: readonly RunEvent[]): TargetWaitSpan[] {
   }
   if (current) waits.push({ ...current, toId: Number.POSITIVE_INFINITY, to: null });
   return waits;
+}
+
+/**
+ * The stretches each disk was low, from the global `master.disk_low` and `master.disk_ok` events
+ * (in the order of their ids, whatever order `events` come in): from a disk's `master.disk_low`
+ * until its next `master.disk_ok`, one still low with `to` null. A `master.disk_low` while the disk
+ * is low already, or a `master.disk_ok` while it is not, changes nothing; an event whose data
+ * cannot be read (`diskEventData`) is left out. Stretches of different disks may overlap.
+ */
+export function diskLowSpans(
+  events: readonly Pick<EventRow, 'id' | 'type' | 'ts' | 'data'>[],
+): DiskLowSpan[] {
+  const spans: DiskLowSpan[] = [];
+  const open = new Map<string, DiskLowSpan>();
+  for (const e of [...events].sort((a, b) => a.id - b.id)) {
+    if (e.type !== DISK_LOW_EVENT && e.type !== DISK_OK_EVENT) continue;
+    const key = diskEventData(e.data)?.key;
+    if (key === undefined) continue;
+    const low = open.get(key);
+    if (e.type === DISK_LOW_EVENT && !low) {
+      const span: DiskLowSpan = { from: e.ts, to: null };
+      open.set(key, span);
+      spans.push(span);
+    } else if (e.type === DISK_OK_EVENT && low) {
+      low.to = e.ts;
+      open.delete(key);
+    }
+  }
+  return spans;
 }
 
 const span = (from: string, to: string) => Math.max(0, Date.parse(to) - Date.parse(from));
@@ -266,8 +372,8 @@ function switchedOffMs(
 }
 
 /**
- * The stretches of a Run's waits (conflict or target), merged; one not over yet lasts on and on,
- * so that it covers whatever stretch in the queue it is counted within.
+ * The stretches of a Run's waits (conflict, disk or target), or of the disks low, merged; one not
+ * over yet lasts on and on, so that it covers whatever stretch in the queue it is counted within.
  */
 function waitStretches(waits: readonly { from: string; to: string | null }[]): Stretch[] {
   return merged(
@@ -275,6 +381,13 @@ function waitStretches(waits: readonly { from: string; to: string | null }[]): S
       from: Date.parse(w.from),
       to: w.to === null ? Number.POSITIVE_INFINITY : Date.parse(w.to),
     })),
+  );
+}
+
+/** The time that is within both `a` and `b`, merged. */
+function overlap(a: readonly Stretch[], b: readonly Stretch[]): Stretch[] {
+  return merged(
+    a.flatMap((x) => b.map((y) => ({ from: Math.max(x.from, y.from), to: Math.min(x.to, y.to) }))),
   );
 }
 
@@ -345,19 +458,29 @@ export function runTimes(
   // status change into it, so the next status change (a retry, a reply to the discussion,
   // termination) ends it. Of each stretch in the queue, the sleeps are left out first; of the time
   // awake, what passed with work switched off is told apart next: a paused or running Run is not
-  // held up by the switch, so only queueing is. Of the rest, what passed within a wait for the
-  // target branch to be fixed (`targetWaitSpans`) is told apart, and then what passed within a
-  // wait for a Run it overlaps (`conflictWaitSpans`) outside those: no time is in two parts.
+  // held up by the switch, so only queueing is. Of the rest, what passed within a wait for room on
+  // the disks (`diskWaitSpans`) while a disk was low (`diskLows`) is told apart, then what passed
+  // within a wait for the target branch to be fixed (`targetWaitSpans`) outside those, and then
+  // what passed within a wait for a Run it overlaps (`conflictWaitSpans`) outside both: no time is
+  // in two parts.
   const switches = records.workSwitches ?? [];
   const events = [...records.events].sort((a, b) => a.id - b.id);
+  const recordedDiskWaits = waitStretches(diskWaitSpans(events));
+  const diskWaits = records.diskLows
+    ? overlap(recordedDiskWaits, waitStretches(records.diskLows))
+    : recordedDiskWaits;
   const targetWaits = waitStretches(targetWaitSpans(events));
   const conflictWaits = waitStretches(conflictWaitSpans(events));
-  // The time awake outside the waits for the target branch: what a wait for a Run it overlaps
-  // may still have.
-  const outsideTargetWaits: Length = (from, to) =>
-    awake(from, to) - insideMs(from, to, targetWaits, awake);
+  // The time awake outside the waits for room: what a wait for the target branch may still have.
+  const outsideDiskWaits: Length = (from, to) =>
+    awake(from, to) - insideMs(from, to, diskWaits, awake);
+  // The time awake outside the waits for room and for the target branch: what a wait for a Run it
+  // overlaps may still have.
+  const outsideDiskAndTargetWaits: Length = (from, to) =>
+    outsideDiskWaits(from, to) - insideMs(from, to, targetWaits, outsideDiskWaits);
   let queuedMs = 0;
   let conflictWaitMs = 0;
+  let diskWaitMs = 0;
   let targetWaitMs = 0;
   let stoppedMs = 0;
   let pausedMs = 0;
@@ -376,18 +499,20 @@ export function runTimes(
         const to = Date.parse(e.ts);
         const queued = awake(from, to);
         const stopped = Math.min(queued, switchedOffMs(from, to, switches, awake));
+        const forDisk = Math.min(queued - stopped, waitedMs(from, to, diskWaits, switches, awake));
         const forTarget = Math.min(
-          queued - stopped,
-          waitedMs(from, to, targetWaits, switches, awake),
+          queued - stopped - forDisk,
+          waitedMs(from, to, targetWaits, switches, outsideDiskWaits),
         );
         const forConflict = Math.min(
-          queued - stopped - forTarget,
-          waitedMs(from, to, conflictWaits, switches, outsideTargetWaits),
+          queued - stopped - forDisk - forTarget,
+          waitedMs(from, to, conflictWaits, switches, outsideDiskAndTargetWaits),
         );
         stoppedMs += stopped;
+        diskWaitMs += forDisk;
         targetWaitMs += forTarget;
         conflictWaitMs += forConflict;
-        queuedMs += queued - stopped - forTarget - forConflict;
+        queuedMs += queued - stopped - forDisk - forTarget - forConflict;
       } else if (status === 'paused') pausedMs += awakeBetween(since, e.ts);
       const next = e.data.status;
       status = typeof next === 'string' ? (next as RunStatus) : null;
@@ -407,6 +532,7 @@ export function runTimes(
     queuedMs,
     conflictWaitMs,
     stoppedMs,
+    diskWaitMs,
     targetWaitMs,
     approvalMs,
     blockedMs,
@@ -419,18 +545,20 @@ export function runTimes(
  * The store's reads `storedRunTimes` needs. Declared here rather than taking the store's type,
  * so that this file does not pull the store (and node:sqlite) into the dashboard.
  */
-export interface RunRecordReader {
+export interface RunRecordReader extends GlobalEventReader<'id' | 'type' | 'ts' | 'data'> {
   listRunAttempts(runId: string): RunRecords['attempts'];
   listApprovals(runId: string): RunRecords['approvals'];
   listEvents(runId: string): RunRecords['events'];
+}
+
+/** The store's read of global events, with the fields `K` of each. */
+export interface GlobalEventReader<K extends keyof EventRow> {
   /** Global events of the type, in the order they were recorded. */
-  listGlobalEventsOfType(type: string): readonly Pick<EventRow, 'ts' | 'data'>[];
+  listGlobalEventsOfType(type: string): readonly Pick<EventRow, K>[];
 }
 
 /** Every time the work switch was turned on or off, from the store's global events. */
-export function workSwitchesOf(
-  store: Pick<RunRecordReader, 'listGlobalEventsOfType'>,
-): WorkSwitch[] {
+export function workSwitchesOf(store: GlobalEventReader<'ts' | 'data'>): WorkSwitch[] {
   // Recorded by the store's setWorking with whether work is now on.
   return store
     .listGlobalEventsOfType('master.working')
@@ -442,7 +570,7 @@ export function workSwitchesOf(
  * src/host/sleep-watch.ts). One without a time that can be read at either end, or that ends no
  * later than it began, is left out.
  */
-export function sleepsOf(store: Pick<RunRecordReader, 'listGlobalEventsOfType'>): SleepSpan[] {
+export function sleepsOf(store: GlobalEventReader<'ts' | 'data'>): SleepSpan[] {
   return store.listGlobalEventsOfType('master.slept').flatMap((e) => {
     const { from, to } = e.data;
     return typeof from === 'string' && typeof to === 'string' && Date.parse(to) > Date.parse(from)
@@ -451,11 +579,23 @@ export function sleepsOf(store: Pick<RunRecordReader, 'listGlobalEventsOfType'>)
   });
 }
 
+/**
+ * The stretches a disk was low, from the store's global `master.disk_low` and `master.disk_ok`
+ * events (recorded by src/host/disk-watch.ts; `diskLowSpans`).
+ */
+export function diskLowsOf(store: GlobalEventReader<'id' | 'type' | 'ts' | 'data'>): DiskLowSpan[] {
+  return diskLowSpans(DISK_HEALTH_EVENTS.flatMap((type) => store.listGlobalEventsOfType(type)));
+}
+
 /** The global records every Run's times go by, each read once from the store. */
 export function globalTimeRecordsOf(
-  store: Pick<RunRecordReader, 'listGlobalEventsOfType'>,
+  store: GlobalEventReader<'id' | 'type' | 'ts' | 'data'>,
 ): Required<GlobalTimeRecords> {
-  return { workSwitches: workSwitchesOf(store), sleeps: sleepsOf(store) };
+  return {
+    workSwitches: workSwitchesOf(store),
+    sleeps: sleepsOf(store),
+    diskLows: diskLowsOf(store),
+  };
 }
 
 /**
@@ -548,6 +688,7 @@ export function runTimePartLabels(): Record<RunTimePart, string> {
       queuedMs: '排队',
       conflictWaitMs: '错开等待',
       stoppedMs: '停工',
+      diskWaitMs: '等磁盘空间',
       targetWaitMs: '等目标分支修好',
       approvalMs: '等审批',
       blockedMs: '卡住等人',
@@ -559,6 +700,7 @@ export function runTimePartLabels(): Record<RunTimePart, string> {
       queuedMs: 'Queued',
       conflictWaitMs: 'Waiting for an overlapping Run',
       stoppedMs: 'Work switched off',
+      diskWaitMs: 'Waiting for disk space',
       targetWaitMs: 'Waiting for the target branch to be fixed',
       approvalMs: 'Awaiting approval',
       blockedMs: 'Stuck, waiting for a human',
@@ -577,8 +719,8 @@ export function runTimeParts(times: RunTimes): [label: string, ms: number][] {
 /**
  * The coarser groups a Run's time is told in on the issue's closing comment: the agents' work,
  * the queue (waiting for other Runs, whether any ahead of it or one it overlaps), everything
- * spent waiting for a human (the target branch to be fixed among it), and the machine asleep,
- * when nothing could go on, which is neither.
+ * spent waiting for a human (room on a disk and the target branch to be fixed among it), and the
+ * machine asleep, when nothing could go on, which is neither.
  */
 export type RunTimeGroup = 'agent' | 'queue' | 'human' | 'asleep';
 
@@ -593,6 +735,9 @@ export const RUN_TIME_PART_GROUP: Record<RunTimePart, RunTimeGroup> = {
   conflictWaitMs: 'queue',
   // Waiting for a human to switch work on again.
   stoppedMs: 'human',
+  // Waiting for someone to free room on a disk: no Run started while one was low, and the agents
+  // were not even started.
+  diskWaitMs: 'human',
   // Waiting for someone else to fix the target branch: not for a Run ahead of it, which could not
   // get past the broken branch either, and not slow agents, which were not even started.
   targetWaitMs: 'human',

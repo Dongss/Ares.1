@@ -35,15 +35,21 @@ import {
   changeRequestTerms,
   chooseStageAgent,
   conflictBlocker,
+  DISK_HEALTH_EVENTS,
+  DISK_WAIT_EVENT,
+  type DiskWaitEventData,
   deliversByPr,
   discussionReplyWait,
+  diskWaitOf,
   humanAskedToTry,
   knownQuotaWait,
   LEFTOVER_WORKSPACE_EVENTS,
   type LeftoverWorkspaceReason,
+  type LowDisk,
   leftoverRunTmpDirs,
   leftoverWorkspaces,
   levelRank,
+  lowDisks,
   outcomesInARow,
   plansStage,
   type QuotaWaiting,
@@ -78,6 +84,7 @@ import {
   targetRepairObsolete,
   targetWaitLifted,
   UNREACHABLE_WAIT,
+  waitsForDisk,
   waitsForMaxRuns,
   waitsForTargetFix,
 } from '../config/flow.js';
@@ -269,7 +276,7 @@ import {
   taskPrompt,
 } from './prompts.js';
 import { AgentQuotas } from './quota.js';
-import { conflictWaitSpans, targetWaitSpans } from './times.js';
+import { conflictWaitSpans, diskWaitSpans, targetWaitSpans } from './times.js';
 
 export interface EngineDeps {
   store: Store;
@@ -1187,7 +1194,11 @@ export class Engine {
    * repo's target branch is broken by itself is passed by until the branch is fixed or a human
    * lets it through (`waitsForTarget`): it would fail the same way; not one that fixes the branch.
    * The wait is recorded once (`run.waiting_target`), and recording `repo.target_fixed` kicks
-   * again.
+   * again. Before even that, while a disk the Master writes to is low, every queued Run is passed
+   * by (`waitsForDisk`), one that fixes its target branch too: it would most likely fail for want
+   * of room. Executing Runs go on. The wait is recorded once per Run and disk found low
+   * (`run.waiting_disk`), and the Master kicks again when a disk is recorded fine again
+   * (`master.disk_ok`).
    */
   kick(): void {
     clearTimeout(this.limitTimer);
@@ -1221,6 +1232,8 @@ export class Engine {
       }
       return healths.get(repoId) ?? null;
     };
+    // The disks low now, from their events read once a round, and only with a Run to ask it of.
+    let low: LowDisk[] | undefined;
     for (const run of queued) {
       // Started meanwhile by a kick from a listener of an earlier launch's status event.
       if (this.active.has(run.id)) continue;
@@ -1229,6 +1242,8 @@ export class Engine {
         wake = Math.min(wake ?? until, until);
         continue;
       }
+      low ??= this.lowDisksNow();
+      if (this.waitsForRoom(run, low)) continue;
       if (this.waitsForTarget(run, healthOf(run.repoId))) continue;
       // The total is reached: nothing more starts until an executing Run ends (or the limit is
       // raised), which kicks again; a lower limit stops none of those executing. The Runs after
@@ -1420,8 +1435,8 @@ export class Engine {
    * many Runs execute across every repo, and it is not waiting for its agent's quota or API.
    */
   waitingForMaxRuns(run: Run): boolean {
-    // It waits for its target branch first: room would not start it.
-    if (this.waitingForTarget(run)) return false;
+    // It waits for room on the disks or for its target branch first: room would not start it.
+    if (this.waitingForDisk(run) || this.targetWaiting(run)) return false;
     return waitsForMaxRuns(
       run,
       this.rateLimited(run) !== null,
@@ -1437,9 +1452,47 @@ export class Engine {
    * execution slot and in the total, like any queued Run).
    */
   waitingForConflict(run: Run): ConflictBlock | null {
-    // One waiting for its target branch is passed by for that first (`kick`).
-    if (run.status !== 'queued' || this.waitingForTarget(run)) return null;
+    // One waiting for room on the disks or for its target branch is passed by for that first
+    // (`kick`).
+    if (run.status !== 'queued' || this.waitingForDisk(run) || this.targetWaiting(run)) {
+      return null;
+    }
     return this.conflictWith(run, this.slotOf(run));
+  }
+
+  /**
+   * A queued Run that `kick` passes by for room on the disks (`waitsForDisk`): the disk found low
+   * first of those low now, the room it had left then and since when, with how many disks are
+   * low. null when it does not wait for it: no disk is low, or it is not queued; nor while it
+   * waits for its agent's quota or API (`rateLimited`), which `kick` looks at first.
+   */
+  waitingForDisk(run: Run): DiskWaitEventData | null {
+    if (run.status !== 'queued' || this.rateLimited(run) !== null) return null;
+    const low = this.lowDisksNow();
+    return waitsForDisk(run, low) ? diskWaitOf(low) : null;
+  }
+
+  /** The disks low now (`lowDisks`), from their events in the store. */
+  private lowDisksNow(): LowDisk[] {
+    return lowDisks(DISK_HEALTH_EVENTS.flatMap((type) => this.store.listGlobalEventsOfType(type)));
+  }
+
+  /**
+   * Whether `kick` passes the queued Run by for room on the disks (`waitsForDisk`, `low` the disks
+   * low this round). The wait is recorded (`run.waiting_disk`) when it begins: once per Run and
+   * disk found low, as the Run's own events tell (`diskWaitSpans`: its latest wait has not ended
+   * and is for the same disk and time found low), so that a Master that restarted records it no
+   * second time. Another disk found low meanwhile records nothing more; the first one fine again
+   * while the other is still low, a wait for that one.
+   */
+  private waitsForRoom(run: Run, low: readonly LowDisk[]): boolean {
+    const wait = waitsForDisk(run, low) ? diskWaitOf(low) : null;
+    if (!wait) return false;
+    const last = diskWaitSpans(this.store.listEventsFromLast(run.id, DISK_WAIT_EVENT)).at(-1);
+    if (!last || last.to !== null || last.key !== wait.key || last.since !== wait.since) {
+      this.store.event(run.id, DISK_WAIT_EVENT, { ...wait });
+    }
+    return true;
   }
 
   /**
@@ -1447,9 +1500,18 @@ export class Engine {
    * the repo, the commit the branch was found broken on, the phase and the command that broke it,
    * and since when. null when it does not wait for it (any more): the branch is not broken, a
    * human let the Run through (`targetWaitLifted`), or it is not queued; nor while it waits for
-   * its agent's quota or API (`rateLimited`), which `kick` looks at first.
+   * its agent's quota or API (`rateLimited`), or for room on the disks (`waitingForDisk`), which
+   * `kick` looks at first.
    */
   waitingForTarget(run: Run): TargetWaitEventData | null {
+    return this.waitingForDisk(run) ? null : this.targetWaiting(run);
+  }
+
+  /**
+   * `waitingForTarget` whether the Run waits for room on the disks or not: what it waits on for
+   * its target branch, once the disks have room again if they have not now.
+   */
+  private targetWaiting(run: Run): TargetWaitEventData | null {
     if (run.status !== 'queued' || this.rateLimited(run) !== null) return null;
     const repo = this.store.findRepo(run.repoId);
     if (!repo) return null;
@@ -3339,7 +3401,8 @@ export class Engine {
    * the code host), passed on `commit`, the branch's new head (for phase ci, its CI passed there),
    * with when it was first found broken (`targetBrokenStart`), whatever other commands were found
    * failing since, the phase it was broken in (`broken.phase`, which its notification goes by),
-   * and how many queued Runs of the repo were waiting for it (`waitingForTarget`).
+   * and how many queued Runs of the repo were waiting for it (`targetWaiting`: those waiting for
+   * room on the disks too).
    * Not recorded when the repo's health changed meanwhile: found fixed already, or broken
    * otherwise since (a Run's recheck recorded another `repo.target_broken`), of which the recheck
    * says nothing. Returns what it recorded and the repo's unfinished Runs that fix its target
@@ -3370,7 +3433,7 @@ export class Engine {
       // The Runs that go on with the fix: those waiting for it, as the dashboard says they do.
       const waiting = this.store
         .queuedRuns()
-        .filter((r) => r.repoId === repo.id && this.waitingForTarget(r) !== null).length;
+        .filter((r) => r.repoId === repo.id && this.targetWaiting(r) !== null).length;
       const data: TargetFixedEventData = {
         repo: repo.name,
         commit,

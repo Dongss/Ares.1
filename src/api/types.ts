@@ -2,7 +2,13 @@
 // Type declarations only: the dashboard imports this file, so it must not pull in Node modules.
 
 import type { AgentEvent } from '../adapters/types.js';
-import type { TargetCi, TargetCiCheck, TargetHealth, TargetRepairState } from '../config/flow.js';
+import type {
+  DiskWaitEventData,
+  TargetCi,
+  TargetCiCheck,
+  TargetHealth,
+  TargetRepairState,
+} from '../config/flow.js';
 import type {
   AgentConfig,
   AgentEntry,
@@ -441,6 +447,8 @@ export type RunSummary = Omit<Run, 'template'> & {
   waitingForConflict: ConflictWait | null;
   /** As on GET /api/runs/:id: the Run waits for its repo's target branch to be fixed. */
   waitingForTarget: TargetWait | null;
+  /** As on GET /api/runs/:id: the Run waits for room on a disk the Master writes to. */
+  waitingForDisk: DiskWait | null;
 };
 
 /** GET /api/runs/:id */
@@ -513,9 +521,18 @@ export interface RunDetail {
    * (`repo.target_fixed`), from the task it stopped before when a task's verify command found the
    * branch broken. A human lets it through once by pausing and resuming it (`targetWaitLifted`);
    * cancelling works as for any Run. null when it does not wait for it, nor while it waits for its
-   * agent (`rateLimited`). Read from the events, so it holds across a Master restart.
+   * agent (`rateLimited`) or for room on the disks (`waitingForDisk`). Read from the events, so it
+   * holds across a Master restart.
    */
   waitingForTarget: TargetWait | null;
+  /**
+   * The Run is queued and does not start because a disk the Master writes to is low on room
+   * (`waitsForDisk` in src/config/flow.ts): it would most likely fail making its worktree,
+   * installing, building or logging. It goes on by itself once no disk is low (`master.disk_ok`).
+   * null when no disk is low, nor while it waits for its agent (`rateLimited`). Read from the
+   * events, so it holds across a Master restart.
+   */
+  waitingForDisk: DiskWait | null;
   /**
    * The Run failed and its issue is redone as a new Run, at this time at the earliest (ISO;
    * `redoDueAt`): the wait after a failure doubles with each attempt. Later when today's
@@ -609,6 +626,13 @@ export interface ConflictWait {
   runId: string;
   paths: string[];
 }
+
+/**
+ * What a queued Run waits on while disks the Master writes to are low (`diskWaitOf` in
+ * src/config/flow.ts): the disk found low first of them, the room its `master.disk_low` found
+ * left, the marks, since when, and how many disks are low.
+ */
+export type DiskWait = DiskWaitEventData;
 
 /**
  * What a queued Run waits on while its repo's target branch is broken by itself, as the repo's

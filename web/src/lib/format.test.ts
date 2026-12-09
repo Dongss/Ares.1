@@ -98,6 +98,7 @@ describe('format helpers', () => {
       queuedMs: 0,
       conflictWaitMs: 0,
       stoppedMs: 0,
+      diskWaitMs: 0,
       targetWaitMs: 0,
       approvalMs: 0,
       blockedMs: 0,
@@ -121,6 +122,7 @@ describe('format helpers', () => {
         blockedMs: 40_000,
         approvalMs: 2 * MIN,
         stoppedMs: 5 * MIN,
+        diskWaitMs: 0,
         targetWaitMs: 0,
         conflictWaitMs: 0,
         queuedMs: 12,
@@ -185,6 +187,36 @@ describe('format helpers', () => {
         expect(texts).toEqual([
           'Agent work 10m 0s',
           'Waiting for the target branch to be fixed 50m 0s',
+        ]);
+        for (const text of texts) expect(text).not.toMatch(/[一-鿿]/);
+      } finally {
+        setLang('zh');
+      }
+    });
+
+    it('shows the wait for disk space on its own, apart from the queue and the agents', () => {
+      const times = {
+        ...none,
+        totalMs: 60 * MIN,
+        agentMs: 10 * MIN,
+        queuedMs: 5 * MIN,
+        diskWaitMs: 45 * MIN,
+      };
+      expect(runTimePartTexts(times)).toEqual([
+        'Agent 执行 10 分 0 秒',
+        '排队 5 分 0 秒',
+        '等磁盘空间 45 分 0 秒',
+      ]);
+      expect(formatRunTime({ createdAt, finishedAt: at(60) }, times)).toBe(
+        '1 小时 0 分（Agent 执行 10 分 0 秒、排队 5 分 0 秒、等磁盘空间 45 分 0 秒）',
+      );
+      setLang('en');
+      try {
+        const texts = runTimePartTexts(times);
+        expect(texts).toEqual([
+          'Agent work 10m 0s',
+          'Queued 5m 0s',
+          'Waiting for disk space 45m 0s',
         ]);
         for (const text of texts) expect(text).not.toMatch(/[一-鿿]/);
       } finally {

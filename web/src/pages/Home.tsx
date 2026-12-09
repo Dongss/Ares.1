@@ -69,6 +69,7 @@ import {
 import { href } from '../lib/router.js';
 import {
   conflictWaitText,
+  diskWaitCardText,
   fixesTargetHint,
   fixesTargetLabel,
   maxRunsWaitText,
@@ -484,7 +485,8 @@ function queueExtra(run: RunSummary, rank: number | undefined, maxRuns: number |
     !run.rateLimited &&
     !run.waitingForMaxRuns &&
     !run.waitingForConflict &&
-    !run.waitingForTarget
+    !run.waitingForTarget &&
+    !run.waitingForDisk
   ) {
     return <div className="run-card-note">{place}</div>;
   }
@@ -494,6 +496,9 @@ function queueExtra(run: RunSummary, rank: number | undefined, maxRuns: number |
       <div className="run-card-note-title">{place}</div>
       {run.rateLimited && (
         <div className="run-card-note-detail">{rateLimitText(run.rateLimited)}</div>
+      )}
+      {run.waitingForDisk && (
+        <div className="run-card-note-detail">{diskWaitCardText(run.waitingForDisk)}</div>
       )}
       {run.waitingForTarget && (
         <div className="run-card-note-detail">{targetWaitText(run.waitingForTarget)}</div>

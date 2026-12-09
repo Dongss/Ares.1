@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { lowDiskScoutText } from '../src/backlog/scouting.js';
 import {
   DISK_CHECK_MS,
   DISK_LOW_EVENT,
@@ -10,6 +11,10 @@ import {
   diskEventData,
   diskHealth,
   diskHealthChange,
+  diskWaitData,
+  diskWaitOf,
+  lowDisks,
+  waitsForDisk,
 } from '../src/config/flow.js';
 import { homePaths } from '../src/config/load.js';
 import { DiskWatch, diskPaths, realDiskProbe } from '../src/host/disk-watch.js';
@@ -130,6 +135,100 @@ describe('diskHealth and diskHealthChange', () => {
     expect(diskHealthChange(low, { freeBytes: DISK_OK_FREE_BYTES - 1 })).toBeNull();
     expect(diskHealthChange(low, { freeBytes: DISK_OK_FREE_BYTES })).toBe(DISK_OK_EVENT);
     expect(DISK_OK_FREE_BYTES).toBeGreaterThan(DISK_LOW_FREE_BYTES);
+  });
+});
+
+describe('lowDisks, waitsForDisk and the wait a queued Run records', () => {
+  const data = (key: string, freeBytes = GiB) => ({
+    key,
+    path: key,
+    paths: [key, `${key}/worktrees`],
+    freeBytes,
+    totalBytes: 100 * GiB,
+    lowBytes: DISK_LOW_FREE_BYTES,
+    okBytes: DISK_OK_FREE_BYTES,
+  });
+  const ev = (id: number, type: string, d: Record<string, unknown>, ts = `T${id}`) =>
+    ({ id, type, data: d, ts }) satisfies Pick<EventRow, 'id' | 'type' | 'data' | 'ts'>;
+
+  it('lists the disks low now, the one found low first first, as diskHealth reads each', () => {
+    expect(lowDisks([])).toEqual([]);
+    const events = [
+      ev(1, DISK_LOW_EVENT, data('/a')),
+      ev(2, DISK_LOW_EVENT, data('/b', 2)),
+      ev(3, DISK_OK_EVENT, data('/a', 6 * GiB)),
+      ev(4, 'master.slept', { key: '/c' }),
+      ev(5, DISK_LOW_EVENT, data('/a', 3)),
+      // Its data lacks a field: as if it were not there.
+      ev(6, DISK_OK_EVENT, { key: '/b' }),
+    ];
+    expect(lowDisks(events)).toEqual([
+      { ...data('/b', 2), since: 'T2' },
+      { ...data('/a', 3), since: 'T5' },
+    ]);
+    // By id, whatever order they come in.
+    expect(lowDisks([...events].reverse())).toEqual(lowDisks(events));
+    for (const key of ['/a', '/b', '/c']) {
+      expect(lowDisks(events).some((d) => d.key === key)).toBe(diskHealth(events, key).low);
+    }
+    expect(lowDisks([...events, ev(7, DISK_OK_EVENT, data('/b', 9 * GiB))])).toEqual([
+      { ...data('/a', 3), since: 'T5' },
+    ]);
+  });
+
+  it('holds every queued Run while a disk is low, and none that is not queued', () => {
+    const low = lowDisks([ev(1, DISK_LOW_EVENT, data('/a'))]);
+    expect(waitsForDisk({ status: 'queued' }, low)).toBe(true);
+    expect(waitsForDisk({ status: 'queued' }, [])).toBe(false);
+    for (const status of ['running', 'paused', 'blocked', 'waiting_approval'] as const) {
+      expect(waitsForDisk({ status }, low)).toBe(false);
+    }
+  });
+
+  it('waits on the disk found low first, counting the disks low', () => {
+    expect(diskWaitOf([])).toBeNull();
+    const low = lowDisks([
+      ev(1, DISK_LOW_EVENT, data('/b', 2)),
+      ev(2, DISK_LOW_EVENT, data('/a', 3)),
+    ]);
+    const wait = diskWaitOf(low);
+    expect(wait).toEqual({
+      key: '/b',
+      path: '/b',
+      freeBytes: 2,
+      totalBytes: 100 * GiB,
+      lowBytes: DISK_LOW_FREE_BYTES,
+      okBytes: DISK_OK_FREE_BYTES,
+      since: 'T1',
+      disks: 2,
+    });
+    // What run.waiting_disk records reads back the same; a field missing, not at all.
+    expect(diskWaitData({ ...wait })).toEqual(wait);
+    expect(diskWaitData({ ...wait, since: undefined })).toBeNull();
+    expect(diskWaitData({ ...wait, key: '' })).toBeNull();
+    expect(diskWaitData({ ...wait, okBytes: -1 })).toBeNull();
+    expect(diskWaitData({ ...wait, disks: 1.5 })).toBeNull();
+    expect(diskWaitData({})).toBeNull();
+  });
+
+  it("words the automatic scout's wait, in either language", () => {
+    const low = lowDisks([
+      ev(1, DISK_LOW_EVENT, data('/data', 1.5 * GiB)),
+      ev(2, DISK_LOW_EVENT, data('/repos')),
+    ]);
+    expect(lowDiskScoutText(low.slice(0, 1))).toBe(
+      '磁盘空间偏低（/data 所在的磁盘只剩 1.50 GB），等空间恢复',
+    );
+    expect(lowDiskScoutText(low)).toBe(
+      '磁盘空间偏低（/data 所在的磁盘只剩 1.50 GB，还有 1 个磁盘也偏低），等空间恢复',
+    );
+    setLang('en');
+    const texts = [lowDiskScoutText(low.slice(0, 1)), lowDiskScoutText(low)];
+    expect(texts).toEqual([
+      'Low on disk space (only 1.50 GB left on the disk of /data); waiting for room',
+      'Low on disk space (only 1.50 GB left on the disk of /data, and 1 more disk is low); waiting for room',
+    ]);
+    for (const text of texts) expect(text).not.toMatch(/[一-鿿]/);
   });
 });
 

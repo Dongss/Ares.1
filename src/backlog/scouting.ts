@@ -16,8 +16,11 @@ import {
 import type { ProposalSourceStatus } from '../api/types.js';
 import {
   autoAcceptsL,
+  DISK_HEALTH_EVENTS,
   ITERATION_OPEN_STATUSES,
+  type LowDisk,
   limitedScout,
+  lowDisks,
   type ScoutAgentState,
   scoutAgentChoice,
   scoutAgentsWait,
@@ -101,6 +104,28 @@ export function scoutLimitedText(
 /** Error of a scout whose agent could not reach its API and gave no error of its own. */
 export const scoutUnreachableText = () =>
   t({ zh: '侦察的 Agent 连不上 API', en: "The scout's agent could not reach its API" });
+
+/**
+ * Why the automatic scout waits while disks are low (`low`, from `lowDisks`, the one found low
+ * first first): 「磁盘空间偏低（~/.ares1 所在的磁盘只剩 1.20 GB），等空间恢复」, the room its
+ * `master.disk_low` found left; with more disks low, how many besides.
+ */
+export function lowDiskScoutText(low: readonly Pick<LowDisk, 'path' | 'freeBytes'>[]): string {
+  const [first] = low;
+  if (!first) return '';
+  const free = `${(first.freeBytes / 1024 ** 3).toFixed(2)} GB`;
+  const others = low.length - 1;
+  if (others === 0) {
+    return t({
+      zh: `磁盘空间偏低（${first.path} 所在的磁盘只剩 ${free}），等空间恢复`,
+      en: `Low on disk space (only ${free} left on the disk of ${first.path}); waiting for room`,
+    });
+  }
+  return t({
+    zh: `磁盘空间偏低（${first.path} 所在的磁盘只剩 ${free}，还有 ${others} 个磁盘也偏低），等空间恢复`,
+    en: `Low on disk space (only ${free} left on the disk of ${first.path}, and ${others} more ${others === 1 ? 'disk is' : 'disks are'} low); waiting for room`,
+  });
+}
 
 /** Why an automatic scout does not start now; `until`: it may start after that time. */
 export interface ScoutWait {
@@ -445,7 +470,8 @@ export class Scouting {
    * itself when there is nothing to do: the repo has no Run that goes on by itself and no
    * requirement waiting to be redone (see splitUnfinishedRuns), the proposals that hold it back
    * (`holdingProposals`) and the Runs stuck waiting for a human are fewer than max_proposals
-   * together, the day's budget is not spent, the configured interval since the last scout has
+   * together, no disk the Master writes to is low on room and the day's budget is not spent
+   * (`autoScoutHeld`), the configured interval since the last scout has
    * passed, it is not backing off after scouts that found nothing or failed (see scoutBackoff:
    * the wait doubles with each such scout in a row, and ends once a scout files a proposal or the
    * target branch gets a new commit), and it is not waiting for the quota of an agent that ran
@@ -507,14 +533,19 @@ export class Scouting {
 
   /**
    * What holds the automatic scout of the repo back now, whatever its Runs and scouts: the Master
-   * waiting to upgrade, or today's automatic spending at its limit; null when neither does. Asked
-   * before an automatic scout starts (`autoScoutWaiting`) and before it goes on with a fallback
-   * agent (`scoutWithFallbacks`).
+   * waiting to upgrade, a disk the Master writes to low on room (`lowDisks`: its worktree, its log
+   * and the Runs its proposals become would most likely fail for want of room, as queued Runs wait
+   * for it), or today's automatic spending at its limit; null when none does. Asked before an
+   * automatic scout starts (`autoScoutWaiting`) and before it goes on with a fallback agent
+   * (`scoutWithFallbacks`). A scout started by hand is held by none of them.
    */
   private autoScoutHeld(repo: Repo, cfg: ProposalSourceConfig): ScoutWait | null {
     if (this.deps.engine.held) {
       return { reason: t({ zh: '等 Master 升级', en: 'Waiting for the Master to upgrade' }) };
     }
+    const store = this.deps.store;
+    const low = lowDisks(DISK_HEALTH_EVENTS.flatMap((type) => store.listGlobalEventsOfType(type)));
+    if (low.length > 0) return { reason: lowDiskScoutText(low) };
     if (overBudget(this.deps.store, repo, cfg)) {
       return {
         reason: t({
@@ -767,10 +798,10 @@ export class Scouting {
    * the limit ends `rate_limited` as ever. The repo stays being scouted throughout (`entry`), so no
    * other scout of it starts in between. Without fallback agents, a limit ends it. An automatic
    * scout goes on only as a new automatic one would start: not once the work switch is off (the
-   * sources start one only while it is on), the Master waits to upgrade or today's automatic
-   * spending reached its limit (`autoScoutHeld`); it ends at the limit then, and the automatic
-   * scout starts with the next agent once nothing holds it. A scout started by hand is held by
-   * none of them when it starts, and goes on all the same.
+   * sources start one only while it is on), the Master waits to upgrade, a disk is low on room or
+   * today's automatic spending reached its limit (`autoScoutHeld`); it ends at the limit then, and
+   * the automatic scout starts with the next agent once nothing holds it. A scout started by hand
+   * is held by none of them when it starts, and goes on all the same.
    */
   private async scoutWithFallbacks<C extends ProposalSourceConfig>(
     source: ProposalSource<C>,

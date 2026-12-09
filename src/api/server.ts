@@ -1721,6 +1721,7 @@ export function createApi(deps: ApiDeps): Hono {
       waitingForMaxRuns: engine.waitingForMaxRuns(run),
       waitingForConflict: engine.waitingForConflict(run),
       waitingForTarget: engine.waitingForTarget(run),
+      waitingForDisk: engine.waitingForDisk(run),
       redoAt: redoAt === null ? null : new Date(redoAt).toISOString(),
     } satisfies RunDetail);
   });
@@ -2205,5 +2206,6 @@ function summarizeRun(store: Store, engine: Engine, run: ReturnType<Store['getRu
     waitingForMaxRuns: engine.waitingForMaxRuns(run),
     waitingForConflict: engine.waitingForConflict(run),
     waitingForTarget: engine.waitingForTarget(run),
+    waitingForDisk: engine.waitingForDisk(run),
   };
 }

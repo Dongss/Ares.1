@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   availability,
   conflictWaitSpans,
+  diskLowSpans,
+  diskWaitSpans,
   globalTimeRecordsOf,
   groupedTimeParts,
   minutes,
@@ -88,6 +90,7 @@ describe('runTimes', () => {
       queuedMs: (5 + 3 + 1 + 2) * MIN,
       conflictWaitMs: 0,
       stoppedMs: 0,
+      diskWaitMs: 0,
       targetWaitMs: 0,
       approvalMs: 60 * MIN,
       blockedMs: 20 * MIN + 3 * MIN,
@@ -162,6 +165,7 @@ describe('runTimes', () => {
       queuedMs: 0,
       conflictWaitMs: 0,
       stoppedMs: 0,
+      diskWaitMs: 0,
       targetWaitMs: 0,
       approvalMs: 0,
       blockedMs: 0,
@@ -730,6 +734,160 @@ describe('runTimes', () => {
       });
     });
   });
+
+  describe('waiting for room on the disks', () => {
+    const none = { attempts: [], approvals: [] };
+    const waiting = (min: number, data: Record<string, unknown> = {}) =>
+      event('run.waiting_disk', min, {
+        key: '/home/me/.ares1',
+        path: '/home/me/.ares1',
+        freeBytes: 1024 ** 3,
+        totalBytes: 500 * 1024 ** 3,
+        lowBytes: 2 * 1024 ** 3,
+        okBytes: 5 * 1024 ** 3,
+        since: at(min),
+        disks: 1,
+        ...data,
+      });
+    const targetWaiting = (min: number) =>
+      event('run.waiting_target', min, {
+        repo: 'acme/app',
+        commit: 'c0ffee',
+        phase: 'setup',
+        command: 'npm ci',
+        since: at(min),
+      });
+    const finished = { createdAt: at(0), finishedAt: at(50) };
+    const sum = (times: ReturnType<typeof runTimes>) =>
+      times.queuedMs +
+      times.stoppedMs +
+      times.diskWaitMs +
+      times.targetWaitMs +
+      times.conflictWaitMs +
+      times.sleptMs;
+
+    it('tells the wait apart from the queue while the disk was low, not after', () => {
+      // Queued from 0, held back from 10 as a disk was low until 30; started at 40, behind
+      // another Run once the disk had room again.
+      const events = [waiting(10), status('running', 40), status('completed', 50)];
+      const times = runTimes(finished, {
+        ...none,
+        events,
+        diskLows: [{ from: at(10), to: at(30) }],
+      });
+      expect(times).toMatchObject({ queuedMs: 20 * MIN, diskWaitMs: 20 * MIN, agentMs: 0 });
+      expect(sum(times)).toBe(40 * MIN);
+      // Without the stretches the disks were low, the wait lasts until the Run left the queue.
+      expect(runTimes(finished, { ...none, events })).toMatchObject({
+        queuedMs: 10 * MIN,
+        diskWaitMs: 30 * MIN,
+      });
+      // A disk still low: the wait lasts until the Run left the queue.
+      expect(
+        runTimes(finished, { ...none, events, diskLows: [{ from: at(8), to: null }] }),
+      ).toMatchObject({ queuedMs: 10 * MIN, diskWaitMs: 30 * MIN });
+    });
+
+    it('counts no time a disk was low that the Run did not record waiting for', () => {
+      const events = [status('running', 40), status('completed', 50)];
+      expect(
+        runTimes(finished, { ...none, events, diskLows: [{ from: at(10), to: at(30) }] }),
+      ).toMatchObject({ queuedMs: 40 * MIN, diskWaitMs: 0 });
+    });
+
+    it('ends the wait when the Run leaves the queue, and does not count a wait not over', () => {
+      // Paused while waiting at 15, resumed into the queue at 25 waiting for nothing.
+      const events = [
+        waiting(5),
+        status('paused', 15),
+        status('queued', 25),
+        status('running', 30),
+        status('completed', 50),
+      ];
+      expect(runTimes(finished, { ...none, events })).toMatchObject({
+        queuedMs: 5 * MIN + 5 * MIN,
+        diskWaitMs: 10 * MIN,
+        pausedMs: 10 * MIN,
+      });
+      expect(runTimes(created, { ...none, events: [waiting(5)] })).toMatchObject({
+        queuedMs: 0,
+        diskWaitMs: 0,
+      });
+    });
+
+    it('takes the sleeps out first, then the time stopped, which counts as stopped', () => {
+      const events = [waiting(5), status('running', 40), status('completed', 50)];
+      // Low from 5 to 35; work switched off from 10 to 15, the machine asleep from 20 to 25.
+      const times = runTimes(finished, {
+        ...none,
+        events,
+        workSwitches: [
+          { ts: at(10), on: false },
+          { ts: at(15), on: true },
+        ],
+        sleeps: [{ from: at(20), to: at(25) }],
+        diskLows: [{ from: at(5), to: at(35) }],
+      });
+      expect(times).toMatchObject({
+        queuedMs: 10 * MIN,
+        stoppedMs: 5 * MIN,
+        diskWaitMs: 20 * MIN,
+        sleptMs: 5 * MIN,
+      });
+      expect(sum(times)).toBe(40 * MIN);
+    });
+
+    it('counts the time also spent waiting for the target branch or a Run as the disk wait', () => {
+      // Waiting for the target branch from 5 and for run-a from 8, both until 40; a disk was low
+      // from 10 to 20, the Run waiting for it.
+      const events = [
+        status('running', 0),
+        targetWaiting(5),
+        status('queued', 5),
+        event('run.waiting_conflict', 8, { blockedBy: 'run-a', paths: ['src/a.ts'] }),
+        waiting(10),
+        status('running', 40),
+        status('completed', 50),
+      ];
+      const times = runTimes(finished, {
+        ...none,
+        events,
+        diskLows: [{ from: at(10), to: at(20) }],
+      });
+      expect(times).toMatchObject({
+        queuedMs: 0,
+        diskWaitMs: 10 * MIN,
+        // From 5 to 10, and from 20 to 40 once the disk had room again.
+        targetWaitMs: 25 * MIN,
+        conflictWaitMs: 0,
+      });
+      expect(sum(times)).toBe(35 * MIN);
+      // Only waiting for run-a besides: the time outside the disk wait is its.
+      const conflictOnly = [
+        status('running', 0),
+        event('run.waiting_conflict', 5, { blockedBy: 'run-a', paths: ['src/a.ts'] }),
+        status('queued', 5),
+        waiting(10),
+        status('running', 40),
+        status('completed', 50),
+      ];
+      const split = runTimes(finished, {
+        ...none,
+        events: conflictOnly,
+        diskLows: [{ from: at(10), to: at(20) }],
+      });
+      expect(split).toMatchObject({ queuedMs: 0, diskWaitMs: 10 * MIN, conflictWaitMs: 25 * MIN });
+      expect(sum(split)).toBe(35 * MIN);
+    });
+
+    it('takes no time from the queue for a wait whose data cannot be read', () => {
+      const events = [waiting(5, { key: '' }), status('running', 40), status('completed', 50)];
+      expect(runTimes(finished, { ...none, events })).toMatchObject({
+        queuedMs: 40 * MIN,
+        diskWaitMs: 0,
+      });
+    });
+  });
 });
 
 describe('targetWaitSpans', () => {
@@ -910,21 +1068,140 @@ describe('sleepsOf', () => {
     ]);
   });
 
-  it('reads the work switch and the sleeps once each, for every Run', () => {
+  it('reads the work switch, the sleeps and the disks low once each, for every Run', () => {
     const types: string[] = [];
+    const disk = {
+      key: '/home',
+      path: '/home',
+      paths: ['/home'],
+      freeBytes: 1,
+      totalBytes: 10,
+      lowBytes: 2,
+      okBytes: 5,
+    };
     const global = globalTimeRecordsOf({
       listGlobalEventsOfType: (type) => {
         types.push(type);
-        return type === 'master.slept'
-          ? [{ ts: at(5), data: { from: at(1), to: at(4) } }]
-          : [{ ts: at(0), data: { on: false } }];
+        if (type === 'master.slept') {
+          return [{ id: 2, type, ts: at(5), data: { from: at(1), to: at(4) } }];
+        }
+        if (type === 'master.disk_low') return [{ id: 3, type, ts: at(6), data: disk }];
+        if (type === 'master.disk_ok') return [{ id: 4, type, ts: at(9), data: disk }];
+        return [{ id: 1, type, ts: at(0), data: { on: false } }];
       },
     });
-    expect(types.sort()).toEqual(['master.slept', 'master.working']);
+    expect(types.sort()).toEqual([
+      'master.disk_low',
+      'master.disk_ok',
+      'master.slept',
+      'master.working',
+    ]);
     expect(global).toEqual({
       workSwitches: [{ ts: at(0), on: false }],
       sleeps: [{ from: at(1), to: at(4) }],
+      diskLows: [{ from: at(6), to: at(9) }],
     });
+  });
+});
+
+describe('diskLowSpans', () => {
+  let id = 0;
+  const disk = (key: string) => ({
+    key,
+    path: key,
+    paths: [key],
+    freeBytes: 1,
+    totalBytes: 10,
+    lowBytes: 2,
+    okBytes: 5,
+  });
+  const event = (type: string, min: number, data: Record<string, unknown>) => ({
+    id: ++id,
+    type,
+    ts: at(min),
+    data,
+  });
+
+  it("gives each disk's stretches low, by the order of the events, one still low open", () => {
+    const aLow = event('master.disk_low', 1, disk('/a'));
+    const bLow = event('master.disk_low', 3, disk('/b'));
+    // Found low again while low, or fine while not: nothing changes.
+    const aAgain = event('master.disk_low', 4, disk('/a'));
+    const aOk = event('master.disk_ok', 6, disk('/a'));
+    const aOkAgain = event('master.disk_ok', 7, disk('/a'));
+    const aLowLater = event('master.disk_low', 10, disk('/a'));
+    // Its data cannot be read: left out.
+    const bOkUnread = event('master.disk_ok', 11, { key: '/b' });
+    const other = event('master.slept', 12, { from: at(11), to: at(12) });
+    expect(diskLowSpans([aLowLater, other, bOkUnread, aOkAgain, aOk, aAgain, bLow, aLow])).toEqual([
+      { from: at(1), to: at(6) },
+      { from: at(3), to: null },
+      { from: at(10), to: null },
+    ]);
+  });
+
+  it('is none without a disk found low', () => {
+    expect(diskLowSpans([event('master.disk_ok', 1, disk('/a'))])).toEqual([]);
+  });
+});
+
+describe('diskWaitSpans', () => {
+  let id = 0;
+  const event = (type: string, min: number, data: Record<string, unknown> = {}) => ({
+    id: ++id,
+    type,
+    ts: at(min),
+    data,
+  });
+  const low = {
+    key: '/home',
+    path: '/home',
+    freeBytes: 1024,
+    totalBytes: 4096,
+    lowBytes: 2048,
+    okBytes: 3072,
+    since: at(1),
+    disks: 1,
+  };
+
+  it('gives each wait and the disk it waited on, until the Run leaves the queue or waits anew', () => {
+    const first = event('run.waiting_disk', 2, low);
+    // Another disk found low while the first was fine again.
+    const second = event('run.waiting_disk', 9, { ...low, key: '/data', since: at(8) });
+    const running = event('run.status', 12, { status: 'running' });
+    const requeued = event('run.status', 20, { status: 'queued' });
+    const third = event('run.waiting_disk', 21, { ...low, since: at(20) });
+    expect(diskWaitSpans([third, requeued, running, second, first])).toEqual([
+      { ...low, fromId: first.id, from: at(2), toId: second.id, to: at(9) },
+      {
+        ...low,
+        key: '/data',
+        since: at(8),
+        fromId: second.id,
+        from: at(9),
+        toId: running.id,
+        to: at(12),
+      },
+      {
+        ...low,
+        since: at(20),
+        fromId: third.id,
+        from: at(21),
+        toId: Number.POSITIVE_INFINITY,
+        to: null,
+      },
+    ]);
+  });
+
+  it('starts no wait from an event whose data cannot be read, but ends the one before', () => {
+    const events = [
+      event('run.waiting_disk', 1, low),
+      event('run.waiting_disk', 2, { ...low, since: undefined }),
+      event('run.waiting_disk', 3, { ...low, disks: 0 }),
+      event('run.status', 4, { status: 'running' }),
+    ];
+    expect(diskWaitSpans(events).map((w) => [w.from, w.to])).toEqual([[at(1), at(2)]]);
+    expect(diskWaitSpans([event('run.waiting_target', 1, low)])).toEqual([]);
   });
 });
 
@@ -1089,6 +1366,7 @@ describe('time texts', () => {
       approvalMs: 3,
       stoppedMs: 6,
       targetWaitMs: 9,
+      diskWaitMs: 10,
       conflictWaitMs: 7,
       queuedMs: 2,
       agentMs: 1,
@@ -1100,6 +1378,7 @@ describe('time texts', () => {
       ['排队', 2],
       ['错开等待', 7],
       ['停工', 6],
+      ['等磁盘空间', 10],
       ['等目标分支修好', 9],
       ['等审批', 3],
       ['卡住等人', 4],
@@ -1116,6 +1395,7 @@ describe('grouped time parts', () => {
     queuedMs: 20,
     conflictWaitMs: 7000000,
     stoppedMs: 600000,
+    diskWaitMs: 10000000000,
     targetWaitMs: 900000000,
     approvalMs: 300,
     blockedMs: 4000,
@@ -1132,13 +1412,13 @@ describe('grouped time parts', () => {
   });
 
   it('lists the agents, the queue, the waiting for a human and the machine asleep, in order', () => {
-    // Waiting for an overlapping Run is waiting in the queue, for another Run; waiting for the
-    // target branch to be fixed is waiting for a human, not the queue; the machine asleep is
-    // neither the queue nor waiting for a human.
+    // Waiting for an overlapping Run is waiting in the queue, for another Run; waiting for room on
+    // a disk or the target branch to be fixed is waiting for a human, not the queue; the machine
+    // asleep is neither the queue nor waiting for a human.
     expect(groupedTimeParts(times)).toEqual([
       ['Agent 执行', 1],
       ['排队', 20 + 7000000],
-      ['等人', 600000 + 900000000 + 300 + 4000 + 50000],
+      ['等人', 600000 + 10000000000 + 900000000 + 300 + 4000 + 50000],
       ['机器睡眠', 80000000],
     ]);
   });
@@ -1146,6 +1426,11 @@ describe('grouped time parts', () => {
   it('puts the wait for the target branch to be fixed with the waits for a human', () => {
     expect(RUN_TIME_PART_GROUP.targetWaitMs).toBe('human');
     expect(runTimePartLabels().targetWaitMs).toBe('等目标分支修好');
+  });
+
+  it('puts the wait for room on a disk with the waits for a human', () => {
+    expect(RUN_TIME_PART_GROUP.diskWaitMs).toBe('human');
+    expect(runTimePartLabels().diskWaitMs).toBe('等磁盘空间');
   });
 
   it('names the agents, the queue and the machine asleep as their parts are named', () => {
@@ -1158,11 +1443,16 @@ describe('grouped time parts', () => {
   it('adds up to the parts of the time', () => {
     const sum = (list: [string, number][]) => list.reduce((s, [, ms]) => s + ms, 0);
     expect(sum(groupedTimeParts(times))).toBe(sum(runTimeParts(times)));
-    // A human group is waiting for work to be switched on, the target branch to be fixed,
-    // approvals, replies to a block and resumes.
+    // A human group is waiting for work to be switched on, room on a disk, the target branch to be
+    // fixed, approvals, replies to a block and resumes.
     const human = groupedTimeParts(times).find(([label]) => label === '等人')?.[1];
     expect(human).toBe(
-      times.stoppedMs + times.targetWaitMs + times.approvalMs + times.blockedMs + times.pausedMs,
+      times.stoppedMs +
+        times.diskWaitMs +
+        times.targetWaitMs +
+        times.approvalMs +
+        times.blockedMs +
+        times.pausedMs,
     );
   });
 });
@@ -1178,6 +1468,7 @@ describe('time texts in English', () => {
       queuedMs: 3 * MIN,
       conflictWaitMs: 4 * MIN,
       stoppedMs: 50 * MIN,
+      diskWaitMs: 20 * MIN,
       targetWaitMs: 30 * MIN,
       approvalMs: 2 * MIN,
       blockedMs: 0,
@@ -1189,6 +1480,7 @@ describe('time texts in English', () => {
       'Queued 3 min',
       'Waiting for an overlapping Run 4 min',
       'Work switched off 50 min',
+      'Waiting for disk space 20 min',
       'Waiting for the target branch to be fixed 30 min',
       'Awaiting approval 2 min',
       'Machine asleep 600 min',
@@ -1196,7 +1488,7 @@ describe('time texts in English', () => {
     expect(timeParts(groupedTimeParts(times))).toEqual([
       'Agent work 40 min',
       'Queued 7 min',
-      'Waiting for a human 82 min',
+      'Waiting for a human 102 min',
       'Machine asleep 600 min',
     ]);
     expect(groupedTimeParts(times).map(([label]) => label)).toEqual([
@@ -1211,6 +1503,7 @@ describe('time texts in English', () => {
     setLang('en');
     const labels = Object.values(runTimePartLabels());
     expect(labels).toContain('Work switched off');
+    expect(labels).toContain('Waiting for disk space');
     expect(labels).toContain('Waiting for the target branch to be fixed');
     expect(labels).toContain('Machine asleep');
     for (const label of labels) expect(label).not.toMatch(/[一-鿿]/);

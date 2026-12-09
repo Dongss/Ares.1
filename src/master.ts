@@ -31,6 +31,8 @@ import { saveRepoSource, watcherDeps } from './config/edit.js';
 import { agentEditDeps, saveAgent } from './config/edit-agents.js';
 import {
   type Backoff,
+  DISK_LOW_EVENT,
+  DISK_OK_EVENT,
   type RateLimitWait,
   requirementSource,
   targetBranchMovedBy,
@@ -348,7 +350,15 @@ export class Master {
     if (e.type === 'repo.target_fixed' && typeof e.data.repo === 'string') {
       this.closeTargetRepairs(e.data.repo);
     }
+    // A disk found low: the queued Runs record their wait for room now, not at the next kick. Fine
+    // again: they start now. Not before the engine recovered the Runs the last Master left, which
+    // it kicks for once done.
+    if ((e.type === DISK_LOW_EVENT || e.type === DISK_OK_EVENT) && this.engineStarted) {
+      this.engine.kick();
+    }
   };
+  /** The engine recovered the Runs the last Master left (`Engine.start`): it may be kicked. */
+  private engineStarted = false;
   /** The sweeps of leftover service containers: `close` kills their docker call and waits. */
   private readonly containerSweeps = new StoppableWork();
   /** The `sweepServiceContainers` in progress; a second call joins it. */
@@ -752,6 +762,9 @@ export class Master {
     // A look now, in the background (a slow disk holds nothing up), then every DISK_CHECK_MS.
     diskWatch.start();
     await engine.start();
+    // A disk found low or fine again kicks the engine from now on: its start kicked once done, by
+    // the disks' events recorded until then.
+    master.engineStarted = true;
     // Before the polls, which may start scouts: the scouts the last Master left are put to rest.
     await scouting.start();
     await issues.start({ poll: opts.pollIssues !== false });

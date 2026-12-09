@@ -1,5 +1,6 @@
 import type {
   ConflictWait,
+  DiskWait,
   RateLimitedWait,
   RepoSourceView,
   RunDetail,
@@ -11,8 +12,10 @@ import { brandTitle } from '../../../src/brand.js';
 import {
   type AgentSelection,
   changeRequestTerms,
+  DISK_WAIT_EVENT,
   difficultyMeanings,
   discussionReplyWait,
+  diskWaitData,
   RAW_LOG_KEEP_DAYS,
   runPlatform as runPlatformOf,
   runRawLogsExpired,
@@ -62,6 +65,7 @@ import {
 import {
   blockKindText,
   containerProblemKind,
+  formatBytes,
   formatMinutes,
   formatSpan,
   formatTime,
@@ -943,6 +947,80 @@ function targetWaitEventText(data: Record<string, unknown>): string | null {
 }
 
 /**
+ * 「在等磁盘空间：~/.ares1 所在的磁盘只剩 1.20 GB」: why a queued Run waits when `waitingForDisk`
+ * (or its `run.waiting_disk` event says): a disk the Master writes to is low, with the room found
+ * left when it was found low; with more disks low, how many besides.
+ */
+export function diskWaitText(wait: Pick<DiskWait, 'path' | 'freeBytes' | 'disks'>): string {
+  const free = formatBytes(wait.freeBytes);
+  const others = wait.disks - 1;
+  if (others < 1) {
+    return t({
+      zh: `在等磁盘空间：${wait.path} 所在的磁盘只剩 ${free}`,
+      en: `Waiting for disk space: only ${free} left on the disk of ${wait.path}`,
+    });
+  }
+  return t({
+    zh: `在等磁盘空间：${wait.path} 所在的磁盘只剩 ${free}，还有 ${others} 个磁盘也偏低`,
+    en: `Waiting for disk space: only ${free} left on the disk of ${wait.path}, and ${others} more ${others === 1 ? 'disk is' : 'disks are'} low`,
+  });
+}
+
+/**
+ * 「磁盘从 12-07 09:30 起偏低，已经 1 小时 5 分」: since when the disk a Run waits on
+ * (`waitingForDisk`) has been low.
+ */
+export function diskWaitSince(wait: Pick<DiskWait, 'since'>, now = new Date()): string {
+  const since = formatTime(wait.since, now);
+  const lasted = formatSpan(wait.since, null, now.getTime());
+  return t({
+    zh: `磁盘从 ${since} 起偏低，已经 ${lasted}`,
+    en: `The disk has been low since ${since}, for ${lasted} now`,
+  });
+}
+
+/**
+ * `diskWaitText` with since when the disk has been low, on the queued Run's card: 「在等磁盘空间：
+ * ~/.ares1 所在的磁盘只剩 1.20 GB，从 09:30 起偏低」.
+ */
+export function diskWaitCardText(
+  wait: Pick<DiskWait, 'path' | 'freeBytes' | 'disks' | 'since'>,
+  now = new Date(),
+): string {
+  const since = formatTime(wait.since, now);
+  return t({
+    zh: `${diskWaitText(wait)}，从 ${since} 起偏低`,
+    en: `${diskWaitText(wait)}, low since ${since}`,
+  });
+}
+
+/**
+ * What a Run waiting for room on the disks (`waitingForDisk`) means, and how it ends: by itself,
+ * once the disk has `okBytes` left again; nothing a human does to the Run lets it through.
+ */
+export function diskWaitNote(wait: Pick<DiskWait, 'lowBytes' | 'okBytes'>): string {
+  const low = formatBytes(wait.lowBytes);
+  const ok = formatBytes(wait.okBytes);
+  return t({
+    zh: `Master 写的磁盘（数据目录、worktrees/、tmp/ 和各仓库）有一个剩余空间低于 ${low}；现在开工，这个 Run 多半会在建工作目录、安装依赖、构建或写日志时因为空间不够而失败，白白花钱，还要消耗重试和重做次数。所以所有排队的 Run 都先不开始：它在队列里等，不占名额，不算失败，也不消耗重试和重做次数。已经在执行的 Run 照常做完。请清理这个磁盘（不用的文件、包管理器和构建的缓存等）；剩余空间回到 ${ok} 以上时，Master 记下空间恢复，这个 Run 自动接着做。`,
+    en: `A disk the Master writes to (its data directory, worktrees/, tmp/ and the repos) has less than ${low} left; started now, this Run would most likely fail for want of room making its working directory, installing, building or writing logs, spending money and using up its retries and redos for nothing. So no queued Run starts: this one waits in the queue, taking no place: this is not a failure, and no retry or redo is used up. Runs already executing go on to the end. Free up room on the disk (unused files, the caches of package managers and builds); once it has ${ok} or more left, the Master records it has room again and this Run goes on by itself.`,
+  });
+}
+
+/**
+ * The words of a `run.waiting_disk` event, from its data (`diskWaitData`): what the Run waits for,
+ * and that it goes on by itself. null when its data cannot be read.
+ */
+function diskWaitEventText(data: Record<string, unknown>): string | null {
+  const wait = diskWaitData(data);
+  if (!wait) return null;
+  return t({
+    zh: `${diskWaitText(wait)}。这个 Run 在队列里等，不占名额，不算失败，不消耗重试和重做次数；磁盘剩余空间回到 ${formatBytes(wait.okBytes)} 以上后自动接着做`,
+    en: `${diskWaitText(wait)}. This Run waits in the queue, taking no place: this is not a failure, and no retry or redo is used up. It goes on by itself once the disk has ${formatBytes(wait.okBytes)} or more left`,
+  });
+}
+
+/**
  * 「执行中 2 / 上限 3」: how many Runs execute across all repos (`executing`) against config.yaml's
  * `concurrency.max_runs`; `allRepos` when the list shows one repo only, so the count is not
  * taken for that repo's.
@@ -1657,6 +1735,10 @@ export function eventText(
   }
   if (event.type === TARGET_WAIT_EVENT) {
     const text = targetWaitEventText(event.data);
+    if (text !== null) return text;
+  }
+  if (event.type === DISK_WAIT_EVENT) {
+    const text = diskWaitEventText(event.data);
     if (text !== null) return text;
   }
   if (event.type === 'run.blocked' && event.data.kind === 'environment') {

@@ -17,9 +17,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FakeAdapter, type FakeContext, type FakeOutcome } from '../src/adapters/fake.js';
 import { AGENT_GH_TOKEN, AGENT_GITLAB_TOKEN } from '../src/adapters/process.js';
 import type { AgentAdapter } from '../src/adapters/types.js';
+import type { RunDetail, RunSummary } from '../src/api/types.js';
 import { defaultSelfDevYaml } from '../src/config/defaults.js';
 import {
   backoffMs,
+  DISK_LOW_EVENT,
+  DISK_LOW_FREE_BYTES,
+  DISK_OK_EVENT,
+  DISK_OK_FREE_BYTES,
+  DISK_WAIT_EVENT,
   RATE_LIMIT_WAIT,
   REDO_BACKOFF_MAX_HOURS,
   rateLimitDelayMs,
@@ -40,7 +46,7 @@ import {
   TASK_REPORT_JSON_SCHEMA,
 } from '../src/engine/contracts.js';
 import { AGENT_RETRY_BACKOFF, attemptEventsPath, InvalidStateError } from '../src/engine/engine.js';
-import { targetWaitSpans } from '../src/engine/times.js';
+import { storedRunTimes, targetWaitSpans } from '../src/engine/times.js';
 import {
   codeBlock,
   LABELS,
@@ -75,7 +81,9 @@ import {
   type FakeDocker,
   FakeGitHub,
   FakeGitLab,
+  fakeDiskProbe,
   fakeDocker,
+  GiB,
   git,
   type Harness,
   type HarnessOptions,
@@ -6448,6 +6456,174 @@ ${platform === 'gitlab' ? '      issues_repo: grp/sub/demo\n' : ''}      templat
         expect(leftovers(t)).toEqual([]);
       });
     });
+  });
+});
+
+describe('engine: a disk low on room', () => {
+  const NO_GATE = { stages: { merge: { gate: false } } };
+  const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  /** The Run's `run.waiting_disk` events. */
+  const diskWaits = (t: Harness, run: Run) =>
+    t.master.store.listEvents(run.id).filter((e) => e.type === DISK_WAIT_EVENT);
+  const status = (t: Harness, run: Run) => t.master.store.getRun(run.id).status;
+  /** A Master whose disks are looked at only when the test asks, with the probe it gave. */
+  const withDisks = async (config?: string) => {
+    const disks = fakeDiskProbe();
+    h = await harness({ config, master: { diskProbe: disks.probe } });
+    return { t: h, disks };
+  };
+  /** The disk has `freeBytes` left, and the Master looks at it. */
+  const look = async (t: Harness, disks: ReturnType<typeof fakeDiskProbe>, freeBytes: number) => {
+    disks.room(freeBytes);
+    await t.master.diskWatch.check();
+  };
+
+  it('keeps a Run queued while a disk is low, records the wait once, starts it once there is room', async () => {
+    const { t, disks } = await withDisks();
+    await look(t, disks, GiB);
+    const [low] = t.master.store.listGlobalEventsOfType(DISK_LOW_EVENT);
+    if (!low) throw new Error('the disk was not recorded low');
+
+    const run = t.master.engine.createRun({
+      repo: 'demo',
+      template: 'dev',
+      goal: '添加 feature.txt',
+      overrides: NO_GATE,
+    });
+    // Created and kicked: passed by, its wait recorded at once.
+    expect(status(t, run)).toBe('queued');
+    expect(diskWaits(t, run).map((e) => e.data)).toEqual([
+      {
+        key: t.home,
+        path: t.home,
+        freeBytes: GiB,
+        totalBytes: 500 * GiB,
+        lowBytes: DISK_LOW_FREE_BYTES,
+        okBytes: DISK_OK_FREE_BYTES,
+        since: low.ts,
+        disks: 1,
+      },
+    ]);
+    expect(t.master.engine.waitingForDisk(t.master.store.getRun(run.id))).toEqual(
+      diskWaits(t, run)[0]?.data,
+    );
+    // Kicked again and again, and looked at again between the marks: still queued, the wait
+    // recorded no second time, no agent started.
+    t.master.engine.kick();
+    t.master.engine.kick();
+    await look(t, disks, 3 * GiB);
+    await delay(30);
+    expect(status(t, run)).toBe('queued');
+    expect(diskWaits(t, run)).toHaveLength(1);
+    expect(t.fake.calls).toHaveLength(0);
+    const queued = t.master.store.getRun(run.id);
+    expect(t.master.engine.waitingForTarget(queued)).toBeNull();
+    expect(t.master.engine.waitingForMaxRuns(queued)).toBe(false);
+    expect(t.master.engine.waitingForConflict(queued)).toBeNull();
+    // The API says so too, the Run's page and the list on the Home page alike.
+    const detail = (await (await t.master.app.request(`/api/runs/${run.id}`)).json()) as RunDetail;
+    expect(detail.waitingForDisk).toMatchObject({ key: t.home, freeBytes: GiB, disks: 1 });
+    const list = (await (await t.master.app.request('/api/runs')).json()) as RunSummary[];
+    expect(list.find((r) => r.id === run.id)?.waitingForDisk).toMatchObject({ key: t.home });
+
+    // Room enough again: recording it starts the Run, which completes.
+    await look(t, disks, 10 * GiB);
+    const [ok] = t.master.store.listGlobalEventsOfType(DISK_OK_EVENT);
+    if (!ok) throw new Error('the disk was not recorded fine again');
+    await t.waitStatus(run.id, 'completed');
+    expect(git(t.repoDir, 'show', 'main:feature.txt')).toBe('ok');
+    expect(diskWaits(t, run)).toHaveLength(1);
+    expect(t.master.engine.waitingForDisk(t.master.store.getRun(run.id))).toBeNull();
+
+    // Its time from the wait until the disk had room is the wait for disk space, apart from the
+    // queue and the agents.
+    const finished = t.master.store.getRun(run.id);
+    const times = storedRunTimes(t.master.store, finished);
+    const [waited] = diskWaits(t, run);
+    const started = t.master.store
+      .listEvents(run.id)
+      .find((e) => e.type === 'run.status' && e.data.status === 'running');
+    if (!waited || !started) throw new Error('no wait or no start');
+    const ms = (from: string, to: string) => Date.parse(to) - Date.parse(from);
+    expect(times.diskWaitMs).toBe(ms(waited.ts, ok.ts));
+    expect(times.diskWaitMs).toBeGreaterThan(0);
+    expect(times.queuedMs).toBe(ms(finished.createdAt, waited.ts) + ms(ok.ts, started.ts));
+    expect(times.agentMs).toBeGreaterThan(0);
+    expect(times.targetWaitMs).toBe(0);
+  });
+
+  it('lets an executing Run finish, while the Runs queued behind it wait for room', async () => {
+    const { t, disks } = await withDisks();
+    let release = () => {};
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    t.scripts.coder = async (ctx) => {
+      await released;
+      writeFile(join(ctx.input.workdir, 'feature.txt'), 'ok\n');
+      writeFile(join(ctx.input.workdir, `${basename(ctx.input.workdir)}.txt`), 'ok\n');
+      return done();
+    };
+    const create = () =>
+      t.master.engine.createRun({
+        repo: 'demo',
+        template: 'dev',
+        goal: '添加 feature.txt',
+        overrides: NO_GATE,
+      });
+    const first = create();
+    await waitFor(() => t.fake.calls.length === 1, 'the first coder to start');
+    // Queued behind the first, which has the repo's one place.
+    const second = create();
+    expect(status(t, second)).toBe('queued');
+    expect(diskWaits(t, second)).toEqual([]);
+
+    // Found low: the queued Run records its wait at once; the executing one goes on.
+    await look(t, disks, GiB);
+    expect(diskWaits(t, second)).toHaveLength(1);
+    expect(diskWaits(t, first)).toEqual([]);
+    expect(status(t, first)).toBe('running');
+    release();
+    await t.waitStatus(first.id, 'completed');
+    // Its place free, the second still waits, recording nothing more.
+    await delay(30);
+    expect(status(t, second)).toBe('queued');
+    expect(diskWaits(t, second)).toHaveLength(1);
+    expect(t.fake.calls.filter((c) => c.model === 'coder')).toHaveLength(1);
+
+    await look(t, disks, 10 * GiB);
+    await t.waitStatus(second.id, 'completed');
+    expect(diskWaits(t, second)).toHaveLength(1);
+  });
+
+  it('holds the queue across a restart, as the disk events left it', async () => {
+    const { t, disks } = await withDisks();
+    await look(t, disks, GiB);
+    const run = t.master.engine.createRun({
+      repo: 'demo',
+      template: 'dev',
+      goal: '添加 feature.txt',
+      overrides: NO_GATE,
+    });
+    expect(diskWaits(t, run)).toHaveLength(1);
+    await t.close();
+    h = undefined;
+
+    // The new Master's own first look finds the disk still low: it records nothing new, and
+    // neither starts the Run nor records its wait a second time.
+    const again = fakeDiskProbe();
+    again.room(GiB);
+    h = await harness({ home: t.home, repoDir: t.repoDir, master: { diskProbe: again.probe } });
+    const restarted = h;
+    await restarted.master.diskWatch.check();
+    restarted.master.engine.kick();
+    await delay(30);
+    expect(restarted.master.store.getRun(run.id).status).toBe('queued');
+    expect(diskWaits(restarted, run)).toHaveLength(1);
+    expect(restarted.master.store.listGlobalEventsOfType(DISK_LOW_EVENT)).toHaveLength(1);
+
+    await look(restarted, again, 10 * GiB);
+    await restarted.waitStatus(run.id, 'completed');
   });
 });
 

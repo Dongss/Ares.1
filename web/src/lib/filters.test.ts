@@ -29,6 +29,7 @@ function run(
     waitingForMaxRuns: false,
     waitingForConflict: null,
     waitingForTarget: null,
+    waitingForDisk: null,
     goal: id,
     overrides: {},
     status,
