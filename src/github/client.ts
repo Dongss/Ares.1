@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { z } from 'zod';
 import {
+  BYTE_ORDER_MARK,
   type ChangeRequest,
   type ChangeRequestStatus,
   type CodeHost,
@@ -11,6 +12,7 @@ import {
   type HostIssue,
   type HostReviewComment,
   type LabelDef,
+  logTail,
   type ReviewState,
   type ReviewVerdict,
 } from '../host/code-host.js';
@@ -235,6 +237,10 @@ const RawCheckRunsPage = z.object({
   total_count: z.number().int().nonnegative(),
   check_runs: z.array(
     z.object({
+      /** Of a check run of GitHub Actions, the id of its job too. */
+      id: z.number().int().positive().nullish(),
+      /** The app that made it: github-actions for a job of GitHub Actions. */
+      app: z.object({ slug: z.string().nullish() }).nullish(),
       name: z.string(),
       /** queued, in_progress, completed, waiting, requested or pending. */
       status: z.string(),
@@ -261,6 +267,15 @@ const RawCombinedStatusPage = z.object({
     }),
   ),
 });
+
+/**
+ * The app whose check runs are jobs of GitHub Actions, whose logs the REST API gives
+ * (`checkLogTail`); a check run of another app has its log, if any, on that app's site.
+ */
+const ACTIONS_APP = 'github-actions';
+
+/** The time GitHub Actions writes at the start of each line of a job's log. */
+const LOG_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ?/gm;
 
 /**
  * The most pages of a commit's check runs or statuses the client reads: a commit has far fewer;
@@ -690,7 +705,10 @@ export class GhCli implements CodeHost {
         const done = run.status.toLowerCase() === 'completed';
         const conclusion = run.conclusion ? run.conclusion.toUpperCase() : null;
         const url = run.details_url || run.html_url || null;
-        checks.push(githubCheck(run.name, done, conclusion, url));
+        const check = githubCheck(run.name, done, conclusion, url);
+        // A check run of GitHub Actions has the id of its job, whose log the REST API gives.
+        if (run.app?.slug === ACTIONS_APP && run.id) check.logRef = String(run.id);
+        checks.push(check);
       }
       seen += raw.check_runs.length;
       if (raw.check_runs.length < MAX_PAGE || seen >= raw.total_count) break;
@@ -709,6 +727,17 @@ export class GhCli implements CodeHost {
       if (raw.statuses.length < MAX_PAGE || seen >= raw.total_count) break;
     }
     return checks;
+  }
+
+  /**
+   * The log of the GitHub Actions job the check run is (`logRef`), through the REST API, which
+   * sends gh on to where the log is kept; the time at the start of each line left out, as it
+   * would take up most of what is kept.
+   */
+  async checkLogTail(repo: string, check: HostCheck): Promise<string | null> {
+    if (!check.logRef || !/^\d+$/.test(check.logRef)) return null;
+    const log = await this.gh(['api', `repos/${repo}/actions/jobs/${check.logRef}/logs`]);
+    return logTail(log.replace(BYTE_ORDER_MARK, '').replace(LOG_TIMESTAMP, ''));
   }
 
   async closeChangeRequest(repo: string, number: number, comment: string): Promise<void> {

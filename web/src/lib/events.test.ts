@@ -1192,7 +1192,7 @@ describe('globalEventText', () => {
     );
     expect(globalEventChecks(ev('repo.target_broken', broken))).toBeNull();
 
-    // As recorded now: the platform named, the checks listed and linked instead of the output.
+    // As recorded now: the platform named, the checks listed and linked above the output.
     const checks = [
       { name: 'build', url: 'https://github.com/me/demo/runs/1', conclusion: 'FAILURE' },
       { name: 'test', url: null, conclusion: 'FAILURE' },
@@ -1205,7 +1205,10 @@ describe('globalEventText', () => {
       { name: 'build', href: 'https://github.com/me/demo/runs/1' },
       { name: 'test', href: null },
     ]);
-    expect(globalEventDetail(ev('repo.target_broken', onGitHub))).toBe('');
+    // The output still folded under them: it has the end of the failed checks' logs.
+    expect(globalEventDetail(ev('repo.target_broken', onGitHub))).toBe(
+      'build: FAILURE https://ci.example/1',
+    );
     expect(text('repo.target_fixed', { ...fixed, platform: 'gitlab' })).toBe(
       'demo 的目标分支修好了：GitLab 上的 CI 在新提交 12345678 上通过了',
     );

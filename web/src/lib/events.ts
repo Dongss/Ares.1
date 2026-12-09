@@ -1485,15 +1485,14 @@ export function globalEventTone(event: GlobalEvent): Tone {
 /**
  * The output the Events page shows folded under the event's text, trimmed: its `detail`, or the
  * end of the output of the command that broke a repo's target branch (`repo.target_broken`'s
- * `outputTail`); '' when there is none. Broken by the CI with its failed checks recorded, those
- * are listed and linked instead (`globalEventChecks`): the output only says them again.
+ * `outputTail`); '' when there is none. Broken by the CI, the output is kept folded even with the
+ * failed checks listed and linked above it (`globalEventChecks`): under their lines it has the end
+ * of their logs.
  */
 export function globalEventDetail(event: GlobalEvent): string {
   const detail = str(event.data.detail)?.trim();
   if (detail) return detail;
-  if (event.type === 'repo.target_broken' && !globalEventChecks(event)) {
-    return str(event.data.outputTail)?.trim() ?? '';
-  }
+  if (event.type === 'repo.target_broken') return str(event.data.outputTail)?.trim() ?? '';
   return '';
 }
 

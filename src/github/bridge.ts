@@ -35,6 +35,7 @@ import {
   repoDeliversByPr,
   rollbackTarget,
   TARGET_CI_EVENT,
+  TARGET_CI_LOGS_MAX,
   TARGET_HEALTH_EVENTS,
   TARGET_REPAIR_CANCELLED_EVENT,
   TARGET_REPAIR_CLOSED_EVENT,
@@ -1640,8 +1641,9 @@ export class IssueBridge {
    * last (`targetCiChanged`), the failed checks' names, links and conclusions `publishable`
    * first. Then what the latest `repo.target_ci` says of the branch's health
    * (`targetCiHealthChange`) is recorded through the engine (`followTargetHealth`): with the
-   * repo's `watch_ci`, the CI failing records the branch broken (phase ci), and the repo's queued
-   * Runs wait; broken in phase ci, the CI passing on a newer commit records it fixed, whether or
+   * repo's `watch_ci`, the CI failing records the branch broken (phase ci), with the end of the
+   * failed checks' logs (`ciLogTails`), read only then, and the repo's queued Runs wait; broken
+   * in phase ci, the CI passing on a newer commit records it fixed, whether or
    * not `watch_ci` is still on, and they go on. Only for the repos whose CI the Master follows on
    * this platform (`targetCiPlatform`), with the work switch off too: it starts nothing, and what
    * the CI says holds all the same. Nothing is read when nothing was fetched or pushed this round:
@@ -1658,9 +1660,10 @@ export class IssueBridge {
     if (!cfg || !repo) return;
     const commit = this.platformHeads.get(repo.id);
     if (!commit) return;
+    let full: string;
     let checks: HostCheck[];
     try {
-      const full = await this.issuesRepo(repo, cfg);
+      full = await this.issuesRepo(repo, cfg);
       checks = await this.host().commitChecks(full, commit);
     } catch (err) {
       this.warnCi(name, err);
@@ -1668,33 +1671,77 @@ export class IssueBridge {
     }
     this.ciWarned.delete(name);
     const about = { repoId: repo.id };
+    const failed = checks.filter((c) => c.failed);
     const ci = {
       commit,
       state: targetCiState(checks),
-      failed: checks
-        .filter((c) => c.failed)
-        .map((c) => ({
-          name: this.publishable(c.name, about),
-          url: c.url === null ? null : this.publishable(c.url, about),
-          conclusion: this.publishable(c.conclusion ?? '', about),
-        })),
+      failed: failed.map((c) => ({
+        name: this.publishable(c.name, about),
+        url: c.url === null ? null : this.publishable(c.url, about),
+        conclusion: this.publishable(c.conclusion ?? '', about),
+      })),
     };
     const store = this.deps.store;
-    const change = store.tx(() => {
-      const last = targetCiOf(store.latestGlobalEventsByRepo(TARGET_CI_EVENT), name);
-      if (targetCiChanged(last, ci)) this.hostEvent(null, TARGET_CI_EVENT, { repo: name, ...ci });
-      // What the latest repo.target_ci, the one just recorded or the same as it, says of the
-      // branch's health. Its names and links are publishable already; the output made of them
-      // is masked again with what the repo has now, then cut.
-      return targetCiHealthChange(
+    // What the latest repo.target_ci, the one just recorded or the same as it, says of the
+    // branch's health. Its names and links are publishable already; the output made of them and
+    // of the logs is masked (again) with what the repo has now, then cut.
+    const health = (logs?: ReadonlyMap<string, string>) =>
+      targetCiHealthChange(
         name,
         { platform: this.platform.platform, watchCi: cfg.watch_ci },
         TARGET_HEALTH_EVENTS.flatMap((type) => store.listEventsOfType(type, '')),
         targetCiOf(store.latestGlobalEventsByRepo(TARGET_CI_EVENT), name),
         (text) => this.publishable(text, about),
+        logs,
       );
+    let change = store.tx(() => {
+      const last = targetCiOf(store.latestGlobalEventsByRepo(TARGET_CI_EVENT), name);
+      if (targetCiChanged(last, ci)) this.hostEvent(null, TARGET_CI_EVENT, { repo: name, ...ci });
+      return health();
     });
+    if (change.change === 'broken') {
+      // About to be recorded broken: only now are the failed checks' logs worth reading, for the
+      // requirement to fix it. The health is read again with them, as it may have changed since.
+      const logs = await this.ciLogTails(name, full, failed, about);
+      change = store.tx(() => health(logs));
+    }
     await this.followTargetHealth(name, change);
+  }
+
+  /**
+   * The end of the logs of the failed checks of the target branch's commit (`checkLogTail`), by
+   * their names as `repo.target_ci` records them (`publishable`), for `repo.target_broken` of phase
+   * ci (`targetCiHealthChange`): the first check of each name whose log the client can read,
+   * until TARGET_CI_LOGS_MAX of them have one. A check of which the client can read no log costs
+   * no call. A log that cannot be read (no access, expired, the network) is only warned of, and the
+   * requirement to fix the branch says to look behind the check's link.
+   */
+  private async ciLogTails(
+    name: string,
+    full: string,
+    failed: readonly HostCheck[],
+    about: TextAbout,
+  ): Promise<Map<string, string>> {
+    const logs = new Map<string, string>();
+    for (const check of failed) {
+      if (logs.size >= TARGET_CI_LOGS_MAX || this.stopping) break;
+      const key = this.publishable(check.name, about);
+      if (logs.has(key)) continue;
+      try {
+        const tail = await this.host().checkLogTail(full, check);
+        if (tail !== null) logs.set(key, tail);
+      } catch (err) {
+        const host = this.platform.name;
+        const message = errorMessage(err);
+        console.warn(
+          t({
+            zh: `没能读到 ${name} 的目标分支在 ${host} 上失败的 CI 检查 ${check.name} 的日志，修复需求里只写它的链接：${message}`,
+            en: `Could not read the log of the failed CI check ${check.name} of ${name}'s target branch on ${host}; the requirement to fix it gives only its link: ${message}`,
+          }),
+        );
+      }
+    }
+    return logs;
   }
 
   /**

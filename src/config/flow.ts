@@ -2807,8 +2807,9 @@ export interface TargetBrokenEventData {
   /** The command that failed; for phase ci, the names of the failed checks joined (`join`). */
   command: string;
   /**
-   * The end of the command's output, or for phase ci each failed check's conclusion and link;
-   * masked (`maskSecrets`) and then cut (`targetBrokenTail`).
+   * The end of the command's output, or for phase ci each failed check's conclusion and link
+   * with the end of its log where the code host gave one (`targetCiOutput`); masked
+   * (`maskSecrets`) and then cut (`targetBrokenTail`).
    */
   outputTail: string;
   /**
@@ -3183,9 +3184,10 @@ export type TargetCiHealthChange =
  * - broken: only when the repo watches its CI (`follow.watchCi`, its entry's `watch_ci`) and the
  *   CI failed. The data: the CI's commit, phase ci, the names of the failed checks, each once in
  *   the order the code host listed them, joined (`join`, so in the Master's language) as the
- *   command, and a line for each failed check (its name, its conclusion, its link when it has one)
- *   as the output, masked by `mask` and then cut (`targetBrokenTail`), or part of a value would be
- *   left; the code host (`follow.platform`, `targetCiPlatform`) and the failed checks, the first
+ *   command, and as the output a line for each failed check (its name, its conclusion, its link
+ *   when it has one) with the end of its log under it where `logs` has one (`targetCiOutput`),
+ *   masked by `mask` and then cut, or part of a value would be left; the code host
+ *   (`follow.platform`, `targetCiPlatform`) and the failed checks, the first
  *   `TARGET_BROKEN_CHECKS_MAX` of them as listed, their names, links and conclusions masked by
  *   `mask`. As a Run's recheck records it: nothing when the repo is broken by that command already,
  *   whichever commit and phase, and `repeated: true` when it is broken by another (the same time
@@ -3201,7 +3203,10 @@ export type TargetCiHealthChange =
  * - none otherwise: a CI pending or with no check at all says nothing.
  *
  * Pure, read from the store each time: the bridge goes by it after recording `repo.target_ci`, and
- * the engine checks the repo's health again in the transaction that records the change.
+ * the engine checks the repo's health again in the transaction that records the change. `logs`:
+ * the end of the log of failed checks, by their names as `ci.failed` gives them, not masked yet;
+ * the bridge reads them (`checkLogTail`) only once this said broken without them, and asks again
+ * with them.
  */
 export function targetCiHealthChange(
   repo: string,
@@ -3209,6 +3214,7 @@ export function targetCiHealthChange(
   events: readonly Pick<EventRow, 'id' | 'type' | 'data' | 'ts'>[],
   ci: Pick<TargetCi, 'commit' | 'state' | 'failed'> | null,
   mask: (text: string) => string,
+  logs: ReadonlyMap<string, string> = new Map(),
 ): TargetCiHealthChange {
   if (!ci) return { change: 'none' };
   const health = targetBranchHealth(events, repo);
@@ -3219,18 +3225,12 @@ export function targetCiHealthChange(
     return { change: 'fixed', commit: ci.commit, broken: health };
   }
   if (ci.state !== 'failed' || !follow.watchCi) return { change: 'none' };
-  const lines = ci.failed.map((c) =>
-    [c.conclusion === '' ? c.name : `${c.name}: ${c.conclusion}`, c.url ?? '']
-      .filter((part) => part !== '')
-      .join(' '),
-  );
   const data = targetBrokenToRecord(events, {
     repo,
     commit: ci.commit,
     phase: 'ci',
     command: join([...new Set(ci.failed.map((c) => c.name))]),
-    // Masked before it is cut, or part of a value would be left.
-    outputTail: targetBrokenTail(mask(lines.join('\n'))),
+    outputTail: targetCiOutput(ci.failed, logs, mask),
     platform: follow.platform,
     checks: ci.failed.slice(0, TARGET_BROKEN_CHECKS_MAX).map((c) => ({
       name: mask(c.name),
@@ -3239,6 +3239,88 @@ export function targetCiHealthChange(
     })),
   });
   return data ? { change: 'broken', data } : { change: 'none' };
+}
+
+/**
+ * The most failed checks the end of whose log `repo.target_broken` of phase ci carries
+ * (`targetCiOutput`): the first ones that have a log. The bridge reads no more logs than that.
+ */
+export const TARGET_CI_LOGS_MAX = 3;
+
+/**
+ * The fewest characters of a log's end worth giving a check in `targetCiOutput`: with less room
+ * than that left for it, its log is left out rather than cut to a few characters.
+ */
+const TARGET_CI_LOG_MIN = 40;
+
+/**
+ * The output of `repo.target_broken` of phase ci (`targetCiHealthChange`), at most `max`
+ * characters (TARGET_BROKEN_TAIL_MAX): a line for each failed check, its name, its conclusion and
+ * its link when it has one; and under the line of the first check of each name with a log in
+ * `logs` (by name, as `failed` gives them; TARGET_CI_LOGS_MAX of them at most), the end of that
+ * log. Everything masked by `mask` before anything is cut, or part of a value would be left.
+ *
+ * The lines come first: each is kept whole, and the logs share what room the lines leave, a log
+ * shorter than its share keeping all of it and the others sharing the rest alike, so that the
+ * first check's log does not crowd the others' out. Each log is cut at its start (its end is where
+ * the error is: `targetBrokenTail`), and one with less than TARGET_CI_LOG_MIN characters of room
+ * is left out. With a log under some check, a blank line comes between checks; with none, the
+ * lines are all there is, one under the other, cut at their start when longer than `max`.
+ */
+export function targetCiOutput(
+  failed: readonly TargetCiCheck[],
+  logs: ReadonlyMap<string, string>,
+  mask: (text: string) => string,
+  max = TARGET_BROKEN_TAIL_MAX,
+): string {
+  const lines = failed.map((c) =>
+    mask(
+      [c.conclusion === '' ? c.name : `${c.name}: ${c.conclusion}`, c.url ?? '']
+        .filter((part) => part !== '')
+        .join(' '),
+    ),
+  );
+  const named = new Set<string>();
+  const ends = failed.map((c) => {
+    if (named.has(c.name) || named.size >= TARGET_CI_LOGS_MAX) return '';
+    const log = logs.get(c.name);
+    const end =
+      log === undefined
+        ? ''
+        : mask(log)
+            .replace(/^(?:[ \t]*\n)+/, '')
+            .trimEnd();
+    if (end !== '') named.add(c.name);
+    return end;
+  });
+  const withLogs = ends.flatMap((end, i) => (end === '' ? [] : [i]));
+  const separator = '\n\n';
+  // Each line, the separators between checks and the line break before each log.
+  const fixed =
+    lines.reduce((sum, line) => sum + line.length, 0) +
+    separator.length * (lines.length - 1) +
+    withLogs.length;
+  let room = max - fixed;
+  if (withLogs.length === 0 || room < TARGET_CI_LOG_MIN) {
+    return targetBrokenTail(lines.join('\n'), max);
+  }
+  const kept = new Map<number, string>();
+  let left = withLogs.length;
+  // The shortest first: what one leaves of its share goes to those after it.
+  for (const i of withLogs.sort((a, b) => (ends[a] ?? '').length - (ends[b] ?? '').length)) {
+    const share = Math.floor(room / left);
+    left -= 1;
+    if (share < TARGET_CI_LOG_MIN) continue;
+    const end = targetBrokenTail(ends[i] ?? '', share);
+    kept.set(i, end);
+    room -= end.length;
+  }
+  if (kept.size === 0) return targetBrokenTail(lines.join('\n'), max);
+  const parts = lines.map((line, i) => {
+    const end = kept.get(i);
+    return end === undefined ? line : `${line}\n${end}`;
+  });
+  return targetBrokenTail(parts.join(separator), max);
 }
 
 /**

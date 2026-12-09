@@ -330,7 +330,7 @@ describe('the texts of a target branch broken by its CI on the code host (phase 
     // The other phases keep their words, whatever platform is passed.
     expect(targetBrokenNote('verify')).toBe(targetBrokenNote());
     expect(targetBrokenNote('verify', 'github')).toBe(targetBrokenNote());
-    expect(targetOutputLabel('ci')).toBe('失败检查的结论和链接');
+    expect(targetOutputLabel('ci')).toBe('失败检查的结论、链接和日志末尾');
     expect(targetOutputLabel('setup')).toBe('输出末尾');
   });
 

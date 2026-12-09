@@ -7,7 +7,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isTrusted, LABELS } from '../src/github/issues.js';
 import { judgePullRequest } from '../src/github/pr-rework.js';
 import { GlabCli, GlabError, gitlabAuthor } from '../src/gitlab/client.js';
-import type { ChangeRequest, ChangeRequestStatus, CodeHost } from '../src/host/code-host.js';
+import type {
+  ChangeRequest,
+  ChangeRequestStatus,
+  CodeHost,
+  HostCheck,
+} from '../src/host/code-host.js';
 import { type CodeHostConfig, CodeHostFactory } from '../src/host/factory.js';
 import { setLang } from '../src/i18n.js';
 import { git, initRepo, tmpDir, writeFile } from './helpers.js';
@@ -1838,7 +1843,9 @@ describe('GlabCli getChangeRequest', () => {
     const glab = fakeGlab(mrReplies({ mr: { state: 'merged' }, jobs }));
     const pr = await new GlabCli(glab.bin).getChangeRequest('acme/widgets', 12);
     const url = (id: number) => `https://gitlab.com/acme/widgets/-/jobs/${id}`;
-    expect(pr.checks).toEqual([
+    // Each job's trace is read by its id.
+    expect(pr.checks.map((c) => c.logRef)).toEqual(jobs.map((j) => String(j.id)));
+    expect(pr.checks.map(({ logRef: _, ...c }) => c)).toEqual([
       ...running.map((s, i) => ({
         name: s,
         done: false,
@@ -2328,6 +2335,7 @@ describe('GlabCli commitChecks', () => {
       failed: false,
       conclusion: 'success',
       url: 'https://gitlab.com/acme/widgets/-/jobs/1',
+      logRef: '1',
     });
     expect(checks.slice(100)).toEqual([
       {
@@ -2336,6 +2344,7 @@ describe('GlabCli commitChecks', () => {
         failed: true,
         conclusion: 'failed',
         url: 'https://gitlab.com/acme/widgets/-/jobs/101',
+        logRef: '101',
       },
       {
         name: 'flaky',
@@ -2343,6 +2352,7 @@ describe('GlabCli commitChecks', () => {
         failed: false,
         conclusion: 'failed',
         url: 'https://gitlab.com/acme/widgets/-/jobs/102',
+        logRef: '102',
       },
       {
         name: 'e2e',
@@ -2350,6 +2360,7 @@ describe('GlabCli commitChecks', () => {
         failed: false,
         conclusion: null,
         url: 'https://gitlab.com/acme/widgets/-/jobs/103',
+        logRef: '103',
       },
     ]);
     expect(glab.calls().map((c) => c.args[1])).toEqual([
@@ -2388,6 +2399,72 @@ describe('GlabCli commitChecks', () => {
       'GitLab 项目路径应为 group/name 或 group/subgroup/name：widgets',
     );
     expect(none.calls()).toEqual([]);
+  });
+});
+
+describe('GlabCli checkLogTail', () => {
+  const SHA = 'c0ffee0123456789';
+  const pipelinesPath = (project: string) =>
+    `${project}/pipelines?sha=${SHA}&order_by=id&sort=desc&per_page=1`;
+  const ESC = String.fromCharCode(27);
+  const tracePath = (id: number, project = PROJECT) => `${project}/jobs/${id}/trace`;
+  const failedJob = (logRef?: string): HostCheck => ({
+    name: 'test',
+    done: true,
+    failed: true,
+    conclusion: 'failed',
+    url: null,
+    ...(logRef === undefined ? {} : { logRef }),
+  });
+
+  it("reads the end of the job's trace by its id, as a terminal shows it", async () => {
+    const trace = [
+      `${ESC}[0KRunning with gitlab-runner 17.0.0`,
+      `section_start:1700000000:step_script\r${ESC}[0K${ESC}[0K${ESC}[36;1mExecuting "step_script" stage of the job script${ESC}[0;m`,
+      `${ESC}[32;1m$ npm test${ESC}[0;m`,
+      `${ESC}[31mFAIL${ESC}[0m test/a.test.ts`,
+      `section_end:1700000001:step_script\r${ESC}[0K`,
+      `${ESC}[31;1mERROR: Job failed: exit code 1${ESC}[0;m`,
+      '',
+    ].join('\n');
+    const glab = fakeGlab([
+      get(pipelinesPath(NESTED_PROJECT), [headPipeline(PIPELINE)]),
+      get(jobsPath(1, NESTED_PROJECT), [rawJob(101, 'test', 'failed')]),
+      { path: tracePath(101, NESTED_PROJECT), stdout: trace },
+    ]);
+    const cli = new GlabCli(glab.bin);
+    const [check] = await cli.commitChecks(NESTED, SHA);
+    if (!check) throw new Error('no check');
+    expect(await cli.checkLogTail(NESTED, check)).toBe(
+      [
+        'Running with gitlab-runner 17.0.0',
+        'Executing "step_script" stage of the job script',
+        '$ npm test',
+        'FAIL test/a.test.ts',
+        'ERROR: Job failed: exit code 1',
+      ].join('\n'),
+    );
+    expect(glab.calls().at(-1)?.args.slice(0, 2)).toEqual(['api', tracePath(101, NESTED_PROJECT)]);
+  });
+
+  it('reads nothing of a check without a job id', async () => {
+    const glab = fakeGlab([]);
+    const cli = new GlabCli(glab.bin);
+    expect(await cli.checkLogTail('acme/widgets', failedJob())).toBeNull();
+    expect(await cli.checkLogTail('acme/widgets', failedJob('1/../2'))).toBeNull();
+    expect(glab.calls()).toEqual([]);
+  });
+
+  it('is null for an empty trace, and fails with a GlabError when it cannot be read', async () => {
+    const glab = fakeGlab([
+      { path: tracePath(7), stdout: '' },
+      { path: tracePath(7), stderr: '403 Forbidden', code: 1 },
+    ]);
+    const cli = new GlabCli(glab.bin);
+    expect(await cli.checkLogTail('acme/widgets', failedJob('7'))).toBeNull();
+    expect((await glabError(cli.checkLogTail('acme/widgets', failedJob('7')))).message).toBe(
+      `glab api ${tracePath(7)} 失败：403 Forbidden`,
+    );
   });
 });
 

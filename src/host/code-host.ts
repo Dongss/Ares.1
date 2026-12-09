@@ -111,6 +111,70 @@ export interface HostCheck {
   conclusion: string | null;
   /** Where to see it; null when the host gives no link. */
   url: string | null;
+  /**
+   * What `checkLogTail` reads its log by: on GitHub the id of the GitHub Actions job a check run
+   * of a commit is (the check run's id), on GitLab the job's id. Absent when the client can read
+   * no log of it: a commit status, a check run of another app than GitHub Actions, a check of a
+   * pull request on GitHub.
+   */
+  logRef?: string;
+}
+
+/** The most lines of a check's log `logTail` keeps: its last ones. */
+export const CHECK_LOG_TAIL_LINES = 200;
+
+/** The most characters of a check's log `logTail` keeps: its last ones. */
+export const CHECK_LOG_TAIL_CHARS = 8000;
+
+/** Escape sequences (colors, erasing a line, titles) CI writes into its logs for a terminal. */
+const LOG_ESCAPES =
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: matching escape sequences is the point
+  /\u001b\[[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b[@-Z\\-_]/g;
+
+/**
+ * What a line of a log has up to a carriage return and the escape sequence that erases the line
+ * after it: what a terminal shows of that part is nothing. GitLab writes its section markers so.
+ */
+const ERASED_LINE =
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: matching escape sequences is the point
+  /^.*\r\u001b\[[02]?K/;
+
+/** The byte order mark a log may start with (GitHub Actions' do). */
+export const BYTE_ORDER_MARK = new RegExp(`^${String.fromCharCode(0xfeff)}`);
+
+/**
+ * The end of a check's log as `checkLogTail` gives it: its text as a terminal shows it, without
+ * escape sequences and a byte order mark, a line written over after a carriage return (a
+ * progress bar) kept as it was written last, a line erased after one (GitLab's section markers)
+ * left out; blank lines at its end left out; its last CHECK_LOG_TAIL_LINES lines, and of those
+ * no more than the last CHECK_LOG_TAIL_CHARS characters, from the start of a line where one
+ * starts in them, so that no line (nor a value on it, which the caller masks) is cut in half
+ * unless the last one alone is that long. null when nothing is left.
+ */
+export function logTail(log: string): string | null {
+  const lines: string[] = [];
+  for (const line of log.replace(BYTE_ORDER_MARK, '').split('\n')) {
+    const kept = line.replace(ERASED_LINE, '');
+    const plain = kept.replace(LOG_ESCAPES, '').replace(/\r+$/, '');
+    const shown = plain.slice(plain.lastIndexOf('\r') + 1);
+    // Nothing left of it but what was erased (the end of a section of GitLab's): not worth a line.
+    if (kept !== line && shown.trim() === '') continue;
+    lines.push(shown);
+  }
+  while (lines.length > 0 && (lines.at(-1) ?? '').trim() === '') lines.pop();
+  let tail = lines.slice(-CHECK_LOG_TAIL_LINES).join('\n');
+  if (tail.length > CHECK_LOG_TAIL_CHARS) {
+    tail = tail.slice(tail.length - CHECK_LOG_TAIL_CHARS);
+    const start = tail.indexOf('\n');
+    if (start >= 0 && start < tail.length - 1) {
+      tail = tail.slice(start + 1);
+    } else {
+      // Cut between the halves of a surrogate pair: the lone low half goes too.
+      const first = tail.charCodeAt(0);
+      if (first >= 0xdc00 && first <= 0xdfff) tail = tail.slice(1);
+    }
+  }
+  return tail.trim() === '' ? null : tail;
 }
 
 /**
@@ -197,6 +261,15 @@ export interface CodeHost {
    * context), on GitLab the jobs of its latest pipeline. Empty when it has none.
    */
   commitChecks(repo: string, sha: string): Promise<HostCheck[]>;
+  /**
+   * The end of the log of `check`, a check of a commit of `repo` as `commitChecks` gave it, as
+   * `logTail` keeps it: on GitHub the log of its GitHub Actions job
+   * (`GET /repos/{repo}/actions/jobs/{id}/logs`), on GitLab its job's trace
+   * (`GET /projects/:id/jobs/:id/trace`). null when the check has no log the client can read (no
+   * `logRef`) or its log is empty. A failure to read it (no access, a log expired or deleted, the
+   * network, gh or glab) is an error, as for every call.
+   */
+  checkLogTail(repo: string, check: HostCheck): Promise<string | null>;
   /**
    * Close the open change request without merging it, with `comment` posted on it first, as it
    * is: the caller marks and redacts it. One already closed stays as it is, with no comment; one

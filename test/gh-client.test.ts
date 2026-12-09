@@ -6,6 +6,7 @@ import { GhCli, GhError } from '../src/github/client.js';
 import { isTrusted } from '../src/github/issues.js';
 import { judgePullRequest } from '../src/github/pr-rework.js';
 import { GlabCli } from '../src/gitlab/client.js';
+import type { HostCheck } from '../src/host/code-host.js';
 import { type CodeHostConfig, CodeHostFactory } from '../src/host/factory.js';
 import { setLang } from '../src/i18n.js';
 import { FakeGitHub, git, initRepo, tmpDir, writeFile } from './helpers.js';
@@ -1516,6 +1517,99 @@ describe('GhCli commit checks', () => {
     expect((await ghError(cli.commitChecks('acme/widgets', SHA))).message).toBe(
       'gh api repos/acme/widgets/commits/c0ffee0123456789/status 返回的不是 JSON：<html>proxy</html>',
     );
+  });
+
+  describe('their logs', () => {
+    const JOBS = 'repos/acme/widgets/actions/jobs';
+    const ESC = String.fromCharCode(27);
+    const BOM = String.fromCharCode(0xfeff);
+    const failedCheck = (logRef?: string): HostCheck => ({
+      name: 'test',
+      done: true,
+      failed: true,
+      conclusion: 'FAILURE',
+      url: null,
+      ...(logRef === undefined ? {} : { logRef }),
+    });
+
+    it('gives a check run of GitHub Actions its job, and reads the end of its log without the times', async () => {
+      const log = [
+        `${BOM}2026-12-09T10:00:00.0000000Z ##[group]Run npm test`,
+        '2026-12-09T10:00:01.1234567Z > vitest run',
+        `2026-12-09T10:00:02.0000000Z ${ESC}[31mFAIL${ESC}[39m test/a.test.ts`,
+        '2026-12-09T10:00:03.0000000Z ##[error]Process completed with exit code 1.',
+        '',
+      ].join('\n');
+      const gh = fakeGh([
+        {
+          when: ['api', page(RUNS, 1)],
+          stdout: JSON.stringify({
+            total_count: 3,
+            check_runs: [
+              {
+                ...checkRun('test', 'completed', 'failure'),
+                id: 4242,
+                app: { slug: 'github-actions' },
+              },
+              // Another app's check run: its log is on that app's site.
+              { ...checkRun('codecov', 'completed', 'failure'), id: 77, app: { slug: 'codecov' } },
+              { ...checkRun('lint', 'completed', 'failure'), app: { slug: 'github-actions' } },
+            ],
+          }),
+        },
+        {
+          when: ['api', page(STATUS, 1)],
+          stdout: JSON.stringify({
+            state: 'failure',
+            total_count: 1,
+            statuses: [{ context: 'ci/jenkins', state: 'failure', target_url: null }],
+          }),
+        },
+        { when: ['api', `${JOBS}/4242/logs`], stdout: log },
+      ]);
+      const cli = new GhCli(gh.bin);
+      const checks = await cli.commitChecks('acme/widgets', SHA);
+      expect(checks.map((c) => c.logRef)).toEqual(['4242', undefined, undefined, undefined]);
+      const tails: (string | null)[] = [];
+      for (const check of checks) tails.push(await cli.checkLogTail('acme/widgets', check));
+      expect(tails).toEqual([
+        [
+          '##[group]Run npm test',
+          '> vitest run',
+          'FAIL test/a.test.ts',
+          '##[error]Process completed with exit code 1.',
+        ].join('\n'),
+        null,
+        null,
+        null,
+      ]);
+      // Only the job's log was asked for: the others cost no call.
+      expect(gh.calls().map((c) => c.args)).toEqual([
+        ['api', page(RUNS, 1)],
+        ['api', page(STATUS, 1)],
+        ['api', `${JOBS}/4242/logs`],
+      ]);
+    });
+
+    it('reads no log by a reference that is no job id', async () => {
+      const gh = fakeGh([]);
+      expect(await new GhCli(gh.bin).checkLogTail('acme/widgets', failedCheck('../4242'))).toBe(
+        null,
+      );
+      expect(gh.calls()).toEqual([]);
+    });
+
+    it('is null for an empty log, and fails with a GhError when the log cannot be read', async () => {
+      const gh = fakeGh([
+        { when: ['api', `${JOBS}/4242/logs`], stdout: '\n' },
+        { when: ['api', `${JOBS}/4242/logs`], stderr: 'HTTP 410: Gone', code: 1 },
+      ]);
+      const cli = new GhCli(gh.bin);
+      expect(await cli.checkLogTail('acme/widgets', failedCheck('4242'))).toBeNull();
+      expect((await ghError(cli.checkLogTail('acme/widgets', failedCheck('4242')))).message).toBe(
+        `gh api ${JOBS}/4242/logs 失败：HTTP 410: Gone`,
+      );
+    });
   });
 });
 

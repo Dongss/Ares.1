@@ -266,8 +266,8 @@ function RepoCard(props: {
 /**
  * The repo's target branch broken by itself: on which commit, which command of setup or verify
  * (or which CI checks failed on which platform, each linked there when recorded), since when, what
- * that means, and the end of the command's output (the failed checks' conclusions and links),
- * folded.
+ * that means, and the end of the command's output (the failed checks' conclusions and links, with
+ * the end of their logs), folded.
  */
 function TargetBroken({ health }: { health: BrokenTarget }) {
   // How long it has lasted goes on counting between events.

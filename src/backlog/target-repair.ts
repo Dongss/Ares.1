@@ -2,8 +2,9 @@
 // source of requirements: its title, kind and text, the same for an issue on GitHub or GitLab
 // (`targetRepairBody` in src/github/issues.ts adds the footer with the hidden marker the Master
 // tells it by) and for a proposal in the local backlog (told by its `targetRepair` field). It
-// asks for the failing command, or the failed CI checks on the code host, to pass again on the
-// target branch, and for nothing more. Pure:
+// asks for the failing command, or the failed CI checks on the code host (with the end of their
+// logs, which the agent fixing them could not read itself), to pass again on the target branch,
+// and for nothing more. Pure:
 // the sources (src/github/bridge.ts, src/backlog/local.ts) decide when one is due
 // (`targetRepairDue` in src/config/flow.ts) and file it.
 
@@ -74,9 +75,11 @@ function cut(text: string, max: number): string {
  * target branch; the acceptance criteria are that it does. Of `TARGET_REPAIR_KIND`.
  *
  * Broken by the CI on the code host (phase ci, `ciRepairRequirement`), it says so instead: the
- * failed checks (`basis.command`, their names), each one's conclusion and link
- * (`basis.outputTail`) in a code block, and that they pass on a new commit of the target branch
- * as the acceptance; nothing of a command run again on this machine.
+ * failed checks (`basis.command`, their names), each one's conclusion, link and the end of its log
+ * where the Master could read it (`basis.outputTail`) in a code block, how to go about it
+ * (reproduce it on this machine with the repo's commands first, else fix it by the log), and that
+ * they pass on a new commit of the target branch as the acceptance; nothing of a command run
+ * again in a clean worktree.
  *
  * `basis.outputTail` was masked and cut when `repo.target_broken` was recorded, and nothing is
  * cut from it here. The title cuts a long command (`TARGET_REPAIR_TITLE_COMMAND_MAX`): `mask`,
@@ -174,14 +177,22 @@ interface CiRepairParts {
   checks: string;
   /** `checks` as the title names them, cut when long. */
   titleCommand: string;
-  /** Each failed check's conclusion and link. */
+  /**
+   * A line for each failed check, its name, conclusion and link, with the end of its log under
+   * it where the code host gave one (`targetCiOutput` in src/config/flow.ts).
+   */
   output: string;
 }
 
 /**
  * `targetRepairRequirement` of a target branch broken by its CI on the code host (phase ci): the
- * checks ran on GitHub or GitLab, not on the Master's machine, so the text names them, gives
- * their conclusions and links, and asks for them to pass on a new commit of the target branch.
+ * checks ran on GitHub or GitLab, not on the Master's machine, and the agent fixing them cannot
+ * read the code host (it gets no credentials), so the text says it is the code host's CI that
+ * failed, names the checks, gives their conclusions, links and the end of their logs the Master
+ * read, says to look behind the link of a check that has none, to reproduce the failure on this
+ * machine with the repo's own commands first and to fix it by the log where it does not
+ * reproduce, and that the code host's CI tells whether it is fixed once the fix is merged and
+ * pushed: the checks pass on a new commit of the target branch.
  */
 function ciRepairRequirement(parts: CiRepairParts): TargetRepairRequirement {
   const { repo, branch, commit, sha, checks, titleCommand, output } = parts;
@@ -189,12 +200,12 @@ function ciRepairRequirement(parts: CiRepairParts): TargetRepairRequirement {
   const tail =
     output.trim() === ''
       ? t({
-          zh: `代码平台没有给出它们在提交 ${commit} 上的结论和链接。`,
-          en: `The code host gave no conclusion or link of them on commit ${commit}.`,
+          zh: `代码平台没有给出它们在提交 ${commit} 上的结论、链接和日志，到平台上这个提交的 CI 页面去看。`,
+          en: `The code host gave no conclusion, link or log of them on commit ${commit}: see the CI page of that commit on the code host.`,
         })
       : `${t({
-          zh: `它们在提交 ${commit} 上的结论和链接：`,
-          en: `Their conclusions and links on commit ${commit}:`,
+          zh: `它们在提交 ${commit} 上的结论、链接和日志末尾（每个检查先是一行名称、结论和链接，下面是读到的日志末尾）：`,
+          en: `Their conclusions, links and the end of their logs on commit ${commit} (for each check, a line with its name, conclusion and link, then the end of its log as read):`,
         })}\n\n${codeBlock(output)}`;
   return {
     title: t({
@@ -203,8 +214,8 @@ function ciRepairRequirement(parts: CiRepairParts): TargetRepairRequirement {
     }),
     ...TARGET_REPAIR_KIND,
     why: t({
-      zh: `${repo} 的目标分支 ${branch} 本身坏了：${phase}在它的提交 ${sha} 上失败（${checks}）。修好之前，这个仓库的其他 Run 都停下来等它修好，仓库的开发停着。`,
-      en: `The target branch ${branch} of ${repo} is broken by itself: the ${phase} fail on its commit ${sha} (${checks}). Until it is fixed, the repo's other Runs stop and wait for it, and work on the repo stands still.`,
+      zh: `${repo} 的目标分支 ${branch} 本身坏了：${phase}在它的提交 ${sha} 上失败（${checks}）。这是代码平台（GitHub 或 GitLab）上跑的 CI 失败了，不是本机的哪条命令失败了。修好之前，这个仓库的其他 Run 都停下来等它修好，仓库的开发停着。`,
+      en: `The target branch ${branch} of ${repo} is broken by itself: the ${phase} fail on its commit ${sha} (${checks}). It is the CI on the code host (GitHub or GitLab) that fails, not a command on this machine. Until it is fixed, the repo's other Runs stop and wait for it, and work on the repo stands still.`,
     }),
     evidence: [
       t({
@@ -216,8 +227,8 @@ function ciRepairRequirement(parts: CiRepairParts): TargetRepairRequirement {
         en: `Failed CI checks: ${checks}`,
       }),
       t({
-        zh: '这些检查跑在代码平台（GitHub 或 GitLab）上，结论是平台给出的',
-        en: 'These checks run on the code host (GitHub or GitLab), which gave their conclusions',
+        zh: '这些检查跑在代码平台（GitHub 或 GitLab）上，结论和日志是平台给出的，不是在本机跑出来的',
+        en: 'These checks run on the code host (GitHub or GitLab), which gave their conclusions and logs: they did not run on this machine',
       }),
     ],
     what: [
@@ -226,8 +237,16 @@ function ciRepairRequirement(parts: CiRepairParts): TargetRepairRequirement {
         en: `Make the failed CI checks (${checks}) pass again on the target branch ${branch}. ${tail}`,
       }),
       t({
-        zh: '检查的日志在链接后面，打得开就从那里找原因；能在本地复现的，先复现再修。只修复让这些检查通过所需的改动，不顺带做别的修改、重构或改进。不要靠删掉、跳过测试或放宽检查（CI 的配置也算）让它们通过，除非出错的正是它们。',
-        en: "The checks' logs are behind the links: where they open, look there for the cause, and reproduce it locally first where you can. Only fix what it takes for these checks to pass: no other changes, refactors or improvements along the way. Don't make them pass by deleting or skipping tests or loosening checks (the CI configuration included), unless they are what is wrong.",
+        zh: '名称下面没有日志的检查，是读不到它的日志（比如不是 GitHub Actions 跑的检查、日志已经过期，或者平台一时访问不了），完整的日志要到它的链接里去看。',
+        en: 'A check with no log under its name is one whose log could not be read (not run by GitHub Actions, say, or expired, or the code host could not be reached): its full log is behind its link.',
+      }),
+      t({
+        zh: '这是平台 CI 的失败：先在本机用仓库自己的命令（准备、构建、测试、lint 这些）复现，复现出来就照本机的输出修；本机复现不了的（比如只在平台的环境、操作系统或密钥下才失败），就按日志里的报错修。',
+        en: "This is a failure of the CI on the code host: first reproduce it on this machine with the repo's own commands (its setup, build, test and lint commands and the like), and fix it by what they print here; where it does not reproduce here (it fails only with the code host's environment, operating system or secrets, say), fix it by the errors in the log.",
+      }),
+      t({
+        zh: '修复合并、推送到目标分支以后，由平台上的 CI 判断修好没有：这些检查在目标分支的新提交上通过，才算修好。只修复让这些检查通过所需的改动，不顺带做别的修改、重构或改进。不要靠删掉、跳过测试或放宽检查（CI 的配置也算）让它们通过，除非出错的正是它们。',
+        en: "Once the fix is merged and pushed to the target branch, the CI on the code host tells whether it is fixed: it is once these checks pass on the new commit of the target branch. Only fix what it takes for these checks to pass: no other changes, refactors or improvements along the way. Don't make them pass by deleting or skipping tests or loosening checks (the CI configuration included), unless they are what is wrong.",
       }),
     ].join('\n\n'),
     acceptance: [

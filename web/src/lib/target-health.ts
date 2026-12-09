@@ -228,9 +228,13 @@ export function targetBrokenNote(phase?: TargetBrokenPhase, platform?: HostPlatf
 
 /** The label of the end of the failing command's output (`outputTail`). */
 export function targetOutputLabel(phase?: TargetBrokenPhase): string {
-  // Broken by the CI on the code host, the event keeps each failed check's conclusion and link.
+  // Broken by the CI on the code host, the event keeps each failed check's conclusion and link,
+  // with the end of its log where the code host gave one.
   if (phase === 'ci') {
-    return t({ zh: '失败检查的结论和链接', en: "The failed checks' conclusions and links" });
+    return t({
+      zh: '失败检查的结论、链接和日志末尾',
+      en: "The failed checks' conclusions, links and log ends",
+    });
   }
   return t({ zh: '输出末尾', en: 'End of the output' });
 }
