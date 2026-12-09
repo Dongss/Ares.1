@@ -3832,8 +3832,8 @@ export class Engine {
       });
       return;
     }
-    // Its agent finished before the Run was blocked on the environment: only the checks are left,
-    // and they need no agent or budget.
+    // Its agent finished before the Run was blocked on the environment or went back to the queue
+    // for a full disk: only the checks are left, and they need no agent or budget.
     if (task.status === 'verifying' && eff.def.kind === 'agent' && task.kind === 'work') {
       return this.resumeVerify(run, sr, eff, task, signal);
     }
@@ -4337,7 +4337,11 @@ export class Engine {
    * then the task's commit. A command that fails for the environment (`environmentProblem`), or a
    * node gone from under the Master, blocks the Run instead of sending the task back: the agent's
    * work stays in the worktree and the task stays `verifying`, so that once the Run goes on only
-   * these checks run again (`resumeVerify`). One that fails otherwise is rechecked first on the
+   * these checks run again (`resumeVerify`). So it is when the command's output says a disk is
+   * full (`outOfDiskSpace`), except that the Run goes back to the queue instead
+   * (`requeueOnFullDisk`), to wait for room when a disk is low; unless it went back for that
+   * `MAX_ENOSPC_REQUEUES` times in a row, when it goes on as below, the feedback saying so. One
+   * that fails otherwise is rechecked first on the
    * target commit the work is based on (`recheckBaseline`, `targetBaseline`): when the target
    * branch fails it by itself, the Run waits for the fix before this task
    * (`waitForTargetBeforeTask`) rather than spend a rework; else the task is sent back. A Run
@@ -4386,6 +4390,18 @@ export class Engine {
     if (failed) {
       const missing = environmentBlock(failed, env);
       if (missing) return this.blockOnEnvironment(run, failed.command, missing, 'verify', sr.id);
+      // A full disk is no fault of the work either: back to the queue as it is, the attempt's
+      // outcome open and the task `verifying` with the agent's work in the worktree, so that
+      // going on only runs these checks again (`resumeVerify`). At the limit, as any failure, the
+      // agent told why.
+      let fullDiskInARow: number | null = null;
+      if (outOfDiskSpace(failed.outputTail)) {
+        const requeue = await this.requeueOnFullDisk(run, 'check', signal);
+        if (requeue.requeued) return;
+        this.checkAbort(signal);
+        fullDiskInARow = requeue.inARow;
+      }
+      const limit = fullDiskInARow === null ? '' : `\n${enospcLimitNote(fullDiskInARow)}`;
       // Whether the target branch fails it by itself, on the target commit the work is based on
       // now. A pause or cancel takes over at once; the recheck goes on and records what it found
       // all the same. Not for a Run that fixes the target branch: making the command pass is its
@@ -4410,7 +4426,7 @@ export class Engine {
           return;
         }
       }
-      return this.rework(run, eff, task, attempt, formatCommandFailure(failed));
+      return this.rework(run, eff, task, attempt, `${formatCommandFailure(failed)}${limit}`);
     }
 
     // Passed: one commit per task, the merge commit when resolving a merge. A plan of a single
@@ -4601,7 +4617,8 @@ export class Engine {
   }
 
   /**
-   * An agent task left `verifying` because its Run was blocked on the environment: the agent's
+   * An agent task left `verifying` because its Run was blocked on the environment, or went back
+   * to the queue for a full disk (`requeueOnFullDisk`): the agent's
    * work is still in the worktree, so only the verify commands run again, with the report of the
    * agent's last attempt. When that cannot be done (no finished attempt with a valid report, or
    * the merge it resolved is no longer in progress), the task starts over from its base commit as
@@ -6001,7 +6018,11 @@ export class Engine {
    * feedback, counted toward max_loops like a review sending the work back. Whatever the commands
    * left in the worktree is discarded, commits they made included (`discardStageWork`), so that
    * an agent going on from here does not commit it with its work and the merge does not take it
-   * in. Interrupted (a pause, a restart), the stage runs its commands again.
+   * in. Interrupted (a pause, a restart), the stage runs its commands again. So it does when the
+   * failed command's output says a disk is full (`outOfDiskSpace`): no fault of the work, the
+   * Run goes back to the queue instead of failing the stage (`requeueOnFullDisk`), the stage
+   * still executing, unless it went back for that `MAX_ENOSPC_REQUEUES` times in a row, when the
+   * stage fails as above, the feedback saying so.
    *
    * With `serve: true`, the commands run against the repo's service (`withStageService`): once it
    * answers, each command gets its `PORT` and `ARES1_SERVICE_URL`, and however the commands end
@@ -6076,18 +6097,31 @@ export class Engine {
       this.recordStageChecks(run, sr, results);
       return this.blockOnEnvironment(run, failed.command, missing, 'verify', sr.id);
     }
-    this.store.tx(() => {
+    // Nor is a full disk: back to the queue, to run the commands again once there is room. At the
+    // limit, as any failure.
+    let fullDiskInARow: number | null = null;
+    if (failed && outOfDiskSpace(failed.outputTail)) {
       this.recordStageChecks(run, sr, results);
+      const requeue = await this.requeueOnFullDisk(run, 'check', signal);
+      if (requeue.requeued) return;
+      this.checkAbort(signal);
+      fullDiskInARow = requeue.inARow;
+    }
+    const limit = fullDiskInARow === null ? '' : `\n${enospcLimitNote(fullDiskInARow)}`;
+    this.store.tx(() => {
+      if (fullDiskInARow === null) this.recordStageChecks(run, sr, results);
       if (failed) {
         const command = repo.serve?.command ?? '';
-        const feedback = serviceExited
-          ? formatServiceExited(
-              serviceExited.exit,
-              command,
-              failed.command,
-              serviceExited.outputTail,
-            )
-          : formatCommandFailure(failed);
+        const feedback = `${
+          serviceExited
+            ? formatServiceExited(
+                serviceExited.exit,
+                command,
+                failed.command,
+                serviceExited.outputTail,
+              )
+            : formatCommandFailure(failed)
+        }${limit}`;
         if (serviceExited) {
           this.store.addCheck({
             runId: run.id,
@@ -6264,9 +6298,11 @@ export class Engine {
    * Run changed them (a broken one goes back to an agent stage to fix, so that it never reaches
    * the target branch), re-run checks if the target moved, then fast-forward the target branch.
    * A conflict goes back to an agent stage to resolve, or ends the Run when no agent stage can
-   * (`mergeConflict`). Holds the repo's merge lock throughout (`withMergeLock`), the checks
-   * included: the Runs of a repo executing side by side merge one at a time, and each brings in
-   * what the ones before it merged.
+   * (`mergeConflict`). A sync or a check that failed for a full disk (`outOfDiskSpace`) sends the
+   * Run back to the queue instead (`requeueOnFullDisk`), a merge just made given up, to do the
+   * stage again once there is room. Holds the repo's merge lock throughout (`withMergeLock`), the
+   * checks included: the Runs of a repo executing side by side merge one at a time, and each
+   * brings in what the ones before it merged.
    */
   private executeMerge(
     run: Run,
@@ -6311,10 +6347,7 @@ export class Engine {
         mergeOrAbort(workdir, targetHead, message),
       );
       this.checkAbort(signal);
-      if (!merged.ok) {
-        this.mergeConflict(run, sr, target, targetHead, merged);
-        return;
-      }
+      if (!merged.ok) return this.mergeConflict(run, sr, target, targetHead, merged, signal);
       synced = true;
       this.store.event(run.id, 'merge.synced', { target, targetHead });
     }
@@ -6365,8 +6398,19 @@ export class Engine {
         this.recordStageChecks(run, sr, results);
         return this.blockOnEnvironment(run, failed.command, missing, 'verify', sr.id);
       }
-      this.store.tx(() => {
+      // Nor is a full disk: back to the queue, the merge just made given up likewise, to merge
+      // and check again once there is room. At the limit, as any failure.
+      let fullDiskInARow: number | null = null;
+      if (failed && outOfDiskSpace(failed.outputTail)) {
         this.recordStageChecks(run, sr, results);
+        const requeue = await this.requeueOnFullDisk(run, 'check', signal, { undo: giveUpSync });
+        if (requeue.requeued) return;
+        this.checkAbort(signal);
+        fullDiskInARow = requeue.inARow;
+      }
+      const limit = fullDiskInARow === null ? '' : `\n${enospcLimitNote(fullDiskInARow)}`;
+      this.store.tx(() => {
+        if (fullDiskInARow === null) this.recordStageChecks(run, sr, results);
         // Checked (passed or not): later work builds on this commit.
         this.store.updateRun(run.id, { headCommit: head2 });
         if (failed) {
@@ -6375,12 +6419,12 @@ export class Engine {
             failReason: 'check',
             failFeedback: synced
               ? t({
-                  zh: `合并 ${target} 的最新代码后，${formatCommandFailure(failed)}`,
-                  en: `After merging the latest ${target}: ${formatCommandFailure(failed)}`,
+                  zh: `合并 ${target} 的最新代码后，${formatCommandFailure(failed)}${limit}`,
+                  en: `After merging the latest ${target}: ${formatCommandFailure(failed)}${limit}`,
                 })
               : t({
-                  zh: `工作目录里有未经检查的提交，${formatCommandFailure(failed)}`,
-                  en: `The working directory has unchecked commits: ${formatCommandFailure(failed)}`,
+                  zh: `工作目录里有未经检查的提交，${formatCommandFailure(failed)}${limit}`,
+                  en: `The working directory has unchecked commits: ${formatCommandFailure(failed)}${limit}`,
                 }),
             endedAt: nowIso(),
           });
@@ -6843,19 +6887,25 @@ export class Engine {
    * for a human to merge by hand: a Run from an issue is redone in a fresh worktree on the latest
    * target branch, where the coding agent works on the latest code from the start, so these
    * conflicts do not come up again. When git named no conflicted file, the merge failed some
-   * other way (a lock, the disk, a broken index): that is mostly passing or due to the
-   * environment and leaves nothing to resolve, so the Run ends as failed as well.
+   * other way (a lock, a broken index): that is mostly passing or due to the environment and
+   * leaves nothing to resolve, so the Run ends as failed as well. Unless git said the disk is
+   * full (`outOfDiskSpace`): no fault of the work, so the Run goes back to the queue instead
+   * (`requeueOnFullDisk`), to wait for room when a disk is low, its merge stage still executing,
+   * so that going on syncs the target branch again and runs the checks again; at the limit of
+   * `MAX_ENOSPC_REQUEUES` times in a row it ends as failed, its error saying so. Either way the
+   * failed sync is recorded as a check.
    */
-  private mergeConflict(
+  private async mergeConflict(
     run: Run,
     sr: StageRun,
     target: string,
     targetHead: string,
     merged: { files: string[]; error: string },
-  ): void {
+    signal: AbortSignal,
+  ): Promise<void> {
     const { files } = merged;
     const list = files.map((f) => `- ${f}`).join('\n');
-    this.store.tx(() => {
+    const recordCheck = () =>
       this.store.addCheck({
         runId: run.id,
         stageRunId: sr.id,
@@ -6874,13 +6924,25 @@ export class Engine {
                 en: `Merging the latest ${target} failed; the merge was abandoned: ${merged.error}`,
               }),
       });
+    // The merge is given up already: the worktree is as before it, which going on syncs again.
+    let fullDiskInARow: number | null = null;
+    if (files.length === 0 && outOfDiskSpace(merged.error)) {
+      recordCheck();
+      const requeue = await this.requeueOnFullDisk(run, 'merge', signal);
+      if (requeue.requeued) return;
+      this.checkAbort(signal);
+      fullDiskInARow = requeue.inARow;
+    }
+    this.store.tx(() => {
+      if (fullDiskInARow === null) recordCheck();
       if (files.length === 0) {
         const reason = merged.error.trim();
+        const limit = fullDiskInARow === null ? '' : `\n${enospcLimitNote(fullDiskInARow)}`;
         this.failRun(
           run.id,
           t({
-            zh: `合并 ${target} 的最新代码失败：${reason}\nRun 结束，工作目录和分支已保留。`,
-            en: `Merging the latest ${target} failed: ${reason}\nThe Run ended; the working directory and branch are kept.`,
+            zh: `合并 ${target} 的最新代码失败：${reason}\nRun 结束，工作目录和分支已保留。${limit}`,
+            en: `Merging the latest ${target} failed: ${reason}\nThe Run ended; the working directory and branch are kept.${limit}`,
           }),
         );
         return;

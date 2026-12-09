@@ -6769,6 +6769,255 @@ describe('engine: out of disk space', () => {
       expect(t.fake.calls).toEqual([]);
     });
   }
+
+  /** The agent calls of the coding stage. */
+  const coderCalls = (t: Harness) => t.fake.calls.filter((c) => c.model === 'coder');
+  /** The Run's task of its coding stage's only round, and that round. */
+  const codingTask = (t: Harness, run: Run) => {
+    const rounds = t.master.store.listStageRuns(run.id).filter((sr) => sr.stageId === 'implement');
+    expect(rounds).toHaveLength(1);
+    const [sr] = rounds;
+    if (!sr) throw new Error('no coding round');
+    const [task] = t.master.store.listTasks(sr.id);
+    if (!task) throw new Error('no coding task');
+    return { sr, task };
+  };
+
+  it('sends a Run whose verify command found the disk full back to the queue, then only checks again', async () => {
+    const disks = fakeDiskProbe();
+    const mark = join(tmpDir('ares1-enospc-'), 'failed');
+    h = await harness({
+      verifyCommands: [
+        `if [ ! -e ${mark} ]; then touch ${mark}; echo 'ENOSPC: no space left on device, write' >&2; exit 1; fi`,
+        'grep -q ok feature.txt',
+      ],
+      master: { diskProbe: disks.probe },
+    });
+    const t = h;
+    const { store, engine, diskWatch } = t.master;
+    disks.room(GiB);
+    const run = t.run('添加 feature.txt', NO_GATE);
+    await waitFor(() => events(t, run, DISK_WAIT_EVENT).length > 0, 'the Run to wait for room');
+    const queued = await t.waitStatus(run.id, 'queued');
+    expect(events(t, run, DISK_WAIT_EVENT).map((e) => e.data)).toEqual([
+      expect.objectContaining({ key: t.home, freeBytes: GiB, reason: 'enospc', step: 'check' }),
+    ]);
+    expect(everFailed(t, run)).toBe(false);
+    expect(queued.blocked).toBeNull();
+    // No rework: the task waits with its checks still to pass, its attempt's outcome open and the
+    // agent's work in the worktree, in the coding stage's first round.
+    const { task } = codingTask(t, run);
+    expect(task).toMatchObject({ status: 'verifying', retries: 0, pendingFeedback: null });
+    const [attempt] = store.listAttempts(task.id);
+    expect(attempt).toMatchObject({ status: 'completed', outcome: null });
+    expect(events(t, run, 'task.rework')).toEqual([]);
+    expect(readFileSync(join(queued.worktreePath as string, 'feature.txt'), 'utf8')).toBe('ok\n');
+    expect(coderCalls(t)).toHaveLength(1);
+    engine.kick();
+    await delay(30);
+    expect(store.getRun(run.id).status).toBe('queued');
+
+    // Room again: only the checks run again, on the agent's work, and the Run completes.
+    disks.room(10 * GiB);
+    await diskWatch.check();
+    const done = await t.waitStatus(run.id, 'completed');
+    expect(git(t.repoDir, 'show', 'main:feature.txt')).toBe('ok');
+    expect(coderCalls(t)).toHaveLength(1);
+    expect(events(t, run, 'task.verify_resumed')).toHaveLength(1);
+    expect(events(t, run, 'task.rework')).toEqual([]);
+    expect(codingTask(t, run).task).toMatchObject({ status: 'passed', retries: 0 });
+    expect(everFailed(t, run)).toBe(false);
+    expect(store.listRuns()).toHaveLength(1);
+    expect(storedRunTimes(store, done).diskWaitMs).toBeGreaterThan(0);
+  });
+
+  it('reworks as before, telling the agent, once the checks found the disk full more times in a row than it may go back', async () => {
+    // Full only once the agent's work is there: the base commit's checks have nothing to say.
+    const verify = "if [ -e feature.txt ]; then echo 'No space left on device' >&2; exit 1; fi";
+    h = await harness({ verifyCommands: [verify] });
+    const t = h;
+    const run = t.run('添加 feature.txt', NO_GATE);
+    const failed = await t.waitStatus(run.id, 'failed');
+    expect(events(t, run, ENOSPC_REQUEUE_EVENT).map((e) => e.data)).toEqual(
+      Array(MAX_ENOSPC_REQUEUES).fill({ reason: 'enospc', step: 'check' }),
+    );
+    // Went back three times without an agent, then reworked up to max_retries (2), each
+    // rework's feedback saying why it no longer went back.
+    const reworks = events(t, run, 'task.rework');
+    expect(reworks).toHaveLength(2);
+    for (const rework of reworks) {
+      expect(rework.data.feedback).toMatch(/\n已连续 3 次因磁盘写满回到队列，这次不再回队列。$/);
+    }
+    expect(coderCalls(t)).toHaveLength(3);
+    expect(failed.error).toMatch(/已连续 3 次因磁盘写满回到队列，这次不再回队列。$/);
+  });
+
+  it('sends a Run whose merge git found the disk full back to the queue, then syncs again', async () => {
+    const disks = fakeDiskProbe();
+    h = await harness({ master: { diskProbe: disks.probe } });
+    const t = h;
+    const { store, diskWatch } = t.master;
+    const run = t.run('添加 feature.txt');
+    const waiting = await t.waitStatus(run.id, 'waiting_approval');
+    const worktree = waiting.worktreePath as string;
+    const runHead = git(worktree, 'rev-parse', 'HEAD');
+    // main moves on without touching the Run's files, so syncing it merges with no conflict.
+    writeFile(join(t.repoDir, 'other.txt'), 'other\n');
+    git(t.repoDir, 'add', '-A');
+    git(t.repoDir, 'commit', '-q', '-m', 'main changes other.txt');
+    const mainHead = git(t.repoDir, 'rev-parse', 'main');
+    // A hook git runs as it makes the merge commit says the disk is full: the merge fails with
+    // no conflicted file. (The Master's merge skips the pre-merge-commit hook, not this one.)
+    const hooks = tmpDir('ares1-hooks-');
+    writeFile(
+      join(hooks, 'prepare-commit-msg'),
+      '#!/bin/sh\nif [ "$2" = merge ]; then echo "fatal: unable to write new index file: No space left on device" >&2; exit 1; fi\n',
+    );
+    chmodSync(join(hooks, 'prepare-commit-msg'), 0o755);
+    git(t.repoDir, 'config', 'core.hooksPath', hooks);
+    disks.room(GiB);
+
+    t.master.engine.approve(run.id);
+    await waitFor(() => events(t, run, DISK_WAIT_EVENT).length > 0, 'the Run to wait for room');
+    const queued = await t.waitStatus(run.id, 'queued');
+    expect(events(t, run, DISK_WAIT_EVENT).map((e) => e.data)).toEqual([
+      expect.objectContaining({ key: t.home, freeBytes: GiB, reason: 'enospc', step: 'merge' }),
+    ]);
+    expect(everFailed(t, run)).toBe(false);
+    expect(queued.blocked).toBeNull();
+    const check = store.listChecks(run.id).find((c) => c.kind === 'merge');
+    expect(check).toMatchObject({ name: '同步 main', passed: false });
+    expect(check?.detail).toContain('No space left on device');
+    // Nothing merged, nothing given back to an agent: the merge stage waits to sync again.
+    expect(git(t.repoDir, 'rev-parse', 'main')).toBe(mainHead);
+    expect(git(worktree, 'rev-parse', 'HEAD')).toBe(runHead);
+    expect(git(worktree, 'status', '--porcelain')).toBe('');
+    const merge = store.listStageRuns(run.id).find((sr) => sr.stageId === 'merge');
+    expect(merge?.status).toBe('executing');
+    expect(events(t, run, 'merge.synced')).toEqual([]);
+    expect(store.listStageRuns(run.id).some((sr) => sr.status === 'failed')).toBe(false);
+
+    // The hook gone and room again: the Run syncs main again, checks and merges.
+    git(t.repoDir, 'config', '--unset', 'core.hooksPath');
+    disks.room(10 * GiB);
+    await diskWatch.check();
+    await t.waitStatus(run.id, 'completed');
+    expect(git(t.repoDir, 'show', 'main:feature.txt')).toBe('ok');
+    expect(git(t.repoDir, 'show', 'main:other.txt')).toBe('other');
+    expect(events(t, run, 'merge.synced')).toHaveLength(1);
+    expect(coderCalls(t)).toHaveLength(1);
+    expect(everFailed(t, run)).toBe(false);
+    expect(store.listRuns()).toHaveLength(1);
+  });
+
+  it('sends a Run whose merge stage checks found the disk full back to the queue, the sync given up, then merges again', async () => {
+    const disks = fakeDiskProbe();
+    // Full once main's other.txt is merged in, the first time only.
+    const mark = join(tmpDir('ares1-enospc-'), 'failed');
+    h = await harness({
+      verifyCommands: [
+        `if [ -e other.txt ] && [ ! -e ${mark} ]; then touch ${mark}; echo 'ENOSPC: no space left on device' >&2; exit 1; fi`,
+      ],
+      master: { diskProbe: disks.probe },
+    });
+    const t = h;
+    const { store, diskWatch } = t.master;
+    const run = t.run('添加 feature.txt');
+    const waiting = await t.waitStatus(run.id, 'waiting_approval');
+    const worktree = waiting.worktreePath as string;
+    const runHead = git(worktree, 'rev-parse', 'HEAD');
+    writeFile(join(t.repoDir, 'other.txt'), 'other\n');
+    git(t.repoDir, 'add', '-A');
+    git(t.repoDir, 'commit', '-q', '-m', 'main changes other.txt');
+    const mainHead = git(t.repoDir, 'rev-parse', 'main');
+    disks.room(GiB);
+
+    t.master.engine.approve(run.id);
+    await waitFor(() => events(t, run, DISK_WAIT_EVENT).length > 0, 'the Run to wait for room');
+    await t.waitStatus(run.id, 'queued');
+    expect(events(t, run, DISK_WAIT_EVENT).map((e) => e.data)).toEqual([
+      expect.objectContaining({ reason: 'enospc', step: 'check' }),
+    ]);
+    // The merge of main given up, nothing sent back to an agent.
+    expect(git(worktree, 'rev-parse', 'HEAD')).toBe(runHead);
+    expect(git(t.repoDir, 'rev-parse', 'main')).toBe(mainHead);
+    const merge = store.listStageRuns(run.id).find((sr) => sr.stageId === 'merge');
+    expect(merge?.status).toBe('executing');
+    expect(store.getRun(run.id).headCommit).toBe(runHead);
+    const failedCheck = store.listChecks(run.id).find((c) => c.stageRunId === merge?.id);
+    expect(failedCheck).toMatchObject({ passed: false });
+    expect(failedCheck?.detail).toContain('ENOSPC');
+
+    disks.room(10 * GiB);
+    await diskWatch.check();
+    await t.waitStatus(run.id, 'completed');
+    expect(git(t.repoDir, 'show', 'main:feature.txt')).toBe('ok');
+    expect(git(t.repoDir, 'show', 'main:other.txt')).toBe('other');
+    expect(events(t, run, 'merge.synced')).toHaveLength(2);
+    expect(store.listStageRuns(run.id).some((sr) => sr.status === 'failed')).toBe(false);
+    expect(coderCalls(t)).toHaveLength(1);
+    expect(everFailed(t, run)).toBe(false);
+    expect(store.listRuns()).toHaveLength(1);
+  });
+
+  it('runs a command stage again, without rolling back, when its command found the disk full', async () => {
+    const mark = join(tmpDir('ares1-enospc-'), 'failed');
+    const e2e = `if [ ! -e ${mark} ]; then touch ${mark}; echo 'No space left on device' >&2; exit 1; fi`;
+    h = await harness({
+      workflow: withCommandStage(`    verify:\n      commands: [${JSON.stringify(e2e)}]\n`),
+    });
+    const t = h;
+    const run = t.run('添加 feature.txt', NO_GATE);
+    await t.waitStatus(run.id, 'completed');
+    expect(events(t, run, ENOSPC_REQUEUE_EVENT).map((e) => e.data)).toEqual([
+      { reason: 'enospc', step: 'check' },
+    ]);
+    const rounds = t.master.store.listStageRuns(run.id).map((sr) => [sr.stageId, sr.status]);
+    expect(rounds).toEqual([
+      ['implement', 'passed'],
+      ['review', 'passed'],
+      ['e2e', 'passed'],
+      ['merge', 'passed'],
+    ]);
+    expect(events(t, run, 'stage.rollback')).toEqual([]);
+    expect(t.fake.calls.map((c) => c.model)).toEqual(['coder', 'reviewer']);
+    expect(everFailed(t, run)).toBe(false);
+  });
+
+  for (const lang of ['zh', 'en'] as const) {
+    it(`fails the Run as before once its merge git found the disk full more times in a row than it may go back (${lang})`, async () => {
+      h = await harness({ config: lang === 'en' ? 'language: en\n' : undefined });
+      const t = h;
+      const run = t.run('添加 feature.txt');
+      await t.waitStatus(run.id, 'waiting_approval');
+      writeFile(join(t.repoDir, 'other.txt'), 'other\n');
+      git(t.repoDir, 'add', '-A');
+      git(t.repoDir, 'commit', '-q', '-m', 'main changes other.txt');
+      const hooks = tmpDir('ares1-hooks-');
+      writeFile(
+        join(hooks, 'prepare-commit-msg'),
+        '#!/bin/sh\nif [ "$2" = merge ]; then echo "fatal: No space left on device" >&2; exit 1; fi\n',
+      );
+      chmodSync(join(hooks, 'prepare-commit-msg'), 0o755);
+      git(t.repoDir, 'config', 'core.hooksPath', hooks);
+
+      t.master.engine.approve(run.id);
+      const failed = await t.waitStatus(run.id, 'failed');
+      expect(events(t, run, ENOSPC_REQUEUE_EVENT).map((e) => e.data)).toEqual(
+        Array(MAX_ENOSPC_REQUEUES).fill({ reason: 'enospc', step: 'merge' }),
+      );
+      expect(
+        t.master.store.listChecks(run.id).filter((c) => c.kind === 'merge' && !c.passed),
+      ).toHaveLength(MAX_ENOSPC_REQUEUES + 1);
+      // git's own lines come in the machine's language.
+      expect(failed.error).toMatch(
+        lang === 'zh'
+          ? /^合并 main 的最新代码失败：git .*merge .*失败：.*No space left on device.*\nRun 结束，工作目录和分支已保留。\n已连续 3 次因磁盘写满回到队列，这次不再回队列。$/s
+          : /^Merging the latest main failed: git .*merge .* failed: .*No space left on device.*\nThe Run ended; the working directory and branch are kept\.\nIt went back to the queue for a full disk 3 times in a row; this time it does not\.$/s,
+      );
+      expect(coderCalls(t)).toHaveLength(1);
+    });
+  }
 });
 
 describe('engine: a program missing from the environment', () => {

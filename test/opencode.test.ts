@@ -571,12 +571,23 @@ function setup() {
     onEvent: (e) => events.push(e),
     ...extra,
   });
-  /** The calls of the fake so far, and forgets them. */
+  /** How much of the calls file `calls` has returned already. */
+  let callsRead = 0;
+  /**
+   * The calls of the fake so far, and forgets them. Reads on from where the last look ended
+   * rather than emptying the file, which would lose a call the fake appended between the read
+   * and the emptying; a line the fake is still writing is left for the next look.
+   */
   const calls = (): Call[] => {
     if (!existsSync(callsFile)) return [];
-    const lines = readFileSync(callsFile, 'utf8').trim().split('\n');
-    writeFile(callsFile, '');
-    return lines.filter(Boolean).map((l) => JSON.parse(l) as Call);
+    const text = readFileSync(callsFile, 'utf8');
+    const end = text.lastIndexOf('\n') + 1;
+    const fresh = text.slice(callsRead, end);
+    callsRead = Math.max(callsRead, end);
+    return fresh
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as Call);
   };
   /** What the workdir holds, to show the adapter wrote nothing there. */
   const workdirFiles = () => readdirSync(workdir).sort();
