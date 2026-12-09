@@ -115,6 +115,8 @@ describe('repoViewOutdatedBy', () => {
     expect(repoViewOutdatedBy(e('run.created', { repo: 'demo', fixesTarget: true }))).toBe(true);
     // A local proposal rejected: one to fix the branch no longer waits.
     expect(repoViewOutdatedBy(e('proposal.rejected', { proposalId: 'p' }))).toBe(true);
+    // The CI of its target branch on its code host changed.
+    expect(repoViewOutdatedBy(e('repo.target_ci', { repo: 'demo', state: 'failed' }))).toBe(true);
   });
 
   it('leaves them alone on other events', () => {

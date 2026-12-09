@@ -1,6 +1,8 @@
 import {
+  TARGET_CI_EVENT,
   TARGET_REPAIR_CLOSED_EVENT,
   TARGET_REPAIR_FILED_EVENT,
+  targetCiData,
   targetRepairClosedData,
   targetRepairFiledData,
 } from '../../../src/config/flow.js';
@@ -1172,6 +1174,8 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
         en: `${capitalize(branchOf(event))} is fixed: the command that failed on it by itself passes${on}${lasted}`,
       });
     }
+    case TARGET_CI_EVENT:
+      return targetCiText(event);
     case TARGET_REPAIR_FILED_EVENT: {
       // The Master opened the requirement to fix a target branch broken by itself.
       const filed = targetRepairFiledData(d);
@@ -1304,6 +1308,42 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
 const midSentence = (s: string) => (/^[A-Z][a-z]/.test(s) ? s[0]?.toLowerCase() + s.slice(1) : s);
 
 /**
+ * How the CI of a repo's target branch on its code host came to stand (`repo.target_ci`): on which
+ * commit, and the failed checks by name. Data it cannot read says only that the CI changed.
+ */
+function targetCiText(event: GlobalEvent): string {
+  const ci = targetCiData(event.data);
+  const host = hostOf(event);
+  const zhCi = `${branchOf(event)}在${zhOnHost(event, '上的')} CI`;
+  const enCi = `CI of ${branchOf(event)} on ${host}`;
+  if (!ci) return t({ zh: `${zhCi} 有了变化`, en: `${enCi} changed` });
+  const commit = shortSha(ci.commit);
+  const on = t({ zh: `（提交 ${commit}）`, en: ` (commit ${commit})` });
+  const names = join(ci.failed.map((c) => c.name));
+  switch (ci.state) {
+    case 'none':
+      return t({
+        zh: `${branchOf(event)}在${zhOnHost(event, '上的')}提交 ${commit} 没有 CI 检查`,
+        en: `Commit ${commit} of ${branchOf(event)} on ${host} has no CI checks`,
+      });
+    case 'pending':
+      return names
+        ? t({
+            zh: `${zhCi} 还在运行${on}，已有检查失败：${names}`,
+            en: `${enCi} is still running${on}, and checks failed already: ${names}`,
+          })
+        : t({ zh: `${zhCi} 正在运行${on}`, en: `${enCi} is running${on}` });
+    case 'passed':
+      return t({ zh: `${zhCi} 通过了${on}`, en: `${enCi} passed${on}` });
+    case 'failed':
+      return t({
+        zh: `${zhCi} 失败了${on}${names ? `：${names}` : ''}`,
+        en: `${enCi} failed${on}${names ? `: ${names}` : ''}`,
+      });
+  }
+}
+
+/**
  * A trial run of an agent from the 「Agent」 page (`agent.trialed`): how it went, why it failed,
  * how long it took and what it cost. One whose CLI is not installed started nothing, so it took
  * no time worth saying and cost nothing.
@@ -1378,6 +1418,13 @@ export function globalEventTone(event: GlobalEvent): Tone {
       return 'attention';
     case 'repo.target_fixed':
       return 'success';
+    case TARGET_CI_EVENT:
+      // Red CI on the target branch is worth a look; passed, it is good news, as after a fix.
+      return event.data.state === 'failed'
+        ? 'attention'
+        : event.data.state === 'passed'
+          ? 'success'
+          : 'neutral';
     case TARGET_REPAIR_FILED_EVENT:
       // Nothing moves on the repo until somebody accepts one not accepted at once.
       return event.data.auto === false ? 'attention' : 'neutral';
@@ -1425,8 +1472,9 @@ export interface EventLink {
  * and the local proposals on the Issues page (a failed one with every reason, one waiting to be
  * redone with when); a divergence handed to a Run, and an accepted, redone or restarted local
  * proposal, on that Run's page; an agent's outage on the Agents page, with its latest error, and
- * its trial, where it can be tried again; a repo's target branch broken or fixed on the Repos
- * page, which says whether it is broken still; the requirement to fix it filed or closed on the
+ * its trial, where it can be tried again; a repo's target branch broken or fixed, or its CI on
+ * the code host changed, on the Repos page, which says how it stands now; the requirement to fix
+ * it filed or closed on the
  * Issues page, at the proposal for a local one.
  */
 export function globalEventLink(event: GlobalEvent): EventLink | null {
@@ -1458,7 +1506,11 @@ export function globalEventLink(event: GlobalEvent): EventLink | null {
   ) {
     return { href: href.agents, label: t({ zh: '查看 Agent', en: 'See the agents' }) };
   }
-  if (event.type === 'repo.target_broken' || event.type === 'repo.target_fixed') {
+  if (
+    event.type === 'repo.target_broken' ||
+    event.type === 'repo.target_fixed' ||
+    event.type === TARGET_CI_EVENT
+  ) {
     return { href: href.repos, label: t({ zh: '查看仓库', en: 'See the repos' }) };
   }
   const proposalId = str(event.data.proposalId);

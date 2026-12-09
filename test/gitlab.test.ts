@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AGENT_GH_TOKEN, AGENT_GITLAB_TOKEN } from '../src/adapters/process.js';
 import type { GitHubStatus } from '../src/api/types.js';
 import {
@@ -1796,6 +1796,100 @@ gitlab:
     expect(gl.calls).not.toContain('push main');
     expect([...gl.projects]).toEqual(['grp/sub/demo']);
     expect(t.master.gitlabIssues.status().lastError).toBeNull();
+  });
+});
+
+describe('gitlab: the CI of the target branch on GitLab', () => {
+  const head = (t: Harness) => git(t.repoDir, 'rev-parse', 'main');
+  const recorded = (t: Harness) =>
+    t.master.store.listGlobalEventsOfType('repo.target_ci').map((e) => e.data);
+  const job = (name: string, status: 'success' | 'failed' | 'running') => ({
+    name,
+    done: status !== 'running',
+    failed: status === 'failed',
+    conclusion: status === 'running' ? null : status,
+    url: `https://gitlab.com/grp/sub/demo/-/jobs/${name}`,
+  });
+  const MR = `
+gitlab:
+  repos:
+    demo:
+      issues_repo: grp/sub/demo
+      template: dev
+      push: true
+      deliver: mr
+`;
+
+  it("records the jobs of the target branch's latest pipeline, once per change", async () => {
+    const t = await start();
+    const sha = head(t);
+    gl.setCommitChecks(sha, [job('build', 'success'), job('test', 'failed')]);
+    await t.master.gitlabIssues.poll();
+    await t.master.gitlabIssues.poll();
+    expect(gl.calls.filter((c) => c.startsWith('commitChecks'))).toEqual([
+      `commitChecks ${sha}`,
+      `commitChecks ${sha}`,
+    ]);
+    expect([...gl.projects]).toEqual(['grp/sub/demo']);
+    expect(recorded(t)).toEqual([
+      {
+        repo: 'demo',
+        commit: sha,
+        state: 'failed',
+        failed: [
+          {
+            name: 'test',
+            url: 'https://gitlab.com/grp/sub/demo/-/jobs/test',
+            conclusion: 'failed',
+          },
+        ],
+        platform: 'gitlab',
+      },
+    ]);
+    const [first] = t.master.store.listGlobalEventsOfType('repo.target_ci');
+    expect(first && noticeFor(first, undefined)).toBeNull();
+
+    gl.setCommitChecks(sha, [job('build', 'success'), job('test', 'running')]);
+    await t.master.gitlabIssues.poll();
+    gl.setCommitChecks(sha, [job('build', 'success'), job('test', 'success')]);
+    await t.master.gitlabIssues.poll();
+    await t.master.gitlabIssues.poll();
+    expect(recorded(t).map((d) => d.state)).toEqual(['failed', 'pending', 'passed']);
+    expect(t.master.gitlabIssues.status().lastError).toBeNull();
+  });
+
+  it('reads the commit fetched from GitLab when the work goes through merge requests', async () => {
+    const t = await start(MR);
+    const remote = head(t);
+    gl.remoteHead = remote;
+    // Ahead locally, never pushed: GitLab's commit is the one whose pipeline counts.
+    writeFile(join(t.repoDir, 'ours.txt'), 'ours\n');
+    git(t.repoDir, 'add', '-A');
+    git(t.repoDir, 'commit', '-q', '-m', 'ours');
+    gl.setCommitChecks(remote, [job('test', 'running')]);
+    await t.master.gitlabIssues.poll();
+    expect(gl.pushes).toEqual([]);
+    expect(recorded(t)).toEqual([
+      { repo: 'demo', commit: remote, state: 'pending', failed: [], platform: 'gitlab' },
+    ]);
+  });
+
+  it('only warns when the pipeline cannot be read, and the round goes on', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const t = await start();
+    const sha = head(t);
+    gl.failing.set(`commitChecks ${sha}`, 'glab api: 404 Project Not Found');
+    await t.master.gitlabIssues.poll();
+    await t.master.gitlabIssues.poll();
+    expect(recorded(t)).toEqual([]);
+    expect(t.master.store.listGlobalEventsOfType('github.error')).toEqual([]);
+    expect(t.master.gitlabIssues.status().lastError).toBeNull();
+    expect(t.master.gitlabIssues.status().lastPollAt).not.toBeNull();
+    const told = warn.mock.calls.map(([message]) => String(message));
+    expect(told.filter((m) => m.includes(' CI'))).toEqual([
+      '没能读到 demo 的目标分支在 GitLab 上的 CI：glab api: 404 Project Not Found',
+    ]);
+    warn.mockRestore();
   });
 });
 

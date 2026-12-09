@@ -228,6 +228,47 @@ const RawReviewComments = z.array(
 );
 
 /**
+ * A page of a commit's check runs as the REST API lists them
+ * (`GET /repos/{repo}/commits/{sha}/check-runs`): the latest run of each name, by default.
+ */
+const RawCheckRunsPage = z.object({
+  total_count: z.number().int().nonnegative(),
+  check_runs: z.array(
+    z.object({
+      name: z.string(),
+      /** queued, in_progress, completed, waiting, requested or pending. */
+      status: z.string(),
+      /** success, failure, neutral, cancelled, skipped, timed_out, action_required, ... */
+      conclusion: z.string().nullish(),
+      details_url: z.string().nullish(),
+      html_url: z.string().nullish(),
+    }),
+  ),
+});
+
+/**
+ * A page of a commit's combined status as the REST API gives it
+ * (`GET /repos/{repo}/commits/{sha}/status`): the latest status of each context.
+ */
+const RawCombinedStatusPage = z.object({
+  total_count: z.number().int().nonnegative(),
+  statuses: z.array(
+    z.object({
+      context: z.string(),
+      /** error, failure, pending or success. */
+      state: z.string(),
+      target_url: z.string().nullish(),
+    }),
+  ),
+});
+
+/**
+ * The most pages of a commit's check runs or statuses the client reads: a commit has far fewer;
+ * the limit only keeps an answer whose count never adds up from being paged forever.
+ */
+const MAX_CHECK_PAGES = 10;
+
+/**
  * Conclusions of a finished check (of a check run, or the state of a commit status) that mean it
  * failed, whatever the case; the others (SUCCESS, NEUTRAL, SKIPPED, ...) do not.
  */
@@ -631,6 +672,43 @@ export class GhCli implements CodeHost {
       reviewComments: pr.state === 'open' ? await this.reviewComments(repo, number) : [],
       checks: (raw.statusCheckRollup ?? []).flatMap((c) => (c ? [fromRawCheck(c)] : [])),
     };
+  }
+
+  /**
+   * The commit's check runs and commit statuses through the REST API, page after page, judged as
+   * a pull request's are (`githubCheck`). The REST API words states and conclusions in lower
+   * case; they are kept in GitHub's upper case, as `statusCheckRollup` gives them.
+   */
+  async commitChecks(repo: string, sha: string): Promise<HostCheck[]> {
+    const checks: HostCheck[] = [];
+    const runsPath = `repos/${repo}/commits/${sha}/check-runs`;
+    let seen = 0;
+    for (let page = 1; page <= MAX_CHECK_PAGES; page++) {
+      const out = await this.gh(['api', `${runsPath}?per_page=${MAX_PAGE}&page=${page}`]);
+      const raw = parseOutput(out, RawCheckRunsPage, `gh api ${runsPath}`);
+      for (const run of raw.check_runs) {
+        const done = run.status.toLowerCase() === 'completed';
+        const conclusion = run.conclusion ? run.conclusion.toUpperCase() : null;
+        const url = run.details_url || run.html_url || null;
+        checks.push(githubCheck(run.name, done, conclusion, url));
+      }
+      seen += raw.check_runs.length;
+      if (raw.check_runs.length < MAX_PAGE || seen >= raw.total_count) break;
+    }
+    const statusPath = `repos/${repo}/commits/${sha}/status`;
+    seen = 0;
+    for (let page = 1; page <= MAX_CHECK_PAGES; page++) {
+      const out = await this.gh(['api', `${statusPath}?per_page=${MAX_PAGE}&page=${page}`]);
+      const raw = parseOutput(out, RawCombinedStatusPage, `gh api ${statusPath}`);
+      for (const status of raw.statuses) {
+        const state = status.state.toUpperCase();
+        const done = state !== 'PENDING' && state !== 'EXPECTED';
+        checks.push(githubCheck(status.context, done, state, status.target_url || null));
+      }
+      seen += raw.statuses.length;
+      if (raw.statuses.length < MAX_PAGE || seen >= raw.total_count) break;
+    }
+    return checks;
   }
 
   async closeChangeRequest(repo: string, number: number, comment: string): Promise<void> {

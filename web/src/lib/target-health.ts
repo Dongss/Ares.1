@@ -1,5 +1,6 @@
 import type { RepoView } from '../../../src/api/types.js';
 import {
+  TARGET_CI_EVENT,
   TARGET_HEALTH_EVENTS,
   TARGET_REPAIR_STATE_EVENTS,
   type TargetHealth,
@@ -58,11 +59,13 @@ export function targetHealthOutdatedBy(type: string): boolean {
 /**
  * Whether a live event changes what a repo is (`RepoView`): its target branch's health, the
  * requirement to fix it filed or closed (`TARGET_REPAIR_STATE_EVENTS`), a Run created to fix it
- * (`run.created` with `fixesTarget`: accepted, by a human or not), or a local proposal rejected
- * (the requirement to fix it no longer waits).
+ * (`run.created` with `fixesTarget`: accepted, by a human or not), a local proposal rejected
+ * (the requirement to fix it no longer waits), or its target branch's CI changed
+ * (`repo.target_ci`).
  */
 export function repoViewOutdatedBy(e: Pick<EventRow, 'type' | 'data'>): boolean {
   if ((TARGET_REPAIR_STATE_EVENTS as readonly string[]).includes(e.type)) return true;
+  if (e.type === TARGET_CI_EVENT) return true;
   if (e.type === 'run.created') return e.data.fixesTarget === true;
   return e.type === 'proposal.rejected';
 }

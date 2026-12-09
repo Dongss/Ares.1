@@ -295,6 +295,19 @@ Master 自己合并有冲突或者合并后检查没通过时，建一个 Run，
 - **不建 Run 的情况**：缺程序（见上面，装好后 Master 自己再合并）；仓库关了 `push`（这时根本不拉取、不检查分叉）；模板找不到、没有 Agent 阶段，或者建 Run 出错。后两种要你手动合并。
 - **事件**：建 Run 时，在同一个事务里记 `github.diverged`（带 `runId`）和 `github.diverged_run`（数据里有 `repo`、`branch`、两边的提交 `local`、`remote` 和 `runId`）。`github.diverged_run` 本身不通知，通知由同时记的 `github.diverged` 发：正文说已交给 Run <id> 处理、编码 Agent 合并两边、评审并合并后自动推送，点开是这个 Run。
 
+### 目标分支在 GitHub 上的 CI
+
+`push: true` 的仓库（`deliver: push` 和 `deliver: pr` 都算），Master 每轮检查都读一次目标分支在 GitHub 上的 CI，看它是红是绿，工作开关关着时也读，因为它只读不写：
+
+- **读哪个提交**：这一轮拉取（「拉取 GitHub 上的新提交」）时 GitHub 上目标分支指向的提交；这一轮又推送了的，就是刚推送上去的提交。读在推送之后，所以 Run 合并、推送上去的提交，同一轮就开始看它的 CI。这一轮没有拉取也没有推送时不读：有 Run 正在合并（这时也不拉取）、拉取失败了、GitHub 上还没有这个分支。`push: false` 的仓库不读：那时 Master 不拉取也不推送目标分支，GitHub 上的代码未必是这个仓库的。
+- **读哪些接口**：用 gh 的登录调用 REST API，读这个提交的 check runs（`GET /repos/<仓库>/commits/<提交>/check-runs`，每个名称只看最近一次）和 commit status（`GET /repos/<仓库>/commits/<提交>/status`，每个 context 只看最近一次），都按页读完。哪些算失败和 PR 上的 CI 检查一样：结论是 `FAILURE`、`TIMED_OUT`、`CANCELLED`、`ACTION_REQUIRED`、`STARTUP_FAILURE`、`ERROR` 的算失败，`SUCCESS`、`NEUTRAL`、`SKIPPED` 等不算；还没跑完的 check run 和 `pending` 的 status 算还在跑。结论按 GitHub 的大写写法记，比如 `FAILURE`。
+- **要什么权限**：能读这个仓库就够。gh 用经典 token 登录时有 `repo` 权限即可；用 fine-grained token 时要给这个仓库 Checks 和 Commit statuses 的读权限。
+- **汇总成四种状态**（`targetCiState`）：没有任何检查是 `none`，有还在跑的是 `pending`，都跑完了、有失败的是 `failed`，否则是 `passed`。
+- **什么时候记事件**：和上一次记下的相比，提交变了、状态变了，或者失败的检查的名称变了（不看顺序，只换了链接、结论不算），才记一条全局事件 `repo.target_ci`，数据是 `{ repo, commit, state, failed }`，`failed` 是失败的检查 `[{ name, url, conclusion }]`（`pending` 时是已经失败的那些，`url` 没有链接时为 `null`）；状态不变不重复记，Master 重启后按最近的一条接着比。记之前先打码：检查的名称、链接和结论里出现的仓库环境变量的值、私密文件的内容换成 `***`，用户主目录换成 `~`。这个事件不发通知；看板「事件」页把它写成文字，失败标成橙色、通过标成绿色，点开去「仓库」页。
+- **出错时**：读不到（没权限、网络出错、gh 报错、GitHub 回的内容读不懂）只在 Master 的日志里警告一句，同一个仓库同样的错误连续出现时只警告一次，读成功后重新开始；不记 `github.error`、不通知、不算这一轮检查失败，别的仓库、别的步骤和 Run 都照常。
+- **看板和 API**：`GET /api/repos` 的每一项（以及新增、修改仓库等返回仓库的接口）带 `targetCi` 字段（`targetCiOf`）：最近一条 `repo.target_ci` 的 `{ commit, state, failed, at }`，`at` 是记下它的时间；还没读到过、仓库不读 CI（本地提案池的、`push: false` 的）时为 `null`。「仓库」页的卡片在「目标分支的 CI」一行显示状态（没有检查、运行中、通过、失败）、提交和从什么时候起，有失败的检查时列出名称和结论，名称链接到检查的页面（只链接 http、https 的地址）；收到 `repo.target_ci` 时自动刷新。
+- 现在只是读出来、记下来、显示出来，不影响 Run，也不改「目标分支本身坏了」（`repo.target_broken`，看的是本地的检查命令）的判定。
+
 ### 在 issue 上处理 Run
 
 从 issue 来的 Run 等人的时候（等审批、卡住、等你确认非仓库成员写的需求、暂停），不用打开看板，直接在 issue 下回复命令就能处理，收到通知后在手机上也能让它接着走，人不在机器前系统也不会停下来。GitHub 和 GitLab 的仓库都一样。没有 issue 的 Run（本地提案池的提案建出的、分叉时建的合并 Run）和等人决定的本地提案没法这样处理，人不在机器前时从手机或别的电脑打开看板处理，见「人不在机器前：远程打开看板」。命令写在评论的第一行（评论去掉首尾空白后，以 `/ares1` 开头）：

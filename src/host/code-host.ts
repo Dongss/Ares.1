@@ -91,7 +91,10 @@ export interface HostReviewComment extends HostAuthored {
   commit: string | null;
 }
 
-/** A check of a change request's head commit: a CI job, a check run or a commit status. */
+/**
+ * A check of a commit (a change request's head, a target branch's): a CI job, a check run or a
+ * commit status.
+ */
 export interface HostCheck {
   name: string;
   /** Whether it has finished. */
@@ -188,6 +191,12 @@ export interface CodeHost {
   ): Promise<{ number: number; url: string }>;
   /** The change request as it is now, with its reviews and the checks of its head commit. */
   getChangeRequest(repo: string, number: number): Promise<ChangeRequestStatus>;
+  /**
+   * The checks of commit `sha` of `repo` as they are now, as for a change request's head: on
+   * GitHub its check runs (the latest of each name) and commit statuses (the latest of each
+   * context), on GitLab the jobs of its latest pipeline. Empty when it has none.
+   */
+  commitChecks(repo: string, sha: string): Promise<HostCheck[]>;
   /**
    * Close the open change request without merging it, with `comment` posted on it first, as it
    * is: the caller marks and redacts it. One already closed stays as it is, with no comment; one

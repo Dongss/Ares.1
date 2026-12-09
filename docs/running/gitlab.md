@@ -100,6 +100,15 @@
 - **被别的方式修好时**：和 GitHub 上一样（见 [「目标分支坏了时的修复需求」](github.md#目标分支坏了时的修复需求)里的「被别的方式修好时」）。修复 issue 还没做完，目标分支就被别的方式修好了（记下 `repo.target_fixed`），Master 马上（之后每轮检查也看一遍）先取消它没结束的修复 Run（在 Run 上记 `run.target_repair_cancelled`；`deliver: mr` 时等着 MR 的，先看过 MR 没合并才取消，MR 随后由 Master 关掉），再在 issue 上评论说明目标分支已经在哪个提交上修好、不是这条需求的 Run 修的、这条需求不再需要，去掉状态标签，关闭 issue 并加上 `ares1:not-planned`，记 `repo.target_repair_closed`。不另发「Run 已终止」的评论，不当成失败去重做；修复 Run 自己合并修好的，照常按完成关闭。
 - **事件**：`repo.target_repair_filed` 和 `repo.target_repair_closed` 的数据和 GitHub 的一样，`source` 是 `gitlab`，另外多一个 `platform: 'gitlab'`；`issue` 的 `number` 是项目里的编号。
 
+### 目标分支在 GitLab 上的 CI
+
+和 GitHub 一样（见 [「目标分支在 GitHub 上的 CI」](github.md#目标分支在-github-上的-ci)），`push: true` 的仓库（`deliver: push` 和 `deliver: mr` 都算），Master 每轮检查都读一次目标分支在 GitLab 上的流水线，工作开关关着时也读：
+
+- **读哪个提交**：这一轮从 `issues_repo` 这个项目拉取时目标分支指向的提交，这一轮推送了的就是刚推送上去的提交；这一轮没有拉取也没有推送（有 Run 正在合并、拉取失败了、项目里还没有这个分支）时不读。`deliver: mr` 时 Master 不推送目标分支，读的就是拉取到的那个提交，本地领先的提交不算。`push: false` 的仓库不读。
+- **读哪些接口**：用 glab 的登录调用 REST API，先读这个提交最新的一条流水线（`GET /projects/<项目>/pipelines?sha=<提交>&order_by=id&sort=desc&per_page=1`，不管它是推送、MR 还是定时触发的），再按页读它的 job（`GET /projects/<项目>/pipelines/<id>/jobs`），这个提交没有流水线时就是没有检查。哪些算失败、算还在跑，和 MR 的 head 流水线一样（见上面「通过 MR 交付」里的「流水线没通过」）：失败、被取消的 job 算失败，允许失败的 job 失败了不算；跳过的算通过；等人手动触发的 job，允许失败的算通过，不允许失败的算还在跑；重试过的 job 只看最近一次；GitLab 新加、Master 不认识的状态的 job 不算。结论记的是 job 的状态，比如 `failed`。子流水线（trigger job 触发的）里的 job 不读。
+- **要什么权限**：glab 登录的账号能看这个项目的流水线就够，Reporter 及以上即可；项目把 CI/CD 设成只有成员可见时，不是成员的账号读不到。
+- **汇总、记事件、打码、出错时、看板和 API**：和 GitHub 的一样。`repo.target_ci` 的数据里多一个 `platform: 'gitlab'`，「事件」页说 GitLab；读不到时警告「没能读到 <仓库> 的目标分支在 GitLab 上的 CI」，不记 `github.error`，GitLab 一侧的这一轮检查照常。
+
 ### 看板
 
 - 「需求」页给 GitHub 和 GitLab 各一节，GitLab 那一节的标题带上 host，各有概况、「立即检查」按钮和仓库卡片；「待审提案」「全部 issue」链接到 GitLab 上的 issue 列表（`https://<host>/<项目路径>/-/issues`），「新建 issue」用描述里的快捷命令带上 `ares1:ready`。没配 `gitlab` 时给出配置示例。

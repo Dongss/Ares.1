@@ -1462,6 +1462,17 @@ textarea:focus {
   max-height: 320px;
   color: var(--text);
 }
+/* The CI of a repo's target branch on its code host: the badge, the commit, the failed checks. */
+.target-ci {
+  overflow-wrap: anywhere;
+}
+.target-ci-failed {
+  margin-top: 4px;
+}
+.target-ci-failed ul {
+  margin: 2px 0 0;
+  padding-left: 20px;
+}
 /* The edit form's detect button, what it read and why it suggests what it does. */
 .detect {
   margin-bottom: 12px;

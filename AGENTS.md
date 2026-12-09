@@ -266,7 +266,11 @@ test/
     failed command is rechecked on its
     base commit: the recheck's worktree, what tells one recheck from another, how much output is
     kept (`baselineRecheckWorktreeName` / `baselineRecheckKey` / `targetBrokenTail` /
-    `TARGET_BROKEN_TAIL_MAX`), which template a repo's
+    `TARGET_BROKEN_TAIL_MAX`), how the CI of a repo's target branch on its code host stands
+    as a whole (`targetCiState`), which repos' the Master follows and on which code host
+    (`targetCiPlatform`), what the latest `repo.target_ci` says of it, which the API's
+    `RepoView.targetCi` shows (`targetCiOf`), and when a change of it is recorded
+    (`targetCiChanged`), which template a repo's
     Runs get by id, the home directory's or the repo's own (`resolveTemplate`), where a repo's
     requirements come from, GitHub, GitLab or the local backlog (`requirementSource`: a name in
     more than one of `github.repos`, `gitlab.repos`, `backlog.repos` is the first's), and how

@@ -1350,6 +1350,25 @@ export class FakeGitHub implements CodeHost {
     this.pull(number).checks = checks.map((c) => ({ ...c }));
   }
 
+  /** The checks of commits by sha, as CI reports them (`setCommitChecks`). */
+  private readonly commitCheckResults = new Map<string, HostCheck[]>();
+
+  /**
+   * The checks of commit `sha`, as CI reports them: on GitHub its check runs and commit statuses,
+   * on GitLab the jobs of its latest pipeline. A commit none were set for has none.
+   */
+  setCommitChecks(sha: string, checks: readonly HostCheck[]): void {
+    this.commitCheckResults.set(
+      sha,
+      checks.map((c) => ({ ...c })),
+    );
+  }
+
+  async commitChecks(repo: string, sha: string): Promise<HostCheck[]> {
+    this.call(`commitChecks ${sha}`, repo);
+    return (this.commitCheckResults.get(sha) ?? []).map((c) => ({ ...c }));
+  }
+
   /** What GitHub makes of the reviews, e.g. after a human dismissed one. */
   setReviewVerdict(number: number, value: ReviewVerdict | null): void {
     this.pull(number).reviewVerdict = value;

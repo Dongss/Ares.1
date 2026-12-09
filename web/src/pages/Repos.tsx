@@ -1,6 +1,6 @@
 import { type FormEvent, useState } from 'react';
 import type { ConfigView, RepoDetection, RepoView } from '../../../src/api/types.js';
-import { REPO_WORKFLOWS_DIR } from '../../../src/config/flow.js';
+import { REPO_WORKFLOWS_DIR, type TargetCi } from '../../../src/config/flow.js';
 import { t } from '../../../src/i18n.js';
 import type { Repo } from '../../../src/store/types.js';
 import { OnboardWizard } from '../components/OnboardWizard.js';
@@ -54,6 +54,14 @@ import {
   serveLabel,
 } from '../lib/repos.js';
 import { href } from '../lib/router.js';
+import {
+  targetCiCheckHref,
+  targetCiFailedTitle,
+  targetCiLabel,
+  targetCiStateLabel,
+  targetCiTone,
+  targetCiWhere,
+} from '../lib/target-ci.js';
 import {
   type BrokenTarget,
   targetBrokenNote,
@@ -149,6 +157,14 @@ function RepoCard(props: {
             <code>{repo.targetBranch}</code>
           </dd>
         </div>
+        {repo.targetCi && (
+          <div className="wide">
+            <dt>{targetCiLabel()}</dt>
+            <dd>
+              <TargetCiView ci={repo.targetCi} />
+            </dd>
+          </div>
+        )}
         {config && (
           <div>
             <dt>{t({ zh: '需求来源', en: 'Requirements from' })}</dt>
@@ -263,6 +279,43 @@ function TargetBroken({ health }: { health: BrokenTarget }) {
         <Collapsible title={targetOutputLabel()}>
           <Pre>{health.outputTail}</Pre>
         </Collapsible>
+      )}
+    </div>
+  );
+}
+
+/**
+ * The CI of the repo's target branch on its code host: how its checks stand, on which commit and
+ * since when, and the failed ones, each linked to where to see it.
+ */
+function TargetCiView({ ci }: { ci: TargetCi }) {
+  const failedTitle = targetCiFailedTitle(ci);
+  return (
+    <div className="target-ci">
+      <Badge tone={targetCiTone(ci.state)}>{targetCiStateLabel(ci.state)}</Badge>{' '}
+      <span className="muted">{targetCiWhere(ci)}</span>
+      {failedTitle && (
+        <div className="target-ci-failed">
+          <span>{failedTitle}</span>
+          <ul>
+            {ci.failed.map((check) => {
+              const link = targetCiCheckHref(check);
+              return (
+                // A name alone may repeat: two services can report checks of the same name.
+                <li key={`${check.name}\n${check.url ?? ''}\n${check.conclusion}`}>
+                  {link ? (
+                    <a href={link} target="_blank" rel="noreferrer">
+                      {check.name}
+                    </a>
+                  ) : (
+                    check.name
+                  )}{' '}
+                  <span className="muted">{check.conclusion}</span>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
       )}
     </div>
   );

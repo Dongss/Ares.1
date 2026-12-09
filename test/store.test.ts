@@ -550,6 +550,23 @@ describe('store', () => {
     expect(store.listGlobalEventsOfType('nothing')).toEqual([]);
   });
 
+  it('lists the latest global event of one type for each repo, oldest first', () => {
+    const store = new Store(':memory:');
+    const { mk } = seed(store);
+    const run = mk('g');
+    store.event(null, 'repo.target_ci', { repo: 'a', n: 1 });
+    store.event(null, 'repo.target_ci', { repo: 'b', n: 2 });
+    store.event(null, 'repo.target_ci', { repo: 'a', n: 3 });
+    // Neither a Run's event nor another type counts.
+    store.event(run.id, 'repo.target_ci', { repo: 'b', n: 4 });
+    store.event(null, 'repo.target_broken', { repo: 'a', n: 5 });
+    expect(store.latestGlobalEventsByRepo('repo.target_ci').map((e) => e.data)).toEqual([
+      { repo: 'b', n: 2 },
+      { repo: 'a', n: 3 },
+    ]);
+    expect(store.latestGlobalEventsByRepo('nothing')).toEqual([]);
+  });
+
   it('counts stage rounds and refuses to delete a repo with runs', () => {
     const store = new Store(':memory:');
     const { repo, mk } = seed(store);

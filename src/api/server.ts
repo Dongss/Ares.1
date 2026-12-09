@@ -38,8 +38,11 @@ import {
   serveReadyPathValid,
   serveReadyTimeoutValid,
   sourcePollMinutes,
+  TARGET_CI_EVENT,
   TARGET_REPAIR_STATE_EVENTS,
   targetBranchHealth,
+  targetCiOf,
+  targetCiPlatform,
   targetRepairOf,
 } from '../config/flow.js';
 import type { HomePaths, LoadedConfig } from '../config/load.js';
@@ -1234,22 +1237,26 @@ export function createApi(deps: ApiDeps): Hono {
 
   // ---- repos ---------------------------------------------------------------
   /**
-   * Every repo's `repo.target_broken` and `repo.target_fixed`, and the requirements to fix its
-   * target branch filed and closed (`TARGET_REPAIR_STATE_EVENTS`): read once per request, whatever
-   * the number of repos it shows.
+   * Every repo's `repo.target_broken` and `repo.target_fixed`, the requirements to fix its
+   * target branch filed and closed (`TARGET_REPAIR_STATE_EVENTS`), and its latest `repo.target_ci`:
+   * read once per request, whatever the number of repos it shows.
    */
-  const targetHealthEvents = (): EventRow[] =>
-    TARGET_REPAIR_STATE_EVENTS.flatMap((type) => store.listEventsOfType(type, ''));
+  const targetHealthEvents = (): EventRow[] => [
+    ...TARGET_REPAIR_STATE_EVENTS.flatMap((type) => store.listEventsOfType(type, '')),
+    ...store.latestGlobalEventsByRepo(TARGET_CI_EVENT),
+  ];
 
   /**
    * A repo with the names of its environment variables and the paths of its secret files,
    * sorted, never their values or contents; whether its target branch is broken by itself now
    * (`targetBranchHealth` of its name, by `events`), and the requirement to fix it filed for this
-   * time broken (`targetRepairOf`). The repo's Runs and proposals are read only while it is
-   * broken, which a requirement is filed for.
+   * time broken (`targetRepairOf`); how the CI of its target branch on its code host stands
+   * (`targetCiOf`), for a repo whose CI the Master follows now (`targetCiPlatform`). The repo's
+   * Runs and proposals are read only while it is broken, which a requirement is filed for.
    */
   const repoView = (repo: Repo, events = targetHealthEvents()): RepoView => {
     const targetHealth = targetBranchHealth(events, repo.name);
+    const followsCi = targetCiPlatform(config().master, repo.name) !== null;
     return {
       ...repo,
       env: Object.keys(readRepoEnv(deps.paths, repo.id))
@@ -1268,6 +1275,7 @@ export function createApi(deps: ApiDeps): Hono {
               store.listProposals({ repoId: repo.id }).filter((p) => p.targetRepair !== null),
             )
           : null,
+      targetCi: followsCi ? targetCiOf(events, repo.name) : null,
     };
   };
 

@@ -1390,6 +1390,135 @@ describe('GhCli pull requests', () => {
   });
 });
 
+describe('GhCli commit checks', () => {
+  const SHA = 'c0ffee0123456789';
+  const RUNS = `repos/acme/widgets/commits/${SHA}/check-runs`;
+  const STATUS = `repos/acme/widgets/commits/${SHA}/status`;
+  const page = (path: string, n: number) => `${path}?per_page=100&page=${n}`;
+  const checkRun = (name: string, status: string, conclusion: string | null, i = 0) => ({
+    name,
+    status,
+    conclusion,
+    details_url: i % 2 === 0 ? `https://ci/${name}` : null,
+    html_url: `https://github.com/acme/widgets/runs/${name}`,
+  });
+
+  it('reads check runs and the combined status page after page, judged as a pull request’s', async () => {
+    // 101 check runs: a full page, then one more.
+    const many = Array.from({ length: 100 }, (_, i) =>
+      checkRun(`ok-${i}`, 'completed', 'success', i),
+    );
+    const gh = fakeGh([
+      {
+        when: ['api', page(RUNS, 1)],
+        stdout: JSON.stringify({ total_count: 101, check_runs: many }),
+      },
+      {
+        when: ['api', page(RUNS, 2)],
+        stdout: JSON.stringify({
+          total_count: 101,
+          check_runs: [checkRun('build', 'completed', 'timed_out')],
+        }),
+      },
+      {
+        when: ['api', page(STATUS, 1)],
+        stdout: JSON.stringify({
+          state: 'failure',
+          total_count: 3,
+          statuses: [
+            { context: 'ci/jenkins', state: 'error', target_url: 'https://jenkins/1' },
+            { context: 'ci/circle', state: 'pending', target_url: null },
+            { context: 'ci/travis', state: 'success', target_url: '' },
+          ],
+        }),
+      },
+    ]);
+    const checks = await new GhCli(gh.bin).commitChecks('acme/widgets', SHA);
+    expect(checks).toHaveLength(104);
+    expect(checks[0]).toEqual({
+      name: 'ok-0',
+      done: true,
+      failed: false,
+      conclusion: 'SUCCESS',
+      url: 'https://ci/ok-0',
+    });
+    // Without details_url, the check run's page on GitHub.
+    expect(checks[1]?.url).toBe('https://github.com/acme/widgets/runs/ok-1');
+    expect(checks.slice(100)).toEqual([
+      { name: 'build', done: true, failed: true, conclusion: 'TIMED_OUT', url: 'https://ci/build' },
+      {
+        name: 'ci/jenkins',
+        done: true,
+        failed: true,
+        conclusion: 'ERROR',
+        url: 'https://jenkins/1',
+      },
+      { name: 'ci/circle', done: false, failed: false, conclusion: null, url: null },
+      { name: 'ci/travis', done: true, failed: false, conclusion: 'SUCCESS', url: null },
+    ]);
+    expect(gh.calls().map((c) => c.args)).toEqual([
+      ['api', page(RUNS, 1)],
+      ['api', page(RUNS, 2)],
+      ['api', page(STATUS, 1)],
+    ]);
+  });
+
+  it('gives none for a commit without checks, and those not done as running', async () => {
+    const gh = fakeGh([
+      { when: ['api', page(RUNS, 1)], stdout: '{"total_count":0,"check_runs":[]}' },
+      {
+        when: ['api', page(STATUS, 1)],
+        stdout: '{"state":"pending","total_count":0,"statuses":[]}',
+      },
+      {
+        when: ['api', page(RUNS, 1)],
+        stdout: JSON.stringify({
+          total_count: 2,
+          check_runs: [
+            checkRun('test', 'in_progress', null),
+            checkRun('lint', 'queued', 'neutral', 1),
+          ],
+        }),
+      },
+      {
+        when: ['api', page(STATUS, 1)],
+        stdout: '{"state":"pending","total_count":0,"statuses":[]}',
+      },
+    ]);
+    const cli = new GhCli(gh.bin);
+    expect(await cli.commitChecks('acme/widgets', SHA)).toEqual([]);
+    expect(await cli.commitChecks('acme/widgets', SHA)).toEqual([
+      { name: 'test', done: false, failed: false, conclusion: null, url: 'https://ci/test' },
+      {
+        name: 'lint',
+        done: false,
+        failed: false,
+        conclusion: null,
+        url: 'https://github.com/acme/widgets/runs/lint',
+      },
+    ]);
+  });
+
+  it('fails with a GhError when gh fails or GitHub answers what it cannot read', async () => {
+    const gh = fakeGh([
+      { when: ['api', page(RUNS, 1)], stderr: 'HTTP 403: Resource not accessible', code: 1 },
+      { when: ['api', page(RUNS, 1)], stdout: '{"message":"Not Found"}' },
+      { when: ['api', page(RUNS, 1)], stdout: '{"total_count":0,"check_runs":[]}' },
+      { when: ['api', page(STATUS, 1)], stdout: '<html>proxy</html>' },
+    ]);
+    const cli = new GhCli(gh.bin);
+    expect((await ghError(cli.commitChecks('acme/widgets', SHA))).message).toBe(
+      'gh api repos/acme/widgets/commits/c0ffee0123456789/check-runs?per_page=100&page=1 失败：HTTP 403: Resource not accessible',
+    );
+    expect((await ghError(cli.commitChecks('acme/widgets', SHA))).message).toMatch(
+      /^gh api repos\/acme\/widgets\/commits\/c0ffee0123456789\/check-runs 返回的数据无法识别（total_count, check_runs）：/,
+    );
+    expect((await ghError(cli.commitChecks('acme/widgets', SHA))).message).toBe(
+      'gh api repos/acme/widgets/commits/c0ffee0123456789/status 返回的不是 JSON：<html>proxy</html>',
+    );
+  });
+});
+
 describe('GhCli with an account', () => {
   it('acts as the account through GH_TOKEN and asks gh for the token every 10 minutes', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });

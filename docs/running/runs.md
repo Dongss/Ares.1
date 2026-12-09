@@ -144,6 +144,7 @@ Agent 出错且重试、换 Agent 都用完，Agent 不可用且没有可换的 
 - 「事件」页：`repo.target_broken` 标成橙色，说明里写明哪个仓库的目标分支在哪个提交上、哪条命令本身就失败，输出末尾可以展开；`repo.target_fixed` 标成绿色，写明在哪个提交上又通过了、之前坏了多久。两种都带着去「仓库」页的链接。`repo.target_repair_filed` 写明哪条命令在哪个提交上失败、Master 在哪里建了修复需求（GitHub 或 GitLab 上的 issue #N，或本地提案），以及是直接采纳了还是在等人采纳，等人采纳的标成橙色；`repo.target_repair_closed` 写明目标分支已被别的方式修好、修复需求不再需要。这两种带着去「需求」页的链接，本地提案的直接到那条提案。收到这些事件，以及修复 Run 建出来（带 `fixesTarget` 的 `run.created`）、本地提案被拒绝时，首页和「仓库」页自动刷新。
 - `GET /api/repos` 的每一项（以及新增、修改仓库等返回仓库的接口）带 `targetHealth` 字段：好的时候是 `{ status: 'ok' }`，坏着时是 `{ status: 'broken', commit, phase, command, outputTail, since }`，`since` 是那条 `repo.target_broken` 的时间，其余字段和它的数据一样。
 - 还带 `targetRepair` 字段（`targetRepairOf`）：这次坏建的修复需求，`{ source, issue, proposalId, auto, waiting, runId }`。`source` 是 `github`、`gitlab` 或 `backlog`；`issue` 是 GitHub、GitLab 上的 `{ number, url }`，本地提案时为 `null`；`proposalId` 是本地提案的 id，issue 时为 `null`；`auto` 表示没经过人就采纳了（建的时候直接采纳，或者之后被自动采纳）；`waiting` 表示在等人采纳：issue 是没被自动采纳、也还没有从它建出的 Run，本地提案是没被自动采纳、还在「待处理」；`runId` 是从它建出的最近一个修复 Run，还没有时为 `null`。按这个仓库的事件算：这次坏（从最早那条 `repo.target_broken` 起）最近一条 `repo.target_repair_filed`，再看它之后有没有同一条 issue（按链接）或同一条提案的 `repo.target_repair_closed`；issue 的 Run 是这个仓库带 `fixesTarget`、issue 号和平台都对得上的 Run 里最新的一个，本地提案的 Run 看提案的 `runId`。目标分支好的时候、这次坏还没建修复需求（包括上一次坏的修复需求还没结束、这次不另建）时、修复需求被收掉之后，都为 `null`。Master 不跟踪没有 Run 的 issue，所以人在 GitHub、GitLab 上直接把等着的修复 issue 关掉，这里仍算在等人采纳，直到目标分支修好。
+- 还带 `targetCi` 字段：目标分支在 GitHub、GitLab 上的 CI 是红是绿，和「目标分支本身坏了」是两回事，后者看的是本地的检查命令。见 [「目标分支在 GitHub 上的 CI」](github.md#目标分支在-github-上的-ci)。
 
 ### Run 停下来等目标分支修好
 

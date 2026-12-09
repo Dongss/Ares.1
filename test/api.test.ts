@@ -73,6 +73,7 @@ import {
   repoEnvValueProblem,
   SCOUT_FAILURE_NOTIFY_AFTER,
   SCOUT_GOAL_MAX,
+  type TargetCi,
   type TargetHealth,
   type TargetRepairState,
   trialServiceContainerName,
@@ -7978,6 +7979,80 @@ describe("a repo's targetHealth", () => {
       brokenAt: broken.ts,
     });
     expect(await health()).toEqual({ demo: { status: 'ok' }, other: { status: 'ok' } });
+  });
+});
+
+describe("a repo's targetCi", () => {
+  const config = (push: boolean) => `
+github:
+  repos:
+    demo:
+      template: dev
+      push: ${push}
+backlog:
+  repos:
+    local:
+      template: dev
+`;
+  const ci = async () =>
+    Object.fromEntries(
+      ((await call('GET', '/api/repos')).json as RepoView[]).map((r) => [r.name, r.targetCi]),
+    );
+  const lint = { name: 'lint', url: 'https://github.com/me/demo/runs/1', conclusion: 'FAILURE' };
+
+  it("is null before it is read, then the latest repo.target_ci's of a repo that pushes", async () => {
+    h = await harness({ config: config(true), github: new FakeGitHub() });
+    const { store } = h.master;
+    const local = initRepo();
+    expect((await call('POST', '/api/repos', { name: 'local', path: local })).status).toBe(201);
+    expect(await ci()).toEqual({ demo: null, local: null });
+
+    const red = store.event(null, 'repo.target_ci', {
+      repo: 'demo',
+      commit: 'abc1234def',
+      state: 'failed',
+      failed: [lint],
+    });
+    // A repo of the local backlog has no code host: whatever an event says of it is not shown.
+    store.event(null, 'repo.target_ci', {
+      repo: 'local',
+      commit: 'abc1234def',
+      state: 'passed',
+      failed: [],
+    });
+    expect(await ci()).toEqual({
+      demo: { commit: 'abc1234def', state: 'failed', failed: [lint], at: red.ts },
+      local: null,
+    } satisfies Record<string, TargetCi | null>);
+    // Every answer that is a RepoView has it too.
+    const patched = await call('PATCH', `/api/repos/${h.repo.id}`, { verifyCommands: ['true'] });
+    expect(patched.status).toBe(200);
+    expect((patched.json as RepoView).targetCi).toMatchObject({ state: 'failed' });
+
+    const green = store.event(null, 'repo.target_ci', {
+      repo: 'demo',
+      commit: 'fed4321cba',
+      state: 'passed',
+      failed: [],
+      platform: 'gitlab',
+    });
+    expect((await ci()).demo).toEqual({
+      commit: 'fed4321cba',
+      state: 'passed',
+      failed: [],
+      at: green.ts,
+    });
+  });
+
+  it('is null for a repo that does not push, whose code need not be on GitHub', async () => {
+    h = await harness({ config: config(false), github: new FakeGitHub() });
+    h.master.store.event(null, 'repo.target_ci', {
+      repo: 'demo',
+      commit: 'abc1234def',
+      state: 'failed',
+      failed: [lint],
+    });
+    expect((await ci()).demo).toBeNull();
   });
 });
 

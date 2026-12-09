@@ -107,6 +107,8 @@ import {
   stageAgentIds,
   startOrder,
   TARGET_BROKEN_TAIL_MAX,
+  TARGET_CI_EVENT,
+  TARGET_CI_STATES,
   TARGET_HEALTH_EVENTS,
   TARGET_WAIT_EVENT,
   type TargetHealth,
@@ -115,6 +117,11 @@ import {
   targetBranchHealth,
   targetBrokenStart,
   targetBrokenTail,
+  targetCiChanged,
+  targetCiData,
+  targetCiOf,
+  targetCiPlatform,
+  targetCiState,
   targetWaitData,
   targetWaitLifted,
   templateSplits,
@@ -5251,6 +5258,104 @@ describe('iterations', () => {
     // Replaced: goes on with the replacement.
     expect(iterationStatusOf([step(1, 'failed', [], 2), step(2, 'running')])).toBe('active');
     expect(iterationStatusOf([])).toBe('done');
+  });
+});
+
+describe('the CI of a target branch', () => {
+  const check = (done: boolean, failed = false) => ({ done, failed });
+  let nextId = 1;
+  const ciEvent = (data: Record<string, unknown>, ts = '2026-12-01T10:00:00.000Z') => ({
+    id: nextId++,
+    type: TARGET_CI_EVENT,
+    ts,
+    data: { repo: 'acme/app', commit: 'c0ffee', state: 'passed', failed: [], ...data },
+  });
+  const lint = { name: 'lint', url: 'https://ci.example/1', conclusion: 'FAILURE' };
+  const test = { name: 'test', url: null, conclusion: 'TIMED_OUT' };
+
+  it('sums the checks up: none, pending, failed, passed', () => {
+    expect(TARGET_CI_EVENT).toBe('repo.target_ci');
+    expect([...TARGET_CI_STATES]).toEqual(['none', 'pending', 'passed', 'failed']);
+    expect(targetCiState([])).toBe('none');
+    expect(targetCiState([check(true), check(false)])).toBe('pending');
+    // Pending while any still runs, even with a failure already in.
+    expect(targetCiState([check(true, true), check(false)])).toBe('pending');
+    expect(targetCiState([check(true), check(true, true)])).toBe('failed');
+    expect(targetCiState([check(true), check(true)])).toBe('passed');
+  });
+
+  it("reads the repo's latest repo.target_ci by event id, whatever the order", () => {
+    expect(targetCiOf([], 'acme/app')).toBeNull();
+    const first = ciEvent({ state: 'failed', failed: [lint] }, '2026-12-01T10:00:00.000Z');
+    const later = ciEvent({ commit: 'beef01', state: 'passed' }, '2026-12-01T11:00:00.000Z');
+    const other = ciEvent({ repo: 'acme/web', state: 'pending' });
+    expect(targetCiOf([first], 'acme/app')).toEqual({
+      commit: 'c0ffee',
+      state: 'failed',
+      failed: [lint],
+      at: '2026-12-01T10:00:00.000Z',
+    });
+    expect(targetCiOf([later, other, first], 'acme/app')).toEqual({
+      commit: 'beef01',
+      state: 'passed',
+      failed: [],
+      at: '2026-12-01T11:00:00.000Z',
+    });
+    expect(targetCiOf([later, other, first], 'acme/web')?.state).toBe('pending');
+    expect(targetCiOf([later, other, first], 'acme/none')).toBeNull();
+  });
+
+  it('skips events of other types and data it cannot read', () => {
+    const good = ciEvent({ state: 'failed', failed: [test] });
+    const bad = [
+      ciEvent({ state: 'red' }),
+      ciEvent({ commit: 7 }),
+      ciEvent({ failed: 'lint' }),
+      ciEvent({ failed: [{ name: 'lint', url: 3, conclusion: 'FAILURE' }] }),
+      ciEvent({ failed: [{ name: 'lint', url: null }] }),
+      ciEvent({ failed: [null] }),
+      { ...ciEvent({}), type: 'repo.target_broken' },
+    ];
+    for (const e of bad) {
+      expect(targetCiOf([good, e], 'acme/app')?.failed).toEqual([test]);
+      if (e.type === TARGET_CI_EVENT) expect(targetCiData(e.data)).toBeNull();
+    }
+    expect(targetCiData(good.data)).toEqual({
+      repo: 'acme/app',
+      commit: 'c0ffee',
+      state: 'failed',
+      failed: [test],
+    });
+  });
+
+  it('counts a change of commit, state or the names of the failed checks', () => {
+    const last = { commit: 'c0ffee', state: 'failed' as const, failed: [lint, test] };
+    expect(targetCiChanged(null, last)).toBe(true);
+    expect(targetCiChanged(last, { ...last })).toBe(false);
+    // Another order, links or conclusions: the same failed checks.
+    const relinked = [
+      { ...test, url: 'https://ci.example/9' },
+      { ...lint, conclusion: 'CANCELLED' },
+    ];
+    expect(targetCiChanged(last, { ...last, failed: relinked })).toBe(false);
+    expect(targetCiChanged(last, { ...last, commit: 'beef01' })).toBe(true);
+    expect(targetCiChanged(last, { ...last, state: 'pending' })).toBe(true);
+    expect(targetCiChanged(last, { ...last, failed: [lint] })).toBe(true);
+    expect(targetCiChanged(last, { ...last, failed: [lint, { ...test, name: 'e2e' }] })).toBe(true);
+  });
+
+  it('follows the repos of GitHub and GitLab that push, none of the local backlog', () => {
+    const master = {
+      github: { repos: { gh: { push: true }, quiet: { push: false } } },
+      gitlab: { repos: { gl: { push: true }, gh: { push: true } } },
+      backlog: { repos: { local: {} } },
+    } as never;
+    expect(targetCiPlatform(master, 'gh')).toBe('github');
+    expect(targetCiPlatform(master, 'gl')).toBe('gitlab');
+    expect(targetCiPlatform(master, 'quiet')).toBeNull();
+    expect(targetCiPlatform(master, 'local')).toBeNull();
+    expect(targetCiPlatform(master, 'nowhere')).toBeNull();
+    expect(targetCiPlatform({}, 'gh')).toBeNull();
   });
 });
 

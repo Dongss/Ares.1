@@ -311,6 +311,19 @@ const SAMPLES: [string, Record<string, unknown>][] = [
     { repo: 'demo', commit: '1234567890abcdef', brokenAt: '2026-11-23T10:00:00Z' },
   ],
   [
+    'repo.target_ci',
+    {
+      repo: 'demo',
+      commit: 'abcdef1234567890',
+      state: 'failed',
+      failed: [{ name: 'test', url: 'https://ci.example/1', conclusion: 'FAILURE' }],
+    },
+  ],
+  [
+    'repo.target_ci',
+    { repo: 'demo', commit: 'abcdef1234567890', state: 'none', failed: [], platform: 'gitlab' },
+  ],
+  [
     'repo.target_repair_filed',
     {
       repo: 'demo',
@@ -1149,6 +1162,59 @@ describe('globalEventText', () => {
       `The target branch of demo is fixed: the command that failed on it by itself passes on its new commit 12345678; it had been broken since ${from}, for 1h 21m`,
     );
     expect(globalEventLink(ev('repo.target_fixed', fixed))?.label).toBe('See the repos');
+  });
+
+  it("says how the CI of a repo's target branch on its code host came to stand", () => {
+    const test = { name: 'test', url: 'https://ci.example/1', conclusion: 'FAILURE' };
+    const lint = { name: 'lint', url: null, conclusion: 'failed' };
+    const ci = (state: string, failed: unknown[] = [], more: Record<string, unknown> = {}) => ({
+      repo: 'demo',
+      commit: 'abcdef1234567890',
+      state,
+      failed,
+      ...more,
+    });
+    expect(text('repo.target_ci', ci('failed', [test, lint]))).toBe(
+      'demo 的目标分支在 GitHub 上的 CI 失败了（提交 abcdef12）：test、lint',
+    );
+    expect(text('repo.target_ci', ci('pending'))).toBe(
+      'demo 的目标分支在 GitHub 上的 CI 正在运行（提交 abcdef12）',
+    );
+    expect(text('repo.target_ci', ci('pending', [test], { platform: 'gitlab' }))).toBe(
+      'demo 的目标分支在 GitLab 上的 CI 还在运行（提交 abcdef12），已有检查失败：test',
+    );
+    expect(text('repo.target_ci', ci('passed'))).toBe(
+      'demo 的目标分支在 GitHub 上的 CI 通过了（提交 abcdef12）',
+    );
+    expect(text('repo.target_ci', ci('none'))).toBe(
+      'demo 的目标分支在 GitHub 上的提交 abcdef12 没有 CI 检查',
+    );
+    expect(text('repo.target_ci', { repo: 'demo', state: 'red' })).toBe(
+      'demo 的目标分支在 GitHub 上的 CI 有了变化',
+    );
+    // Red is worth a look, green good news; the others are news only. All lead to the Repos page.
+    expect(globalEventTone(ev('repo.target_ci', ci('failed', [test])))).toBe('attention');
+    expect(globalEventTone(ev('repo.target_ci', ci('passed')))).toBe('success');
+    expect(globalEventTone(ev('repo.target_ci', ci('pending')))).toBe('neutral');
+    expect(globalEventTone(ev('repo.target_ci', ci('none')))).toBe('neutral');
+    expect(globalEventLink(ev('repo.target_ci', ci('failed')))).toEqual({
+      href: '#/repos',
+      label: '查看仓库',
+    });
+    setLang('en');
+    expect(text('repo.target_ci', ci('failed', [test, lint]))).toBe(
+      'CI of the target branch of demo on GitHub failed (commit abcdef12): test, lint',
+    );
+    expect(text('repo.target_ci', ci('pending', [test], { platform: 'gitlab' }))).toBe(
+      'CI of the target branch of demo on GitLab is still running (commit abcdef12), and checks failed already: test',
+    );
+    expect(text('repo.target_ci', ci('passed'))).toBe(
+      'CI of the target branch of demo on GitHub passed (commit abcdef12)',
+    );
+    expect(text('repo.target_ci', ci('none'))).toBe(
+      'Commit abcdef12 of the target branch of demo on GitHub has no CI checks',
+    );
+    expect(text('repo.target_ci', {})).toBe('CI of the target branch of a repo on GitHub changed');
   });
 
   it('says the Master filed a requirement to fix a target branch, where, and whether it waits', () => {

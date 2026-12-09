@@ -92,7 +92,7 @@ import {
   proposalsHoldingScout,
   runDigest,
 } from '../src/github/scout.js';
-import type { HostComment, HostIssue } from '../src/host/code-host.js';
+import type { HostCheck, HostComment, HostIssue } from '../src/host/code-host.js';
 import { setLang } from '../src/i18n.js';
 import { noticeFor } from '../src/notify/notice.js';
 import {
@@ -5606,6 +5606,158 @@ stages:
       expect(gh.get(1).state).toBe('closed');
       expect(gh.get(1).comments.at(-1)).toContain('并推送到 GitHub');
     });
+  });
+});
+
+describe('issues: the CI of the target branch on GitHub', () => {
+  const head = (t: Harness) => git(t.repoDir, 'rev-parse', 'main');
+  const recorded = (t: Harness) =>
+    t.master.store.listGlobalEventsOfType('repo.target_ci').map((e) => e.data);
+  const failing = (name: string, url = `https://github.com/me/demo/runs/${name}`): HostCheck => ({
+    name,
+    done: true,
+    failed: true,
+    conclusion: 'FAILURE',
+    url,
+  });
+  const passing = (name: string): HostCheck => ({
+    name,
+    done: true,
+    failed: false,
+    conclusion: 'SUCCESS',
+    url: null,
+  });
+  const running = (name: string): HostCheck => ({
+    name,
+    done: false,
+    failed: false,
+    conclusion: null,
+    url: null,
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it('records how the checks of the commit on GitHub stand, once per change', async () => {
+    const t = await start(config({ push: true }));
+    const sha = head(t);
+    gh.setCommitChecks(sha, [passing('lint'), failing('test')]);
+    await t.master.issues.poll();
+    expect(gh.calls).toContain(`commitChecks ${sha}`);
+    expect(recorded(t)).toEqual([
+      {
+        repo: 'demo',
+        commit: sha,
+        state: 'failed',
+        failed: [
+          { name: 'test', url: 'https://github.com/me/demo/runs/test', conclusion: 'FAILURE' },
+        ],
+      },
+    ]);
+    // For the dashboard: it notifies nobody.
+    const [first] = t.master.store.listGlobalEventsOfType('repo.target_ci');
+    expect(first && noticeFor(first, undefined)).toBeNull();
+
+    // Nothing changed, or only a failed check's link: not recorded again.
+    await t.master.issues.poll();
+    gh.setCommitChecks(sha, [
+      passing('lint'),
+      failing('test', 'https://github.com/me/demo/runs/2'),
+    ]);
+    await t.master.issues.poll();
+    expect(recorded(t)).toHaveLength(1);
+
+    // Run again: pending, then passed, each once.
+    gh.setCommitChecks(sha, [passing('lint'), running('test')]);
+    await t.master.issues.poll();
+    gh.setCommitChecks(sha, [passing('lint'), passing('test')]);
+    await t.master.issues.poll();
+    await t.master.issues.poll();
+    expect(recorded(t).map((d) => d.state)).toEqual(['failed', 'pending', 'passed']);
+    expect(recorded(t).at(-1)).toEqual({ repo: 'demo', commit: sha, state: 'passed', failed: [] });
+    expect(t.master.issues.status().lastError).toBeNull();
+  });
+
+  it('reads the commit just pushed, with the work switch off too', async () => {
+    const t = await start(config({ push: true }));
+    t.master.engine.setWorking(false);
+    const first = head(t);
+    gh.remoteHead = first;
+    await t.master.issues.poll();
+    // No checks at all.
+    expect(recorded(t)).toEqual([{ repo: 'demo', commit: first, state: 'none', failed: [] }]);
+
+    writeFile(join(t.repoDir, 'more.txt'), 'more\n');
+    git(t.repoDir, 'add', '-A');
+    git(t.repoDir, 'commit', '-q', '-m', 'more');
+    const second = head(t);
+    gh.setCommitChecks(first, [failing('test')]);
+    gh.setCommitChecks(second, [running('test')]);
+    await t.master.issues.poll();
+    // Fetched before the push, GitHub had the first; the push this round put the second there.
+    expect(gh.pushes.at(-1)).toBe(second);
+    expect(gh.calls.filter((c) => c.startsWith('commitChecks'))).toEqual([
+      `commitChecks ${first}`,
+      `commitChecks ${second}`,
+    ]);
+    expect(recorded(t)).toEqual([
+      { repo: 'demo', commit: first, state: 'none', failed: [] },
+      { repo: 'demo', commit: second, state: 'pending', failed: [] },
+    ]);
+  });
+
+  it('masks what the checks say before recording it', async () => {
+    const t = await start(config({ push: true }));
+    const secret = 'ci-s3cr3t-value';
+    writeRepoEnv(t.master.paths, t.repo.id, { TOKEN: secret });
+    gh.setCommitChecks(head(t), [
+      failing(`deploy ${secret}`, `https://ci.example/${secret}/log?file=${homedir()}/out.txt`),
+    ]);
+    await t.master.issues.poll();
+    const [data] = recorded(t);
+    expect(data?.state).toBe('failed');
+    const text = JSON.stringify(data);
+    expect(text).not.toContain(secret);
+    expect(text).not.toContain(homedir());
+    expect(text).toContain('~/out.txt');
+  });
+
+  it('does not read the CI of a repo that does not push', async () => {
+    const t = await start(config({ push: false }));
+    gh.setCommitChecks(head(t), [failing('test')]);
+    await t.master.issues.poll();
+    expect(gh.calls.filter((c) => c.startsWith('commitChecks'))).toEqual([]);
+    expect(recorded(t)).toEqual([]);
+  });
+
+  it('only warns when the checks cannot be read, once a streak; Runs and polls go on', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const t = await start(config({ push: true }));
+    const sha = head(t);
+    gh.failing.set(`commitChecks ${sha}`, 'HTTP 403: Resource not accessible by integration');
+    gh.add({ title: '加 feature', labels: [LABELS.ready] });
+    await t.master.issues.poll();
+    const [run] = t.master.store.listRuns();
+    if (!run) throw new Error('no Run');
+    await t.waitStatus(run.id, 'waiting_approval');
+    await t.master.issues.poll();
+    expect(recorded(t)).toEqual([]);
+    expect(t.master.store.listGlobalEventsOfType('github.error')).toEqual([]);
+    expect(t.master.issues.status().lastError).toBeNull();
+    expect(t.master.issues.status().lastPollAt).not.toBeNull();
+    await waitFor(() => gh.get(1).labels.includes(LABELS.needsYou), 'needs-you label');
+    const told = () =>
+      warn.mock.calls.map(([message]) => String(message)).filter((m) => m.includes(' CI'));
+    expect(told()).toEqual([
+      '没能读到 demo 的目标分支在 GitHub 上的 CI：HTTP 403: Resource not accessible by integration',
+    ]);
+
+    // Readable again: recorded, and a later failure is warned of once more.
+    gh.failing.clear();
+    gh.setCommitChecks(sha, [failing('test')]);
+    await t.master.issues.poll();
+    expect(recorded(t).map((d) => d.state)).toEqual(['failed']);
+    gh.failing.set(`commitChecks ${sha}`, 'HTTP 403: Resource not accessible by integration');
+    await t.master.issues.poll();
+    expect(told()).toHaveLength(2);
   });
 });
 

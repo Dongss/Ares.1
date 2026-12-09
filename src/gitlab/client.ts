@@ -982,6 +982,27 @@ export class GlabCli implements CodeHost {
   }
 
   /**
+   * The jobs of the commit's latest pipeline (the one of the highest id, whatever its source),
+   * as a merge request's head pipeline's are read: a job retried counts by its latest run only,
+   * a job of a status the client does not know is left out. No pipeline, no checks.
+   */
+  async commitChecks(repo: string, sha: string): Promise<HostCheck[]> {
+    const project = projectId(repo);
+    const query = `sha=${encodeURIComponent(sha)}&order_by=id&sort=desc&per_page=1`;
+    const pipelines = await this.read(
+      `projects/${project}/pipelines?${query}`,
+      z.array(z.object({ id: z.number().int().positive() })),
+    );
+    const latest = pipelines[0];
+    if (!latest) return [];
+    const jobs = await this.pages(
+      `projects/${project}/pipelines/${latest.id}/jobs`,
+      skippable(RawJob),
+    );
+    return jobs.flatMap((j) => (j ? [fromRawJob(j)] : []));
+  }
+
+  /**
    * The comments on lines of the merge request's changes still to be resolved, people's only: the
    * latest (up to MAX_REVIEW_COMMENTS), oldest first. GitLab lists the discussions oldest first,
    * a page at a time, so all of them are read.

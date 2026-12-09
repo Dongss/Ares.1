@@ -8,8 +8,8 @@
 - [接入新项目和登记仓库](running/repos.md)：接入新项目的每一步和对应的 API，登记仓库，运行环境（容器镜像），服务启动命令。
 - [仓库的环境变量和私密文件](running/repo-env.md)：给仓库的命令、服务和 Agent 用的环境变量和私密文件，以及它们怎样打码。
 - [探测和试运行命令、设置需求来源、仓库自带的流程模板](running/repo-setup.md)：按项目文件探测准备命令和检查命令，试运行，在看板上设置仓库的需求来源，提交在仓库里的流程模板。
-- [需求来源：GitHub](running/github.md)：接入 GitHub，侦察和迭代，拉取 GitHub 上的新提交，在 issue 上处理 Run，失败后自动重做，只信任仓库成员，Agent 拿不到凭据。
-- [需求来源：GitLab](running/gitlab.md)：登记 GitLab 仓库，gitlab 段的字段，权限，通过 MR 交付，和 GitHub 不一样的地方。
+- [需求来源：GitHub](running/github.md)：接入 GitHub，侦察和迭代，拉取 GitHub 上的新提交，目标分支在 GitHub 上的 CI（`repo.target_ci`），在 issue 上处理 Run，失败后自动重做，只信任仓库成员，Agent 拿不到凭据。
+- [需求来源：GitLab](running/gitlab.md)：登记 GitLab 仓库，gitlab 段的字段，权限，通过 MR 交付，和 GitHub 不一样的地方，目标分支在 GitLab 上的 CI。
 - [需求来源：本地提案池](running/local-backlog.md)：不用 GitHub 时的本地提案池：配置，推送到 git 远端，侦察怎么调度，人写需求，自动采纳，自动重做，迭代和 API。
 - [Agent：CLI、按难度选、出错和拆分任务](running/agents.md)：Agent 用的 CLI（本机装没装这些 CLI，没有能用的 Agent 时首页和说明页的提示，试跑 Agent，Codex CLI，在看板上和用 API 新增、修改、停用、删除 Agent），按难度选 Agent，Agent 出错时怎么办，额度用完时换另一家 Agent，拆分任务。
 - [评审、命令和验收阶段](running/stages.md)：评审阶段不改代码，命令阶段和起服务，验收阶段的写法、结果和默认模板的验收。

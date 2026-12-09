@@ -2302,6 +2302,95 @@ describe('GlabCli getChangeRequest', () => {
   });
 });
 
+describe('GlabCli commitChecks', () => {
+  const SHA = 'c0ffee0123456789';
+  const pipelinesPath = (project = PROJECT) =>
+    `${project}/pipelines?sha=${SHA}&order_by=id&sort=desc&per_page=1`;
+
+  it("reads the jobs of the commit's latest pipeline, page after page, as a merge request's", async () => {
+    const many = Array.from({ length: 100 }, (_, i) => rawJob(i + 1, `unit-${i}`, 'success'));
+    const glab = fakeGlab([
+      get(pipelinesPath(NESTED_PROJECT), [headPipeline(PIPELINE)]),
+      get(jobsPath(1, NESTED_PROJECT), many),
+      get(jobsPath(2, NESTED_PROJECT), [
+        rawJob(101, 'lint', 'failed'),
+        rawJob(102, 'flaky', 'failed', { allow_failure: true }),
+        rawJob(103, 'e2e', 'running'),
+        // A status the client does not know is left out.
+        rawJob(104, 'odd', 'teleporting'),
+      ]),
+    ]);
+    const checks = await new GlabCli(glab.bin).commitChecks(NESTED, SHA);
+    expect(checks).toHaveLength(103);
+    expect(checks[0]).toEqual({
+      name: 'unit-0',
+      done: true,
+      failed: false,
+      conclusion: 'success',
+      url: 'https://gitlab.com/acme/widgets/-/jobs/1',
+    });
+    expect(checks.slice(100)).toEqual([
+      {
+        name: 'lint',
+        done: true,
+        failed: true,
+        conclusion: 'failed',
+        url: 'https://gitlab.com/acme/widgets/-/jobs/101',
+      },
+      {
+        name: 'flaky',
+        done: true,
+        failed: false,
+        conclusion: 'failed',
+        url: 'https://gitlab.com/acme/widgets/-/jobs/102',
+      },
+      {
+        name: 'e2e',
+        done: false,
+        failed: false,
+        conclusion: null,
+        url: 'https://gitlab.com/acme/widgets/-/jobs/103',
+      },
+    ]);
+    expect(glab.calls().map((c) => c.args[1])).toEqual([
+      pipelinesPath(NESTED_PROJECT),
+      jobsPath(1, NESTED_PROJECT),
+      jobsPath(2, NESTED_PROJECT),
+    ]);
+  });
+
+  it('gives no checks for a commit without a pipeline', async () => {
+    const glab = fakeGlab([get(pipelinesPath(), [])]);
+    expect(await new GlabCli(glab.bin).commitChecks('acme/widgets', SHA)).toEqual([]);
+    expect(glab.calls()).toHaveLength(1);
+  });
+
+  it('fails with a GlabError when glab fails or GitLab answers what it cannot read', async () => {
+    const glab = fakeGlab([
+      { path: pipelinesPath(), stderr: '404 Project Not Found', code: 1 },
+      get(pipelinesPath(), { message: 'oops' }),
+      get(pipelinesPath(), [headPipeline(PIPELINE)]),
+      { path: jobsPath(), stdout: '<html>proxy</html>' },
+    ]);
+    const cli = new GlabCli(glab.bin);
+    expect((await glabError(cli.commitChecks('acme/widgets', SHA))).message).toBe(
+      `glab api ${pipelinesPath()} 失败：404 Project Not Found`,
+    );
+    expect((await glabError(cli.commitChecks('acme/widgets', SHA))).message).toMatch(
+      /返回的数据无法识别（\$）：/,
+    );
+    expect((await glabError(cli.commitChecks('acme/widgets', SHA))).message).toBe(
+      `glab api ${jobsPath()} 返回的不是 JSON：<html>proxy</html>`,
+    );
+    // A path that is no project's fails before glab is called.
+    const none = fakeGlab([]);
+    expect((await glabError(new GlabCli(none.bin).commitChecks('widgets', SHA))).message).toBe(
+      'GitLab 项目路径应为 group/name 或 group/subgroup/name：widgets',
+    );
+    expect(none.calls()).toEqual([]);
+  });
+});
+
 describe('GlabCli failures', () => {
   it('reports what glab wrote to stderr when it fails, naming the call', async () => {
     const glab = fakeGlab([

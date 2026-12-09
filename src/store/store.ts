@@ -634,6 +634,23 @@ export class Store {
     return rows.map(globalEvent);
   }
 
+  /**
+   * The latest event of the type that belongs to no Run for each repo its `data.repo` names, in
+   * the order they were recorded: for what only a repo's latest event of a type decides (such as
+   * `repo.target_ci`), without reading and parsing every one of them.
+   */
+  latestGlobalEventsByRepo(type: string): EventRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM events WHERE id IN (
+           SELECT MAX(id) FROM events WHERE run_id IS NULL AND type = ?
+           GROUP BY json_extract(data, '$.repo')
+         ) ORDER BY id`,
+      )
+      .all(type) as GlobalEventRow[];
+    return rows.map(globalEvent);
+  }
+
   // ---- repos ---------------------------------------------------------------
 
   /** `serve` left out: the repo has no service; `container` left out: no image. */

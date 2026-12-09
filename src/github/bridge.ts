@@ -34,6 +34,7 @@ import {
   replyTimeoutHours,
   repoDeliversByPr,
   rollbackTarget,
+  TARGET_CI_EVENT,
   TARGET_REPAIR_CANCELLED_EVENT,
   TARGET_REPAIR_CLOSED_EVENT,
   TARGET_REPAIR_DUE_EVENTS,
@@ -43,6 +44,10 @@ import {
   type TargetRepairClosedEventData,
   type TargetRepairFiledEventData,
   targetBrokenStart,
+  targetCiChanged,
+  targetCiOf,
+  targetCiPlatform,
+  targetCiState,
   targetFixedOf,
   targetRepairClosedData,
   targetRepairDue,
@@ -60,7 +65,13 @@ import { repoSecretValues } from '../config/repo-env.js';
 import type { GitHubRepoConfig, GitLabRepoConfig, WorkflowTemplate } from '../config/schema.js';
 import { type Engine, InvalidStateError } from '../engine/engine.js';
 import { storedRunTimes } from '../engine/times.js';
-import type { ChangeRequest, ChangeRequestStatus, CodeHost, HostIssue } from '../host/code-host.js';
+import type {
+  ChangeRequest,
+  ChangeRequestStatus,
+  CodeHost,
+  HostCheck,
+  HostIssue,
+} from '../host/code-host.js';
 import { CodeHostFactory, type CodeHostPlatform } from '../host/factory.js';
 import { t } from '../i18n.js';
 import { NotFoundError, type RunIssueKey, type Store } from '../store/store.js';
@@ -556,6 +567,8 @@ export interface BridgeDeps {
  *   branch is pulled and the Run completes, once it is closed unmerged the Run fails; a Run that
  *   ends without completing has the pull request it left open closed, so that its redo's is the
  *   only one;
+ * - target CI: the checks of the commit the target branch points at on the code host are read
+ *   each poll, and a change of how they stand is recorded (`repo.target_ci`) for the dashboard;
  * - scout: an AI reads the repo and its Run history and proposes issues, on demand or by itself
  *   whenever no Run of the repo goes on by itself (backing off while scouts find nothing or
  *   fail, waiting for the quota when its agent ran out of it, and capping the proposals and
@@ -618,6 +631,17 @@ export class IssueBridge {
    * their Runs failed for good. Not asked about again while this Master runs.
    */
   private readonly repairsFoundClosed = new Set<string>();
+  /**
+   * The commit each repo's target branch points at on the platform, by repo id, as a fetch or a
+   * push of it found it (`targetTransport`'s `track`): what `followTargetCi` reads the checks of.
+   * Forgotten at the start of each round, so that only what this round fetched or pushed counts.
+   */
+  private readonly platformHeads = new Map<string, string>();
+  /**
+   * The latest failure to read the CI of a repo's target branch that was warned of, by repo name:
+   * each message once per streak, which ends with a read that goes through.
+   */
+  private readonly ciWarned = new Map<string, string>();
   private stopping = false;
   private readonly onEvent = (e: EventRow) => {
     // An assessment's result changes the discussion, not always the Run status (go keeps running).
@@ -811,9 +835,11 @@ export class IssueBridge {
    * changed, catch issues up, follow the iterations under way (blocked by a step that failed or
    * was dropped, turned down when a human closed their issue, summed up once done), pass on
    * replies to the assessments' questions, carry out the commands trusted humans wrote on issues
-   * (approve, reject, retry, confirm, resume, cancel), start a scout where the repo is idle. With
-   * the work switch off only the pulling, the pull requests, the closing of issues no longer
-   * needed, the terminating and the catching up happen: none of them starts new work.
+   * (approve, reject, retry, confirm, resume, cancel), push the target branches and read the CI
+   * of the commits they point at on GitHub (`followTargetCi`), start a scout where the repo is
+   * idle. With the work switch off only the pulling, the pull requests, the closing of issues no
+   * longer needed, the terminating, the catching up, the pushing and the reading of CI happen:
+   * none of them starts new work.
    */
   poll(): Promise<void> {
     return this.serial(async () => {
@@ -833,6 +859,8 @@ export class IssueBridge {
       };
       // The templates of commits a human made on a target branch, and of repos registered since.
       await this.deps.refreshTemplates?.();
+      // What the platform's target branches point at is found again by this round's fetches.
+      this.platformHeads.clear();
       // First, so that the Runs taken this round start from GitHub's latest commits and the
       // issues closed this round see whether the branch can be pushed.
       await each(async (name) => {
@@ -880,6 +908,9 @@ export class IssueBridge {
       await each(async (name) => {
         await this.pushTarget(name);
       });
+      // After the push, so that the commit just pushed is the one whose CI is read. With the work
+      // switch off too, as it only reads; it never fails the round.
+      for (const name of Object.keys(section.repos)) await this.followTargetCi(name);
       if (working) await each((name) => this.maybeAutoScout(name));
       else {
         for (const name of Object.keys(section.repos)) {
@@ -1585,8 +1616,74 @@ export class IssueBridge {
         const full = await project();
         await this.host().push(path, full, branch);
       },
-      track: async (head) => this.trackOrigin(repo, await project(), head),
+      track: async (head) => {
+        // Called after every fetch that found the branch and every push: the platform has it.
+        this.platformHeads.set(repo.id, head);
+        await this.trackOrigin(repo, await project(), head);
+      },
     };
+  }
+
+  /**
+   * Read the CI of the repo's target branch on the platform: the checks of the commit the branch
+   * points at there, as this round's fetch or push found it (`platformHeads`), summed up
+   * (`targetCiState`) and recorded as `repo.target_ci` when that changed since the one recorded
+   * last (`targetCiChanged`), the failed checks' names, links and conclusions `publishable`
+   * first. Only for the repos whose CI the Master follows on this platform (`targetCiPlatform`),
+   * with the work switch off too, as it only reads. Nothing is read when nothing was fetched or
+   * pushed this round: a Run merges, the fetch failed, or the platform has no such branch. A read
+   * that fails (no access, the network, gh or glab) is only warned of, each message once per
+   * streak (`ciWarned`): it records no github.error and fails nothing, the other repos and the
+   * Runs go on.
+   */
+  private async followTargetCi(name: string): Promise<void> {
+    if (targetCiPlatform(this.cfg.master, name) !== this.platform.platform) return;
+    if (this.cfg.errors[this.platform.configKey(name)]) return;
+    const cfg = this.platform.repoConfig(name);
+    const repo = this.deps.store.findRepo(name);
+    if (!cfg || !repo) return;
+    const commit = this.platformHeads.get(repo.id);
+    if (!commit) return;
+    let checks: HostCheck[];
+    try {
+      const full = await this.issuesRepo(repo, cfg);
+      checks = await this.host().commitChecks(full, commit);
+    } catch (err) {
+      this.warnCi(name, err);
+      return;
+    }
+    this.ciWarned.delete(name);
+    const about = { repoId: repo.id };
+    const ci = {
+      commit,
+      state: targetCiState(checks),
+      failed: checks
+        .filter((c) => c.failed)
+        .map((c) => ({
+          name: this.publishable(c.name, about),
+          url: c.url === null ? null : this.publishable(c.url, about),
+          conclusion: this.publishable(c.conclusion ?? '', about),
+        })),
+    };
+    const store = this.deps.store;
+    store.tx(() => {
+      const last = targetCiOf(store.latestGlobalEventsByRepo(TARGET_CI_EVENT), name);
+      if (targetCiChanged(last, ci)) this.hostEvent(null, TARGET_CI_EVENT, { repo: name, ...ci });
+    });
+  }
+
+  /** Warn of a failed read of the CI of a repo's target branch, once per streak and message. */
+  private warnCi(name: string, err: unknown): void {
+    const message = errorMessage(err);
+    if (this.ciWarned.get(name) === message) return;
+    this.ciWarned.set(name, message);
+    const host = this.platform.name;
+    console.warn(
+      t({
+        zh: `没能读到 ${name} 的目标分支在 ${host} 上的 CI：${message}`,
+        en: `Could not read the CI of ${name}'s target branch on ${host}: ${message}`,
+      }),
+    );
   }
 
   /**

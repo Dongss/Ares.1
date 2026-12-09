@@ -2,7 +2,7 @@
 // Type declarations only: the dashboard imports this file, so it must not pull in Node modules.
 
 import type { AgentEvent } from '../adapters/types.js';
-import type { TargetHealth, TargetRepairState } from '../config/flow.js';
+import type { TargetCi, TargetHealth, TargetRepairState } from '../config/flow.js';
 import type {
   AgentConfig,
   AgentEntry,
@@ -141,6 +141,13 @@ export type RepoView = Repo & {
    * longer needed.
    */
   targetRepair: TargetRepairState | null;
+  /**
+   * How the CI of the target branch on the repo's code host stands (`targetCiOf`): the commit the
+   * branch pointed at there, its checks as a whole and the failed ones, from the latest
+   * `repo.target_ci`. null for a repo whose CI the Master does not follow (`targetCiPlatform`:
+   * the local backlog's, one without `push`) or before it was first read.
+   */
+  targetCi: TargetCi | null;
 };
 
 /**

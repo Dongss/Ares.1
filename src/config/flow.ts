@@ -9,7 +9,9 @@
 // files a requirement to fix it (one for each time broken), when one is no longer needed (the
 // branch fixed another way) and the events that record filing and closing one, and how a Run's
 // failed command is rechecked on its base commit (the recheck's
-// worktree, what tells one recheck from another, how much output is kept), how long a failed
+// worktree, what tells one recheck from another, how much output is kept), how the CI of a
+// repo's target branch on its code host stands, which repos' the Master follows and when a change
+// of it is recorded, how long a failed
 // Run of an issue or a local proposal waits before it is redone (and whether a step of an
 // iteration still is), how long a Run or a scout waits for an agent that is out of quota or
 // rate-limited, which agent a repo's scout runs with when one is (its fallback agents), and how
@@ -2918,6 +2920,145 @@ export function targetBrokenStart(
     else start ??= e.ts;
   }
   return start;
+}
+
+/**
+ * The event that records how the CI of a repo's target branch on its code host stands: the
+ * checks of the commit the branch points at there (check runs and commit statuses on GitHub, the
+ * jobs of the commit's latest pipeline on GitLab), recorded by the bridge when the commit, the
+ * state or the names of the failed checks change (`targetCiChanged`). A global event (no Run),
+ * its data `TargetCiEventData`; what `targetCiOf` reads, and what the dashboard reloads the repos
+ * on. It notifies nobody.
+ */
+export const TARGET_CI_EVENT = 'repo.target_ci';
+
+/**
+ * How a commit's checks stand as a whole (`targetCiState`): none (no check at all), pending (some
+ * not finished yet), failed (all finished, some of them failed), passed (all finished, none
+ * failed).
+ */
+export const TARGET_CI_STATES = ['none', 'pending', 'passed', 'failed'] as const;
+export type TargetCiState = (typeof TARGET_CI_STATES)[number];
+
+/** A failed check of the target branch's commit, as `repo.target_ci` records it. */
+export interface TargetCiCheck {
+  name: string;
+  /** Where to see it; null when the code host gives no link. */
+  url: string | null;
+  /** How it finished as the code host words it (e.g. FAILURE, failed). */
+  conclusion: string;
+}
+
+/**
+ * The data of `repo.target_ci` (`TARGET_CI_EVENT`). The names, links and conclusions are masked
+ * (`maskSecrets`, `redactForGitHub`) before they are recorded.
+ */
+export interface TargetCiEventData {
+  /** The repo's name. */
+  repo: string;
+  /** The commit the target branch points at on the code host. */
+  commit: string;
+  state: TargetCiState;
+  /** Its failed checks, in the order the code host listed them; empty unless failed or pending. */
+  failed: TargetCiCheck[];
+}
+
+/**
+ * How the CI of a repo's target branch on its code host stands, from its latest `repo.target_ci`
+ * (`targetCiOf`): the API's `RepoView.targetCi`. `at`: when that was recorded.
+ */
+export interface TargetCi {
+  commit: string;
+  state: TargetCiState;
+  failed: TargetCiCheck[];
+  at: string;
+}
+
+/**
+ * How a commit's checks stand as a whole: none when it has no check, pending while some have not
+ * finished, failed once all have and some of them failed, passed otherwise. Whether a check
+ * failed is the code host client's (`HostCheck.failed`).
+ */
+export function targetCiState(
+  checks: readonly { done: boolean; failed: boolean }[],
+): TargetCiState {
+  if (checks.length === 0) return 'none';
+  if (checks.some((c) => !c.done)) return 'pending';
+  return checks.some((c) => c.failed) ? 'failed' : 'passed';
+}
+
+/** `data` of `repo.target_ci` when every field is there with its type, else null. */
+export function targetCiData(data: Record<string, unknown>): TargetCiEventData | null {
+  const { repo, commit, state, failed } = data;
+  if (typeof repo !== 'string' || typeof commit !== 'string' || !Array.isArray(failed)) {
+    return null;
+  }
+  const known = TARGET_CI_STATES.find((s) => s === state);
+  if (!known) return null;
+  const checks: TargetCiCheck[] = [];
+  for (const c of failed as unknown[]) {
+    if (typeof c !== 'object' || c === null) return null;
+    const { name, url, conclusion } = c as Record<string, unknown>;
+    if (typeof name !== 'string' || typeof conclusion !== 'string') return null;
+    if (url !== null && typeof url !== 'string') return null;
+    checks.push({ name, url, conclusion });
+  }
+  return { repo, commit, state: known, failed: checks };
+}
+
+/**
+ * How the CI of the target branch of the repo named `repo` stands on its code host: by the latest
+ * of its `repo.target_ci` (whose `data.repo` is `repo`), latest by event id whatever order
+ * `events` come in, recorded at its time (`ts`). null when there is none; an event a field of
+ * which is missing or of another type is skipped, as if it were not there. Read from the store,
+ * so a Master restart loses nothing; the API and the bridge both go by it.
+ */
+export function targetCiOf(
+  events: readonly Pick<EventRow, 'id' | 'type' | 'data' | 'ts'>[],
+  repo: string,
+): TargetCi | null {
+  let latest: { id: number; ci: TargetCi } | undefined;
+  for (const e of events) {
+    if (e.type !== TARGET_CI_EVENT || (latest && e.id <= latest.id)) continue;
+    const data = targetCiData(e.data);
+    if (data?.repo !== repo) continue;
+    const { commit, state, failed } = data;
+    latest = { id: e.id, ci: { commit, state, failed, at: e.ts } };
+  }
+  return latest?.ci ?? null;
+}
+
+/**
+ * Whether the CI of a repo's target branch as read now (`next`) is worth a `repo.target_ci` after
+ * the one recorded last (`last`, from `targetCiOf`; null for none): another commit, another state,
+ * or other failed checks by their names, whatever their order. Links and conclusions alone do not
+ * count: a check run again under the same name fails the same way.
+ */
+export function targetCiChanged(
+  last: Pick<TargetCi, 'commit' | 'state' | 'failed'> | null,
+  next: Pick<TargetCi, 'commit' | 'state' | 'failed'>,
+): boolean {
+  if (!last || last.commit !== next.commit || last.state !== next.state) return true;
+  const names = (ci: Pick<TargetCi, 'failed'>) => [...new Set(ci.failed.map((c) => c.name))].sort();
+  const [a, b] = [names(last), names(next)];
+  return a.length !== b.length || a.some((name, i) => name !== b[i]);
+}
+
+/**
+ * The code host whose CI of the target branch of the repo named `repoName` the Master follows:
+ * that of its requirements, GitHub or GitLab (`requirementSource`), when its entry there pushes
+ * (`push: true`, whether it delivers by push or through pull or merge requests). Otherwise null:
+ * a repo of the local backlog or of none has no code host, and without `push` the Master neither
+ * pulls nor pushes the target branch there, so the code need not be on it at all.
+ */
+export function targetCiPlatform(
+  master: RequirementSources,
+  repoName: string,
+): HostPlatform | null {
+  const source = requirementSource(master, repoName);
+  if (source === 'github') return master.github?.repos[repoName]?.push ? 'github' : null;
+  if (source === 'gitlab') return master.gitlab?.repos[repoName]?.push ? 'gitlab' : null;
+  return null;
 }
 
 /**
