@@ -783,10 +783,15 @@ export interface RepoSourceSettings {
   daily_budget_usd: number | null;
 }
 
-/** The settings of a repo of a code host's: also whether it pushes, and how its work goes there. */
+/**
+ * The settings of a repo of a code host's: also whether it pushes, how its work goes there, and
+ * whether the platform's CI failing on the target branch counts as the branch broken.
+ */
 export interface RepoHostSettings<Deliver extends string> extends RepoSourceSettings {
   push: boolean;
   deliver: Deliver;
+  /** Has an effect only with `push` (`targetCiPlatform`). */
+  watch_ci: boolean;
 }
 
 /**
@@ -846,12 +851,16 @@ export type RepoSourceInput =
       issues_repo?: string;
       push?: boolean;
       deliver?: 'push' | 'pr';
+      /** The platform's CI failing on the target branch counts as the branch broken. */
+      watch_ci?: boolean;
     } & RepoSourceFieldsInput)
   | ({
       platform: 'gitlab';
       issues_repo: string;
       push?: boolean;
       deliver?: 'push' | 'mr';
+      /** The platform's CI failing on the target branch counts as the branch broken. */
+      watch_ci?: boolean;
     } & RepoSourceFieldsInput)
   | ({
       platform: 'backlog';

@@ -448,7 +448,7 @@ describe('where a repo gets its requirements', () => {
     max_run_attempts: 3,
     daily_budget_usd: null,
   } as const;
-  const hosted = { ...settings, push: false, deliver: 'push' } as const;
+  const hosted = { ...settings, push: false, deliver: 'push', watch_ci: false } as const;
   const sources: Pick<ConfigView, 'repoSources'> = {
     repoSources: {
       hub: { source: 'github', issuesRepo: 'me/hub', settings: hosted },

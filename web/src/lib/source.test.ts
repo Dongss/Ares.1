@@ -31,6 +31,7 @@ import {
   sourceSaveFailure,
   sourceTemplateOptions,
   templateOptionLabel,
+  watchCiNote,
   withScoutAgent,
 } from './source.js';
 
@@ -208,6 +209,7 @@ describe('what the source form starts from', () => {
       dailyBudgetUsd: '',
       push: false,
       byRequest: false,
+      watchCi: false,
       remote: 'origin',
     });
     expect(sourceFormInit(view({ templates: [], repoTemplates: [] }), 'app').template).toBe('');
@@ -219,7 +221,7 @@ describe('what the source form starts from', () => {
         app: {
           source: 'github',
           issuesRepo: 'me/app',
-          settings: { ...settings, push: true, deliver: 'pr' },
+          settings: { ...settings, push: true, deliver: 'pr', watch_ci: true },
         },
       },
     });
@@ -240,6 +242,7 @@ describe('what the source form starts from', () => {
       dailyBudgetUsd: '12.5',
       push: true,
       byRequest: true,
+      watchCi: true,
       remote: 'origin',
     });
 
@@ -258,6 +261,7 @@ describe('what the source form starts from', () => {
       scoutAuto: true,
       push: true,
       byRequest: false,
+      watchCi: false,
       remote: 'upstream',
     });
     const quiet = view({
@@ -273,7 +277,7 @@ describe('what the source form starts from', () => {
           source: 'gitlab',
           host: 'gitlab.com',
           issuesRepo: 'grp/app',
-          settings: { ...settings, push: true, deliver: 'push' },
+          settings: { ...settings, push: true, deliver: 'push', watch_ci: false },
         },
       },
     });
@@ -282,8 +286,23 @@ describe('what the source form starts from', () => {
       issuesRepo: 'grp/app',
       push: true,
       byRequest: false,
+      watchCi: false,
       remote: 'origin',
     });
+  });
+
+  it('starts watch_ci from the default when a Master of before it leaves it out', () => {
+    const older = view({
+      repoSources: {
+        app: {
+          source: 'github',
+          issuesRepo: null,
+          // A Master of before watch_ci sends settings without it.
+          settings: { ...settings, push: true, deliver: 'push' } as never,
+        },
+      },
+    });
+    expect(sourceFormInit(older, 'app').watchCi).toBe(false);
   });
 });
 
@@ -409,13 +428,31 @@ describe('the request the source form sends', () => {
     });
   });
 
+  it("sends watch_ci for GitHub and GitLab only, and only when it is not the default's", () => {
+    for (const platform of ['github', 'gitlab'] as const) {
+      const on = form({ platform, issuesRepo: 'grp/app', push: true, watchCi: true });
+      expect(sourceRequest(on), platform).toMatchObject({ push: true, watch_ci: true });
+      expect(sourceRequest({ ...on, watchCi: false }), platform).not.toHaveProperty('watch_ci');
+      // Without push too: the Master takes it, and warns that it does nothing then.
+      expect(sourceRequest({ ...on, push: false }), platform).toMatchObject({ watch_ci: true });
+    }
+    // The local backlog has no platform CI, and none has nothing at all.
+    expect(sourceRequest(form({ platform: 'backlog', push: true, watchCi: true }))).toEqual({
+      platform: 'backlog',
+      template: 'dev',
+      scout: null,
+      push: true,
+    });
+    expect(sourceRequest(form({ platform: 'none', watchCi: true }))).toEqual({ platform: 'none' });
+  });
+
   it('sends back what it started from as the entry was', () => {
     const github = view({
       repoSources: {
         app: {
           source: 'github',
           issuesRepo: null,
-          settings: { ...settings, push: true, deliver: 'pr' },
+          settings: { ...settings, push: true, deliver: 'pr', watch_ci: true },
         },
       },
     });
@@ -435,6 +472,7 @@ describe('the request the source form sends', () => {
       daily_budget_usd: 12.5,
       push: true,
       deliver: 'pr',
+      watch_ci: true,
     });
 
     const backlog = (push: boolean) =>
@@ -550,6 +588,22 @@ describe('what the source form tells before sending', () => {
     ]);
     // Without a scout the fallback agents are not sent, so nothing to tell.
     expect(told(['cursor'], '')).toEqual([]);
+  });
+
+  it('notes watch_ci without push, which the Master takes but which does nothing', () => {
+    expect(watchCiNote(form({ platform: 'github', watchCi: true }))).toBe(
+      '要开 push 才起作用：Master 只读开了 push 的仓库在 GitHub 上的 CI',
+    );
+    expect(watchCiNote(form({ platform: 'gitlab', watchCi: true }))).toBe(
+      '要开 push 才起作用：Master 只读开了 push 的仓库在 GitLab 上的 CI',
+    );
+    expect(watchCiNote(form({ platform: 'github', watchCi: true, push: true }))).toBeNull();
+    expect(watchCiNote(form({ platform: 'github', watchCi: false }))).toBeNull();
+    // Platforms without it.
+    expect(watchCiNote(form({ platform: 'backlog', watchCi: true }))).toBeNull();
+    expect(watchCiNote(form({ platform: 'none', watchCi: true }))).toBeNull();
+    // Not a problem: the form can be saved.
+    expect(sourceFormProblems(form({ platform: 'github', watchCi: true }), agents)).toEqual([]);
   });
 });
 
@@ -677,7 +731,11 @@ describe('the source form in English', () => {
       sourceRemotesNote(undefined, true) ?? '',
       remoteOptionLabel({ name: 'b', url: '' }),
       sourceSaveFailure(new ApiError('x', 400, ['p'])).error,
+      watchCiNote(form({ platform: 'gitlab', watchCi: true })) ?? '',
     ];
+    expect(texts).toContain(
+      'Takes effect only with push: the Master reads the CI on GitLab of repos with push only',
+    );
     expect(texts).toContain(
       "The repo's local clone has no remote named up (it has origin): choose one of them, or add it with git remote add up <url>",
     );

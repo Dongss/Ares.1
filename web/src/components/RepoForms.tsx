@@ -146,6 +146,7 @@ import {
   sourceSaveFailure,
   sourceTemplateOptions,
   templateOptionLabel,
+  watchCiNote,
   withScoutAgent,
 } from '../lib/source.js';
 import { Badge, Collapsible, ConfirmButton, ErrorBox, Pre } from './ui.js';
@@ -742,6 +743,7 @@ export function SourceSettings(props: {
   );
   const host = form.platform === 'github' || form.platform === 'gitlab' ? form.platform : null;
   const terms = changeRequestTerms(host ?? undefined);
+  const watchCiHint = watchCiNote(form);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -1182,6 +1184,25 @@ export function SourceSettings(props: {
               </label>
             )}
           </div>
+          {host && (
+            <div className="source-row">
+              <label className="choice">
+                <input
+                  type="checkbox"
+                  checked={form.watchCi}
+                  onChange={(e) => set('watchCi', e.target.checked)}
+                />
+                <span>
+                  <code>watch_ci</code>{' '}
+                  {t({
+                    zh: `目标分支在 ${terms.host} 上的 CI 失败时，记为目标分支坏了：排队的 Run 等着，修好后接着做`,
+                    en: `Count the CI on ${terms.host} failing on the target branch as the branch broken: queued Runs wait until it is fixed`,
+                  })}
+                </span>
+              </label>
+            </div>
+          )}
+          {watchCiHint && <p className="hint source-note">{watchCiHint}</p>}
           {!host && form.push && (
             <p className="hint source-remotes">
               {remotesNote}{' '}

@@ -360,6 +360,7 @@ export function loadConfig(
         }),
       );
     }
+    if (repo.watch_ci && !repo.push) repoWarnings.push(watchCiWithoutPush(name, 'GitHub'));
     if (problems.length > 0) errors[githubConfigKey(name)] = problems;
   }
   for (const [name, repo] of Object.entries(gitlabRepos)) {
@@ -379,6 +380,7 @@ export function loadConfig(
         }),
       );
     }
+    if (repo.watch_ci && !repo.push) repoWarnings.push(watchCiWithoutPush(name, 'GitLab'));
     if (problems.length > 0) errors[gitlabConfigKey(name)] = problems;
   }
   for (const [name, repo] of Object.entries(master.backlog?.repos ?? {})) {
@@ -726,6 +728,18 @@ function missingRemote(remote: string, remotes: RepoRemotes): string {
   return t({
     zh: `push: true 要推送到远端 ${remote} 并从它拉取，但 ${remotes.path} 的 git 仓库没有这个远端（${has}）。用 git remote add ${remote} <地址> 加上它，或者把 remote 改成已有的远端名`,
     en: `push: true pushes to and pulls from the remote ${remote}, but the git repo at ${remotes.path} has no such remote (${has}). Add it with git remote add ${remote} <url>, or set remote to one it has`,
+  });
+}
+
+/**
+ * The warning for a GitHub or GitLab repo `name` with watch_ci but without push: the Master
+ * follows the CI of repos with push only (`targetCiPlatform`), so the setting does nothing. Only
+ * a warning: the repo works as it would without it.
+ */
+function watchCiWithoutPush(name: string, platform: 'GitHub' | 'GitLab'): string {
+  return t({
+    zh: `仓库 ${name} 开了 watch_ci，但没开 push: true：Master 只读 push: true 的仓库的目标分支在 ${platform} 上的 CI，所以 watch_ci 不起作用。想让 CI 失败记为目标分支坏了，就同时开 push: true`,
+    en: `Repo ${name} has watch_ci on but not push: true: the Master reads the CI of the target branch on ${platform} only for repos with push: true, so watch_ci has no effect. To have the CI failing count as the target branch broken, turn on push: true too`,
   });
 }
 

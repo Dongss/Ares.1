@@ -85,8 +85,9 @@ const backlog = BacklogRepoSchema.shape;
 
 /**
  * Body of PUT /api/repos/:id/source (`RepoSourceInput`). Each platform takes only its own fields:
- * the local backlog has no issues_repo or deliver, and only it has remote (the git remote its
- * push goes to); `none` has nothing else, and deliver is `pr` on GitHub and `mr` on GitLab only.
+ * the local backlog has no issues_repo, deliver or watch_ci, and only it has remote (the git
+ * remote its push goes to); `none` has nothing else, and deliver is `pr` on GitHub and `mr` on
+ * GitLab only.
  */
 export const RepoSourceInputSchema = z.discriminatedUnion('platform', [
   z.strictObject({
@@ -95,6 +96,7 @@ export const RepoSourceInputSchema = z.discriminatedUnion('platform', [
     ...sourceFields,
     push: github.push.unwrap().optional(),
     deliver: github.deliver.unwrap().optional(),
+    watch_ci: github.watch_ci.unwrap().optional(),
   }),
   z.strictObject({
     platform: z.literal('gitlab'),
@@ -102,6 +104,7 @@ export const RepoSourceInputSchema = z.discriminatedUnion('platform', [
     ...sourceFields,
     push: gitlab.push.unwrap().optional(),
     deliver: gitlab.deliver.unwrap().optional(),
+    watch_ci: gitlab.watch_ci.unwrap().optional(),
   }),
   z.strictObject({
     platform: z.literal('backlog'),
@@ -136,6 +139,7 @@ const ENTRY_FIELDS = [
   'push',
   'remote',
   'deliver',
+  'watch_ci',
 ] as const;
 
 /** The fields of the entry's mappings, in the order they are written. */

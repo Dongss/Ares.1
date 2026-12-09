@@ -433,7 +433,7 @@ describe('agentProblems', () => {
     const github: RepoSourceView = {
       source: 'github',
       issuesRepo: null,
-      settings: { ...backlog('gone').settings, deliver: 'push', push: false },
+      settings: { ...backlog('gone').settings, deliver: 'push', push: false, watch_ci: false },
     };
     const problems = agentProblems(
       view({

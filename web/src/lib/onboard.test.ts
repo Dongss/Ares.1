@@ -151,14 +151,14 @@ const scout = {
 const github: RepoSourceView = {
   source: 'github',
   issuesRepo: 'me/demo',
-  settings: { ...settings, push: false, deliver: 'push' },
+  settings: { ...settings, push: false, deliver: 'push', watch_ci: false },
 };
 const githubInferred: RepoSourceView = { ...github, issuesRepo: null };
 const gitlab: RepoSourceView = {
   source: 'gitlab',
   host: 'gitlab.example.com',
   issuesRepo: 'team/demo',
-  settings: { ...settings, scout, push: false, deliver: 'push' },
+  settings: { ...settings, scout, push: false, deliver: 'push', watch_ci: false },
 };
 const backlogSettings = { ...settings, push: false, remote: 'origin' };
 const backlog: RepoSourceView = { source: 'backlog', settings: { ...backlogSettings, scout } };

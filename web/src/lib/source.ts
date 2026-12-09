@@ -264,6 +264,11 @@ export interface SourceForm {
    * choice holds while the platform changes.
    */
   byRequest: boolean;
+  /**
+   * `watch_ci`, GitHub's and GitLab's only: the platform's CI failing on the target branch counts
+   * as the branch broken. Has an effect only with `push` (`watchCiNote`).
+   */
+  watchCi: boolean;
   /** The git remote a local backlog repo's push goes to, as typed; empty: the default. */
   remote: string;
 }
@@ -298,6 +303,7 @@ export function sourceFormInit(
     dailyBudgetUsd: optionalText(s?.daily_budget_usd),
     push: current?.settings.push ?? d.push,
     byRequest: host ? host.settings.deliver !== d.deliver : false,
+    watchCi: host?.settings.watch_ci ?? d.watch_ci,
     remote: current?.source === 'backlog' ? current.settings.remote : d.remote,
   };
 }
@@ -354,6 +360,7 @@ export function sourceRequest(form: SourceForm): RepoSourceInput {
     return { platform: 'backlog', ...fields, ...push, ...(remote ? { remote } : {}) };
   }
   const issuesRepo = form.issuesRepo.trim();
+  const watchCi = form.watchCi !== d.watch_ci ? { watch_ci: form.watchCi } : {};
   if (form.platform === 'github') {
     return {
       platform: 'github',
@@ -361,6 +368,7 @@ export function sourceRequest(form: SourceForm): RepoSourceInput {
       ...fields,
       ...push,
       ...(form.byRequest ? { deliver: 'pr' as const } : {}),
+      ...watchCi,
     };
   }
   return {
@@ -369,7 +377,25 @@ export function sourceRequest(form: SourceForm): RepoSourceInput {
     ...fields,
     ...push,
     ...(form.byRequest ? { deliver: 'mr' as const } : {}),
+    ...watchCi,
   };
+}
+
+/**
+ * What the form says below `watch_ci` while it is on without `push`, as loading warns: the Master
+ * reads the CI of repos with push only, so it has no effect. null otherwise, and for platforms
+ * without it. Not a problem: the Master takes the settings.
+ */
+export function watchCiNote(
+  form: Pick<SourceForm, 'platform' | 'push' | 'watchCi'>,
+): string | null {
+  if (form.platform !== 'github' && form.platform !== 'gitlab') return null;
+  if (!form.watchCi || form.push) return null;
+  const host = sourcePlatformLabel(form.platform);
+  return t({
+    zh: `要开 push 才起作用：Master 只读开了 push 的仓库在 ${host} 上的 CI`,
+    en: `Takes effect only with push: the Master reads the CI on ${host} of repos with push only`,
+  });
 }
 
 /**

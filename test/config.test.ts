@@ -1082,6 +1082,69 @@ stages:
     });
   });
 
+  describe('watch_ci', () => {
+    function load(repo: string, extra = '') {
+      const paths = home();
+      writeFile(paths.configFile, `${extra}github:\n  repos:\n    app: ${repo}\n`);
+      return loadConfig(paths, ['claude-code'], ['claude-code']);
+    }
+    const WITHOUT_PUSH =
+      '仓库 app 开了 watch_ci，但没开 push: true：Master 只读 push: true 的仓库的目标分支在 GitHub 上的 CI，所以 watch_ci 不起作用。想让 CI 失败记为目标分支坏了，就同时开 push: true';
+
+    it('is off unless written, and takes a boolean only', () => {
+      expect(GitHubRepoSchema.parse({ template: 'x' }).watch_ci).toBe(false);
+      expect(GitHubRepoSchema.parse({ template: 'x', watch_ci: true }).watch_ci).toBe(true);
+      for (const bad of ['yes', 1, null]) {
+        expect(GitHubRepoSchema.safeParse({ template: 'x', watch_ci: bad }).success).toBe(false);
+      }
+      for (const repo of [
+        '{ template: self-dev }',
+        '{ template: self-dev, watch_ci: false }',
+        '{ template: self-dev, watch_ci: true, push: true }',
+        '{ template: self-dev, watch_ci: true, push: true, deliver: pr }',
+      ]) {
+        const cfg = load(repo);
+        expect(cfg.errors, repo).toEqual({});
+        expect(cfg.warnings, repo).toEqual({});
+      }
+      expect(load('{ template: self-dev }').master.github?.repos.app?.watch_ci).toBe(false);
+      expect(
+        load('{ template: self-dev, watch_ci: true, push: true }').master.github?.repos.app,
+      ).toMatchObject({ watch_ci: true, push: true });
+    });
+
+    it('warns of it without push, where it has no effect, and keeps the repo working', () => {
+      for (const repo of [
+        '{ template: self-dev, watch_ci: true }',
+        '{ template: self-dev, watch_ci: true, push: false }',
+      ]) {
+        const cfg = load(repo);
+        expect(cfg.errors, repo).toEqual({});
+        expect(cfg.warnings, repo).toEqual({ 'config.yaml': [WITHOUT_PUSH] });
+        expect(cfg.master.github?.repos.app?.watch_ci).toBe(true);
+      }
+      // Beside the repo's problems, which disable it.
+      const broken = load('{ template: nope, watch_ci: true }');
+      expect(broken.errors).toEqual({ [githubConfigKey('app')]: ['模板 nope 不存在或无效'] });
+      expect(broken.warnings).toEqual({ 'config.yaml': [WITHOUT_PUSH] });
+    });
+
+    it('says so in English when config.yaml says so', () => {
+      try {
+        const warnings = load('{ template: self-dev, watch_ci: true }', 'language: en\n').warnings[
+          'config.yaml'
+        ];
+        expect(warnings).toEqual([
+          'Repo app has watch_ci on but not push: true: the Master reads the CI of the target branch on GitHub only for repos with push: true, so watch_ci has no effect. To have the CI failing count as the target branch broken, turn on push: true too',
+        ]);
+        for (const warning of warnings ?? []) expect(warning).not.toMatch(/[一-鿿]/);
+      } finally {
+        // Back to the default language, zod's messages included, for the other tests.
+        load('{ template: self-dev }');
+      }
+    });
+  });
+
   describe('backlog', () => {
     function load(
       config: string,
@@ -1166,7 +1229,11 @@ stages:
       expect(BacklogRepoSchema.parse({ template: 'x' }).max_run_attempts).toBe(3);
       // GitHub reads the same fields alike, push too, and keeps its own defaults.
       const { remote: _remote, ...withoutRemote } = local;
-      expect(GitHubRepoSchema.parse(shared)).toEqual({ ...withoutRemote, deliver: 'push' });
+      expect(GitHubRepoSchema.parse(shared)).toEqual({
+        ...withoutRemote,
+        deliver: 'push',
+        watch_ci: false,
+      });
       for (const bad of [
         { template: '' },
         { template: 'x', scout: { agent: 'a', max_proposals: 21 } },
@@ -1183,8 +1250,9 @@ stages:
         expect(BacklogRepoSchema.safeParse(bad).success, what).toBe(false);
         expect(GitHubRepoSchema.safeParse(bad).success, what).toBe(false);
       }
-      // What only GitHub does is not a setting of the local backlog.
-      for (const key of ['issues_repo', 'deliver']) {
+      // What only GitHub does is not a setting of the local backlog: it has no platform CI either.
+      expect(BacklogRepoSchema.safeParse({ template: 'x', watch_ci: true }).success).toBe(false);
+      for (const key of ['issues_repo', 'deliver', 'watch_ci']) {
         expect(
           () => load(`backlog:\n  repos:\n    app: { template: x, ${key}: 1 }\n`),
           key,
@@ -1538,6 +1606,7 @@ backlog:
       max_run_attempts: 2
       push: true
       deliver: push
+      watch_ci: true
 `);
       expect(cfg.errors).toEqual({});
       expect(cfg.warnings).toEqual({});
@@ -1555,6 +1624,7 @@ backlog:
             max_run_attempts: 3,
             push: false,
             deliver: 'push',
+            watch_ci: false,
           },
           deep: {
             issues_repo: 'acme/platform/tools/deep',
@@ -1572,6 +1642,7 @@ backlog:
             max_run_attempts: 2,
             push: true,
             deliver: 'push',
+            watch_ci: true,
           },
         },
       });
@@ -1591,6 +1662,7 @@ backlog:
         ...ProposalSourceSchema.parse(shared),
         push: false,
         deliver: 'push',
+        watch_ci: false,
       });
       for (const bad of [
         { template: '' },
@@ -1599,6 +1671,7 @@ backlog:
         { template: 'x', daily_budget_usd: 0 },
         { template: 'x', max_run_attempts: 0 },
         { template: 'x', push: 'yes' },
+        { template: 'x', watch_ci: 'yes' },
       ]) {
         const what = JSON.stringify(bad);
         expect(GitLabRepoSchema.safeParse({ issues_repo: 'acme/app', ...bad }).success, what).toBe(
@@ -1693,6 +1766,34 @@ backlog:
           // Back to the default language, zod's messages included, for the other tests.
           load('port: 4870\n');
         }
+      });
+    });
+
+    describe('watch_ci', () => {
+      const repo = (fields: string) =>
+        `gitlab:\n  repos:\n    app: { issues_repo: a/b, template: self-dev${fields} }\n`;
+
+      it('is off unless written, and warns of it without push, the repo still working', () => {
+        const base = { issues_repo: 'a/b', template: 'x' };
+        expect(GitLabRepoSchema.parse(base).watch_ci).toBe(false);
+        expect(GitLabRepoSchema.parse({ ...base, watch_ci: true }).watch_ci).toBe(true);
+        for (const fields of ['', ', watch_ci: false', ', watch_ci: true, push: true']) {
+          const cfg = load(repo(fields));
+          expect(cfg.errors, fields).toEqual({});
+          expect(cfg.warnings, fields).toEqual({});
+        }
+        expect(load(repo(', watch_ci: true, push: true')).master.gitlab?.repos.app).toMatchObject({
+          watch_ci: true,
+          push: true,
+        });
+        const cfg = load(repo(', watch_ci: true'));
+        expect(cfg.errors).toEqual({});
+        expect(cfg.warnings).toEqual({
+          'config.yaml': [
+            '仓库 app 开了 watch_ci，但没开 push: true：Master 只读 push: true 的仓库的目标分支在 GitLab 上的 CI，所以 watch_ci 不起作用。想让 CI 失败记为目标分支坏了，就同时开 push: true',
+          ],
+        });
+        expect(cfg.master.gitlab?.repos.app?.watch_ci).toBe(true);
       });
     });
 

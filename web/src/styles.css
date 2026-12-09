@@ -1740,6 +1740,10 @@ textarea:focus {
 .source-remotes {
   margin: -4px 0 12px;
 }
+/* A note below a setting of the source form, such as watch_ci having no effect without push. */
+.source-note {
+  margin: -4px 0 12px;
+}
 /* The edit form's service: the start command, then its ready path and timeout side by side. */
 .serve-fields {
   margin: 0 0 14px;

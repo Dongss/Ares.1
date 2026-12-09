@@ -59,7 +59,12 @@ import {
   saveRepoFiles,
   writeRepoEnv,
 } from '../config/repo-env.js';
-import type { MasterConfig, ProposalSourceConfig } from '../config/schema.js';
+import type {
+  GitHubRepoConfig,
+  GitLabRepoConfig,
+  MasterConfig,
+  ProposalSourceConfig,
+} from '../config/schema.js';
 import type { ConfigStatus } from '../config/watch.js';
 import {
   type Engine,
@@ -170,6 +175,7 @@ import type {
   RepoEnvVarProblem,
   RepoFilesInput,
   RepoGitRemote,
+  RepoHostSettings,
   RepoInputSource,
   RepoPatchInput,
   RepoServeInput,
@@ -2104,7 +2110,7 @@ function repoSourceViews(master: MasterConfig): Record<string, RepoSourceView> {
         return {
           source: 'github',
           issuesRepo: repo.issues_repo ?? null,
-          settings: { ...sourceSettings(repo), push: repo.push, deliver: repo.deliver },
+          settings: hostSettings(repo),
         };
       }
       case 'gitlab': {
@@ -2114,7 +2120,7 @@ function repoSourceViews(master: MasterConfig): Record<string, RepoSourceView> {
           source: 'gitlab',
           host: master.gitlab.host,
           issuesRepo: repo.issues_repo,
-          settings: { ...sourceSettings(repo), push: repo.push, deliver: repo.deliver },
+          settings: hostSettings(repo),
         };
       }
       case 'backlog': {
@@ -2160,6 +2166,18 @@ function sourceSettings(repo: ProposalSourceConfig): RepoSourceSettings {
     auto_merge: repo.auto_merge,
     max_run_attempts: repo.max_run_attempts,
     daily_budget_usd: repo.daily_budget_usd ?? null,
+  };
+}
+
+/** The fields a GitHub or GitLab repo's entry has, as loaded. */
+function hostSettings<R extends GitHubRepoConfig | GitLabRepoConfig>(
+  repo: R,
+): RepoHostSettings<R['deliver']> {
+  return {
+    ...sourceSettings(repo),
+    push: repo.push,
+    deliver: repo.deliver,
+    watch_ci: repo.watch_ci,
   };
 }
 

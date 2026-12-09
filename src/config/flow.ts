@@ -87,9 +87,10 @@ export type ProposalSize = RequirementSize;
 /**
  * What a repo's entry under `github.repos`, `gitlab.repos` or `backlog.repos` takes for a field
  * it leaves out: the schema fills these in, and the dashboard's form starts from them and leaves
- * out of its request the fields that equal them. `push` is in all three sources; `deliver` is the
- * code hosts' only, and `remote` (the git remote a local backlog repo pushes to and pulls from)
- * the local backlog's only.
+ * out of its request the fields that equal them. `push` is in all three sources; `deliver` and
+ * `watch_ci` (whether the platform's CI failing on the target branch counts as the branch broken)
+ * are the code hosts' only (GitHub, GitLab), and `remote` (the git remote a local backlog repo
+ * pushes to and pulls from) the local backlog's only.
  */
 export const REPO_SOURCE_DEFAULTS = {
   auto_accept: { max_risk: 'none', max_size: 'L' },
@@ -98,6 +99,7 @@ export const REPO_SOURCE_DEFAULTS = {
   scout: { auto: true, interval_minutes: 0, max_proposals: 5, fallback_agents: [] },
   push: false,
   deliver: 'push',
+  watch_ci: false,
   remote: 'origin',
 } as const satisfies {
   auto_accept: { max_risk: 'none' | Risk; max_size: ProposalSize };
@@ -111,6 +113,7 @@ export const REPO_SOURCE_DEFAULTS = {
   };
   push: boolean;
   deliver: 'push';
+  watch_ci: boolean;
   remote: string;
 };
 

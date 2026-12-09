@@ -3489,7 +3489,7 @@ github:
 gitlab:
   host: gitlab.example.com:8443
   repos:
-    lab: { issues_repo: grp/sub/lab, template: dev, push: true, deliver: mr }
+    lab: { issues_repo: grp/sub/lab, template: dev, push: true, deliver: mr, watch_ci: true }
     hub: { issues_repo: grp/hub, template: dev }
 backlog:
   repos:
@@ -3513,7 +3513,7 @@ backlog:
       guessed: {
         source: 'github',
         issuesRepo: null,
-        settings: { ...defaults, push: false, deliver: 'push' },
+        settings: { ...defaults, push: false, deliver: 'push', watch_ci: false },
       },
       hub: {
         source: 'github',
@@ -3533,13 +3533,14 @@ backlog:
           daily_budget_usd: 7.5,
           push: true,
           deliver: 'pr',
+          watch_ci: false,
         },
       },
       lab: {
         source: 'gitlab',
         host: 'gitlab.example.com:8443',
         issuesRepo: 'grp/sub/lab',
-        settings: { ...defaults, push: true, deliver: 'mr' },
+        settings: { ...defaults, push: true, deliver: 'mr', watch_ci: true },
       },
       local: {
         source: 'backlog',
@@ -8838,7 +8839,7 @@ describe('PUT /api/repos/:id/source', () => {
       demo: {
         source: 'github',
         issuesRepo: null,
-        settings: { ...defaults, push: true, deliver: 'push' },
+        settings: { ...defaults, push: true, deliver: 'push', watch_ci: false },
       },
     });
     expect(sources()).toEqual({ github: ['demo'], gitlab: [], backlog: [] });
@@ -8853,7 +8854,7 @@ describe('PUT /api/repos/:id/source', () => {
         source: 'gitlab',
         host: 'gitlab.com',
         issuesRepo: 'grp/demo',
-        settings: { ...defaults, push: false, deliver: 'push' },
+        settings: { ...defaults, push: false, deliver: 'push', watch_ci: false },
       },
     });
     expect(sources()).toEqual({ github: [], gitlab: ['demo'], backlog: [] });
@@ -8906,6 +8907,13 @@ describe('PUT /api/repos/:id/source', () => {
     expect(await rejected({ platform: 'github', template: 'dev', remote: 'origin' })).toEqual([
       expect.stringMatching(/^\(body\): .*remote/),
     ]);
+    // A local backlog repo has no platform CI to watch.
+    expect(await rejected({ platform: 'backlog', template: 'dev', watch_ci: true })).toEqual([
+      expect.stringMatching(/^\(body\): .*watch_ci/),
+    ]);
+    expect(await rejected({ platform: 'github', template: 'dev', watch_ci: 'yes' })).toEqual([
+      expect.stringMatching(/^watch_ci: /),
+    ]);
     expect(
       await rejected({ platform: 'backlog', template: 'dev', push: true, remote: '-x' }),
     ).toEqual(['remote: 远端名 "-x" 不合法：不能以 - 或 . 开头']);
@@ -8921,6 +8929,55 @@ describe('PUT /api/repos/:id/source', () => {
     expect(configText()).toBe(before);
     expect(leftovers()).toEqual([]);
     expect(h.master.config.master.backlog?.repos).toEqual({});
+  });
+
+  it("saves a GitHub or GitLab repo's watch_ci, warning of it without push", async () => {
+    h = await harness({
+      agents: AGENTS,
+      github: new FakeGitHub(),
+      gitlab: new FakeGitLab('grp/demo'),
+    });
+    const settings = async () => {
+      const { json } = (await call('GET', '/api/config')) as { json: ConfigView };
+      const view = json.repoSources.demo;
+      return { watchCi: view && view.source !== 'backlog' ? view.settings.watch_ci : undefined };
+    };
+    const warnings = async () =>
+      ((await call('GET', '/api/config')).json as ConfigView).warnings['config.yaml'] ?? [];
+
+    const github = await put({ platform: 'github', template: 'dev', push: true, watch_ci: true });
+    expect(github.status).toBe(200);
+    expect(parseYaml(configText()).github.repos.demo).toEqual({
+      template: 'dev',
+      push: true,
+      watch_ci: true,
+    });
+    expect(await settings()).toEqual({ watchCi: true });
+    expect(h.master.config.master.github?.repos.demo?.watch_ci).toBe(true);
+    expect(await warnings()).toEqual([]);
+
+    // Left out, it is left out of the file, and off.
+    expect((await put({ platform: 'github', template: 'dev', push: true })).status).toBe(200);
+    expect(parseYaml(configText()).github.repos.demo).toEqual({ template: 'dev', push: true });
+    expect(await settings()).toEqual({ watchCi: false });
+
+    // Without push it is saved all the same, with a warning that it does nothing.
+    const gitlab = await put({
+      platform: 'gitlab',
+      issues_repo: 'grp/demo',
+      template: 'dev',
+      watch_ci: true,
+    });
+    expect(gitlab.status).toBe(200);
+    expect(parseYaml(configText()).gitlab.repos.demo).toEqual({
+      issues_repo: 'grp/demo',
+      template: 'dev',
+      watch_ci: true,
+    });
+    expect(await settings()).toEqual({ watchCi: true });
+    expect(await warnings()).toEqual([
+      expect.stringMatching(/^仓库 demo 开了 watch_ci，但没开 push: true/),
+    ]);
   });
 
   it("saves a local backlog repo's push and remote, refusing a remote its clone lacks", async () => {

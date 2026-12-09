@@ -117,6 +117,15 @@ export const GitHubRepoSchema = z.strictObject({
    * is merged on GitHub; the target branch itself is never pushed. pr needs push: true.
    */
   deliver: z.enum(['push', 'pr']).default(REPO_SOURCE_DEFAULTS.deliver),
+  /**
+   * The CI GitHub runs on the target branch's head commit counts as a check of the branch
+   * itself: when it fails, the target branch is broken (phase ci), so the repo's queued Runs wait
+   * and a requirement to fix it is filed, as when a command failed on it here; when it passes on a
+   * newer commit, the branch is fixed. Off by default, so that a repo whose CI fails now and then
+   * is not held up. Needs push: true: the Master follows the CI of repos with push only
+   * (`targetCiPlatform`).
+   */
+  watch_ci: z.boolean().default(REPO_SOURCE_DEFAULTS.watch_ci),
 });
 export type GitHubRepoConfig = z.infer<typeof GitHubRepoSchema>;
 
@@ -155,6 +164,15 @@ export const GitLabRepoSchema = z.strictObject({
    * GitHub's repos say `pr` for the same: each platform takes its own word only.
    */
   deliver: z.enum(['push', 'mr']).default(REPO_SOURCE_DEFAULTS.deliver),
+  /**
+   * The pipeline GitLab runs on the target branch's head commit counts as a check of the branch
+   * itself: when it fails, the target branch is broken (phase ci), so the repo's queued Runs wait
+   * and a requirement to fix it is filed, as when a command failed on it here; when it passes on a
+   * newer commit, the branch is fixed. Off by default, so that a repo whose CI fails now and then
+   * is not held up. Needs push: true: the Master follows the CI of repos with push only
+   * (`targetCiPlatform`).
+   */
+  watch_ci: z.boolean().default(REPO_SOURCE_DEFAULTS.watch_ci),
 });
 export type GitLabRepoConfig = z.infer<typeof GitLabRepoSchema>;
 
