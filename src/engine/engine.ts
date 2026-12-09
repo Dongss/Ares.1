@@ -73,6 +73,7 @@ import {
   targetBranchHealth,
   targetBrokenStart,
   targetBrokenTail,
+  targetBrokenToRecord,
   targetRepairObsolete,
   targetWaitLifted,
   UNREACHABLE_WAIT,
@@ -3140,7 +3141,8 @@ export class Engine {
    * The output is masked with what the repo has now, then cut (`targetBrokenTail`). Not recorded
    * when the repo has been removed meanwhile, nor when it is known broken by that command already,
    * whichever commit that was found on. Known broken by another command, it is recorded with
-   * `repeated: true`: the same time broken, which a human was told of already.
+   * `repeated: true`: the same time broken, which a human was told of already
+   * (`recordTargetBrokenFound`).
    */
   private recordTargetBroken(repoId: string, commit: string, result: BaselineRecheckResult): void {
     const repo = this.store.findRepo(repoId);
@@ -3149,24 +3151,46 @@ export class Engine {
     const outputTail = targetBrokenTail(
       maskSecrets(result.outputTail, this.runSecrets({ repoId })),
     );
-    this.store.tx(() => {
-      const health = this.targetHealth(repo.name);
-      if (health.status === 'broken' && health.command === result.command) return;
-      const data: TargetBrokenEventData = {
-        repo: repo.name,
-        commit,
-        phase: result.phase,
-        command: result.command,
-        outputTail,
-      };
-      if (health.status === 'broken') data.repeated = true;
-      this.store.event(null, 'repo.target_broken', { ...data });
+    const { phase, command } = result;
+    this.recordTargetBrokenFound({ repo: repo.name, commit, phase, command, outputTail });
+  }
+
+  /**
+   * Records `repo.target_broken` for the bridge: the CI checks of the target branch of the repo
+   * named `repoName` failed on its code host, `data` as `targetCiHealthChange` gave it (phase ci;
+   * its output masked and cut already) from the repo's health read then. The repo's health is read
+   * again in the transaction that records it, by the same rules (`targetBrokenToRecord`), so that
+   * what changed meanwhile is not recorded over: broken by that command already, or phase ci
+   * recorded on that commit once already, records nothing; broken by another command,
+   * `repeated: true`. Then the queue moves, as after a Run's recheck. Returns whether it recorded
+   * it; false, recording nothing, for data of another phase or repo, a repo not registered (removed
+   * meanwhile), and once the Master stops.
+   */
+  recordTargetBrokenFromCi(repoName: string, data: TargetBrokenEventData): boolean {
+    if (this.stopping || data.phase !== 'ci') return false;
+    const repo = this.store.findRepo(repoName);
+    if (!repo || repo.name !== data.repo) return false;
+    const { commit, phase, command, outputTail } = data;
+    return this.recordTargetBrokenFound({ repo: repo.name, commit, phase, command, outputTail });
+  }
+
+  /**
+   * Records `repo.target_broken` of `found` (`targetBrokenToRecord`, the repo's health read in the
+   * same transaction), then moves the queue. Returns whether it recorded it.
+   */
+  private recordTargetBrokenFound(found: Omit<TargetBrokenEventData, 'repeated'>): boolean {
+    const recorded = this.store.tx(() => {
+      const data = targetBrokenToRecord(this.targetHealthEvents(), found);
+      if (data) this.store.event(null, 'repo.target_broken', { ...data });
+      return data !== null;
     });
-    // From now on, whether the branch moves on to a commit that fixes it.
+    // From now on, whether the branch moves on to a commit that fixes it (none for phase ci: its
+    // CI on the code host tells).
     this.scheduleTargetHealthCheck();
     // The queued Runs of the repo record their wait for the fix now (`waitsForTarget`), not only
     // once something else moves the queue.
     this.kick();
+    return recorded;
   }
 
   /**
@@ -3253,7 +3277,41 @@ export class Engine {
     this.healthChecked.set(repo.id, { key, told: true });
     // Still broken on the new head: as it was found, nothing more to record.
     if (!result.passed) return false;
-    const fixed = this.recordTargetFixed(repo, head, health);
+    return this.endTargetBroken(repo, head, health);
+  }
+
+  /**
+   * Records `repo.target_fixed` for the bridge: the CI of the target branch of the repo named
+   * `repoName` passed on its code host on `commit`, a newer head than the one it was found broken
+   * on, ending the time broken in phase ci that `broken` says (`targetCiHealthChange`, the repo's
+   * health read then). As a fix found on this machine (`endTargetBroken`): not recorded when the
+   * repo's health changed meanwhile, the fixing Runs no longer needed are cancelled, then the queue
+   * moves. Resolves to whether it recorded it; false, recording nothing, when `broken` is not of
+   * phase ci or was found on `commit` itself, for a repo not registered (removed meanwhile), and
+   * once the Master stops. Rejects only when the store fails.
+   */
+  async recordTargetFixedFromCi(
+    repoName: string,
+    commit: string,
+    broken: Extract<TargetHealth, { status: 'broken' }>,
+  ): Promise<boolean> {
+    if (this.stopping || broken.phase !== 'ci' || broken.commit === commit) return false;
+    const repo = this.store.findRepo(repoName);
+    if (!repo) return false;
+    return this.endTargetBroken(repo, commit, broken);
+  }
+
+  /**
+   * Ends the time broken `broken` says with `repo.target_fixed` on `commit` (`recordTargetFixed`,
+   * nothing when the repo's health changed meanwhile), cancels the fixing Runs no longer needed
+   * (`cancelTargetRepairs`) and moves the queue. Returns whether it recorded it.
+   */
+  private async endTargetBroken(
+    repo: Repo,
+    commit: string,
+    broken: Extract<TargetHealth, { status: 'broken' }>,
+  ): Promise<boolean> {
+    const fixed = this.recordTargetFixed(repo, commit, broken);
     if (!fixed) return false;
     try {
       // Before the queue moves: a fixing Run no longer needed does not start for nothing.
@@ -3267,7 +3325,8 @@ export class Engine {
 
   /**
    * Records `repo.target_fixed`: the command that broke `repo`'s target branch, as `broken` says
-   * (read by `checkTargetHealth` before it rechecked), passed on `commit`, the branch's new head,
+   * (read by `checkTargetHealth` before it rechecked, or by the bridge before it read the CI on
+   * the code host), passed on `commit`, the branch's new head (for phase ci, its CI passed there),
    * with when it was first found broken (`targetBrokenStart`), whatever other commands were found
    * failing since, the phase it was broken in (`broken.phase`, which its notification goes by),
    * and how many queued Runs of the repo were waiting for it (`waitingForTarget`).

@@ -5023,6 +5023,157 @@ stages:
     expect(leftovers(t)).toEqual([]);
   });
 
+  describe('main broken and fixed by its CI on the code host, as the bridge records it', () => {
+    /** What the bridge records when main's CI fails on `commit` (`targetCiHealthChange`). */
+    const redCi = (commit: string) => ({
+      repo: 'demo',
+      commit,
+      phase: 'ci' as const,
+      command: 'build、test',
+      outputTail: 'build: FAILURE https://ci.example/1\ntest: FAILURE',
+    });
+    /** main's health now, broken. */
+    const brokenNow = (t: Harness) => {
+      const now = health(t);
+      if (now.status !== 'broken') throw new Error('main is not broken');
+      return now;
+    };
+
+    it('keeps the queued Runs waiting in phase ci, and starts them once the CI passes on a newer commit', async () => {
+      h = await rechecking({ master: { targetHealthCheckMs: 20 } });
+      const t = h;
+      const { engine, store } = t.master;
+      const head = git(t.repoDir, 'rev-parse', 'HEAD');
+      expect(engine.recordTargetBrokenFromCi('demo', redCi(head))).toBe(true);
+      expect(brokenEvents(t).map((e) => e.data)).toEqual([redCi(head)]);
+      const [broken] = brokenEvents(t);
+      if (!broken) throw new Error('no repo.target_broken');
+      // The same red CI read again records nothing.
+      expect(engine.recordTargetBrokenFromCi('demo', redCi(head))).toBe(false);
+      expect(brokenEvents(t)).toHaveLength(1);
+
+      const run = t.run();
+      const wait = {
+        repo: 'demo',
+        commit: head,
+        phase: 'ci',
+        command: 'build、test',
+        since: broken.ts,
+      };
+      expect(store.getRun(run.id).status).toBe('queued');
+      expect(engine.waitingForTarget(store.getRun(run.id))).toEqual(wait);
+      expect(targetWaits(t, run).map((e) => e.data)).toEqual([wait]);
+      await delay(50);
+      expect(store.getRun(run.id).status).toBe('queued');
+      expect(t.fake.calls).toEqual([]);
+
+      // The CI passes on a newer commit of main: fixed, the Run goes on from it.
+      const fixed = commitOnMain(t.repoDir, 'other.txt', 'other\n');
+      expect(await engine.recordTargetFixedFromCi('demo', fixed, brokenNow(t))).toBe(true);
+      expect(fixedEvents(t).map((e) => e.data)).toEqual([
+        { repo: 'demo', commit: fixed, brokenAt: broken.ts, phase: 'ci', waiting: 1 },
+      ]);
+      expect(health(t)).toEqual({ status: 'ok' });
+      const waiting = await t.waitStatus(run.id, 'waiting_approval');
+      expect(waiting.baseCommit).toBe(fixed);
+      expect(starts(t, run)).toBe(1);
+      expect(targetWaits(t, run)).toHaveLength(1);
+      expect(engine.waitingForTarget(waiting)).toBeNull();
+
+      // Fixed once: the same CI read again records nothing more, nor the old red CI.
+      const ended = { ...broken.data, status: 'broken', since: broken.ts } as never;
+      expect(await engine.recordTargetFixedFromCi('demo', fixed, ended)).toBe(false);
+      expect(engine.recordTargetBrokenFromCi('demo', redCi(head))).toBe(false);
+      expect(fixedEvents(t)).toHaveLength(1);
+      expect(brokenEvents(t)).toHaveLength(1);
+    });
+
+    it('cancels a fixing Run no longer needed once the CI passes, before the Runs waiting go on', async () => {
+      h = await rechecking({ config: 'concurrency: { per_repo: 1 }\n' });
+      const t = h;
+      const { engine, store } = t.master;
+      const head = git(t.repoDir, 'rev-parse', 'HEAD');
+      engine.recordTargetBrokenFromCi('demo', redCi(head));
+      const [broken] = brokenEvents(t);
+      if (!broken) throw new Error('no repo.target_broken');
+      // The fixing Run's coder, the first called, works until stopped.
+      let calls = 0;
+      t.scripts.coder = async (ctx) => {
+        calls += 1;
+        if (calls === 1) {
+          await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve));
+          return done();
+        }
+        writeFile(join(ctx.input.workdir, 'feature.txt'), 'ok\n');
+        return done();
+      };
+      const fix = engine.createRun({
+        repo: 'demo',
+        template: 'dev',
+        goal: '修复目标分支',
+        fixesTarget: true,
+      });
+      await waitFor(() => t.fake.calls.length === 1, "the fixing Run's coder to start");
+      const other = t.run('别的需求');
+      expect(targetWaits(t, other)).toHaveLength(1);
+
+      const fixed = commitOnMain(t.repoDir, 'other.txt', 'other\n');
+      expect(await engine.recordTargetFixedFromCi('demo', fixed, brokenNow(t))).toBe(true);
+      expect(store.getRun(fix.id).status).toBe('cancelled');
+      expect(eventsOf(t, fix, TARGET_REPAIR_CANCELLED_EVENT)).toEqual([
+        { repo: 'demo', reason: 'target_fixed', brokenAt: broken.ts, commit: fixed },
+      ]);
+      const after = await t.waitStatus(other.id, 'waiting_approval');
+      expect(after.baseCommit).toBe(fixed);
+      expect(store.getRun(fix.id).status).toBe('cancelled');
+    });
+
+    it('checks the health again as it records: repeated while broken by a command since', async () => {
+      h = await rechecking();
+      const t = h;
+      const { engine } = t.master;
+      const head = git(t.repoDir, 'rev-parse', 'HEAD');
+      // Found broken by a command after the bridge read the health as ok.
+      recordBroken(t, head);
+      expect(engine.recordTargetBrokenFromCi('demo', redCi(head))).toBe(true);
+      expect(brokenEvents(t).map((e) => e.data)[1]).toEqual({ ...redCi(head), repeated: true });
+      // The CI passing ends the time broken it is in now.
+      const fixed = commitOnMain(t.repoDir, 'other.txt', 'other\n');
+      expect(await engine.recordTargetFixedFromCi('demo', fixed, brokenNow(t))).toBe(true);
+      expect(fixedEvents(t).map((e) => e.data)).toMatchObject([{ commit: fixed, phase: 'ci' }]);
+    });
+
+    it('records nothing for another phase, another repo, the commit it broke on, or once the Master stops', async () => {
+      h = await rechecking();
+      const t = h;
+      const { engine } = t.master;
+      const head = git(t.repoDir, 'rev-parse', 'HEAD');
+      expect(engine.recordTargetBrokenFromCi('demo', { ...redCi(head), phase: 'verify' })).toBe(
+        false,
+      );
+      expect(engine.recordTargetBrokenFromCi('nowhere', redCi(head))).toBe(false);
+      expect(engine.recordTargetBrokenFromCi('demo', { ...redCi(head), repo: 'other' })).toBe(
+        false,
+      );
+      expect(brokenEvents(t)).toEqual([]);
+
+      // Broken by a command: not the CI's to end.
+      recordBroken(t, head);
+      const next = commitOnMain(t.repoDir, 'other.txt', 'other\n');
+      expect(await engine.recordTargetFixedFromCi('demo', next, brokenNow(t))).toBe(false);
+      expect(engine.recordTargetBrokenFromCi('demo', redCi(head))).toBe(true);
+      // Passed on the commit it broke on, or in a repo not registered.
+      expect(await engine.recordTargetFixedFromCi('demo', head, brokenNow(t))).toBe(false);
+      expect(await engine.recordTargetFixedFromCi('nowhere', next, brokenNow(t))).toBe(false);
+      expect(fixedEvents(t)).toEqual([]);
+
+      const broken = brokenNow(t);
+      await t.close();
+      expect(engine.recordTargetBrokenFromCi('demo', redCi(next))).toBe(false);
+      expect(await engine.recordTargetFixedFromCi('demo', next, broken)).toBe(false);
+    });
+  });
+
   it('records the phase it was broken in with repo.target_fixed', async () => {
     h = await rechecking({ verifyCommands: [CHECK] });
     const t = h;

@@ -117,8 +117,10 @@ import {
   targetBranchHealth,
   targetBrokenStart,
   targetBrokenTail,
+  targetBrokenToRecord,
   targetCiChanged,
   targetCiData,
+  targetCiHealthChange,
   targetCiOf,
   targetCiPlatform,
   targetCiState,
@@ -5500,6 +5502,214 @@ describe('the CI of a target branch', () => {
     expect(targetCiPlatform(master, 'local')).toBeNull();
     expect(targetCiPlatform(master, 'nowhere')).toBeNull();
     expect(targetCiPlatform({}, 'gh')).toBeNull();
+  });
+});
+
+describe('targetCiHealthChange', () => {
+  let nextId = 1;
+  const broken = (data: Record<string, unknown>, ts = '2026-12-01T10:00:00.000Z') => ({
+    id: nextId++,
+    type: 'repo.target_broken',
+    ts,
+    data: {
+      repo: 'acme/app',
+      commit: 'c0ffee',
+      phase: 'verify',
+      command: 'npm test',
+      outputTail: 'FAIL test/a.test.ts',
+      ...data,
+    },
+  });
+  const fixed = (data: Record<string, unknown>, ts = '2026-12-01T11:00:00.000Z') => ({
+    id: nextId++,
+    type: 'repo.target_fixed',
+    ts,
+    data: { repo: 'acme/app', commit: 'beef01', brokenAt: '2026-12-01T10:00:00.000Z', ...data },
+  });
+  const lint = { name: 'lint', url: 'https://ci.example/1', conclusion: 'FAILURE' };
+  const test = { name: 'test', url: null, conclusion: 'TIMED_OUT' };
+  const red = (commit = 'c0ffee', failed = [lint, test]) => ({
+    commit,
+    state: 'failed' as const,
+    failed,
+  });
+  const green = (commit: string) => ({ commit, state: 'passed' as const, failed: [] });
+  const asIs = (text: string) => text;
+  const change = (
+    events: Parameters<typeof targetCiHealthChange>[2],
+    ci: Parameters<typeof targetCiHealthChange>[3],
+    watchCi = true,
+  ) => targetCiHealthChange('acme/app', watchCi, events, ci, asIs);
+
+  it('records nothing for a red CI of a repo that does not watch it', () => {
+    expect(change([], red(), false)).toEqual({ change: 'none' });
+  });
+
+  it('records the repo broken in phase ci by a red CI, a line for each failed check', () => {
+    // The same check name twice (two jobs of it): named once in the command, a line for each.
+    const again = { name: 'lint', url: 'https://ci.example/3', conclusion: 'CANCELLED' };
+    const unworded = { name: 'e2e', url: null, conclusion: '' };
+    expect(change([], red('c0ffee', [lint, test, again, unworded]))).toEqual({
+      change: 'broken',
+      data: {
+        repo: 'acme/app',
+        commit: 'c0ffee',
+        phase: 'ci',
+        command: 'lint、test、e2e',
+        outputTail:
+          'lint: FAILURE https://ci.example/1\ntest: TIMED_OUT\nlint: CANCELLED https://ci.example/3\ne2e',
+      },
+    });
+  });
+
+  it('masks the output before cutting it', () => {
+    const secret = 'TOPSECRETVALUE';
+    const long = {
+      name: 'build',
+      url: null,
+      conclusion: `${'a'.repeat(50)}${secret}${'b'.repeat(1990)}`,
+    };
+    const mask = (text: string) => text.split(secret).join('***');
+    const result = targetCiHealthChange('acme/app', true, [], red('c0ffee', [long]), mask);
+    if (result.change !== 'broken') throw new Error('expected broken');
+    const { outputTail } = result.data;
+    expect(outputTail.startsWith('…')).toBe(true);
+    expect(outputTail).toHaveLength(TARGET_BROKEN_TAIL_MAX);
+    expect(outputTail).toContain('***');
+    // Cut first, the end of the value would be left where the mask no longer finds it.
+    expect(outputTail).not.toContain('VALUE');
+  });
+
+  it('records a red CI with repeated: true while the repo is broken by another command', () => {
+    expect(change([broken({})], red('beef01'))).toEqual({
+      change: 'broken',
+      data: {
+        repo: 'acme/app',
+        commit: 'beef01',
+        phase: 'ci',
+        command: 'lint、test',
+        outputTail: 'lint: FAILURE https://ci.example/1\ntest: TIMED_OUT',
+        repeated: true,
+      },
+    });
+  });
+
+  it('records nothing while the repo is broken by the same failed checks', () => {
+    const first = broken({ phase: 'ci', command: 'lint、test' });
+    // A newer commit failing the same checks: the same time broken, as it was found.
+    expect(change([first], red('beef01'))).toEqual({ change: 'none' });
+    // Whatever phase found that command failing.
+    expect(change([broken({ command: 'lint、test' })], red('beef01'))).toEqual({ change: 'none' });
+  });
+
+  it('records phase ci on a commit once, a time broken that ended not started again by it', () => {
+    const first = broken({ phase: 'ci', command: 'lint', commit: 'c0ffee' });
+    // Read again, failing other checks now: still nothing.
+    expect(change([first], red('c0ffee'))).toEqual({ change: 'none' });
+    // Fixed since (say, on this machine), the same old commit's red CI does not break it again.
+    const back = fixed({ commit: 'beef01', phase: 'ci' });
+    expect(change([first, back], red('c0ffee'))).toEqual({ change: 'none' });
+    // Another commit's red CI does.
+    expect(change([first, back], red('dead02'))).toMatchObject({
+      change: 'broken',
+      data: { commit: 'dead02', phase: 'ci' },
+    });
+    // Another repo's phase ci on that commit says nothing of this one.
+    const other = broken({ repo: 'acme/web', phase: 'ci', commit: 'c0ffee' });
+    expect(change([other], red('c0ffee'))).toMatchObject({ change: 'broken' });
+  });
+
+  it('records the repo fixed when its CI passes on a newer commit than it broke on', () => {
+    const first = broken(
+      { phase: 'ci', command: 'lint', commit: 'c0ffee', outputTail: 'lint: FAILURE' },
+      '2026-12-02T08:00:00.000Z',
+    );
+    expect(change([first], green('beef01'))).toEqual({
+      change: 'fixed',
+      commit: 'beef01',
+      broken: {
+        status: 'broken',
+        commit: 'c0ffee',
+        phase: 'ci',
+        command: 'lint',
+        outputTail: 'lint: FAILURE',
+        since: '2026-12-02T08:00:00.000Z',
+      },
+    });
+  });
+
+  it('records nothing when the CI passes on the commit it broke on', () => {
+    const first = broken({ phase: 'ci', command: 'lint', commit: 'c0ffee' });
+    expect(change([first], green('c0ffee'))).toEqual({ change: 'none' });
+  });
+
+  it('leaves a repo broken in another phase to the rerun on this machine', () => {
+    const ci = broken({ phase: 'ci', command: 'lint', commit: 'c0ffee' });
+    // A verify command found failing meanwhile: the CI does not run it.
+    const verify = broken({ phase: 'verify', command: 'npm test', repeated: true });
+    expect(change([ci, verify], green('beef01'))).toEqual({ change: 'none' });
+    expect(change([broken({ phase: 'setup', command: 'npm ci' })], green('beef01'))).toEqual({
+      change: 'none',
+    });
+    // Nor anything for a repo that is not broken.
+    expect(change([], green('beef01'))).toEqual({ change: 'none' });
+    expect(change([ci, fixed({ phase: 'ci' })], green('dead02'))).toEqual({ change: 'none' });
+  });
+
+  it('records the fix by the CI after watch_ci was turned off', () => {
+    const first = broken({ phase: 'ci', command: 'lint', commit: 'c0ffee' });
+    expect(change([first], green('beef01'), false)).toMatchObject({
+      change: 'fixed',
+      commit: 'beef01',
+      broken: { phase: 'ci', commit: 'c0ffee' },
+    });
+  });
+
+  it('records nothing for a CI pending, with no check, or not read', () => {
+    const first = broken({ phase: 'ci', command: 'lint', commit: 'c0ffee' });
+    for (const events of [[], [first]]) {
+      const pending = { commit: 'beef01', state: 'pending' as const, failed: [lint] };
+      expect(change(events, pending)).toEqual({ change: 'none' });
+      expect(change(events, { commit: 'beef01', state: 'none', failed: [] })).toEqual({
+        change: 'none',
+      });
+      expect(change(events, null)).toEqual({ change: 'none' });
+    }
+  });
+
+  it('joins the failed checks as English does', () => {
+    setLang('en');
+    const result = change([], red());
+    expect(result).toMatchObject({ change: 'broken', data: { command: 'lint, test' } });
+    expect(JSON.stringify(result)).not.toMatch(/\p{Script=Han}/u);
+  });
+
+  describe('targetBrokenToRecord', () => {
+    const found = {
+      repo: 'acme/app',
+      commit: 'c0ffee',
+      phase: 'verify' as const,
+      command: 'npm test',
+      outputTail: 'FAIL',
+    };
+
+    it('records what was found while the repo is ok, repeated while broken by another command', () => {
+      expect(targetBrokenToRecord([], found)).toEqual(found);
+      expect(targetBrokenToRecord([broken({ command: 'npm ci' })], found)).toEqual({
+        ...found,
+        repeated: true,
+      });
+      expect(targetBrokenToRecord([broken({ commit: 'beef01' })], found)).toBeNull();
+    });
+
+    it('records a command found failing again on the same commit after a fix', () => {
+      // Only phase ci is recorded once per commit: a command is rechecked on purpose.
+      const events = [broken({}), fixed({})];
+      expect(targetBrokenToRecord(events, found)).toEqual(found);
+      const ci = { ...found, phase: 'ci' as const, command: 'lint' };
+      const ciEvents = [broken({ phase: 'ci', command: 'lint' }), fixed({})];
+      expect(targetBrokenToRecord(ciEvents, ci)).toBeNull();
+    });
   });
 });
 

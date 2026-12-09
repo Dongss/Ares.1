@@ -10,8 +10,8 @@
 // branch fixed another way) and the events that record filing and closing one, and how a Run's
 // failed command is rechecked on its base commit (the recheck's
 // worktree, what tells one recheck from another, how much output is kept), how the CI of a
-// repo's target branch on its code host stands, which repos' the Master follows and when a change
-// of it is recorded, how long a failed
+// repo's target branch on its code host stands, which repos' the Master follows, when a change
+// of it is recorded and when it records the branch broken or fixed, how long a failed
 // Run of an issue or a local proposal waits before it is redone (and whether a step of an
 // iteration still is), how long a Run or a scout waits for an agent that is out of quota or
 // rate-limited, which agent a repo's scout runs with when one is (its fallback agents), and how
@@ -38,7 +38,7 @@
 // src/config/clis.ts only), so the dashboard shows the same rules the engine applies.
 
 import { replyDeadline } from '../engine/discussion.js';
-import { t } from '../i18n.js';
+import { join, t } from '../i18n.js';
 import {
   type Attempt,
   type AttemptOutcome,
@@ -3076,6 +3076,107 @@ export function targetCiPlatform(
   if (source === 'github') return master.github?.repos[repoName]?.push ? 'github' : null;
   if (source === 'gitlab') return master.gitlab?.repos[repoName]?.push ? 'gitlab' : null;
   return null;
+}
+
+/**
+ * What the CI of a repo's target branch on its code host says of the branch's health
+ * (`targetCiHealthChange`): broken, the `repo.target_broken` to record (phase ci); fixed, a
+ * `repo.target_fixed` to record on `commit`, the commit the CI passed on, for the time broken
+ * `broken` says (the health read then, which the engine checks again as it records it); none,
+ * nothing to record.
+ */
+export type TargetCiHealthChange =
+  | { change: 'broken'; data: TargetBrokenEventData }
+  | { change: 'fixed'; commit: string; broken: Extract<TargetHealth, { status: 'broken' }> }
+  | { change: 'none' };
+
+/**
+ * What the CI of the target branch of the repo named `repo` on its code host, as its latest
+ * `repo.target_ci` says (`ci`, from `targetCiOf`; null for none), changes in the branch's health,
+ * as its `repo.target_broken` and `repo.target_fixed` say (`events`, `TARGET_HEALTH_EVENTS`):
+ *
+ * - broken: only when the repo watches its CI (`watchCi`, its entry's `watch_ci`) and the CI
+ *   failed. The data: the CI's commit, phase ci, the names of the failed checks, each once in the
+ *   order the code host listed them, joined (`join`, so in the Master's language) as the command,
+ *   and a line for each failed check (its name, its conclusion, its link when it has one) as the
+ *   output, masked by `mask` and then cut (`targetBrokenTail`), or part of a value would be left.
+ *   As a Run's recheck records it: nothing when the repo is broken by that command already,
+ *   whichever commit and phase, and `repeated: true` when it is broken by another (the same time
+ *   broken, which a human was told of). Nothing either when phase ci was recorded on that commit
+ *   once already, whatever happened since: a time broken that ended (fixed on this machine, say)
+ *   is not started again by the same old commit's red CI, and reading it again records nothing.
+ * - fixed: when the repo is broken in phase ci now (the latest `repo.target_broken`) and the CI
+ *   passed on another commit than the one it was found broken on, a newer head of the branch on
+ *   the code host. Whether the repo watches its CI or not, so that a time broken that began with
+ *   it is still ended by its CI after `watch_ci` was turned off. A repo broken in another phase
+ *   (a command that failed meanwhile, recorded with `repeated: true`) is left to the engine's
+ *   rerun of that command on this machine: the CI does not run it.
+ * - none otherwise: a CI pending or with no check at all says nothing.
+ *
+ * Pure, read from the store each time: the bridge goes by it after recording `repo.target_ci`, and
+ * the engine checks the repo's health again in the transaction that records the change.
+ */
+export function targetCiHealthChange(
+  repo: string,
+  watchCi: boolean,
+  events: readonly Pick<EventRow, 'id' | 'type' | 'data' | 'ts'>[],
+  ci: Pick<TargetCi, 'commit' | 'state' | 'failed'> | null,
+  mask: (text: string) => string,
+): TargetCiHealthChange {
+  if (!ci) return { change: 'none' };
+  const health = targetBranchHealth(events, repo);
+  if (ci.state === 'passed') {
+    if (health.status !== 'broken' || health.phase !== 'ci' || health.commit === ci.commit) {
+      return { change: 'none' };
+    }
+    return { change: 'fixed', commit: ci.commit, broken: health };
+  }
+  if (ci.state !== 'failed' || !watchCi) return { change: 'none' };
+  const lines = ci.failed.map((c) =>
+    [c.conclusion === '' ? c.name : `${c.name}: ${c.conclusion}`, c.url ?? '']
+      .filter((part) => part !== '')
+      .join(' '),
+  );
+  const data = targetBrokenToRecord(events, {
+    repo,
+    commit: ci.commit,
+    phase: 'ci',
+    command: join([...new Set(ci.failed.map((c) => c.name))]),
+    // Masked before it is cut, or part of a value would be left.
+    outputTail: targetBrokenTail(mask(lines.join('\n'))),
+  });
+  return data ? { change: 'broken', data } : { change: 'none' };
+}
+
+/**
+ * The `repo.target_broken` to record now that `found` failed on the target branch of its repo
+ * (`found.repo`): a Run's command rechecked on its base commit, or (phase ci) the CI checks of the
+ * branch's commit on its code host, as the repo's health events say now (`events`,
+ * `TARGET_HEALTH_EVENTS`). null when the repo is broken by that command already
+ * (`targetBranchHealth`), whichever commit and phase it was found on, and for phase ci when phase
+ * ci was recorded on that commit once already (`targetCiHealthChange` says why). Broken by another
+ * command, it is `found` with `repeated: true`: the same time broken, which a human was told of
+ * already. Otherwise `found` as it is. The engine records it in the transaction that read
+ * `events`.
+ */
+export function targetBrokenToRecord(
+  events: readonly Pick<EventRow, 'id' | 'type' | 'data' | 'ts'>[],
+  found: Omit<TargetBrokenEventData, 'repeated'>,
+): TargetBrokenEventData | null {
+  const { repo, commit, phase, command, outputTail } = found;
+  if (phase === 'ci') {
+    const recorded = events.some((e) => {
+      if (e.type !== 'repo.target_broken') return false;
+      const data = targetBrokenData(e.data);
+      return data?.repo === repo && data.phase === 'ci' && data.commit === commit;
+    });
+    if (recorded) return null;
+  }
+  const health = targetBranchHealth(events, repo);
+  if (health.status === 'broken' && health.command === command) return null;
+  const data: TargetBrokenEventData = { repo, commit, phase, command, outputTail };
+  if (health.status === 'broken') data.repeated = true;
+  return data;
 }
 
 /**
