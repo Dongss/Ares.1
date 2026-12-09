@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { serve } from '@hono/node-server';
 import type { Context, Hono } from 'hono';
 import { ClaudeCodeAdapter } from './adapters/claude-code.js';
@@ -632,11 +632,75 @@ export class Master {
       system: opts.keepAwake,
     });
     const sleepWatch = new SleepWatch({ store, now: opts.now, timer: opts.sleepTimer });
+    // Leftover worktrees of failed and cancelled Runs, and of trials a Master stopped in, go with
+    // the raw logs: at start, once the engine has recovered the Runs, and then daily; so do the
+    // temporary directories of the Runs not executing and of those trials, the services a Master
+    // stopped in, their process groups on this machine and their containers, and the env-files of
+    // containers left a day in the system's temporary directory. Settled together, which a round
+    // for a disk recorded low waits for before it looks at the disk again.
+    const logPruner = new RawLogPruner(store, opts.now, () =>
+      Promise.allSettled([
+        engine.sweepLeftoverServiceGroups().catch((err) => {
+          console.warn(leftoverServiceGroupsWarning(err));
+        }),
+        engine.sweepLeftoverWorkspaces().catch((err) => {
+          console.warn(
+            t({
+              zh: `[工作目录] 补删失败尝试和改过需求的旧 Run 留下的工作目录失败：${errorMessage(err)}`,
+              en: `[workspaces] Could not remove the leftover working directories of failed attempts and of Runs whose issue changed: ${errorMessage(err)}`,
+            }),
+          );
+        }),
+        engine.sweepLeftoverRunTmpDirs().catch((err) => {
+          console.warn(
+            t({
+              zh: `[临时目录] 补删不在执行中的 Run 留下的临时目录失败：${errorMessage(err)}`,
+              en: `[temporary directories] Could not remove the leftover temporary directories of Runs not executing: ${errorMessage(err)}`,
+            }),
+          );
+        }),
+        trials.sweepLeftovers().catch((err) => {
+          console.warn(
+            t({
+              zh: `[工作目录] 补删试运行留下的工作目录和临时目录失败：${errorMessage(err)}`,
+              en: `[workspaces] Could not remove the leftover working and temporary directories of trials: ${errorMessage(err)}`,
+            }),
+          );
+        }),
+        master?.sweepServiceContainers().catch((err) => {
+          console.warn(
+            t({
+              zh: `[容器] 补删服务留下的容器失败：${errorMessage(err)}`,
+              en: `[containers] Could not remove the leftover containers of services: ${errorMessage(err)}`,
+            }),
+          );
+        }),
+        sweepEnvFileDirs({ root: opts.envFileRoot, now: (opts.now ?? Date.now)() }).catch((err) => {
+          console.warn(
+            t({
+              zh: `[容器] 补删系统临时目录里留下的 env-file 目录（ares1-env-*）失败：${errorMessage(err)}`,
+              en: `[containers] Could not remove the leftover env-file directories (ares1-env-*) in the system's temporary directory: ${errorMessage(err)}`,
+            }),
+          );
+        }),
+      ]),
+    );
+    // A disk just recorded low: the round above right away, and when it is the data directory's,
+    // the raw logs of the Runs and scouts that are over too, oldest first, until it has room
+    // enough again.
+    const dataDir = resolve(paths.home);
     const diskWatch = new DiskWatch({
       store,
       paths,
       probe: opts.diskProbe,
       timer: opts.diskTimer,
+      onLow: (disk) => {
+        void logPruner.roundNow({
+          key: disk.key,
+          holdsLogs: disk.paths.includes(dataDir),
+          freeBytes: async () => (await disk.look()).freeBytes,
+        });
+      },
     });
     const app = createApi({
       store,
@@ -669,57 +733,6 @@ export class Master {
       loginLimiter: new LoginLimiter(opts.now),
       remoteAddress: opts.remoteAddress,
       listening: () => master?.listening ?? null,
-    });
-    // Leftover worktrees of failed and cancelled Runs, and of trials a Master stopped in, go with
-    // the raw logs: at start, once the engine has recovered the Runs, and then daily; so do the
-    // temporary directories of the Runs not executing and of those trials, the services a Master
-    // stopped in, their
-    // process groups on this machine and their containers, and the env-files of containers left a
-    // day in the system's temporary directory.
-    const logPruner = new RawLogPruner(store, opts.now, () => {
-      engine.sweepLeftoverServiceGroups().catch((err) => {
-        console.warn(leftoverServiceGroupsWarning(err));
-      });
-      engine.sweepLeftoverWorkspaces().catch((err) => {
-        console.warn(
-          t({
-            zh: `[工作目录] 补删失败尝试和改过需求的旧 Run 留下的工作目录失败：${errorMessage(err)}`,
-            en: `[workspaces] Could not remove the leftover working directories of failed attempts and of Runs whose issue changed: ${errorMessage(err)}`,
-          }),
-        );
-      });
-      engine.sweepLeftoverRunTmpDirs().catch((err) => {
-        console.warn(
-          t({
-            zh: `[临时目录] 补删不在执行中的 Run 留下的临时目录失败：${errorMessage(err)}`,
-            en: `[temporary directories] Could not remove the leftover temporary directories of Runs not executing: ${errorMessage(err)}`,
-          }),
-        );
-      });
-      trials.sweepLeftovers().catch((err) => {
-        console.warn(
-          t({
-            zh: `[工作目录] 补删试运行留下的工作目录和临时目录失败：${errorMessage(err)}`,
-            en: `[workspaces] Could not remove the leftover working and temporary directories of trials: ${errorMessage(err)}`,
-          }),
-        );
-      });
-      master?.sweepServiceContainers().catch((err) => {
-        console.warn(
-          t({
-            zh: `[容器] 补删服务留下的容器失败：${errorMessage(err)}`,
-            en: `[containers] Could not remove the leftover containers of services: ${errorMessage(err)}`,
-          }),
-        );
-      });
-      sweepEnvFileDirs({ root: opts.envFileRoot, now: (opts.now ?? Date.now)() }).catch((err) => {
-        console.warn(
-          t({
-            zh: `[容器] 补删系统临时目录里留下的 env-file 目录（ares1-env-*）失败：${errorMessage(err)}`,
-            en: `[containers] Could not remove the leftover env-file directories (ares1-env-*) in the system's temporary directory: ${errorMessage(err)}`,
-          }),
-        );
-      });
     });
     master = new Master(
       paths,

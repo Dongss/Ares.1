@@ -283,8 +283,16 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
       const bytes = num(d.bytes);
       const runs = num(d.runs) ?? 0;
       const scouts = num(d.scouts) ?? 0;
-      const what =
-        files === null
+      // Events recorded before there was a reason are the daily round's.
+      const diskLow = d.reason === 'disk_low';
+      const what = diskLow
+        ? files === null
+          ? t({ zh: '原始日志', en: 'raw logs' })
+          : t({
+              zh: ` ${files} 个原始日志`,
+              en: `${files} raw log ${files === 1 ? 'file' : 'files'}`,
+            })
+        : files === null
           ? t({ zh: '超过保留期的原始日志', en: 'raw logs past retention' })
           : t({
               zh: ` ${files} 个超过保留期的原始日志`,
@@ -315,9 +323,24 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
               zh: '；各 Run 详情页里的 Agent 输出不受影响',
               en: "; the agent output on each Run's page is not affected",
             });
+      if (!diskLow) {
+        return t({
+          zh: `删除了${what}${size}${of}${kept}`,
+          en: `Deleted ${what}${size}${of}${kept}`,
+        });
+      }
+      const key = str(d.key);
+      const freeBytes = num(d.freeBytes);
+      const left =
+        freeBytes === null
+          ? ''
+          : t({
+              zh: `，清理后剩 ${formatBytes(freeBytes)}`,
+              en: `, leaving ${formatBytes(freeBytes)} free`,
+            });
       return t({
-        zh: `删除了${what}${size}${of}${kept}`,
-        en: `Deleted ${what}${size}${of}${kept}`,
+        zh: `${key ? `${key} 所在的磁盘` : '磁盘'}空间偏低，立即清理，从最早结束的 Run 和侦察删起：删除了${what}${size}${of}${left}${kept}`,
+        en: `${key ? `The disk of ${key}` : 'A disk'} was low on room, so the Master cleaned up at once, from the Runs and scouts that ended longest ago: deleted ${what}${size}${of}${left}${kept}`,
       });
     }
     case 'service.leftover_killed':

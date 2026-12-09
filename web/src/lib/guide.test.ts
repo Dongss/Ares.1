@@ -948,6 +948,22 @@ describe('notifications', () => {
           null,
         ),
       ],
+      [
+        'disk',
+        ev(
+          'master.disk_low',
+          {
+            key: '/h/.ares1',
+            path: '/h/.ares1',
+            paths: ['/h/.ares1'],
+            freeBytes: 1024 ** 3,
+            totalBytes: 500 * 1024 ** 3,
+            lowBytes: 2 * 1024 ** 3,
+            okBytes: 5 * 1024 ** 3,
+          },
+          null,
+        ),
+      ],
       ['upgrade', ev('upgrade.failed', { message: 'x' }, null)],
       ['login', ev('api.login_failed', { address: '203.0.113.7', failures: 5 }, null)],
     ];

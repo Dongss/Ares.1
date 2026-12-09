@@ -99,8 +99,8 @@ src/
     sleep-watch.ts    tells when the machine slept from gaps between looks at the clock, and
                       records each sleep (master.slept)
     disk-watch.ts     looks how much room is left on the disks the Master writes to, records a
-                      disk low or fine again (master.disk_low / master.disk_ok), keeps the latest
-                      look for the API
+                      disk low or fine again (master.disk_low / master.disk_ok), tells the Master
+                      of one just found low, keeps the latest look for the API
   github/
     client.ts         GitHub through the gh CLI, implementing CodeHost: GitHub's fields turned into
                       the neutral ones (trust, review verdict, failed checks) (FakeGitHub in tests)
@@ -125,7 +125,8 @@ src/
     upgrader.ts       self-upgrade: finds a new version, hands over to scripts/self-upgrade.sh,
                       records failed upgrades, restarts when its node is gone
     source.ts         which registered repo is the Master's own source
-  logs/prune.ts       deletes raw agent output past retention; each round also sweeps worktrees
+  logs/prune.ts       deletes raw agent output past retention, and right away when a disk is found
+                      low; each round also sweeps worktrees
   workspace/git.ts    git: worktrees, commits, rollback, merge, fast-forward, committed files,
                       cloning or making the repos registered on the dashboard, fetching from and
                       pushing to a repo's git remote, writing a repo's secret files into a
@@ -251,7 +252,9 @@ test/
     proposals a human may start over (`proposalRestartable`) or edit (`proposalEditable`), which local proposals are a
     human's own drafts, never auto-accepted nor holding the scout back (`authorDecides`), raw log
     retention (`runRawLogsExpired` /
-    `scoutRawLogExpired`), leftover worktrees (`leftoverWorkspaces`), how trial worktrees and their
+    `scoutRawLogExpired`), whose raw logs go before retention, in what order, when the disk of
+    the data directory is still low after a round (`rawLogsToFreeSpace`, of the Runs and scouts
+    that are over: `runRawLogsOver` / `scoutRawLogOver`), leftover worktrees (`leftoverWorkspaces`), how trial worktrees and their
     temporary directories are named and which are left over (`trialWorktreeName` /
     `leftoverTrialWorktrees`), which Runs'
     temporary directories under the home's tmp/ are left over (`leftoverRunTmpDirs`), whether a

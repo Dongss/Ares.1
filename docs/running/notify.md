@@ -4,7 +4,7 @@
 
 ## 通知
 
-只在需要你做点什么时通知：Run 卡住或失败、等审批、提案等人决定、迭代受阻、侦察连续失败、Agent 连不上 API 超过 30 分钟（以及它恢复时）、Agent 额度用尽超过 30 分钟又有工作在等它（以及额度恢复时）、推送或升级失败、目标分支没能拉取 GitHub、GitLab 或 git 远端上的新提交、目标分支本身坏了（以及修好时）、为它建的修复需求没被直接采纳而在等你采纳、同一个来源地址连续 5 次输错看板的访问令牌；Run 完成、侦察完成、迭代完成、拉取成功都不通知。通过 PR 交付（GitHub 的 `deliver: pr`）或 MR 交付（GitLab 的 `deliver: mr`）时，等 PR 或 MR 合并不通知（GitHub、GitLab 会通知评审者），PR 或 MR 上要求修改、CI 或流水线没过、冲突时 Run 回去返工也不通知（issue 上有评论），返工用完 `max_loops` 后按 `on_exhausted` 停下来或失败时照常通知，PR 或 MR 没合并就被关掉按「Run 失败了」通知；Run 没做完就结束后 Master 关掉还开着的 PR 或 MR 也不另发通知。
+只在需要你做点什么时通知：Run 卡住或失败、等审批、提案等人决定、迭代受阻、侦察连续失败、Agent 连不上 API 超过 30 分钟（以及它恢复时）、Agent 额度用尽超过 30 分钟又有工作在等它（以及额度恢复时）、推送或升级失败、目标分支没能拉取 GitHub、GitLab 或 git 远端上的新提交、目标分支本身坏了（以及修好时）、为它建的修复需求没被直接采纳而在等你采纳、Master 写东西的磁盘空间不足（以及恢复时）、同一个来源地址连续 5 次输错看板的访问令牌；Run 完成、侦察完成、迭代完成、拉取成功都不通知。通过 PR 交付（GitHub 的 `deliver: pr`）或 MR 交付（GitLab 的 `deliver: mr`）时，等 PR 或 MR 合并不通知（GitHub、GitLab 会通知评审者），PR 或 MR 上要求修改、CI 或流水线没过、冲突时 Run 回去返工也不通知（issue 上有评论），返工用完 `max_loops` 后按 `on_exhausted` 停下来或失败时照常通知，PR 或 MR 没合并就被关掉按「Run 失败了」通知；Run 没做完就结束后 Master 关掉还开着的 PR 或 MR 也不另发通知。
 
 侦察失败（Agent 出错或超时、输出不符合约定、建临时工作目录失败等）时，事件列表里记一条 `scout.failed`（看板「事件」页能看到，标成红色），数据里有 `scoutId`、`repo`、`message`（错误信息）和 `streak`：这个仓库从最近一次侦察往回数连续失败的次数（包括这一次；自动和手动触发的都算）。额度用尽或被限流的、连不上 API 的（它们记的是 `scout.rate_limited`、`scout.unreachable`，不记 `scout.failed`）、被 Master 停止打断的、还在进行的侦察既不计数，也不打断计数，所以几个小时的网络故障不会让侦察报「连续失败」；正常结束的侦察（哪怕没找到需求）让计数从头开始。`streak` 正好到 3 时通知一次「侦察连续失败：<仓库名>」，正文是错误信息的第一行，点开是「需求」页；之后接着失败不再通知，直到有侦察正常结束、又连续失败 3 次。被 Master 停止打断的侦察也记 `scout.failed`，但不带 `streak`，不通知。
 
@@ -32,6 +32,13 @@ Run 的准备命令或检查命令失败后，Master 在 Run 出发的基线提�
 - 「修复目标分支的需求等你采纳」的标题不变，正文第一句同样写明「<仓库名> 的目标分支在 GitHub 上的 CI 没通过：<检查名>（提交 <短提交号>）。」，再列出检查的链接（取自 `repo.target_repair_filed` 的 `platform` 和 `checks`），然后是需求在哪、怎么采纳。
 
 Master 随后按仓库的需求来源为这次坏建一条修复需求：GitHub、GitLab 上是 issue，本地提案池里是提案（见 [GitHub](github.md#目标分支坏了时的修复需求)、[GitLab](gitlab.md#目标分支坏了时的修复需求) 和 [本地提案池](local-backlog.md#目标分支坏了时的修复提案) 的相应小节），记一条 `repo.target_repair_filed`。仓库开了自动采纳、当天的自动花费也没用完时，它建好就直接采纳（事件的 `auto` 为 `true`），修复 Run 马上去修，没有要人做的事，不通知。没有直接采纳的（`auto` 为 `false`：仓库没开自动采纳，或者当天的自动花费用完了）通知一次「修复目标分支的需求等你采纳：<仓库名>」，种类也是 `target`，正文写明仓库的目标分支在哪个提交上、哪条准备命令或检查命令失败，需求在哪：GitHub 或 GitLab 上的 issue 号和链接，要你给它加上 `ares1:ready` 标签采纳；本地提案池里的要你在看板「需求」页采纳；以及采纳后它的 Run 排在这个仓库其他 Run 前面、修好后等着的 Run 接着做。点开是「需求」页（`#/issues`），本地提案直接到「需求」页上的那条提案（`#/issues/proposals/<id>`，打开时滚到它并展开），配了 `dashboard_url` 时 webhook 的直达链接也一样。Master 重启后补记已经开着的修复 issue 时，没带 `ares1:auto` 的也按没直接采纳通知。之后自动采纳了它、或者人采纳了它都不另外通知。修复需求还没做完、目标分支就被别的方式修好时，Master 收掉它（记 `repo.target_repair_closed`），这时已经通知过「目标分支又好了」，不再另外通知；「事件」页能看到。
+
+Master 定期查看它写东西的各个磁盘（数据目录、它下面的 `worktrees/` 和 `tmp/`、各个登记仓库所在的磁盘）还剩多少空间，剩余空间低于 2 GiB 时记一条全局事件 `master.disk_low`，回到 5 GiB 以上时记一条 `master.disk_ok`（怎么查、事件的数据见 [磁盘空间](install.md#磁盘空间)）。空间要靠人腾，所以两条都通知，种类都是 `disk`：
+
+- 「磁盘空间不足：<路径>」：标题后面是这个磁盘的称呼（Master 第一个查看的、在它上面的路径，通常是数据目录）。正文写明这个磁盘只剩多少、总共多少、下限多少、回到多少以上才算恢复，这个磁盘上还有哪些被查看的路径，说明 Master 已经开始清理它自己留下的东西（遗留的工作目录和临时目录、原始日志，见 [磁盘空间](install.md#磁盘空间) 的「偏低时立刻清理」），再提示去清理 Master 管不到的东西：不用的 docker 镜像和容器（`docker system df` 看占了多少）、npm、pnpm、pip、Cargo 等包管理器的缓存、构建缓存和不用的大文件，或者给磁盘扩容。大小按 GiB 写，不到 1 GiB 时按 MiB 写。事件带着 `waitingRuns`（有几个 Run 在等它腾出空间）或 `freedBytes`（Master 的清理已经腾出多少）时，正文多写一句（带着 `freedBytes` 时写腾出了多少，代替「已经开始清理」那句）；现在在等磁盘空间的 Run 记在它们各自的 `run.waiting_disk` 上（排队的 Run 在记下 `master.disk_low` 之后才开始等，见 [Run](runs.md#磁盘空间偏低时) 的「磁盘空间偏低时」），Master 的立即清理也在记下 `master.disk_low` 之后才开始，所以 Master 记的事件不带这两个字段，正文也不写，不编数字。这条通知在记下偏低时就发，不等清理做完；清理腾出了足够的空间时，很快就会再收到「磁盘空间恢复了」。
+- 「磁盘空间恢复了：<路径>」：正文写明从几点到几点（Master 所在机器的本地时间）、偏低了多久（`master.disk_ok` 的 `lowSince`，即那次 `master.disk_low` 的时间），现在剩多少、总共多少。早先记的、没有 `lowSince` 的只写现在剩多少。
+
+每个磁盘分开算，每次偏低只通知这一对：偏低期间再查还是偏低、剩余空间在 2 GiB 和 5 GiB 之间来回都不另记事件，也就不再通知；Master 重启后按事件判断，不会把已经通知过的偏低再通知一次。点开是首页（`#/`），首页最上面列着空间不足的磁盘；配了 `dashboard_url` 时 webhook 里带着首页的直达链接。系统通知只在本机弹出，路径照原样写；webhook 发出去的标题和正文照常把用户目录下的路径换成 `~`（比如 `~/.ares1`）。
 
 `listen` 不是回环地址、或者经过反向代理从别的机器访问看板时（见「人不在机器前：远程打开看板」），本机以外的登录和带 Bearer 令牌的请求输错访问令牌时，事件列表里记 `api.login_failed`：每串连续输错只记第 1 次和第 5 次，数据是 `{ address, failures }`：来源地址（经过本机的反向代理时是代理转发来的客户端地址）和它连续第几次输错，不带输入的令牌。单独一次输错多半是手误，不通知；同一个地址连续第 5 次输错时通知一次「看板登录连续输错：<地址>」，正文说之后每输错一次要等的时间翻倍，不是你自己的话在 Master 所在的机器上调用 `POST /api/session/rotate` 换令牌，旧令牌和所有登录随之失效。同一串连续输错只通知这一次，之后再输错不再通知；这个地址登录成功后（或者最后一次输错 24 小时后、Master 重启后）重新计数，再连续输错 5 次会再通知。所有地址合起来每小时最多记 60 条第 5 次的事件，超出的不记也不通知（见「人不在机器前：远程打开看板」的「输错令牌：限速、事件和通知」）。
 
@@ -87,7 +94,7 @@ notify:
   }
   ```
 
-  配了 `dashboard_url` 时还多一个 `url`（见下面的「直达链接」）。`kind` 是通知的种类（`approval`、`discussion`、`blocked`、`failed`、`proposals`、`iteration`、`scout`、`unreachable`、`quota`、`github`、`pull`、`target`、`upgrade`、`login`；只由脚本在 Master 停了、起不来时发的 `master_down`，见下面；以及人在看板上点「发一条测试通知」时发的 `test`，见下面的「测试通知」），`title`、`body` 是通知的标题和正文（按 `language` 的语言），`text` 是「标题\n正文」，`runId` 是相关的 Run（没有时为 `null`），`about` 说明点开该去哪里（`run` 是 Run 详情页，`issues` 是「需求」页，`agents` 是「Agent」页，`repos` 是「仓库」页，`master` 没有特定页面），`eventType` 是引起通知的事件类型，`at` 是事件发生的时间。Slack 的入站 webhook 会显示 `text`、忽略其他字段，可以直接接。
+  配了 `dashboard_url` 时还多一个 `url`（见下面的「直达链接」）。`kind` 是通知的种类（`approval`、`discussion`、`blocked`、`failed`、`proposals`、`iteration`、`scout`、`unreachable`、`quota`、`github`、`pull`、`target`、`disk`、`upgrade`、`login`；只由脚本在 Master 停了、起不来时发的 `master_down`，见下面；以及人在看板上点「发一条测试通知」时发的 `test`，见下面的「测试通知」），`title`、`body` 是通知的标题和正文（按 `language` 的语言），`text` 是「标题\n正文」，`runId` 是相关的 Run（没有时为 `null`），`about` 说明点开该去哪里（`run` 是 Run 详情页，`issues` 是「需求」页，`agents` 是「Agent」页，`repos` 是「仓库」页，`master` 没有特定页面），`eventType` 是引起通知的事件类型，`at` 是事件发生的时间。Slack 的入站 webhook 会显示 `text`、忽略其他字段，可以直接接。
 - `format: text`：`Content-Type: text/plain; charset=utf-8`，正文就是「标题\n正文」，适合 ntfy 这类直接显示正文的服务。
 - 直达链接：在 `config.yaml` 顶层写上 `dashboard_url`（人在别的设备上打开看板用的地址，比如经 SSH 隧道或反向代理访问时的地址），每条通知就带上直接打开相关页面的链接，人在手机上点一下就到了要处理的地方：
 
@@ -95,7 +102,7 @@ notify:
   dashboard_url: https://ares.example.com   # 只能是 http:// 或 https:// 开头；不能带用户名和密码
   ```
 
-  - 链接是 `dashboard_url` 后面接看板的页面：关于某个 Run 的（等审批、卡住、失败，交给合并 Run 的分叉）是 `#/runs/<id>`；迭代受阻是这个迭代的页面 `#/iterations/<id>`（事件里没有迭代 id 时是「需求」页）；提案等人决定（GitHub、GitLab 和本地提案池的都是）、侦察连续失败、访问 GitHub 或 git 远端失败等是「需求」页 `#/issues`；Agent 额度用尽、工作在等和额度已恢复是「Agent」页 `#/agents`；目标分支坏了和又好了是「仓库」页 `#/repos`；其余的（升级失败、Agent 连不上 API、看板登录连续输错、测试通知）是首页 `#/`。规则和浏览器通知点开去的页面是同一套（`src/notify/notice.ts` 的 `noticePath`）。
+  - 链接是 `dashboard_url` 后面接看板的页面：关于某个 Run 的（等审批、卡住、失败，交给合并 Run 的分叉）是 `#/runs/<id>`；迭代受阻是这个迭代的页面 `#/iterations/<id>`（事件里没有迭代 id 时是「需求」页）；提案等人决定（GitHub、GitLab 和本地提案池的都是）、侦察连续失败、访问 GitHub 或 git 远端失败等是「需求」页 `#/issues`；Agent 额度用尽、工作在等和额度已恢复是「Agent」页 `#/agents`；目标分支坏了和又好了是「仓库」页 `#/repos`；其余的（升级失败、Agent 连不上 API、磁盘空间不足和恢复、看板登录连续输错、测试通知）是首页 `#/`。规则和浏览器通知点开去的页面是同一套（`src/notify/notice.ts` 的 `noticePath`）。
   - 地址末尾的 `/` 有没有都一样：`https://ares.example.com` 和 `https://ares.example.com/` 都得到 `https://ares.example.com/#/runs/<id>`。反向代理把看板放在某个路径下时写上路径（`https://example.com/ares1` 得到 `https://example.com/ares1/#/…`）；从浏览器地址栏复制来的地址带着 `#/…` 也没关系，会换成通知要去的页面。
   - `format: json` 时多一个 `url` 字段，值就是这个链接，`text` 末尾也多一行「看板：<链接>」（英文为 `Dashboard: <链接>`），只显示 `text` 的服务（Slack）也看得到；`format: text` 时正文末尾多这一行。
   - 链接在标题和正文打码、换 `~` 之后才接上：`dashboard_url` 不是密钥，不打码，也不把里面的路径换成 `~`，所以仓库变量的值碰巧出现在地址里也不会把链接打坏。地址里不能有用户名和密码（配置校验时拒绝）：本机以外的请求由 Master 自己用访问令牌鉴权（见「人不在机器前：远程打开看板」），反向代理也可以再加一层。

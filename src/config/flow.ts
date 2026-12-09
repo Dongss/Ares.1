@@ -2532,16 +2532,42 @@ export interface DiskEventData {
   lowBytes: number;
   /** A low disk is fine again from this up (DISK_OK_FREE_BYTES when recorded). */
   okBytes: number;
+  /**
+   * Of `master.disk_ok`: since when the disk had been low (the time of the `master.disk_low` it
+   * ends, ISO), so that its notification says how long. Not on events recorded before it was kept.
+   */
+  lowSince?: string;
+  /**
+   * How many Runs wait for room on the disk when it is recorded. The queued Runs start waiting
+   * (`waitsForDisk`, each recording its `run.waiting_disk`) only once a disk is recorded low, so
+   * none is recorded; the notification says it only when an event carries it.
+   */
+  waitingRuns?: number;
+  /**
+   * How much room a cleanup by the Master freed on the disk before it was recorded, in bytes. The
+   * Master cleans up for a low disk only right after recording it (what that round deleted goes in
+   * its `logs.pruned`), so none is recorded; the notification says it only when an event carries
+   * it, and else that the cleanup has begun.
+   */
+  freedBytes?: number;
 }
 
-/** `data` of `master.disk_low` or `master.disk_ok` when every field has its type, else null. */
+/** A size or a count read from an event's data: a finite number from 0 up, else undefined. */
+const nonNegative = (n: unknown): number | undefined =>
+  typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : undefined;
+
+/**
+ * `data` of `master.disk_low` or `master.disk_ok` when every field it must have has its type, else
+ * null. An optional field (`lowSince`, `waitingRuns`, `freedBytes`) of another type is left out,
+ * as if it were not there.
+ */
 export function diskEventData(data: Record<string, unknown>): DiskEventData | null {
   const { key, path, paths, freeBytes, totalBytes, lowBytes, okBytes } = data;
   if (typeof key !== 'string' || key === '' || typeof path !== 'string') return null;
   if (!Array.isArray(paths) || !paths.every((p) => typeof p === 'string')) return null;
   const sizes = [freeBytes, totalBytes, lowBytes, okBytes];
-  if (!sizes.every((n) => typeof n === 'number' && Number.isFinite(n) && n >= 0)) return null;
-  return {
+  if (!sizes.every((n) => nonNegative(n) !== undefined)) return null;
+  const out: DiskEventData = {
     key,
     path,
     paths: paths as string[],
@@ -2550,6 +2576,16 @@ export function diskEventData(data: Record<string, unknown>): DiskEventData | nu
     lowBytes: lowBytes as number,
     okBytes: okBytes as number,
   };
+  const { lowSince, waitingRuns, freedBytes } = data;
+  if (typeof lowSince === 'string' && !Number.isNaN(Date.parse(lowSince))) {
+    out.lowSince = lowSince;
+  }
+  if (Number.isInteger(waitingRuns) && nonNegative(waitingRuns) !== undefined) {
+    out.waitingRuns = waitingRuns as number;
+  }
+  const freed = nonNegative(freedBytes);
+  if (freed !== undefined) out.freedBytes = freed;
+  return out;
 }
 
 /** Whether a disk is low now, and since when (the time of its `master.disk_low`, ISO). */
@@ -2722,23 +2758,86 @@ function endedBeforeRawLogKeep(endedAt: string | null, now: number): boolean {
 }
 
 /**
+ * Whether a Run is over as far as its raw logs go, so the Master may delete them: it finished
+ * (completed, failed, cancelled or dropped). Never while it may still go on: queued, running,
+ * waiting for approval, blocked, paused, or failed and waiting for its issue to be redone
+ * (`awaitingRedo`).
+ */
+export function runRawLogsOver(run: Pick<Run, 'status' | 'issue'>): boolean {
+  return FINISHED_RUN_STATUSES.includes(run.status) && !awaitingRedo(run);
+}
+
+/** Whether a scout is over as far as its raw log goes: it is not running any more. */
+export function scoutRawLogOver(scout: Pick<Scout, 'status'>): boolean {
+  return scout.status !== 'running';
+}
+
+/**
  * Whether the raw logs of a Run's executions are past retention at `now` (epoch ms), so the Master
- * deletes them: the Run finished (completed, failed, cancelled or dropped) over RAW_LOG_KEEP_DAYS
- * ago. Never while it may still go on: queued, running, waiting for approval, blocked, paused, or
- * failed and waiting for its issue to be redone (`awaitingRedo`), however old.
+ * deletes them: the Run is over (`runRawLogsOver`) and finished over RAW_LOG_KEEP_DAYS ago. Never
+ * while it may still go on, however old.
  */
 export function runRawLogsExpired(
   run: Pick<Run, 'status' | 'issue' | 'finishedAt'>,
   now: number,
 ): boolean {
-  if (!FINISHED_RUN_STATUSES.includes(run.status) || awaitingRedo(run)) return false;
-  return endedBeforeRawLogKeep(run.finishedAt, now);
+  return runRawLogsOver(run) && endedBeforeRawLogKeep(run.finishedAt, now);
 }
 
 /** Whether a scout's raw log is past retention at `now`: it ended over RAW_LOG_KEEP_DAYS ago. */
 export function scoutRawLogExpired(scout: Pick<Scout, 'status' | 'endedAt'>, now: number): boolean {
-  return scout.status !== 'running' && endedBeforeRawLogKeep(scout.endedAt, now);
+  return scoutRawLogOver(scout) && endedBeforeRawLogKeep(scout.endedAt, now);
 }
+
+/** Whose raw logs the Master may delete before retention: a Run's or a scout's, by id. */
+export type RawLogOwner = { kind: 'run'; id: string } | { kind: 'scout'; id: string };
+
+/**
+ * Whose raw logs the Master deletes, in this order, when the disk of its data directory is still
+ * low (below DISK_OK_FREE_BYTES) once the raw logs past retention and its leftovers are gone:
+ * the Runs and scouts that are over (`runRawLogsOver` / `scoutRawLogOver`), the one that ended
+ * longest ago first. A Run ended at its `finishedAt`, else at its `updatedAt`; a scout at its
+ * `endedAt`, else when it started. A Run or scout that may still go on is never among them, however
+ * old. Those ended at the same time go Runs first, then by id, so the order is the same every time.
+ * The Master deletes one Run's or scout's raw logs at a time and looks at the disk again after
+ * each, stopping once it has DISK_OK_FREE_BYTES or there is no one left.
+ */
+export function rawLogsToFreeSpace(
+  runs: readonly Pick<Run, 'id' | 'status' | 'issue' | 'finishedAt' | 'updatedAt'>[],
+  scouts: readonly Pick<Scout, 'id' | 'status' | 'endedAt' | 'startedAt'>[],
+): RawLogOwner[] {
+  const ended = (at: string | null | undefined): number => {
+    const ms = at ? Date.parse(at) : Number.NaN;
+    return Number.isFinite(ms) ? ms : Number.POSITIVE_INFINITY;
+  };
+  const owners: { owner: RawLogOwner; at: number }[] = [
+    ...runs.filter(runRawLogsOver).map((run) => ({
+      owner: { kind: 'run', id: run.id } as const,
+      at: ended(run.finishedAt ?? run.updatedAt),
+    })),
+    ...scouts.filter(scoutRawLogOver).map((scout) => ({
+      owner: { kind: 'scout', id: scout.id } as const,
+      at: ended(scout.endedAt ?? scout.startedAt),
+    })),
+  ];
+  return owners
+    .sort(
+      (a, b) =>
+        a.at - b.at ||
+        (a.owner.kind === b.owner.kind ? 0 : a.owner.kind === 'run' ? -1 : 1) ||
+        (a.owner.id < b.owner.id ? -1 : a.owner.id > b.owner.id ? 1 : 0),
+    )
+    .map((o) => o.owner);
+}
+
+/**
+ * Why the Master deleted raw logs, as its `logs.pruned` event records it (`reason`): `retention`,
+ * the round at start and then daily, deleting those past retention; `disk_low`, the round right
+ * after a disk was recorded low, which also deletes the raw logs of Runs and scouts that are over
+ * before retention when the disk of the data directory is still low (`rawLogsToFreeSpace`).
+ * Events recorded before there was a reason are `retention`.
+ */
+export type LogsPrunedReason = 'retention' | 'disk_low';
 
 /**
  * Why the Master removes the worktree and branch a failed or cancelled Run of an issue or of a
