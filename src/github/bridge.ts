@@ -47,6 +47,7 @@ import {
   type TargetRepairFiledEventData,
   targetBrokenStart,
   targetCiChanged,
+  targetCiDetails,
   targetCiHealthChange,
   targetCiOf,
   targetCiPlatform,
@@ -1391,7 +1392,8 @@ export class IssueBridge {
 
   /**
    * Record repo.target_repair_filed: `issue` fixes the target branch of the repo named `name` for
-   * the time broken `basis` is of, accepted at once (`auto`) or waiting for a human.
+   * the time broken `basis` is of, accepted at once (`auto`) or waiting for a human; for phase ci
+   * with the code host and the failed checks, which its notification links.
    */
   private recordTargetRepairFiled(
     name: string,
@@ -1409,6 +1411,7 @@ export class IssueBridge {
       source: this.platform.platform,
       issue: { number: issue.number, url: issue.url },
       auto,
+      ...targetCiDetails(basis),
     };
     this.hostEvent(null, TARGET_REPAIR_FILED_EVENT, { ...data });
   }
@@ -1685,7 +1688,7 @@ export class IssueBridge {
       // is masked again with what the repo has now, then cut.
       return targetCiHealthChange(
         name,
-        cfg.watch_ci,
+        { platform: this.platform.platform, watchCi: cfg.watch_ci },
         TARGET_HEALTH_EVENTS.flatMap((type) => store.listEventsOfType(type, '')),
         targetCiOf(store.latestGlobalEventsByRepo(TARGET_CI_EVENT), name),
         (text) => this.publishable(text, about),

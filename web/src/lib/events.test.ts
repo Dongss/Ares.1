@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { setLang } from '../../../src/i18n.js';
 import type { EventRow } from '../../../src/store/types.js';
 import {
+  globalEventChecks,
   globalEventDetail,
   globalEventLink,
   globalEventText,
@@ -10,6 +11,7 @@ import {
   withOlder,
 } from './events.js';
 import { formatTime } from './format.js';
+import { failedChecksTitle } from './target-ci.js';
 
 afterEach(() => setLang('zh'));
 
@@ -1173,8 +1175,9 @@ describe('globalEventText', () => {
       outputTail: 'build: FAILURE https://ci.example/1',
     };
     const fixed = { repo: 'demo', commit: '1234567890abcdef', phase: 'ci' };
+    // Recorded before the platform and checks were kept: the code host, the output folded.
     expect(text('repo.target_broken', broken)).toBe(
-      'demo 的目标分支本身就坏了：在它的提交 abcdef12 上，平台上的 CI 检查失败了（build、test）；平台上的 CI 在更新的提交上通过，就记为修好',
+      'demo 的目标分支本身就坏了：在它的提交 abcdef12 上，平台上的 CI 没通过（build、test），不是本机的命令失败；平台上的 CI 在更新的提交上通过，就记为修好',
     );
     expect(text('repo.target_fixed', fixed)).toBe(
       'demo 的目标分支修好了：平台上的 CI 在新提交 12345678 上通过了',
@@ -1187,18 +1190,91 @@ describe('globalEventText', () => {
     expect(globalEventDetail(ev('repo.target_broken', broken))).toBe(
       'build: FAILURE https://ci.example/1',
     );
+    expect(globalEventChecks(ev('repo.target_broken', broken))).toBeNull();
+
+    // As recorded now: the platform named, the checks listed and linked instead of the output.
+    const checks = [
+      { name: 'build', url: 'https://github.com/me/demo/runs/1', conclusion: 'FAILURE' },
+      { name: 'test', url: null, conclusion: 'FAILURE' },
+    ];
+    const onGitHub = { ...broken, platform: 'github', checks };
+    expect(text('repo.target_broken', onGitHub)).toBe(
+      'demo 的目标分支本身就坏了：在它的提交 abcdef12 上，GitHub 上的 CI 没通过（build、test），不是本机的命令失败；GitHub 上的 CI 在更新的提交上通过，就记为修好',
+    );
+    expect(globalEventChecks(ev('repo.target_broken', onGitHub))).toEqual([
+      { name: 'build', href: 'https://github.com/me/demo/runs/1' },
+      { name: 'test', href: null },
+    ]);
+    expect(globalEventDetail(ev('repo.target_broken', onGitHub))).toBe('');
+    expect(text('repo.target_fixed', { ...fixed, platform: 'gitlab' })).toBe(
+      'demo 的目标分支修好了：GitLab 上的 CI 在新提交 12345678 上通过了',
+    );
+
     setLang('en');
     const en = { ...broken, command: 'build, test' };
     expect(text('repo.target_broken', en)).toBe(
-      'The target branch of demo is broken by itself: its CI fails on the code host on its commit abcdef12 (build, test); once that CI passes on a newer commit, the branch is recorded fixed',
+      'The target branch of demo is broken by itself: the CI on the code host fails on its commit abcdef12 (build, test), no command of this machine; once the CI on the code host passes on a newer commit, the branch is recorded fixed',
     );
     expect(text('repo.target_fixed', fixed)).toBe(
       'The target branch of demo is fixed: the CI on the code host passes on its new commit 12345678',
     );
-    for (const s of [text('repo.target_broken', en), text('repo.target_fixed', fixed)]) {
+    const enGitHub = text('repo.target_broken', { ...onGitHub, command: 'build, test' });
+    expect(enGitHub).toBe(
+      'The target branch of demo is broken by itself: the CI on GitHub fails on its commit abcdef12 (build, test), no command of this machine; once the CI on GitHub passes on a newer commit, the branch is recorded fixed',
+    );
+    const enFixed = text('repo.target_fixed', { ...fixed, platform: 'gitlab' });
+    expect(enFixed).toBe(
+      'The target branch of demo is fixed: the CI on GitLab passes on its new commit 12345678',
+    );
+    for (const s of [text('repo.target_broken', en), text('repo.target_fixed', fixed), enGitHub]) {
       expect(s).not.toMatch(/[一-鿿]/);
       expect(s).not.toMatch(/clean worktree|runs the command again/);
     }
+    expect(enFixed).not.toMatch(/[一-鿿]/);
+  });
+
+  it('lists the failed checks of a red CI and of a branch broken by it, linked to the code host', () => {
+    const test = { name: 'test', url: 'https://ci.example/1', conclusion: 'FAILURE' };
+    const evil = { name: 'evil', url: 'javascript:alert(1)', conclusion: 'FAILURE' };
+    const ci = (state: string, failed: unknown[]) => ({
+      repo: 'demo',
+      commit: 'abcdef1234567890',
+      state,
+      failed,
+    });
+    expect(globalEventChecks(ev('repo.target_ci', ci('failed', [test, evil])))).toEqual([
+      { name: 'test', href: 'https://ci.example/1' },
+      // Only web pages are linked.
+      { name: 'evil', href: null },
+    ]);
+    expect(globalEventChecks(ev('repo.target_ci', ci('pending', [test])))).toEqual([
+      { name: 'test', href: 'https://ci.example/1' },
+    ]);
+    expect(globalEventChecks(ev('repo.target_ci', ci('passed', [])))).toBeNull();
+    expect(globalEventChecks(ev('repo.target_ci', { repo: 'demo', state: 'red' }))).toBeNull();
+    const filed = {
+      repo: 'demo',
+      brokenAt: '2026-11-23T10:00:00Z',
+      commit: 'abcdef1234567890',
+      phase: 'ci',
+      command: 'test',
+      source: 'gitlab',
+      issue: { number: 7, url: 'u' },
+      auto: false,
+      platform: 'gitlab',
+      checks: [test],
+    };
+    expect(globalEventChecks(ev('repo.target_repair_filed', filed))).toEqual([
+      { name: 'test', href: 'https://ci.example/1' },
+    ]);
+    // Other phases and events name no checks, whatever their data holds.
+    expect(
+      globalEventChecks(ev('repo.target_broken', { phase: 'verify', checks: [test] })),
+    ).toBeNull();
+    expect(globalEventChecks(ev('repo.target_fixed', { phase: 'ci', checks: [test] }))).toBeNull();
+    expect(failedChecksTitle()).toBe('失败的检查：');
+    setLang('en');
+    expect(failedChecksTitle()).toBe('Failed checks: ');
   });
 
   it("says how the CI of a repo's target branch on its code host came to stand", () => {
@@ -1319,14 +1395,25 @@ describe('globalEventText', () => {
       auto: true,
     };
     expect(text('repo.target_repair_filed', ci)).toBe(
-      'demo 的目标分支在提交 abcdef12 上本身就坏了（平台上的 CI 检查失败：build、test），Master 在 GitHub 上开了修复它的 issue #7：仓库开了自动采纳，直接采纳，不占当天的自动采纳额度',
+      'demo 的目标分支在提交 abcdef12 上本身就坏了（平台上的 CI 没通过：build、test），Master 在 GitHub 上开了修复它的 issue #7：仓库开了自动采纳，直接采纳，不占当天的自动采纳额度',
+    );
+    // With the platform it was recorded with.
+    expect(text('repo.target_repair_filed', { ...ci, platform: 'github' })).toContain(
+      '（GitHub 上的 CI 没通过：build、test）',
     );
     setLang('en');
     const en = text('repo.target_repair_filed', { ...ci, command: 'build, test' });
     expect(en).toBe(
-      "The target branch of demo is broken by itself on commit abcdef12 (its CI fails on the code host: build, test), so the Master opened issue #7 on GitHub to fix it: accepted at once under the repo's auto-accept, not counted toward today's auto-accept limit",
+      "The target branch of demo is broken by itself on commit abcdef12 (the CI on the code host fails: build, test), so the Master opened issue #7 on GitHub to fix it: accepted at once under the repo's auto-accept, not counted toward today's auto-accept limit",
     );
+    const enGitHub = text('repo.target_repair_filed', {
+      ...ci,
+      command: 'build, test',
+      platform: 'github',
+    });
+    expect(enGitHub).toContain('(the CI on GitHub fails: build, test)');
     expect(en).not.toMatch(/\p{Script=Han}/u);
+    expect(enGitHub).not.toMatch(/\p{Script=Han}/u);
   });
 
   it('says the requirement to fix a target branch fixed another way was closed, and its Run cancelled', () => {

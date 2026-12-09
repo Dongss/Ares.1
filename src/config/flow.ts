@@ -2812,10 +2812,73 @@ export interface TargetBrokenEventData {
    */
   outputTail: string;
   /**
+   * For phase ci: the code host whose CI failed (`targetCiPlatform` when it was recorded), which
+   * the dashboard and the notifications name. Absent on events recorded before it was kept, and
+   * for the other phases: the texts then say "the code host".
+   */
+  platform?: HostPlatform;
+  /**
+   * For phase ci: the failed checks, each with its link and conclusion, in the order the code
+   * host listed them, at most `TARGET_BROKEN_CHECKS_MAX`, masked as `outputTail` is; what the
+   * dashboard links and the notifications list. Absent on events recorded before they were kept,
+   * and for the other phases: the dashboard goes by `command` and `outputTail` then.
+   */
+  checks?: TargetCiCheck[];
+  /**
    * Recorded while the repo was broken already, by another command: the same time broken, which
    * a human was told of, so it notifies nobody (noticeFor). Absent on the first of a time broken.
    */
   repeated?: true;
+}
+
+/**
+ * How many failed checks a `repo.target_broken` of phase ci keeps (`checks`): enough to tell what
+ * to look at, while an event, and each Run's wait copying it, stays small however many jobs of a
+ * pipeline fail. `command` and `repo.target_ci` still name them all.
+ */
+export const TARGET_BROKEN_CHECKS_MAX = 20;
+
+/**
+ * Where the CI a target branch broke in phase ci ran and which of its checks failed
+ * (`platform` and `checks` of `repo.target_broken`), as a time broken carries them on: to the
+ * repo's health, a Run's wait, a requirement to fix it and the event ending it.
+ */
+export type TargetCiDetails = Pick<TargetBrokenEventData, 'platform' | 'checks'>;
+
+/** `platform` and `checks` of `from`, only those it has: data without a field set to undefined. */
+export function targetCiDetails(from: TargetCiDetails): TargetCiDetails {
+  return {
+    ...(from.platform === undefined ? {} : { platform: from.platform }),
+    ...(from.checks === undefined ? {} : { checks: from.checks }),
+  };
+}
+
+const HOST_PLATFORMS: readonly HostPlatform[] = ['github', 'gitlab'];
+
+/**
+ * `platform` and `checks` of an event's data (`targetCiDetails`), each only when it is there with
+ * its type: one of another type is left out rather than the event skipped, both being optional.
+ * The notifications and the dashboard read them so too.
+ */
+export function targetCiDetailsData(data: Record<string, unknown>): TargetCiDetails {
+  const platform = HOST_PLATFORMS.find((p) => p === data.platform);
+  const checks = data.checks === undefined ? null : targetCiChecks(data.checks);
+  return targetCiDetails({ platform, checks: checks ?? undefined });
+}
+
+/**
+ * The link of a CI check fit to open from a text or a page: only a web page (http or https). A
+ * commit status's link is whatever the service that set it gave, and a link of another scheme
+ * must not run in the dashboard. null for none. The dashboard and the notifications go by it.
+ */
+export function ciCheckLink(url: string | null): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.href : null;
+  } catch {
+    return null;
+  }
 }
 
 /** The data of `repo.target_fixed`. */
@@ -2830,6 +2893,11 @@ export interface TargetFixedEventData {
    * on events recorded before it was kept, so whoever reads it checks it as unknown data.
    */
   phase?: TargetBrokenPhase;
+  /**
+   * For phase ci: the code host whose CI passed, as that latest `repo.target_broken` named it.
+   * Absent for the other phases and on events recorded before it was kept.
+   */
+  platform?: HostPlatform;
   /**
    * When the target branch was found broken: the time of the first `repo.target_broken` of the
    * time broken this ends (`targetBrokenStart`).
@@ -2847,20 +2915,24 @@ export interface TargetFixedEventData {
  * Whether a repo's target branch is broken by itself now (`targetBranchHealth`): ok, or broken
  * on `commit` by the command `command` of `phase` since `since` (the time `repo.target_broken`
  * was recorded), the end of its output `outputTail`. For phase ci, `command` names the failed CI
- * checks and `outputTail` gives their conclusions and links.
+ * checks and `outputTail` gives their conclusions and links; `platform` and `checks`, when the
+ * event has them (`TargetCiDetails`), the code host and the failed checks.
  */
 export type TargetHealth =
   | { status: 'ok' }
-  | {
+  | ({
       status: 'broken';
       commit: string;
       phase: TargetBrokenPhase;
       command: string;
       outputTail: string;
       since: string;
-    };
+    } & TargetCiDetails);
 
-/** `data` of `repo.target_broken` when every field is there with its type, else null. */
+/**
+ * `data` of `repo.target_broken` when every required field is there with its type, else null;
+ * `platform` and `checks` only when there with their types (`targetCiDetailsData`).
+ */
 function targetBrokenData(data: Record<string, unknown>): TargetBrokenEventData | null {
   const { repo, commit, phase, command, outputTail } = data;
   if (typeof repo !== 'string' || typeof commit !== 'string' || typeof command !== 'string') {
@@ -2869,7 +2941,7 @@ function targetBrokenData(data: Record<string, unknown>): TargetBrokenEventData 
   if (typeof outputTail !== 'string') return null;
   const known = TARGET_BROKEN_PHASES.find((p) => p === phase);
   if (!known) return null;
-  return { repo, commit, phase: known, command, outputTail };
+  return { repo, commit, phase: known, command, outputTail, ...targetCiDetailsData(data) };
 }
 
 /** `data` of `repo.target_fixed` when every field is there with its type, else null. */
@@ -2902,7 +2974,15 @@ export function targetBranchHealth(
       const data = targetBrokenData(e.data);
       if (data?.repo === repo) {
         const { commit, phase, command, outputTail } = data;
-        health = { status: 'broken', commit, phase, command, outputTail, since: e.ts };
+        health = {
+          status: 'broken',
+          commit,
+          phase,
+          command,
+          outputTail,
+          since: e.ts,
+          ...targetCiDetails(data),
+        };
       }
     } else if (e.type === 'repo.target_fixed') {
       if (targetFixedData(e.data)?.repo === repo) health = { status: 'ok' };
@@ -3004,22 +3084,27 @@ export function targetCiState(
   return checks.some((c) => c.failed) ? 'failed' : 'passed';
 }
 
-/** `data` of `repo.target_ci` when every field is there with its type, else null. */
-export function targetCiData(data: Record<string, unknown>): TargetCiEventData | null {
-  const { repo, commit, state, failed } = data;
-  if (typeof repo !== 'string' || typeof commit !== 'string' || !Array.isArray(failed)) {
-    return null;
-  }
-  const known = TARGET_CI_STATES.find((s) => s === state);
-  if (!known) return null;
+/** A list of CI checks as the events record them when each has its fields with their types. */
+function targetCiChecks(value: unknown): TargetCiCheck[] | null {
+  if (!Array.isArray(value)) return null;
   const checks: TargetCiCheck[] = [];
-  for (const c of failed as unknown[]) {
+  for (const c of value as unknown[]) {
     if (typeof c !== 'object' || c === null) return null;
     const { name, url, conclusion } = c as Record<string, unknown>;
     if (typeof name !== 'string' || typeof conclusion !== 'string') return null;
     if (url !== null && typeof url !== 'string') return null;
     checks.push({ name, url, conclusion });
   }
+  return checks;
+}
+
+/** `data` of `repo.target_ci` when every field is there with its type, else null. */
+export function targetCiData(data: Record<string, unknown>): TargetCiEventData | null {
+  const { repo, commit, state, failed } = data;
+  if (typeof repo !== 'string' || typeof commit !== 'string') return null;
+  const known = TARGET_CI_STATES.find((s) => s === state);
+  const checks = targetCiChecks(failed);
+  if (!known || !checks) return null;
   return { repo, commit, state: known, failed: checks };
 }
 
@@ -3095,12 +3180,14 @@ export type TargetCiHealthChange =
  * `repo.target_ci` says (`ci`, from `targetCiOf`; null for none), changes in the branch's health,
  * as its `repo.target_broken` and `repo.target_fixed` say (`events`, `TARGET_HEALTH_EVENTS`):
  *
- * - broken: only when the repo watches its CI (`watchCi`, its entry's `watch_ci`) and the CI
- *   failed. The data: the CI's commit, phase ci, the names of the failed checks, each once in the
- *   order the code host listed them, joined (`join`, so in the Master's language) as the command,
- *   and a line for each failed check (its name, its conclusion, its link when it has one) as the
- *   output, masked by `mask` and then cut (`targetBrokenTail`), or part of a value would be left.
- *   As a Run's recheck records it: nothing when the repo is broken by that command already,
+ * - broken: only when the repo watches its CI (`follow.watchCi`, its entry's `watch_ci`) and the
+ *   CI failed. The data: the CI's commit, phase ci, the names of the failed checks, each once in
+ *   the order the code host listed them, joined (`join`, so in the Master's language) as the
+ *   command, and a line for each failed check (its name, its conclusion, its link when it has one)
+ *   as the output, masked by `mask` and then cut (`targetBrokenTail`), or part of a value would be
+ *   left; the code host (`follow.platform`, `targetCiPlatform`) and the failed checks, the first
+ *   `TARGET_BROKEN_CHECKS_MAX` of them as listed, their names, links and conclusions masked by
+ *   `mask`. As a Run's recheck records it: nothing when the repo is broken by that command already,
  *   whichever commit and phase, and `repeated: true` when it is broken by another (the same time
  *   broken, which a human was told of). Nothing either when phase ci was recorded on that commit
  *   once already, whatever happened since: a time broken that ended (fixed on this machine, say)
@@ -3118,7 +3205,7 @@ export type TargetCiHealthChange =
  */
 export function targetCiHealthChange(
   repo: string,
-  watchCi: boolean,
+  follow: { platform: HostPlatform; watchCi: boolean },
   events: readonly Pick<EventRow, 'id' | 'type' | 'data' | 'ts'>[],
   ci: Pick<TargetCi, 'commit' | 'state' | 'failed'> | null,
   mask: (text: string) => string,
@@ -3131,7 +3218,7 @@ export function targetCiHealthChange(
     }
     return { change: 'fixed', commit: ci.commit, broken: health };
   }
-  if (ci.state !== 'failed' || !watchCi) return { change: 'none' };
+  if (ci.state !== 'failed' || !follow.watchCi) return { change: 'none' };
   const lines = ci.failed.map((c) =>
     [c.conclusion === '' ? c.name : `${c.name}: ${c.conclusion}`, c.url ?? '']
       .filter((part) => part !== '')
@@ -3144,6 +3231,12 @@ export function targetCiHealthChange(
     command: join([...new Set(ci.failed.map((c) => c.name))]),
     // Masked before it is cut, or part of a value would be left.
     outputTail: targetBrokenTail(mask(lines.join('\n'))),
+    platform: follow.platform,
+    checks: ci.failed.slice(0, TARGET_BROKEN_CHECKS_MAX).map((c) => ({
+      name: mask(c.name),
+      url: c.url === null ? null : mask(c.url),
+      conclusion: mask(c.conclusion),
+    })),
   });
   return data ? { change: 'broken', data } : { change: 'none' };
 }
@@ -3174,7 +3267,14 @@ export function targetBrokenToRecord(
   }
   const health = targetBranchHealth(events, repo);
   if (health.status === 'broken' && health.command === command) return null;
-  const data: TargetBrokenEventData = { repo, commit, phase, command, outputTail };
+  const data: TargetBrokenEventData = {
+    repo,
+    commit,
+    phase,
+    command,
+    outputTail,
+    ...targetCiDetails(found),
+  };
   if (health.status === 'broken') data.repeated = true;
   return data;
 }
@@ -3208,6 +3308,12 @@ export interface TargetWaitEventData {
    */
   since: string;
   /**
+   * For phase ci, as that `repo.target_broken` has them: the code host whose CI failed and the
+   * failed checks with their links (`TargetCiDetails`).
+   */
+  platform?: HostPlatform;
+  checks?: TargetCiCheck[];
+  /**
    * The task the Run stopped before and its stage round, only when a task's verify command
    * failed: the Run starts again from that task once the branch is fixed. Both or neither.
    */
@@ -3218,7 +3324,7 @@ export interface TargetWaitEventData {
 /**
  * `data` of `run.waiting_target` when every field is there with its type, else null: `repo`,
  * `commit`, `phase`, `command` and `since` always, `taskId` and `stageRunId` both strings or
- * both left out.
+ * both left out; `platform` and `checks` only when there with their types.
  */
 export function targetWaitData(data: Record<string, unknown>): TargetWaitEventData | null {
   const { repo, commit, phase, command, since, taskId, stageRunId } = data;
@@ -3228,7 +3334,14 @@ export function targetWaitData(data: Record<string, unknown>): TargetWaitEventDa
   if (typeof since !== 'string') return null;
   const known = TARGET_BROKEN_PHASES.find((p) => p === phase);
   if (!known) return null;
-  const wait: TargetWaitEventData = { repo, commit, phase: known, command, since };
+  const wait: TargetWaitEventData = {
+    repo,
+    commit,
+    phase: known,
+    command,
+    since,
+    ...targetCiDetailsData(data),
+  };
   if (taskId === undefined && stageRunId === undefined) return wait;
   if (typeof taskId !== 'string' || typeof stageRunId !== 'string') return null;
   return { ...wait, taskId, stageRunId };
@@ -3341,9 +3454,10 @@ export interface TargetRepairIssue {
  * for (`brokenAt`, `targetBrokenStart`) and the commit, phase and command the requirement asks
  * to fix, where it went (`source`), and whether it was accepted at once under the repo's
  * auto-accept setting. Exactly one of `issue` (source github or gitlab) and `proposalId` (source
- * backlog).
+ * backlog). For phase ci, the code host and the failed checks as the repo's health had them
+ * (`TargetCiDetails`), absent on events recorded before they were kept.
  */
-export interface TargetRepairFiledEventData extends TargetRepair {
+export interface TargetRepairFiledEventData extends TargetRepair, TargetCiDetails {
   /** The repo's name. */
   repo: string;
   source: RequirementSource;
@@ -3429,6 +3543,7 @@ export function targetRepairFiledData(
     source: knownSource,
     ...place,
     auto,
+    ...targetCiDetailsData(data),
   };
 }
 
@@ -3470,7 +3585,7 @@ export function targetRepairsFiled(
  * (`brokenAt`) and what is broken now, as `targetBranchHealth` says, with the end of the
  * command's output.
  */
-export interface TargetRepairBasis extends TargetRepair {
+export interface TargetRepairBasis extends TargetRepair, TargetCiDetails {
   /**
    * The end of the command's output as `repo.target_broken` keeps it: masked (`maskSecrets`)
    * then cut (`targetBrokenTail`).
@@ -3482,7 +3597,8 @@ export interface TargetRepairBasis extends TargetRepair {
  * What a requirement to fix the target branch of the repo named `repo` would go by now: the time
  * it has been broken since (`targetBrokenStart`), which tells this time broken from the next, and
  * the commit, phase, command and output end of the current health (`targetBranchHealth`, the
- * latest `repo.target_broken`). null while the branch is ok.
+ * latest `repo.target_broken`), with its code host and failed checks for phase ci when it has
+ * them. null while the branch is ok.
  */
 export function targetRepairBasis(
   events: readonly Pick<EventRow, 'id' | 'type' | 'data' | 'ts'>[],
@@ -3493,7 +3609,7 @@ export function targetRepairBasis(
   const brokenAt = targetBrokenStart(events, repo);
   if (brokenAt === null) return null;
   const { commit, phase, command, outputTail } = health;
-  return { brokenAt, commit, phase, command, outputTail };
+  return { brokenAt, commit, phase, command, outputTail, ...targetCiDetails(health) };
 }
 
 /**

@@ -1707,6 +1707,50 @@ describe('HTTP API', () => {
     expect(listed.map((r) => r.waitingForTarget)).toEqual([null, null]);
   });
 
+  it('reports the platform and the failed checks a Run waits on for a branch broken by its CI', async () => {
+    h = await harness();
+    const t = h;
+    const { store } = t.master;
+    const checks = [
+      { name: 'build', url: 'https://github.com/me/demo/runs/1', conclusion: 'FAILURE' },
+      { name: 'e2e', url: null, conclusion: 'TIMED_OUT' },
+    ];
+    const broken = store.event(null, 'repo.target_broken', {
+      repo: 'demo',
+      commit: 'abc1234def',
+      phase: 'ci',
+      command: 'build、e2e',
+      outputTail: 'build: FAILURE https://github.com/me/demo/runs/1\ne2e: TIMED_OUT',
+      platform: 'github',
+      checks,
+    });
+    const run = t.run('目标');
+    await waitFor(
+      () => store.listEvents(run.id).some((e) => e.type === 'run.waiting_target'),
+      'the Run to wait for main',
+    );
+    const wait: TargetWait = {
+      repo: 'demo',
+      commit: 'abc1234def',
+      phase: 'ci',
+      command: 'build、e2e',
+      since: broken.ts,
+      platform: 'github',
+      checks,
+    };
+    expect((await call('GET', `/api/runs/${run.id}`)).json.waitingForTarget).toEqual(wait);
+    const list: RunSummary[] = (await call('GET', '/api/runs')).json;
+    expect(list.find((r) => r.id === run.id)?.waitingForTarget).toEqual(wait);
+    // The repo's health has them too, for the Home and Repos pages.
+    const repos = (await call('GET', '/api/repos')).json as RepoView[];
+    expect(repos.find((r) => r.name === 'demo')?.targetHealth).toMatchObject({
+      status: 'broken',
+      phase: 'ci',
+      platform: 'github',
+      checks,
+    });
+  });
+
   it('tells a raw log deleted past retention from a missing one, and keeps the events', async () => {
     h = await harness();
     const { store, logPruner } = h.master;

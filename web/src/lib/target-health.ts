@@ -6,10 +6,12 @@ import {
   type TargetHealth,
   type TargetRepairState,
 } from '../../../src/config/flow.js';
-import { t } from '../../../src/i18n.js';
-import type { EventRow, TargetBrokenPhase } from '../../../src/store/types.js';
+import { t, zhAfter } from '../../../src/i18n.js';
+import { targetCiHost, targetCiName } from '../../../src/notify/notice.js';
+import type { EventRow, HostPlatform, TargetBrokenPhase } from '../../../src/store/types.js';
 import { formatSpan, formatTime, shortSha } from './format.js';
 import { href } from './router.js';
+import { type ChecksText, checksPlain, checksText } from './target-ci.js';
 
 // A repo's target branch broken by itself (`targetBranchHealth`, the API's `targetHealth`): what
 // the Repos page says under the repo, the Home page's list of such repos and the Events page's
@@ -158,21 +160,35 @@ export function targetBrokenTitle(): string {
 
 /**
  * 「在提交 abc12345 上，检查命令 `npm test` 失败」 / "On commit abc12345, the verify command…";
- * broken by the CI on the code host, 「在提交 abc12345 上，平台上的 CI 检查失败：build、test」.
+ * broken by the CI on the code host, 「在提交 abc12345 上，GitHub 上的 CI 没通过：build、test」,
+ * the platform named when the health says (`targetCiName`), the failed checks each linked when it
+ * has them (`ChecksText`).
  */
-export function targetBrokenWhat(health: BrokenTarget): string {
-  const phase = targetPhaseLabel(health.phase);
+export function targetBrokenWhatText(health: BrokenTarget): ChecksText {
   const sha = shortSha(health.commit);
   if (health.phase === 'ci') {
-    return t({
-      zh: `在提交 ${sha} 上，${phase}失败：${health.command}`,
-      en: `On commit ${sha}, the CI on the code host fails: ${health.command}`,
-    });
+    const ci = targetCiName(health.platform);
+    return checksText(
+      (names) =>
+        t({
+          zh: `在提交 ${sha} 上，${ci} 没通过：${names}`,
+          en: `On commit ${sha}, ${ci} fails: ${names}`,
+        }),
+      health.command,
+      health.checks,
+    );
   }
-  return t({
+  const phase = targetPhaseLabel(health.phase);
+  const before = t({
     zh: `在提交 ${sha} 上，${phase} \`${health.command}\` 失败`,
     en: `On commit ${sha}, the ${phase} \`${health.command}\` fails`,
   });
+  return { before, checks: [], after: '' };
+}
+
+/** `targetBrokenWhatText` as plain text, the checks' names unlinked. */
+export function targetBrokenWhat(health: BrokenTarget): string {
+  return checksPlain(targetBrokenWhatText(health));
 }
 
 /** 「从 12-07 09:30 起，已经 1 小时 5 分」 / "Since 12-07 09:30, for 1h 5m now". */
@@ -185,14 +201,23 @@ export function targetBrokenSince(health: BrokenTarget, now = new Date()): strin
 /**
  * What a broken target branch means and what happens next: no Run's changes broke it, Runs go on
  * as they would, and the Master looks again once the branch moves on. Broken by the CI on the code
- * host (`phase` ci): the repo follows its CI (`watch_ci`), and the CI passing on a newer commit
- * tells it fixed.
+ * host (`phase` ci): the repo follows its CI (`watch_ci`), whose failed checks are to be looked at
+ * on that platform (`platform`, when the health says), not run on this machine, and the CI passing
+ * on a newer commit tells it fixed.
  */
-export function targetBrokenNote(phase?: TargetBrokenPhase): string {
+export function targetBrokenNote(phase?: TargetBrokenPhase, platform?: HostPlatform): string {
   if (phase === 'ci') {
+    if (!platform) {
+      return t({
+        zh: '这个仓库开了 watch_ci：目标分支这个提交在代码平台（GitHub 或 GitLab）上的 CI 检查失败了，就记为目标分支坏了。修好之前，这个仓库的 Run 停下来等，只有修复目标分支的 Run 照常做。平台上的 CI 在目标分支更新的提交上通过，就记为修好。',
+        en: "This repo has watch_ci on: the CI checks of this commit of the target branch failed on the code host (GitHub or GitLab), so the branch counts as broken. Until it is fixed, the repo's Runs stop and wait, except the one fixing the target branch. Once the CI on the code host passes on a newer commit of the branch, it is recorded fixed.",
+      });
+    }
+    const ci = targetCiName(platform);
+    const host = targetCiHost(platform);
     return t({
-      zh: '这个仓库开了 watch_ci：目标分支这个提交在代码平台（GitHub 或 GitLab）上的 CI 检查失败了，就记为目标分支坏了。修好之前，这个仓库的 Run 停下来等，只有修复目标分支的 Run 照常做。平台上的 CI 在目标分支更新的提交上通过，就记为修好。',
-      en: "This repo has watch_ci on: the CI checks of this commit of the target branch failed on the code host (GitHub or GitLab), so the branch counts as broken. Until it is fixed, the repo's Runs stop and wait, except the one fixing the target branch. Once the CI on the code host passes on a newer commit of the branch, it is recorded fixed.",
+      zh: `这个仓库开了 watch_ci：目标分支这个提交在${zhAfter(ci)} 没通过，就记为目标分支坏了。失败的是 ${host} 上的检查，不是本机的准备命令或检查命令，到 ${host} 上看它们。修好之前，这个仓库的 Run 停下来等，只有修复目标分支的 Run 照常做。${ci} 在目标分支更新的提交上通过，就记为修好。`,
+      en: `This repo has watch_ci on: ${ci} failed on this commit of the target branch, so the branch counts as broken. What failed are checks on ${host}, not a setup or verify command of this machine: see them there. Until it is fixed, the repo's Runs stop and wait, except the one fixing the target branch. Once ${ci} passes on a newer commit of the branch, it is recorded fixed.`,
     });
   }
   return t({
@@ -221,19 +246,49 @@ export function brokenReposTitle(count: number): string {
   });
 }
 
-/** What the Home page panel says of every repo it lists. */
-export function brokenReposNote(): string {
+/**
+ * What the Home page panel says of every repo it lists, by what broke them (`broken`): a command
+ * failing on this machine, the CI on the code host (phase ci, a repo with `watch_ci`), or both
+ * kinds among them. Only the CI's words for repos all broken by it: no command to run here.
+ */
+export function brokenReposNote(broken: readonly Pick<BrokenRepo, 'health'>[]): string {
+  const byCi = broken.filter((repo) => repo.health.phase === 'ci').length;
+  if (byCi > 0 && byCi === broken.length) {
+    return t({
+      zh: '这些仓库开了 watch_ci，目标分支在平台（GitHub 或 GitLab）上的 CI 没通过，不是哪个 Run 的改动弄坏的，也不是本机的准备命令或检查命令失败：到平台上看失败的检查。修好之前，这个仓库的 Run 停下来等，只有修复目标分支的 Run 照常做：Master 每次坏建一条修复需求交给 Agent 去修，仓库开了自动采纳时直接采纳，没开时等你采纳。平台上的 CI 在目标分支更新的提交上通过，仓库就从这里消失。',
+      en: "These repos have watch_ci on, and the CI of their target branch fails on the platform (GitHub or GitLab): no Run's changes broke it, and no setup or verify command fails on this machine: see the failed checks there. Until it is fixed, the repo's Runs stop and wait, except the one fixing the target branch: each time a branch breaks, the Master files a requirement for an agent to fix it, accepted at once under the repo's auto-accept and otherwise waiting for you to accept it. A repo leaves this list once the CI passes on a newer commit of its target branch.",
+    });
+  }
+  if (byCi > 0) {
+    return t({
+      zh: '这些仓库的目标分支本身就坏了，不是哪个 Run 的改动弄坏的：有的是准备命令或检查命令在目标分支上本身就失败，有的是开了 watch_ci 的仓库在平台（GitHub 或 GitLab）上的 CI 没通过，要到平台上看失败的检查。修好之前，这个仓库的 Run 停下来等，只有修复目标分支的 Run 照常做：Master 每次坏建一条修复需求交给 Agent 去修，仓库开了自动采纳时直接采纳，没开时等你采纳。命令失败的，目标分支前进后 Master 会再跑一次，通过就从这里消失；CI 没通过的，等平台上的 CI 在更新的提交上通过才消失。',
+      en: "The target branches of these repos are broken by themselves, not by any Run's changes: for some, a setup or verify command fails on the target branch by itself; for others, with watch_ci on, the CI fails on the platform (GitHub or GitLab), whose failed checks are to be seen there. Until it is fixed, the repo's Runs stop and wait, except the one fixing the target branch: each time a branch breaks, the Master files a requirement for an agent to fix it, accepted at once under the repo's auto-accept and otherwise waiting for you to accept it. A repo broken by a command leaves this list once the branch moves on and the Master finds the command passing; one broken by its CI, once that CI passes on a newer commit.",
+    });
+  }
   return t({
     zh: '这些命令在目标分支上本身就失败，不是哪个 Run 的改动弄坏的。修好之前，这个仓库的 Run 停下来等，只有修复目标分支的 Run 照常做：Master 每次坏建一条修复需求交给 Agent 去修，仓库开了自动采纳时直接采纳，没开时等你采纳。目标分支前进后 Master 会再跑一次，通过就从这里消失。开了 watch_ci 的仓库因平台上的 CI 检查失败而坏的，等平台上的 CI 在更新的提交上通过才消失。',
     en: "These commands fail on the target branch by themselves, not because of any Run's changes. Until they are fixed, the repo's Runs stop and wait, except the one fixing the target branch: each time a branch breaks, the Master files a requirement for an agent to fix it, accepted at once under the repo's auto-accept and otherwise waiting for you to accept it. Once the branch moves on, the Master runs the command again, and a repo leaves this list when it passes. A repo with watch_ci broken by its CI checks on the code host leaves it once that CI passes on a newer commit.",
   });
 }
 
-/** One line of the Home page panel: 「demo：在提交 abc12345 上，检查命令 `npm test` 失败」. */
+/**
+ * One line of the Home page panel: 「demo：在提交 abc12345 上，检查命令 `npm test` 失败」;
+ * broken by its CI, 「demo：在提交 abc12345 上，GitHub 上的 CI 没通过：build、test」, the checks
+ * each linked when the health has them (`ChecksText`).
+ */
+export function brokenRepoText(repo: Pick<BrokenRepo, 'name' | 'health'>): ChecksText {
+  const what = targetBrokenWhatText(repo.health);
+  const before = what.before;
+  return {
+    ...what,
+    before: t({
+      zh: `${repo.name}：${before}`,
+      en: `${repo.name}: ${before.charAt(0).toLowerCase()}${before.slice(1)}`,
+    }),
+  };
+}
+
+/** `brokenRepoText` as plain text, the checks' names unlinked. */
 export function brokenRepoLine(repo: Pick<BrokenRepo, 'name' | 'health'>): string {
-  const what = targetBrokenWhat(repo.health);
-  return t({
-    zh: `${repo.name}：${what}`,
-    en: `${repo.name}: ${what.charAt(0).toLowerCase()}${what.slice(1)}`,
-  });
+  return checksPlain(brokenRepoText(repo));
 }

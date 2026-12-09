@@ -273,7 +273,10 @@ test/
     (`targetCiChanged`), when that CI records the target branch broken (phase ci, a repo with
     `watch_ci`) or fixed (passing on a newer commit) (`targetCiHealthChange`), and which
     `repo.target_broken` a failure found, by a recheck or the CI, records, if any, `repeated` or
-    not (`targetBrokenToRecord`), which template a repo's
+    not (`targetBrokenToRecord`), the code host and failed checks a time broken in phase ci
+    carries on to the health, a Run's wait, the requirement to fix it and the fix
+    (`targetCiDetails` / `targetCiDetailsData`, at most `TARGET_BROKEN_CHECKS_MAX` checks), which
+    links of a CI check may be opened from a page or a text (`ciCheckLink`), which template a repo's
     Runs get by id, the home directory's or the repo's own (`resolveTemplate`), where a repo's
     requirements come from, GitHub, GitLab or the local backlog (`requirementSource`: a name in
     more than one of `github.repos`, `gitlab.repos`, `backlog.repos` is the first's), and how
@@ -327,7 +330,8 @@ test/
   - which CLIs take their effort in the model name, so that their agents have no `effort` field,
     and which take none (`effortInModelName` / `effortFieldProblem`, by `CLI_TRAITS`), and the
     efforts there are (`EFFORTS`): `src/config/effort.ts`
-  - notification rules: `src/notify/notice.ts`
+  - notification rules, and how the notifications and the dashboard name the CI a target branch
+    broke by, by its platform (`targetCiHost` / `targetCiName`): `src/notify/notice.ts`
   - assessment conclusion rules: `src/engine/discussion.ts`
   - how a Run's time is split, and the names and groups of the parts: `src/engine/times.ts`
   - which step of a stage round's plan a task is, and how many steps it has: `planSteps` in

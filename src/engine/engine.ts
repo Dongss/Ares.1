@@ -74,6 +74,7 @@ import {
   targetBrokenStart,
   targetBrokenTail,
   targetBrokenToRecord,
+  targetCiDetails,
   targetRepairObsolete,
   targetWaitLifted,
   UNREACHABLE_WAIT,
@@ -1473,7 +1474,7 @@ export class Engine {
     const recent = events ?? this.targetWaitEvents(run);
     if (!waitsForTargetFix(run, repo.health, recent) || targetWaitLifted(recent)) return null;
     const { commit, phase, command, since } = repo.health;
-    return { repo: repo.name, commit, phase, command, since };
+    return { repo: repo.name, commit, phase, command, since, ...targetCiDetails(repo.health) };
   }
 
   /**
@@ -3171,7 +3172,14 @@ export class Engine {
     const repo = this.store.findRepo(repoName);
     if (!repo || repo.name !== data.repo) return false;
     const { commit, phase, command, outputTail } = data;
-    return this.recordTargetBrokenFound({ repo: repo.name, commit, phase, command, outputTail });
+    return this.recordTargetBrokenFound({
+      repo: repo.name,
+      commit,
+      phase,
+      command,
+      outputTail,
+      ...targetCiDetails(data),
+    });
   }
 
   /**
@@ -3366,6 +3374,8 @@ export class Engine {
         commit,
         brokenAt,
         phase: broken.phase,
+        // Broken by the CI on a code host, the one its notification names as passing.
+        ...(broken.platform === undefined ? {} : { platform: broken.platform }),
         waiting,
       };
       this.store.event(null, 'repo.target_fixed', { ...data });

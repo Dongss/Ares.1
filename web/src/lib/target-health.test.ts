@@ -9,11 +9,13 @@ import {
   brokenRepos,
   brokenReposNote,
   brokenReposTitle,
+  brokenRepoText,
   repoViewOutdatedBy,
   targetBrokenNote,
   targetBrokenSince,
   targetBrokenTitle,
   targetBrokenWhat,
+  targetBrokenWhatText,
   targetHealthOutdatedBy,
   targetOutputLabel,
   targetPhaseLabel,
@@ -222,7 +224,16 @@ describe('the texts of a broken target branch', () => {
     expect(brokenRepoLine(row)).toBe('demo：在提交 abcdef12 上，检查命令 `npm test` 失败');
     expect(targetBrokenNote()).toContain('不是 Run 的改动弄坏的');
     expect(targetBrokenNote()).toContain('只有修复目标分支的 Run 照常做');
-    expect(brokenReposNote()).toContain('Master 每次坏建一条修复需求交给 Agent 去修');
+    expect(brokenReposNote([row])).toBe(
+      '这些命令在目标分支上本身就失败，不是哪个 Run 的改动弄坏的。修好之前，这个仓库的 Run 停下来等，只有修复目标分支的 Run 照常做：Master 每次坏建一条修复需求交给 Agent 去修，仓库开了自动采纳时直接采纳，没开时等你采纳。目标分支前进后 Master 会再跑一次，通过就从这里消失。开了 watch_ci 的仓库因平台上的 CI 检查失败而坏的，等平台上的 CI 在更新的提交上通过才消失。',
+    );
+    // A setup or verify command names no checks to link: the text as a whole.
+    expect(targetBrokenWhatText(BROKEN)).toEqual({
+      before: '在提交 abcdef12 上，检查命令 `npm test` 失败',
+      checks: [],
+      after: '',
+    });
+    expect(brokenRepoText(row).checks).toEqual([]);
     expect(targetOutputLabel()).toBe('输出末尾');
 
     setLang('en');
@@ -247,7 +258,7 @@ describe('the texts of a broken target branch', () => {
       targetOutputLabel(),
       brokenReposTitle(1),
       brokenReposTitle(2),
-      brokenReposNote(),
+      brokenReposNote([row]),
       brokenRepoLine(row),
     ];
     for (const s of english) expect(s).not.toMatch(/[一-鿿]/);
@@ -262,22 +273,82 @@ describe('the texts of a target branch broken by its CI on the code host (phase 
     outputTail: 'build: FAILURE https://ci.example/1',
   };
 
-  it('name the failed checks, and say the CI passing on a newer commit fixes it', () => {
+  const CHECKS = [
+    { name: 'build', url: 'https://github.com/me/demo/runs/1', conclusion: 'FAILURE' },
+    // No link, or one that is not a web page: named without one.
+    { name: 'test', url: 'javascript:alert(1)', conclusion: 'FAILURE' },
+  ];
+  /** As recorded since the platform and the failed checks are kept. */
+  const ON_GITHUB: BrokenTarget = { ...CI, platform: 'github', checks: CHECKS };
+  const LINKED = [
+    { name: 'build', href: 'https://github.com/me/demo/runs/1' },
+    { name: 'test', href: null },
+  ];
+
+  it('name the platform and the failed checks, each linked, never a command of this machine', () => {
+    expect(targetBrokenWhatText(ON_GITHUB)).toEqual({
+      before: '在提交 abcdef12 上，GitHub 上的 CI 没通过：',
+      checks: LINKED,
+      after: '',
+    });
+    expect(targetBrokenWhat(ON_GITHUB)).toBe(
+      '在提交 abcdef12 上，GitHub 上的 CI 没通过：build、test',
+    );
+    expect(brokenRepoText({ name: 'demo', health: ON_GITHUB })).toEqual({
+      before: 'demo：在提交 abcdef12 上，GitHub 上的 CI 没通过：',
+      checks: LINKED,
+      after: '',
+    });
+    expect(targetBrokenWhat({ ...ON_GITHUB, platform: 'gitlab' })).toBe(
+      '在提交 abcdef12 上，GitLab 上的 CI 没通过：build、test',
+    );
+    const note = targetBrokenNote('ci', 'github');
+    expect(note).toContain('目标分支这个提交在 GitHub 上的 CI 没通过');
+    expect(note).toContain('失败的是 GitHub 上的检查，不是本机的准备命令或检查命令');
+    expect(note).toContain('GitHub 上的 CI 在目标分支更新的提交上通过，就记为修好');
+    expect(targetBrokenNote('ci', 'gitlab')).toContain('到 GitLab 上看它们');
+    for (const text of [note, targetBrokenWhat(ON_GITHUB)]) {
+      expect(text).not.toMatch(/重新跑|再跑这条命令/);
+    }
+  });
+
+  it('say the code host for an event recorded before the platform and checks were kept', () => {
     expect(targetPhaseLabel('ci')).toBe('平台上的 CI 检查');
-    expect(targetBrokenWhat(CI)).toBe('在提交 abcdef12 上，平台上的 CI 检查失败：build、test');
+    expect(targetBrokenWhatText(CI)).toEqual({
+      before: '在提交 abcdef12 上，平台上的 CI 没通过：build、test',
+      checks: [],
+      after: '',
+    });
     expect(brokenRepoLine({ name: 'demo', health: CI })).toBe(
-      'demo：在提交 abcdef12 上，平台上的 CI 检查失败：build、test',
+      'demo：在提交 abcdef12 上，平台上的 CI 没通过：build、test',
     );
     const note = targetBrokenNote('ci');
     expect(note).toContain('watch_ci');
     expect(note).toContain('平台上的 CI 在目标分支更新的提交上通过，就记为修好');
     expect(note).not.toContain('重新跑');
     expect(note).not.toContain('再跑这条命令');
-    // The other phases keep their words.
+    // The other phases keep their words, whatever platform is passed.
     expect(targetBrokenNote('verify')).toBe(targetBrokenNote());
+    expect(targetBrokenNote('verify', 'github')).toBe(targetBrokenNote());
     expect(targetOutputLabel('ci')).toBe('失败检查的结论和链接');
     expect(targetOutputLabel('setup')).toBe('输出末尾');
-    expect(brokenReposNote()).toContain('watch_ci');
+  });
+
+  it("word the Home page's note by what broke the repos it lists", () => {
+    const byCommand = { health: BROKEN };
+    const byCi = { health: ON_GITHUB };
+    // Only repos broken by their CI: no command of this machine is told of.
+    const ci = brokenReposNote([byCi, { health: CI }]);
+    expect(ci).toContain('CI 没通过');
+    expect(ci).toContain('也不是本机的准备命令或检查命令失败');
+    expect(ci).not.toContain('这些命令');
+    expect(ci).not.toContain('Master 会再跑一次');
+    // Both kinds: each told apart.
+    const mixed = brokenReposNote([byCommand, byCi]);
+    expect(mixed).toContain('有的是准备命令或检查命令在目标分支上本身就失败');
+    expect(mixed).toContain('有的是开了 watch_ci 的仓库在平台（GitHub 或 GitLab）上的 CI 没通过');
+    // Only commands: as before.
+    expect(brokenReposNote([byCommand])).toMatch(/^这些命令在目标分支上本身就失败/);
   });
 
   it('read in English without Chinese nor a rerun in a clean worktree', () => {
@@ -290,14 +361,28 @@ describe('the texts of a target branch broken by its CI on the code host (phase 
     expect(brokenRepoLine({ name: 'demo', health: ci })).toBe(
       'demo: on commit abcdef12, the CI on the code host fails: build, test',
     );
+    expect(targetBrokenWhatText(ON_GITHUB)).toEqual({
+      before: 'On commit abcdef12, the CI on GitHub fails: ',
+      checks: LINKED,
+      after: '',
+    });
+    expect(brokenRepoText({ name: 'demo', health: ON_GITHUB }).before).toBe(
+      'demo: on commit abcdef12, the CI on GitHub fails: ',
+    );
+    expect(targetBrokenWhat(ON_GITHUB)).toBe(
+      'On commit abcdef12, the CI on GitHub fails: build, test',
+    );
     const english = [
       targetPhaseLabel('ci'),
       targetBrokenWhat(ci),
       targetBrokenNote('ci'),
       targetOutputLabel('ci'),
-      brokenReposNote(),
+      targetBrokenWhat(ON_GITHUB),
+      targetBrokenNote('ci', 'github'),
+      brokenReposNote([{ health: ci }]),
+      brokenReposNote([{ health: ci }, { health: BROKEN }]),
     ];
     for (const s of english) expect(s).not.toMatch(/[一-鿿]/);
-    for (const s of english.slice(0, 4)) expect(s).not.toMatch(/clean worktree|runs the command/);
+    for (const s of english.slice(0, 6)) expect(s).not.toMatch(/clean worktree|runs the command/);
   });
 });

@@ -5,7 +5,7 @@ import { t } from '../../../src/i18n.js';
 import type { HostPlatform, Repo } from '../../../src/store/types.js';
 import { AgentProblemsPanel } from '../components/AgentProblems.js';
 import { IterationCard } from '../components/IterationCard.js';
-import { Badge, Empty, ErrorBox, Pre } from '../components/ui.js';
+import { Badge, CheckLinks, Empty, ErrorBox, Pre } from '../components/ui.js';
 import { api } from '../lib/api.js';
 import {
   AVAILABILITY_REFRESH_MS,
@@ -70,10 +70,10 @@ import {
   waitingForPr,
 } from '../lib/runs.js';
 import {
-  brokenRepoLine,
   brokenRepos,
   brokenReposNote,
   brokenReposTitle,
+  brokenRepoText,
   targetBrokenSince,
   targetRepairLine,
 } from '../lib/target-health.js';
@@ -207,8 +207,9 @@ export function HomePage({
 
 /**
  * The repos whose target branch is broken by itself now, each with the commit and the command
- * that fails on it, since when, leading to the Repos page, and the requirement the Master filed to
- * fix it: those waiting for a human to accept it first. Nothing when every one's is ok.
+ * that fails on it (or the platform whose CI fails, its failed checks linked there), since when,
+ * leading to the Repos page, and the requirement the Master filed to fix it: those waiting for a
+ * human to accept it first. Nothing when every one's is ok.
  */
 function TargetBrokenPanel(props: {
   repos: readonly RepoView[];
@@ -223,15 +224,21 @@ function TargetBrokenPanel(props: {
     <section className="panel panel-attention targets-broken" aria-live="polite">
       <h2>{brokenReposTitle(broken.length)}</h2>
       <ul className="target-broken-list">
-        {broken.map((repo) => (
-          <li key={repo.repoId} className="target-broken-row">
-            <a href={href.repos}>{brokenRepoLine(repo)}</a>
-            <span className="hint"> {targetBrokenSince(repo.health)}</span>
-            {repo.repair && <TargetRepairNote repair={repo.repair} runs={props.runs} />}
-          </li>
-        ))}
+        {broken.map((repo) => {
+          // Broken by the CI on its code host, the failed checks link there, after the line.
+          const line = brokenRepoText(repo);
+          return (
+            <li key={repo.repoId} className="target-broken-row">
+              <a href={href.repos}>{line.before}</a>
+              <CheckLinks checks={line.checks} />
+              {line.after}
+              <span className="hint"> {targetBrokenSince(repo.health)}</span>
+              {repo.repair && <TargetRepairNote repair={repo.repair} runs={props.runs} />}
+            </li>
+          );
+        })}
       </ul>
-      <p className="hint">{brokenReposNote()}</p>
+      <p className="hint">{brokenReposNote(broken)}</p>
     </section>
   );
 }

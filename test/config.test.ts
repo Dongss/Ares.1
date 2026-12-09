@@ -33,6 +33,7 @@ import {
   budgetPauses,
   childReady,
   chooseStageAgent,
+  ciCheckLink,
   conflictBlocker,
   containerImageProblem,
   deliversByPr,
@@ -106,6 +107,7 @@ import {
   splitUnfinishedRuns,
   stageAgentIds,
   startOrder,
+  TARGET_BROKEN_CHECKS_MAX,
   TARGET_BROKEN_TAIL_MAX,
   TARGET_CI_EVENT,
   TARGET_CI_STATES,
@@ -4902,6 +4904,12 @@ describe('waiting for the target branch to be fixed', () => {
     it('reads a wait for the CI on the code host to pass (phase ci)', () => {
       const ci = { ...data, phase: 'ci', command: 'build、test' };
       expect(targetWaitData(ci)).toEqual(ci);
+      // With the platform and the failed checks, kept since they were recorded.
+      const checks = [{ name: 'build', url: 'https://ci.example/1', conclusion: 'FAILURE' }];
+      const full = { ...ci, platform: 'gitlab', checks };
+      expect(targetWaitData(full)).toEqual(full);
+      // Of another type, they are left out: the wait is read all the same.
+      expect(targetWaitData({ ...ci, platform: 'svn', checks: [{ name: 1 }] })).toEqual(ci);
     });
 
     it('is null when a field is missing or of another type', () => {
@@ -5539,7 +5547,7 @@ describe('targetCiHealthChange', () => {
     events: Parameters<typeof targetCiHealthChange>[2],
     ci: Parameters<typeof targetCiHealthChange>[3],
     watchCi = true,
-  ) => targetCiHealthChange('acme/app', watchCi, events, ci, asIs);
+  ) => targetCiHealthChange('acme/app', { platform: 'github', watchCi }, events, ci, asIs);
 
   it('records nothing for a red CI of a repo that does not watch it', () => {
     expect(change([], red(), false)).toEqual({ change: 'none' });
@@ -5558,26 +5566,57 @@ describe('targetCiHealthChange', () => {
         command: 'lint、test、e2e',
         outputTail:
           'lint: FAILURE https://ci.example/1\ntest: TIMED_OUT\nlint: CANCELLED https://ci.example/3\ne2e',
+        // The platform and each failed check as listed, which the dashboard links.
+        platform: 'github',
+        checks: [lint, test, again, unworded],
       },
     });
   });
 
-  it('masks the output before cutting it', () => {
+  it('records the platform it follows the CI on, and keeps the first checks only', () => {
+    const many = Array.from({ length: TARGET_BROKEN_CHECKS_MAX + 5 }, (_, i) => ({
+      name: `job-${i}`,
+      url: `https://gitlab.example/jobs/${i}`,
+      conclusion: 'failed',
+    }));
+    const result = targetCiHealthChange(
+      'acme/app',
+      { platform: 'gitlab', watchCi: true },
+      [],
+      red('c0ffee', many),
+      asIs,
+    );
+    if (result.change !== 'broken') throw new Error('expected broken');
+    expect(result.data.platform).toBe('gitlab');
+    expect(result.data.checks).toEqual(many.slice(0, TARGET_BROKEN_CHECKS_MAX));
+    // The command still names them all.
+    expect(result.data.command.split('、')).toHaveLength(many.length);
+  });
+
+  it('masks the output before cutting it, and the checks it keeps', () => {
     const secret = 'TOPSECRETVALUE';
     const long = {
       name: 'build',
-      url: null,
+      url: `https://ci.example/${secret}/log`,
       conclusion: `${'a'.repeat(50)}${secret}${'b'.repeat(1990)}`,
     };
     const mask = (text: string) => text.split(secret).join('***');
-    const result = targetCiHealthChange('acme/app', true, [], red('c0ffee', [long]), mask);
+    const result = targetCiHealthChange(
+      'acme/app',
+      { platform: 'github', watchCi: true },
+      [],
+      red('c0ffee', [long]),
+      mask,
+    );
     if (result.change !== 'broken') throw new Error('expected broken');
-    const { outputTail } = result.data;
+    const { outputTail, checks } = result.data;
     expect(outputTail.startsWith('…')).toBe(true);
     expect(outputTail).toHaveLength(TARGET_BROKEN_TAIL_MAX);
     expect(outputTail).toContain('***');
     // Cut first, the end of the value would be left where the mask no longer finds it.
     expect(outputTail).not.toContain('VALUE');
+    expect(checks?.[0]?.url).toBe('https://ci.example/***/log');
+    expect(JSON.stringify(checks)).not.toContain(secret);
   });
 
   it('records a red CI with repeated: true while the repo is broken by another command', () => {
@@ -5589,6 +5628,8 @@ describe('targetCiHealthChange', () => {
         phase: 'ci',
         command: 'lint、test',
         outputTail: 'lint: FAILURE https://ci.example/1\ntest: TIMED_OUT',
+        platform: 'github',
+        checks: [lint, test],
         repeated: true,
       },
     });
@@ -5636,6 +5677,40 @@ describe('targetCiHealthChange', () => {
         since: '2026-12-02T08:00:00.000Z',
       },
     });
+    // Recorded with its platform and checks, the health carries them on to the fix.
+    const kept = broken({
+      phase: 'ci',
+      command: 'lint',
+      commit: 'c0ffee',
+      platform: 'gitlab',
+      checks: [lint],
+    });
+    expect(change([kept], green('beef01'))).toMatchObject({
+      change: 'fixed',
+      broken: { platform: 'gitlab', checks: [lint] },
+    });
+  });
+
+  it('reads the platform and checks of repo.target_broken only when they have their types', () => {
+    const health = (data: Record<string, unknown>) =>
+      targetBranchHealth([broken({ phase: 'ci', command: 'lint', ...data })], 'acme/app');
+    expect(health({ platform: 'github', checks: [lint, test] })).toMatchObject({
+      status: 'broken',
+      platform: 'github',
+      checks: [lint, test],
+    });
+    // Either of another type is left out, the breakage read all the same.
+    for (const bad of [
+      { platform: 'bitbucket', checks: [{ name: 'lint', url: 3, conclusion: 'x' }] },
+      { platform: 1, checks: 'lint' },
+    ]) {
+      const read = health(bad);
+      expect(read).toMatchObject({ status: 'broken', phase: 'ci', command: 'lint' });
+      expect(read).not.toHaveProperty('platform');
+      expect(read).not.toHaveProperty('checks');
+    }
+    // An event recorded before they were kept has neither.
+    expect(Object.keys(health({}))).not.toContain('platform');
   });
 
   it('records nothing when the CI passes on the commit it broke on', () => {
@@ -5710,6 +5785,32 @@ describe('targetCiHealthChange', () => {
       const ciEvents = [broken({ phase: 'ci', command: 'lint' }), fixed({})];
       expect(targetBrokenToRecord(ciEvents, ci)).toBeNull();
     });
+
+    it("keeps phase ci's platform and checks, repeated or not, and adds none to a command", () => {
+      const checks = [{ name: 'lint', url: 'https://ci.example/1', conclusion: 'FAILURE' }];
+      const ci = { ...found, phase: 'ci' as const, command: 'lint', platform: 'github' as const };
+      expect(targetBrokenToRecord([], { ...ci, checks })).toEqual({ ...ci, checks });
+      expect(targetBrokenToRecord([broken({})], { ...ci, checks })).toEqual({
+        ...ci,
+        checks,
+        repeated: true,
+      });
+      expect(Object.keys(targetBrokenToRecord([], found) ?? {})).toEqual(Object.keys(found));
+    });
+  });
+});
+
+describe('ciCheckLink', () => {
+  it('gives web links only', () => {
+    expect(ciCheckLink('https://github.com/me/demo/runs/1')).toBe(
+      'https://github.com/me/demo/runs/1',
+    );
+    expect(ciCheckLink('http://jenkins.local:8080/job/1/')).toBe(
+      'http://jenkins.local:8080/job/1/',
+    );
+    for (const url of [null, '', 'javascript:alert(1)', 'data:text/html,x', 'not a url']) {
+      expect(ciCheckLink(url), String(url)).toBeNull();
+    }
   });
 });
 

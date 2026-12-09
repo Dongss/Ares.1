@@ -49,6 +49,7 @@ import {
   serviceNote,
   sizeText,
   splitPatch,
+  targetWaitChecksText,
   targetWaitNote,
   targetWaitSince,
   targetWaitText,
@@ -890,35 +891,90 @@ describe("waiting for the repo's target branch to be fixed", () => {
   describe('for the CI on the code host (phase ci)', () => {
     const ci: TargetWait = { ...wait, phase: 'ci', command: 'build、test' };
 
-    it('names the failed checks, and says the CI passing on a newer commit lets it go on', () => {
-      expect(targetWaitText(ci)).toBe(
-        '在等目标分支修好：提交 abc1234d 的 CI 检查在平台上失败（build、test）',
+    const checks = [
+      { name: 'build', url: 'https://gitlab.com/me/demo/-/jobs/1', conclusion: 'failed' },
+      { name: 'test', url: null, conclusion: 'failed' },
+    ];
+    /** As recorded since the platform and the failed checks are kept. */
+    const onGitLab: TargetWait = { ...ci, platform: 'gitlab', checks };
+
+    it('names the platform and the failed checks, each linked, never a command of this machine', () => {
+      expect(targetWaitChecksText(onGitLab)).toEqual({
+        before: '在等目标分支修好：GitLab 上的 CI 在提交 abc1234d 上没通过（',
+        checks: [
+          { name: 'build', href: 'https://gitlab.com/me/demo/-/jobs/1' },
+          { name: 'test', href: null },
+        ],
+        after: '）',
+      });
+      // The card, a link as a whole, says it unlinked.
+      expect(targetWaitText(onGitLab)).toBe(
+        '在等目标分支修好：GitLab 上的 CI 在提交 abc1234d 上没通过（build、test）',
       );
-      expect(eventText(event({ ...ci }))).toBe(
-        '在等目标分支修好：提交 abc1234d 的 CI 检查在平台上失败（build、test）。这个 Run 在队列里等，不占名额，不算失败，不消耗重试和重做次数；目标分支修好后自动接着做',
+      // So does the Run's event.
+      expect(eventText(event({ ...onGitLab }))).toBe(
+        '在等目标分支修好：GitLab 上的 CI 在提交 abc1234d 上没通过（build、test）。这个 Run 在队列里等，不占名额，不算失败，不消耗重试和重做次数；目标分支修好后自动接着做',
+      );
+      const note = targetWaitNote('ci', 'gitlab');
+      expect(note).toContain('目标分支的提交在 GitLab 上的 CI 没通过');
+      expect(note).toContain('失败的是 GitLab 上的检查，不是本机的准备命令或检查命令');
+      expect(note).toContain('GitLab 上的 CI 在目标分支更新的提交上通过，就记为修好');
+      expect(targetWaitWayOut('ci', 'gitlab')).toContain('比如 GitLab 上的 CI 只是偶发失败');
+      for (const text of [note, targetWaitText(onGitLab)]) {
+        expect(text).not.toMatch(/再跑这条命令|复核/);
+      }
+    });
+
+    it('says the code host for a wait recorded before the platform and checks were kept', () => {
+      expect(targetWaitChecksText(ci)).toEqual({
+        before: '在等目标分支修好：平台上的 CI 在提交 abc1234d 上没通过（build、test）',
+        checks: [],
+        after: '',
+      });
+      expect(eventText(event({ ...ci }))).toMatch(
+        /^在等目标分支修好：平台上的 CI 在提交 abc1234d 上没通过（build、test）。/,
       );
       const note = targetWaitNote('ci');
       expect(note).toContain('watch_ci');
       expect(note).toContain('平台上的 CI 在目标分支更新的提交上通过，就记为修好');
       expect(note).not.toContain('再跑这条命令');
-      expect(targetWaitWayOut('ci')).toContain('偶发失败');
+      expect(targetWaitWayOut('ci')).toContain('比如平台上的 CI 只是偶发失败');
       expect(targetWaitWayOut('ci')).not.toContain('复核');
-      // The other phases keep their words.
+      // The other phases keep their words, whatever platform is passed.
       expect(targetWaitNote('verify')).toBe(targetWaitNote());
+      expect(targetWaitNote('verify', 'github')).toBe(targetWaitNote());
       expect(targetWaitWayOut('setup')).toBe(targetWaitWayOut());
+      expect(targetWaitChecksText(wait)).toEqual({
+        before: targetWaitText(wait),
+        checks: [],
+        after: '',
+      });
     });
 
     it('in English', () => {
       setLang('en');
       const en = { ...ci, command: 'build, test' };
       expect(targetWaitText(en)).toBe(
-        'Waiting for the target branch to be fixed: the CI checks of commit abc1234d fail on the code host (build, test)',
+        'Waiting for the target branch to be fixed: the CI on the code host fails on commit abc1234d (build, test)',
+      );
+      const lab = { ...onGitLab, command: 'build, test' };
+      expect(targetWaitChecksText(lab)).toMatchObject({
+        before:
+          'Waiting for the target branch to be fixed: the CI on GitLab fails on commit abc1234d (',
+        after: ')',
+      });
+      expect(targetWaitText(lab)).toBe(
+        'Waiting for the target branch to be fixed: the CI on GitLab fails on commit abc1234d (build, test)',
       );
       const texts = [
         targetWaitText(en),
         targetWaitNote('ci'),
         targetWaitWayOut('ci'),
         eventText(event({ ...en })),
+        targetWaitText(lab),
+        targetWaitNote('ci', 'gitlab'),
+        targetWaitWayOut('ci', 'gitlab'),
+        eventText(event({ ...lab })),
       ];
       for (const text of texts) {
         expect(text).not.toMatch(/[一-鿿]/);

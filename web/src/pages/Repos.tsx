@@ -23,6 +23,7 @@ import {
 } from '../components/RepoForms.js';
 import {
   Badge,
+  ChecksTextView,
   Collapsible,
   ConfirmButton,
   Empty,
@@ -67,7 +68,7 @@ import {
   targetBrokenNote,
   targetBrokenSince,
   targetBrokenTitle,
-  targetBrokenWhat,
+  targetBrokenWhatText,
   targetOutputLabel,
 } from '../lib/target-health.js';
 
@@ -264,8 +265,9 @@ function RepoCard(props: {
 
 /**
  * The repo's target branch broken by itself: on which commit, which command of setup or verify
- * (or which CI checks on the code host), since when, what that means, and the end of the
- * command's output (the failed checks' conclusions and links), folded.
+ * (or which CI checks failed on which platform, each linked there when recorded), since when, what
+ * that means, and the end of the command's output (the failed checks' conclusions and links),
+ * folded.
  */
 function TargetBroken({ health }: { health: BrokenTarget }) {
   // How long it has lasted goes on counting between events.
@@ -273,9 +275,11 @@ function TargetBroken({ health }: { health: BrokenTarget }) {
   return (
     <div className="target-broken" role="status">
       <div className="target-broken-title">{targetBrokenTitle()}</div>
-      <div>{targetBrokenWhat(health)}</div>
+      <div>
+        <ChecksTextView text={targetBrokenWhatText(health)} />
+      </div>
       <div className="target-broken-since">{targetBrokenSince(health)}</div>
-      <p className="hint">{targetBrokenNote(health.phase)}</p>
+      <p className="hint">{targetBrokenNote(health.phase, health.platform)}</p>
       {health.outputTail.trim() !== '' && (
         <Collapsible title={targetOutputLabel(health.phase)}>
           <Pre>{health.outputTail}</Pre>

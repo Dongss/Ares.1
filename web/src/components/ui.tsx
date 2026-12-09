@@ -1,7 +1,8 @@
-import { type ReactNode, useState } from 'react';
-import { t } from '../../../src/i18n.js';
+import { Fragment, type ReactNode, useState } from 'react';
+import { listSep, t } from '../../../src/i18n.js';
 import type { TemplateProblem } from '../lib/config.js';
 import type { Tone } from '../lib/format.js';
+import type { CheckLink, ChecksText } from '../lib/target-ci.js';
 
 export function Badge({ tone, children }: { tone: Tone; children: ReactNode }) {
   return <span className={`badge badge-${tone}`}>{children}</span>;
@@ -100,6 +101,41 @@ export function ProgressBar(props: { percent: number; tone: Tone; label: string 
 /** Preformatted text that can get long: scrolls instead of growing forever. */
 export function Pre({ children, className }: { children: ReactNode; className?: string }) {
   return <pre className={`pre ${className ?? ''}`}>{children}</pre>;
+}
+
+/**
+ * Failed CI checks by name, joined as the language joins a list, each a link to where to see it
+ * on the code host (opened in a new tab) when it has one fit to open.
+ */
+export function CheckLinks({ checks }: { checks: readonly CheckLink[] }) {
+  return (
+    <>
+      {checks.map((check, i) => (
+        // A name alone may repeat: two jobs can fail under the same name, with their own links.
+        <Fragment key={`${check.name}\n${check.href ?? ''}`}>
+          {i > 0 && listSep()}
+          {check.href ? (
+            <a href={check.href} target="_blank" rel="noreferrer">
+              {check.name}
+            </a>
+          ) : (
+            check.name
+          )}
+        </Fragment>
+      ))}
+    </>
+  );
+}
+
+/** A text naming failed CI checks (`ChecksText`), the checks linked (`CheckLinks`). */
+export function ChecksTextView({ text }: { text: ChecksText }) {
+  return (
+    <>
+      {text.before}
+      <CheckLinks checks={text.checks} />
+      {text.after}
+    </>
+  );
 }
 
 /** The problems of the templates a repo keeps (`repoTemplateProblems`), each after its file. */

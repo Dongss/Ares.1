@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
 import { t } from '../../../src/i18n.js';
 import type { EventRow } from '../../../src/store/types.js';
-import { Badge, Collapsible, Empty, ErrorBox, Pre } from '../components/ui.js';
+import { Badge, CheckLinks, Collapsible, Empty, ErrorBox, Pre } from '../components/ui.js';
 import { api } from '../lib/api.js';
 import {
   type EventPages,
+  globalEventChecks,
   globalEventDetail,
   globalEventLink,
   globalEventText,
@@ -14,6 +15,7 @@ import {
 } from '../lib/events.js';
 import { formatTime } from '../lib/format.js';
 import { useAction, useReloadOn, useResource } from '../lib/hooks.js';
+import { failedChecksTitle } from '../lib/target-ci.js';
 
 /** Events per request, the newest page and each older one. */
 const PAGE = 200;
@@ -97,6 +99,7 @@ function EventLine({ event }: { event: EventRow }) {
   const link = globalEventLink(event);
   const data = Object.keys(event.data).length > 0 ? JSON.stringify(event.data) : '';
   const detail = globalEventDetail(event);
+  const checks = globalEventChecks(event);
   return (
     <tr className={`event-${tone}`}>
       <td className="muted" title={event.ts}>
@@ -117,6 +120,13 @@ function EventLine({ event }: { event: EventRow }) {
                 <a href={link.href}>{link.label}</a>
               </>
             )}
+          </div>
+        )}
+        {text !== null && checks && (
+          // The failed CI checks, each linked to where to see it on the code host.
+          <div className="event-checks">
+            {failedChecksTitle()}
+            <CheckLinks checks={checks} />
           </div>
         )}
         {text !== null && detail && (

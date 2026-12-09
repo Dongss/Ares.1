@@ -44,6 +44,7 @@ import {
   type TargetRepairClosedEventData,
   type TargetRepairFiledEventData,
   targetBrokenStart,
+  targetCiDetails,
   targetFixedOf,
   targetRepairDue,
   targetRepairObsolete,
@@ -1051,6 +1052,7 @@ export class LocalBacklog {
         source: 'backlog',
         proposalId: p.id,
         auto,
+        ...targetCiDetails(basis),
       };
       store.event(null, TARGET_REPAIR_FILED_EVENT, { ...filed });
     });

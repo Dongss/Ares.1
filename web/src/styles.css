@@ -1309,6 +1309,11 @@ textarea:focus {
 .global-events .event-text a {
   white-space: nowrap;
 }
+/* the failed CI checks under an event's text, each linked to the code host */
+.event-checks {
+  margin-bottom: 2px;
+  color: var(--text-2);
+}
 .events-more {
   display: flex;
   justify-content: center;

@@ -2,7 +2,9 @@ import {
   TARGET_CI_EVENT,
   TARGET_REPAIR_CLOSED_EVENT,
   TARGET_REPAIR_FILED_EVENT,
+  type TargetCiCheck,
   targetCiData,
+  targetCiDetailsData,
   targetRepairClosedData,
   targetRepairFiledData,
 } from '../../../src/config/flow.js';
@@ -14,6 +16,7 @@ import {
   hostName,
   hostShort,
   LOGIN_FAILURE_NOTIFY_AFTER,
+  targetCiName,
   zhRemote,
 } from '../../../src/notify/notice.js';
 import { type EventRow, TARGET_BROKEN_PHASES } from '../../../src/store/types.js';
@@ -30,6 +33,7 @@ import {
 import { fallbackAgentText } from './issues.js';
 import { href } from './router.js';
 import { leftoverServiceKilledText } from './runs.js';
+import { type CheckLink, checkLinks } from './target-ci.js';
 import { targetPhaseLabel } from './target-health.js';
 
 // The Events page: events the Master records outside any Run (restarts, pruned logs, a restored
@@ -1141,10 +1145,12 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
         ? t({ zh: `在它的提交 ${shortSha(commit)} 上`, en: ` on its commit ${shortSha(commit)}` })
         : t({ zh: '在它上面', en: '' });
       if (phase === 'ci') {
+        // Named by the platform it ran on when the event says, never as a command run here.
+        const ci = targetCiName(d.platform);
         const checks = command ? t({ zh: `（${command}）`, en: ` (${command})` }) : '';
         return t({
-          zh: `${branchOf(event)}本身就坏了：${on}，${label}失败了${checks}；平台上的 CI 在更新的提交上通过，就记为修好`,
-          en: `${capitalize(branchOf(event))} is broken by itself: its CI fails on the code host${on}${checks}; once that CI passes on a newer commit, the branch is recorded fixed`,
+          zh: `${branchOf(event)}本身就坏了：${on}，${ci} 没通过${checks}，不是本机的命令失败；${ci} 在更新的提交上通过，就记为修好`,
+          en: `${capitalize(branchOf(event))} is broken by itself: ${ci} fails${on}${checks}, no command of this machine; once ${ci} passes on a newer commit, the branch is recorded fixed`,
         });
       }
       // Spaced off the Chinese word that follows when it ends with the command.
@@ -1179,9 +1185,10 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
           : '';
       // Broken by the CI on the code host: that CI passing tells it fixed.
       if (d.phase === 'ci') {
+        const ci = targetCiName(d.platform);
         return t({
-          zh: `${branchOf(event)}修好了：平台上的 CI ${on}通过了${lasted}`,
-          en: `${capitalize(branchOf(event))} is fixed: the CI on the code host passes${on}${lasted}`,
+          zh: `${branchOf(event)}修好了：${ci} ${on}通过了${lasted}`,
+          en: `${capitalize(branchOf(event))} is fixed: ${ci} passes${on}${lasted}`,
         });
       }
       return t({
@@ -1202,11 +1209,12 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
       }
       const label = targetPhaseLabel(filed.phase);
       const sha = shortSha(filed.commit);
+      const ci = targetCiName(filed.platform);
       const failing =
         filed.phase === 'ci'
           ? t({
-              zh: `${label}失败：${filed.command}`,
-              en: `its CI fails on the code host: ${filed.command}`,
+              zh: `${ci} 没通过：${filed.command}`,
+              en: `${ci} fails: ${filed.command}`,
             })
           : t({
               zh: `${label} \`${filed.command}\` 失败`,
@@ -1477,13 +1485,35 @@ export function globalEventTone(event: GlobalEvent): Tone {
 /**
  * The output the Events page shows folded under the event's text, trimmed: its `detail`, or the
  * end of the output of the command that broke a repo's target branch (`repo.target_broken`'s
- * `outputTail`); '' when there is none.
+ * `outputTail`); '' when there is none. Broken by the CI with its failed checks recorded, those
+ * are listed and linked instead (`globalEventChecks`): the output only says them again.
  */
 export function globalEventDetail(event: GlobalEvent): string {
   const detail = str(event.data.detail)?.trim();
   if (detail) return detail;
-  if (event.type === 'repo.target_broken') return str(event.data.outputTail)?.trim() ?? '';
+  if (event.type === 'repo.target_broken' && !globalEventChecks(event)) {
+    return str(event.data.outputTail)?.trim() ?? '';
+  }
   return '';
+}
+
+/**
+ * The failed CI checks the Events page lists under an event's text, each linked to where to see
+ * it on the code host when it can be (`checkLinks`): those that broke a repo's target branch
+ * (`repo.target_broken` and `repo.target_repair_filed` of phase ci, as recorded since the checks
+ * were kept) and those the latest read of its CI found failed (`repo.target_ci`). null for none.
+ */
+export function globalEventChecks(event: GlobalEvent): CheckLink[] | null {
+  let checks: readonly TargetCiCheck[] = [];
+  if (event.type === TARGET_CI_EVENT) {
+    checks = targetCiData(event.data)?.failed ?? [];
+  } else if (
+    (event.type === 'repo.target_broken' || event.type === TARGET_REPAIR_FILED_EVENT) &&
+    event.data.phase === 'ci'
+  ) {
+    checks = targetCiDetailsData(event.data).checks ?? [];
+  }
+  return checks.length > 0 ? checkLinks(checks) : null;
 }
 
 /** A link from an event to where to see more about it. */

@@ -1910,16 +1910,25 @@ gitlab:
       await t.master.gitlabIssues.poll();
       const [broken, ...more] = healthEvents(t, 'repo.target_broken');
       expect(more).toEqual([]);
+      // GitLab named as the platform, and the failed job linked there.
+      const checks = [
+        { name: 'test', url: 'https://gitlab.com/grp/sub/demo/-/jobs/test', conclusion: 'failed' },
+      ];
       expect(broken?.data).toEqual({
         repo: 'demo',
         commit: red,
         phase: 'ci',
         command: 'test',
         outputTail: 'test: failed https://gitlab.com/grp/sub/demo/-/jobs/test',
+        platform: 'gitlab',
+        checks,
       });
       if (!broken) throw new Error('not broken');
+      expect(noticeFor(broken, undefined)?.title).toBe('目标分支在 GitLab 上的 CI 没通过：demo');
       await waitFor(() => gl.issues.size === 1, 'the issue to fix main');
       expect(parseTargetRepair(gl.get(1).body)).toEqual({ brokenAt: broken.ts, commit: red });
+      const [filed] = store.listGlobalEventsOfType('repo.target_repair_filed');
+      expect(filed?.data).toMatchObject({ source: 'gitlab', platform: 'gitlab', checks });
 
       gl.add({ title: '加 feature', labels: [LABELS.ready] });
       await t.master.gitlabIssues.poll();
@@ -1929,7 +1938,15 @@ gitlab:
         () => store.listEvents(run.id).some((e) => e.type === 'run.waiting_target'),
         'the Run to wait for main',
       );
-      const wait = { repo: 'demo', commit: red, phase: 'ci', command: 'test', since: broken.ts };
+      const wait = {
+        repo: 'demo',
+        commit: red,
+        phase: 'ci',
+        command: 'test',
+        since: broken.ts,
+        platform: 'gitlab',
+        checks,
+      };
       expect(engine.waitingForTarget(store.getRun(run.id))).toEqual(wait);
       expect(store.getRun(run.id).status).toBe('queued');
       expect(await listedWait(t, run.id)).toEqual(wait);
@@ -1941,9 +1958,18 @@ gitlab:
       gl.setCommitChecks(green, [job('build', 'success'), job('test', 'success')]);
       await t.master.gitlabIssues.poll();
       expect(gl.pushes.at(-1)).toBe(green);
-      expect(healthEvents(t, 'repo.target_fixed').map((e) => e.data)).toEqual([
-        { repo: 'demo', commit: green, phase: 'ci', brokenAt: broken.ts, waiting: 1 },
+      const fixed = healthEvents(t, 'repo.target_fixed');
+      expect(fixed.map((e) => e.data)).toEqual([
+        {
+          repo: 'demo',
+          commit: green,
+          phase: 'ci',
+          platform: 'gitlab',
+          brokenAt: broken.ts,
+          waiting: 1,
+        },
       ]);
+      expect(fixed[0] && noticeFor(fixed[0], undefined)?.body).toContain('GitLab 上的 CI 在新提交');
       await t.waitStatus(run.id, 'waiting_approval');
       expect(await listedWait(t, run.id)).toBeNull();
       await waitFor(() => gl.get(1).state === 'closed', 'the issue to fix main closed');

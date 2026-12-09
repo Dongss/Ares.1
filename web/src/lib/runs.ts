@@ -36,7 +36,13 @@ import {
   verdictLabel,
 } from '../../../src/engine/discussion.js';
 import { join, t, zhAfter } from '../../../src/i18n.js';
-import { enRemote, eventHost, zhRemote } from '../../../src/notify/notice.js';
+import {
+  enRemote,
+  eventHost,
+  targetCiHost,
+  targetCiName,
+  zhRemote,
+} from '../../../src/notify/notice.js';
 import {
   type AssessmentEntry,
   DIFFICULTIES,
@@ -66,6 +72,7 @@ import {
   type Tone,
 } from './format.js';
 import { platformName } from './issues.js';
+import { type ChecksText, checksPlain, checksText } from './target-ci.js';
 import { targetPhaseLabel } from './target-health.js';
 
 export interface HomeGroups {
@@ -815,21 +822,39 @@ export function conflictWaitText(wait: ConflictWait): string {
  * 「在等目标分支修好：提交 abc12345 上的检查命令 `npm test` 本身就失败」: why a queued Run waits
  * when `waitingForTarget` (or its `run.waiting_target` event says): its repo's target branch is
  * broken by itself, on this commit, by this setup or verify command, or by these CI checks on the
- * code host (phase ci).
+ * code host (phase ci): 「在等目标分支修好：GitHub 上的 CI 在提交 abc12345 上没通过（build、
+ * test）」, the platform named when the wait says (`targetCiName`), the checks each linked when it
+ * has them (`ChecksText`).
  */
-export function targetWaitText(wait: Pick<TargetWait, 'commit' | 'phase' | 'command'>): string {
+export function targetWaitChecksText(
+  wait: Pick<TargetWait, 'commit' | 'phase' | 'command' | 'platform' | 'checks'>,
+): ChecksText {
   const commit = shortSha(wait.commit);
   if (wait.phase === 'ci') {
-    return t({
-      zh: `在等目标分支修好：提交 ${commit} 的 CI 检查在平台上失败（${wait.command}）`,
-      en: `Waiting for the target branch to be fixed: the CI checks of commit ${commit} fail on the code host (${wait.command})`,
-    });
+    const ci = targetCiName(wait.platform);
+    return checksText(
+      (names) =>
+        t({
+          zh: `在等目标分支修好：${ci} 在提交 ${commit} 上没通过（${names}）`,
+          en: `Waiting for the target branch to be fixed: ${ci} fails on commit ${commit} (${names})`,
+        }),
+      wait.command,
+      wait.checks,
+    );
   }
   const phase = targetPhaseLabel(wait.phase);
-  return t({
+  const before = t({
     zh: `在等目标分支修好：提交 ${commit} 上的${phase} \`${wait.command}\` 本身就失败`,
     en: `Waiting for the target branch to be fixed: the ${phase} \`${wait.command}\` fails by itself on commit ${commit}`,
   });
+  return { before, checks: [], after: '' };
+}
+
+/** `targetWaitChecksText` as plain text: on the queued Run's card, which is a link as a whole. */
+export function targetWaitText(
+  wait: Pick<TargetWait, 'commit' | 'phase' | 'command' | 'platform' | 'checks'>,
+): string {
+  return checksPlain(targetWaitChecksText(wait));
 }
 
 /**
@@ -853,13 +878,22 @@ export function targetWaitSince(
  * ways out of it: it goes on by itself once the branch is found fixed; pausing and resuming lets
  * it through once, without waiting, in case the branch was found broken wrongly; cancelling works
  * as for any Run. Broken by the CI on the code host (`phase` ci), it is fixed once that CI passes
- * on a newer commit, nothing being run here.
+ * on a newer commit, nothing being run here; the platform is named when the wait says
+ * (`platform`).
  */
-export function targetWaitNote(phase?: TargetBrokenPhase): string {
+export function targetWaitNote(phase?: TargetBrokenPhase, platform?: HostPlatform): string {
   if (phase === 'ci') {
+    if (!platform) {
+      return t({
+        zh: '这个仓库开了 watch_ci，目标分支的提交在平台上的 CI 检查失败，记为目标分支本身坏了；现在开工，这个 Run 也是在坏了的目标分支上做，白白花钱。所以它在队列里等，不占名额，不算失败，也不消耗重试和重做次数。平台上的 CI 在目标分支更新的提交上通过，就记为修好，这个 Run 自动接着做。',
+        en: 'This repo has watch_ci on, and the CI checks of a commit of its target branch fail on the code host, so the branch counts as broken by itself; started now, this Run would work on a broken branch and spend money for nothing. So it waits in the queue, taking no place: this is not a failure, and no retry or redo is used up. Once the CI on the code host passes on a newer commit of the target branch, the branch is recorded fixed and this Run goes on by itself.',
+      });
+    }
+    const ci = targetCiName(platform);
+    const host = targetCiHost(platform);
     return t({
-      zh: '这个仓库开了 watch_ci，目标分支的提交在平台上的 CI 检查失败，记为目标分支本身坏了；现在开工，这个 Run 也是在坏了的目标分支上做，白白花钱。所以它在队列里等，不占名额，不算失败，也不消耗重试和重做次数。平台上的 CI 在目标分支更新的提交上通过，就记为修好，这个 Run 自动接着做。',
-      en: 'This repo has watch_ci on, and the CI checks of a commit of its target branch fail on the code host, so the branch counts as broken by itself; started now, this Run would work on a broken branch and spend money for nothing. So it waits in the queue, taking no place: this is not a failure, and no retry or redo is used up. Once the CI on the code host passes on a newer commit of the target branch, the branch is recorded fixed and this Run goes on by itself.',
+      zh: `这个仓库开了 watch_ci，目标分支的提交在${zhAfter(ci)} 没通过，记为目标分支本身坏了；现在开工，这个 Run 也是在坏了的目标分支上做，白白花钱。失败的是 ${host} 上的检查，不是本机的准备命令或检查命令，到 ${host} 上看它们。这个 Run 在队列里等，不占名额，不算失败，也不消耗重试和重做次数。${ci} 在目标分支更新的提交上通过，就记为修好，这个 Run 自动接着做。`,
+      en: `This repo has watch_ci on, and ${ci} fails on a commit of its target branch, so the branch counts as broken by itself; started now, this Run would work on a broken branch and spend money for nothing. What failed are checks on ${host}, not a setup or verify command of this machine: see them there. This Run waits in the queue, taking no place: this is not a failure, and no retry or redo is used up. Once ${ci} passes on a newer commit of the target branch, the branch is recorded fixed and this Run goes on by itself.`,
     });
   }
   return t({
@@ -871,13 +905,15 @@ export function targetWaitNote(phase?: TargetBrokenPhase): string {
 /**
  * The ways out of a wait for the target branch to be fixed: pausing and resuming lets the Run
  * through once (`targetWaitLifted`), in case the recheck that found the branch broken was wrong,
- * or (`phase` ci) the CI on the code host failed by chance; cancelling works as for any Run.
+ * or (`phase` ci) the CI on the code host (named when the wait says: `platform`) failed by
+ * chance; cancelling works as for any Run.
  */
-export function targetWaitWayOut(phase?: TargetBrokenPhase): string {
+export function targetWaitWayOut(phase?: TargetBrokenPhase, platform?: HostPlatform): string {
   if (phase === 'ci') {
+    const ci = targetCiName(platform);
     return t({
-      zh: '觉得目标分支其实没坏（比如平台上的 CI 只是偶发失败）：暂停再继续，可以让这个 Run 不等、接着做。不想做了就终止，照常生效。',
-      en: 'If you think the target branch is not really broken (the CI on the code host may have failed by chance, say), pause and resume the Run: it is let through to go on without waiting. To stop it, cancel it as any Run.',
+      zh: `觉得目标分支其实没坏（比如${zhAfter(ci)} 只是偶发失败）：暂停再继续，可以让这个 Run 不等、接着做。不想做了就终止，照常生效。`,
+      en: `If you think the target branch is not really broken (${ci} may have failed by chance, say), pause and resume the Run: it is let through to go on without waiting. To stop it, cancel it as any Run.`,
     });
   }
   return t({

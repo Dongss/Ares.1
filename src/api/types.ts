@@ -2,7 +2,7 @@
 // Type declarations only: the dashboard imports this file, so it must not pull in Node modules.
 
 import type { AgentEvent } from '../adapters/types.js';
-import type { TargetCi, TargetHealth, TargetRepairState } from '../config/flow.js';
+import type { TargetCi, TargetCiCheck, TargetHealth, TargetRepairState } from '../config/flow.js';
 import type {
   AgentConfig,
   AgentEntry,
@@ -631,6 +631,16 @@ export interface TargetWait {
   command: string;
   /** When the target branch was found broken (ISO): the time of that `repo.target_broken`. */
   since: string;
+  /**
+   * For phase ci, when that `repo.target_broken` has it: the code host whose CI failed. Absent on
+   * events recorded before it was kept, and for setup and verify.
+   */
+  platform?: HostPlatform;
+  /**
+   * For phase ci, when that `repo.target_broken` has them: the failed checks, each with its link
+   * (masked when recorded; the dashboard opens only http and https ones) and conclusion.
+   */
+  checks?: TargetCiCheck[];
 }
 
 /** Where a Run's worktree and branch are and whether they are still there. */

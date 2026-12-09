@@ -5024,6 +5024,10 @@ stages:
   });
 
   describe('main broken and fixed by its CI on the code host, as the bridge records it', () => {
+    const CI_CHECKS = [
+      { name: 'build', url: 'https://ci.example/1', conclusion: 'FAILURE' },
+      { name: 'test', url: null, conclusion: 'FAILURE' },
+    ];
     /** What the bridge records when main's CI fails on `commit` (`targetCiHealthChange`). */
     const redCi = (commit: string) => ({
       repo: 'demo',
@@ -5031,6 +5035,8 @@ stages:
       phase: 'ci' as const,
       command: 'build、test',
       outputTail: 'build: FAILURE https://ci.example/1\ntest: FAILURE',
+      platform: 'gitlab' as const,
+      checks: CI_CHECKS,
     });
     /** main's health now, broken. */
     const brokenNow = (t: Harness) => {
@@ -5053,12 +5059,15 @@ stages:
       expect(brokenEvents(t)).toHaveLength(1);
 
       const run = t.run();
+      // The platform and the failed checks go on to the Run's wait, which the dashboard links.
       const wait = {
         repo: 'demo',
         commit: head,
         phase: 'ci',
         command: 'build、test',
         since: broken.ts,
+        platform: 'gitlab',
+        checks: CI_CHECKS,
       };
       expect(store.getRun(run.id).status).toBe('queued');
       expect(engine.waitingForTarget(store.getRun(run.id))).toEqual(wait);
@@ -5071,7 +5080,14 @@ stages:
       const fixed = commitOnMain(t.repoDir, 'other.txt', 'other\n');
       expect(await engine.recordTargetFixedFromCi('demo', fixed, brokenNow(t))).toBe(true);
       expect(fixedEvents(t).map((e) => e.data)).toEqual([
-        { repo: 'demo', commit: fixed, brokenAt: broken.ts, phase: 'ci', waiting: 1 },
+        {
+          repo: 'demo',
+          commit: fixed,
+          brokenAt: broken.ts,
+          phase: 'ci',
+          platform: 'gitlab',
+          waiting: 1,
+        },
       ]);
       expect(health(t)).toEqual({ status: 'ok' });
       const waiting = await t.waitStatus(run.id, 'waiting_approval');

@@ -30,7 +30,15 @@ import type {
 import { AgentOutput } from '../components/AgentOutput.js';
 import { DiffPanel } from '../components/DiffPanel.js';
 import { FlowChart } from '../components/FlowChart.js';
-import { Badge, Collapsible, ConfirmButton, Empty, ErrorBox, Pre } from '../components/ui.js';
+import {
+  Badge,
+  ChecksTextView,
+  Collapsible,
+  ConfirmButton,
+  Empty,
+  ErrorBox,
+  Pre,
+} from '../components/ui.js';
 import { api, urls } from '../lib/api.js';
 import { newBudget, suggestedBudget } from '../lib/budget.js';
 import { repoSourceOf } from '../lib/config.js';
@@ -93,9 +101,9 @@ import {
   serviceLogText,
   serviceNote,
   sizeText,
+  targetWaitChecksText,
   targetWaitNote,
   targetWaitSince,
-  targetWaitText,
   targetWaitWayOut,
   unreachableBackoffText,
   untrustedIssueText,
@@ -625,20 +633,23 @@ function ConflictWaitPanel({ wait }: { wait: ConflictWait }) {
 
 /**
  * A queued Run that does not start while its repo's target branch is broken by itself
- * (`RunDetail.waitingForTarget`): the commit and the command that fail, whose target branch and
- * since when, leading to the Repos page, what the wait means and the ways out of it.
+ * (`RunDetail.waitingForTarget`): the commit and the command that fail (or the platform whose CI
+ * fails, the failed checks linked there), whose target branch and since when, leading to the
+ * Repos page, what the wait means and the ways out of it.
  */
 function TargetWaitPanel({ wait }: { wait: TargetWait }) {
   // How long the branch has been broken goes on counting between events.
   useTick(30_000);
   return (
     <div className="panel target-wait">
-      <h2>{targetWaitText(wait)}</h2>
+      <h2>
+        <ChecksTextView text={targetWaitChecksText(wait)} />
+      </h2>
       <p>
         <a href={href.repos}>{targetWaitSince(wait)}</a>
       </p>
-      <p>{targetWaitNote(wait.phase)}</p>
-      <p className="hint">{targetWaitWayOut(wait.phase)}</p>
+      <p>{targetWaitNote(wait.phase, wait.platform)}</p>
+      <p className="hint">{targetWaitWayOut(wait.phase, wait.platform)}</p>
     </div>
   );
 }

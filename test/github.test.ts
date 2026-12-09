@@ -5792,6 +5792,11 @@ describe('issues: the CI of the target branch on GitHub', () => {
       await t.master.issues.poll();
       const [broken, ...more] = healthEvents(t, 'repo.target_broken');
       expect(more).toEqual([]);
+      // The platform and the failed checks, masked, which the dashboard and the notices link.
+      const checks = [
+        { name: 'test', url: 'https://github.com/me/demo/runs/test', conclusion: 'FAILURE' },
+        { name: 'deploy', url: 'https://ci.example/***/log', conclusion: 'FAILURE' },
+      ];
       expect(broken?.data).toEqual({
         repo: 'demo',
         commit: red,
@@ -5799,12 +5804,21 @@ describe('issues: the CI of the target branch on GitHub', () => {
         command: 'test、deploy',
         outputTail:
           'test: FAILURE https://github.com/me/demo/runs/test\ndeploy: FAILURE https://ci.example/***/log',
+        platform: 'github',
+        checks,
       });
       if (!broken) throw new Error('not broken');
       // The requirement to fix it is filed at once; under no auto-accept it waits for a human.
       await waitFor(() => gh.issues.size === 1, 'the issue to fix main');
       expect(parseTargetRepair(gh.get(1).body)).toEqual({ brokenAt: broken.ts, commit: red });
       expect(gh.get(1).body).not.toContain(secret);
+      // Filed with them too: its notification names GitHub and links the checks.
+      const [filed] = store.listGlobalEventsOfType('repo.target_repair_filed');
+      expect(filed?.data).toMatchObject({ phase: 'ci', auto: false, platform: 'github', checks });
+      const notice = filed && noticeFor(filed, undefined);
+      expect(notice?.body).toContain('demo 的目标分支在 GitHub 上的 CI 没通过：test、deploy');
+      expect(notice?.body).toContain('test（https://github.com/me/demo/runs/test）');
+      expect(notice?.body).not.toContain(secret);
 
       // A Run taken meanwhile waits for main, on the CI.
       gh.add({ title: '加 feature', labels: [LABELS.ready] });
@@ -5821,10 +5835,15 @@ describe('issues: the CI of the target branch on GitHub', () => {
         phase: 'ci',
         command: 'test、deploy',
         since: broken.ts,
+        platform: 'github',
+        checks,
       };
       expect(engine.waitingForTarget(store.getRun(run.id))).toEqual(wait);
       expect(store.getRun(run.id).status).toBe('queued');
       expect(await listedWait(t, run.id)).toEqual(wait);
+      // The wait recorded on the Run keeps them, which its page reads back.
+      const waited = store.listEvents(run.id).find((e) => e.type === 'run.waiting_target');
+      expect(waited?.data).toEqual(wait);
       // Read again, still red: nothing more recorded, the Run still waits.
       await t.master.issues.poll();
       expect(healthEvents(t, 'repo.target_broken')).toHaveLength(1);
@@ -5842,7 +5861,14 @@ describe('issues: the CI of the target branch on GitHub', () => {
       gh.setCommitChecks(green, [passing('lint'), passing('test'), passing('deploy')]);
       await t.master.issues.poll();
       expect(healthEvents(t, 'repo.target_fixed').map((e) => e.data)).toEqual([
-        { repo: 'demo', commit: green, phase: 'ci', brokenAt: broken.ts, waiting: 1 },
+        {
+          repo: 'demo',
+          commit: green,
+          phase: 'ci',
+          platform: 'github',
+          brokenAt: broken.ts,
+          waiting: 1,
+        },
       ]);
       await t.waitStatus(run.id, 'waiting_approval');
       expect(engine.waitingForTarget(store.getRun(run.id))).toBeNull();

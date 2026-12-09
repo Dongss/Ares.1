@@ -1207,38 +1207,109 @@ describe('a target branch broken by itself', () => {
     const ciBroken = (data: Record<string, unknown> = {}) =>
       broken({ phase: 'ci', command: 'build、test', outputTail: CI_OUTPUT, ...data });
 
-    it('is told with the failed checks, and that their CI passing fixes it', () => {
-      expect(noticeFor(ciBroken(), undefined)).toEqual({
+    const CHECKS = [
+      { name: 'build', url: 'https://github.com/me/demo/runs/1', conclusion: 'FAILURE' },
+      { name: 'test', url: 'https://github.com/me/demo/runs/2', conclusion: 'FAILURE' },
+    ];
+    const onGitHub = (data: Record<string, unknown> = {}) =>
+      ciBroken({ platform: 'github', checks: CHECKS, ...data });
+
+    it('is titled and opened as its CI failing on the platform, with the checks linked', () => {
+      expect(noticeFor(onGitHub(), undefined)).toEqual({
         kind: 'target',
-        title: '目标分支坏了：demo',
-        body: 'demo 的目标分支在提交 abc12345 上本身就坏了：平台上的 CI 检查失败了（build、test）。修好之前，这个仓库的 Run 停下来等它修好，不算失败，也不消耗重做次数。Master 会建一条修复需求交给 Agent 去修，它的 Run 不用等，排在最前。平台上的 CI 在目标分支更新的提交上通过后，Master 再通知你，等着的 Run 随后自动接着做。',
+        title: '目标分支在 GitHub 上的 CI 没通过：demo',
+        body: 'demo 的目标分支在 GitHub 上的 CI 没通过：build、test（提交 abc12345）。去 GitHub 上看失败的检查：build（https://github.com/me/demo/runs/1）、test（https://github.com/me/demo/runs/2）。修好之前，这个仓库的 Run 停下来等它修好，不算失败，也不消耗重做次数。Master 会建一条修复需求交给 Agent 去修，它的 Run 不用等，排在最前。GitHub 上的 CI 在目标分支更新的提交上通过后，Master 再通知你，等着的 Run 随后自动接着做。',
         runId: null,
         about: 'repos',
       });
-      const body = noticeFor(ciBroken(), undefined)?.body ?? '';
-      expect(body).not.toContain('重跑');
-      expect(body).not.toContain('再跑这条命令');
-      expect(noticeFor(ciBroken({ repeated: true }), undefined)).toBeNull();
-      expect(noticeFor(fixed({ phase: 'ci' }), undefined)?.body).toBe(
-        '从 2026-12-02 21:25 到 2026-12-02 23:46，目标分支坏了 2 小时 21 分钟；平台上的 CI 在新提交 fedcba98 上通过了，等着它修好的 2 个 Run 自动接着做',
+      const body = noticeFor(onGitHub(), undefined)?.body ?? '';
+      // No command of this machine to run.
+      expect(body).not.toMatch(/重跑|再跑这条命令|准备命令|检查命令/);
+      expect(noticeFor(onGitHub({ repeated: true }), undefined)).toBeNull();
+      expect(noticeFor(fixed({ phase: 'ci', platform: 'github' }), undefined)?.body).toBe(
+        '从 2026-12-02 21:25 到 2026-12-02 23:46，目标分支坏了 2 小时 21 分钟；GitHub 上的 CI 在新提交 fedcba98 上通过了，等着它修好的 2 个 Run 自动接着做',
+      );
+    });
+
+    it('names GitLab for a pipeline that failed there', () => {
+      const lab = noticeFor(
+        ciBroken({
+          platform: 'gitlab',
+          checks: [
+            { name: 'test', url: 'https://gitlab.com/me/demo/-/jobs/9', conclusion: 'failed' },
+          ],
+        }),
+        undefined,
+      );
+      expect(lab?.title).toBe('目标分支在 GitLab 上的 CI 没通过：demo');
+      expect(lab?.body).toContain(
+        '去 GitLab 上看失败的检查：test（https://gitlab.com/me/demo/-/jobs/9）。',
+      );
+      expect(noticeFor(fixed({ phase: 'ci', platform: 'gitlab' }), undefined)?.body).toContain(
+        'GitLab 上的 CI 在新提交 fedcba98 上通过了',
+      );
+    });
+
+    it('links only web pages, a few of them, and says how many more', () => {
+      const many = Array.from({ length: 8 }, (_, i) => ({
+        name: `job-${i}`,
+        url: `https://ci.example/${i}`,
+        conclusion: 'FAILURE',
+      }));
+      const unlinked = [
+        { name: 'lint', url: null, conclusion: 'FAILURE' },
+        { name: 'evil', url: 'javascript:alert(1)', conclusion: 'FAILURE' },
+      ];
+      const body = noticeFor(onGitHub({ checks: [...unlinked, ...many] }), undefined)?.body ?? '';
+      expect(body).toContain('job-4（https://ci.example/4），还有 3 个。');
+      expect(body).not.toContain('job-5（');
+      expect(body).not.toContain('javascript:');
+      expect(body).not.toContain('lint（');
+      // No link at all: no sentence of links.
+      expect(noticeFor(onGitHub({ checks: unlinked }), undefined)?.body).not.toContain('去 GitHub');
+    });
+
+    it('says the code host for an event recorded before the platform and checks were kept', () => {
+      expect(noticeFor(ciBroken(), undefined)).toMatchObject({
+        title: '目标分支在平台上的 CI 没通过：demo',
+        body: expect.stringMatching(
+          /^demo 的目标分支在平台上的 CI 没通过：build、test（提交 abc12345）。修好之前/,
+        ),
+      });
+      expect(noticeFor(fixed({ phase: 'ci' }), undefined)?.body).toContain(
+        '平台上的 CI 在新提交 fedcba98 上通过了',
       );
     });
 
     it('is told in English without Chinese nor a rerun in a clean worktree', () => {
       setLang('en');
-      const notice = noticeFor(ciBroken({ command: 'build, test' }), undefined);
+      const notice = noticeFor(onGitHub({ command: 'build, test' }), undefined);
+      expect(notice?.title).toBe('Target branch CI failed on GitHub: demo');
       expect(notice?.body).toBe(
-        "The target branch of demo is broken by itself on commit abc12345: its CI fails on the code host (build, test). Until it is fixed, the repo's Runs stop and wait for it, neither failing nor using up their redos. The Master files a requirement for an agent to fix it, whose Run waits for nothing and goes first. Once the CI on the code host passes on a newer commit of the branch, the Master tells you, and the waiting Runs then go on by themselves.",
+        "The CI on GitHub failed for the target branch of demo: build, test (commit abc12345). See the failed checks on GitHub: build (https://github.com/me/demo/runs/1), test (https://github.com/me/demo/runs/2). Until it is fixed, the repo's Runs stop and wait for it, neither failing nor using up their redos. The Master files a requirement for an agent to fix it, whose Run waits for nothing and goes first. Once the CI on GitHub passes on a newer commit of the branch, the Master tells you, and the waiting Runs then go on by themselves.",
       );
-      const fixedBody = noticeFor(fixed({ phase: 'ci', brokenAt: undefined }), undefined)?.body;
+      const fixedBody = noticeFor(
+        fixed({ phase: 'ci', platform: 'github', brokenAt: undefined }),
+        undefined,
+      )?.body;
       expect(fixedBody).toBe(
-        'The CI on the code host passes on its new commit fedcba98, and the 2 Runs that waited for the fix go on by themselves',
+        'The CI on GitHub passes on its new commit fedcba98, and the 2 Runs that waited for the fix go on by themselves',
       );
-      for (const text of [notice?.body, fixedBody]) {
+      const old = noticeFor(ciBroken({ command: 'build, test' }), undefined);
+      expect(old?.title).toBe('Target branch CI failed on the code host: demo');
+      const many = Array.from({ length: 7 }, (_, i) => ({
+        name: `job-${i}`,
+        url: `https://ci.example/${i}`,
+        conclusion: 'FAILURE',
+      }));
+      const more = noticeFor(onGitHub({ checks: many }), undefined)?.body;
+      expect(more).toContain('job-4 (https://ci.example/4), and 2 more.');
+      for (const text of [notice?.title, notice?.body, fixedBody, old?.title, old?.body, more]) {
         expect(text).not.toMatch(/\p{Script=Han}/u);
         expect(text).not.toMatch(/clean worktree|runs the command again/);
       }
       expect(NOTICE_KINDS.target.when).toContain('watch_ci');
+      expect(NOTICE_KINDS.target.when).toContain('Target branch CI failed on GitHub');
     });
   });
 
@@ -1384,16 +1455,38 @@ describe('a requirement to fix the target branch', () => {
     ).toContain('（准备命令 `npm test` 失败）');
   });
 
-  it('says the CI checks on the code host failed, for a branch broken by its CI', () => {
-    const ci = filed({ source: 'github', issue, auto: false, phase: 'ci', command: 'build、test' });
-    expect(noticeFor(ci, undefined)?.body).toContain(
-      'demo 的目标分支在提交 abc12345 上本身就坏了（平台上的 CI 检查失败：build、test），',
+  it('opens with the CI failing on the platform and links the checks, for a branch broken by its CI', () => {
+    const checks = [
+      { name: 'build', url: 'https://github.com/me/demo/runs/1', conclusion: 'FAILURE' },
+      { name: 'test', url: null, conclusion: 'FAILURE' },
+    ];
+    const ci = (data: Record<string, unknown> = {}) =>
+      filed({
+        source: 'github',
+        issue,
+        auto: false,
+        phase: 'ci',
+        command: 'build、test',
+        platform: 'github',
+        checks,
+        ...data,
+      });
+    expect(noticeFor(ci(), undefined)).toEqual({
+      kind: 'target',
+      title: '修复目标分支的需求等你采纳：demo',
+      body: 'demo 的目标分支在 GitHub 上的 CI 没通过：build、test（提交 abc12345）。去 GitHub 上看失败的检查：build（https://github.com/me/demo/runs/1）。Master 在 GitHub 上开了修复它的 issue #7（https://github.com/me/demo/issues/7）。这个仓库没开自动采纳，或者当天的自动花费用完了，所以要你采纳：给它加上 ares1:ready 标签。采纳后它的 Run 排在这个仓库其他 Run 前面，修好后等着的 Run 接着做',
+      runId: null,
+      about: 'issues',
+    });
+    expect(noticeFor(ci(), undefined)?.body).not.toMatch(/准备命令|检查命令/);
+    // Recorded before the platform and checks were kept: the code host, no links.
+    expect(noticeFor(ci({ platform: undefined, checks: undefined }), undefined)?.body).toMatch(
+      /^demo 的目标分支在平台上的 CI 没通过：build、test（提交 abc12345）。Master 在/,
     );
     setLang('en');
-    const en = filed({ source: 'github', issue, auto: false, phase: 'ci', command: 'build, test' });
-    const body = noticeFor(en, undefined)?.body ?? '';
-    expect(body).toContain(
-      'The target branch of demo is broken by itself on commit abc12345 (its CI fails on the code host: build, test), ',
+    const body = noticeFor(ci({ command: 'build, test' }), undefined)?.body ?? '';
+    expect(body).toBe(
+      "The CI on GitHub failed for the target branch of demo: build, test (commit abc12345). See the failed checks on GitHub: build (https://github.com/me/demo/runs/1). The Master opened issue #7 on GitHub to fix it (https://github.com/me/demo/issues/7). The repo's auto-accept is off, or today's automatic spending was used up, so it waits for you: label it ares1:ready to accept it. Once accepted, its Run goes before the repo's other Runs, and the waiting Runs go on once it is fixed",
     );
     expect(body).not.toMatch(/\p{Script=Han}/u);
   });

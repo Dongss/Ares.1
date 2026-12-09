@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { TARGET_CI_STATES, type TargetCi } from '../../../src/config/flow.js';
-import { setLang } from '../../../src/i18n.js';
+import { setLang, t } from '../../../src/i18n.js';
 import { formatTime } from './format.js';
 import {
+  checkLinks,
+  checksPlain,
+  checksText,
   targetCiCheckHref,
   targetCiFailedTitle,
   targetCiLabel,
@@ -70,5 +73,45 @@ describe('the CI of a target branch on the Repos page', () => {
     expect(targetCiCheckHref({ url: 'javascript:alert(1)' })).toBeNull();
     expect(targetCiCheckHref({ url: 'data:text/html,<b>x</b>' })).toBeNull();
     expect(targetCiCheckHref({ url: 'not a url' })).toBeNull();
+  });
+});
+
+describe('a text naming the failed checks a target branch broke by', () => {
+  const checks = [
+    { name: 'build', url: 'https://ci.example/1', conclusion: 'FAILURE' },
+    { name: 'lint', url: null, conclusion: 'FAILURE' },
+    { name: 'evil', url: 'javascript:alert(1)', conclusion: 'FAILURE' },
+  ];
+  const sentence = (names: string) =>
+    t({ zh: `CI 没通过（${names}）`, en: `The CI fails (${names})` });
+
+  it('splits the sentence around the names, each check linked where it can be', () => {
+    expect(checkLinks(checks)).toEqual([
+      { name: 'build', href: 'https://ci.example/1' },
+      { name: 'lint', href: null },
+      { name: 'evil', href: null },
+    ]);
+    const text = checksText(sentence, 'build、lint、evil', checks);
+    expect(text).toEqual({
+      before: 'CI 没通过（',
+      checks: checkLinks(checks),
+      after: '）',
+    });
+    expect(checksPlain(text)).toBe('CI 没通过（build、lint、evil）');
+  });
+
+  it('keeps the sentence whole, names and all, without checks to name one by one', () => {
+    for (const none of [undefined, []]) {
+      const text = checksText(sentence, 'build、lint', none);
+      expect(text).toEqual({ before: 'CI 没通过（build、lint）', checks: [], after: '' });
+      expect(checksPlain(text)).toBe('CI 没通过（build、lint）');
+    }
+  });
+
+  it('joins the names as English does', () => {
+    setLang('en');
+    const text = checksText(sentence, 'build, lint, evil', checks);
+    expect(text.before).toBe('The CI fails (');
+    expect(checksPlain(text)).toBe('The CI fails (build, lint, evil)');
   });
 });
