@@ -2694,9 +2694,19 @@ export interface DiskWaitEventData {
   since: string;
   /** How many disks were low, this one included. */
   disks: number;
+  /**
+   * Present when the Run was not passed by in the queue but sent back to it: a step of it failed
+   * for a full disk (`outOfDiskSpace`), and a look at the disks right then found one low.
+   */
+  reason?: typeof ENOSPC_REASON;
+  /** The step that failed for a full disk, with `reason`. */
+  step?: EnospcStep;
 }
 
-/** `data` of `run.waiting_disk` when every field is there with its type, else null. */
+/**
+ * `data` of `run.waiting_disk` when every field it must have is there with its type, else null.
+ * An optional field (`reason`, `step`) of another value is left out, as if it were not there.
+ */
 export function diskWaitData(data: Record<string, unknown>): DiskWaitEventData | null {
   const { key, path, freeBytes, totalBytes, lowBytes, okBytes, since, disks } = data;
   if (typeof key !== 'string' || key === '' || typeof path !== 'string') return null;
@@ -2704,7 +2714,7 @@ export function diskWaitData(data: Record<string, unknown>): DiskWaitEventData |
   const sizes = [freeBytes, totalBytes, lowBytes, okBytes];
   if (!sizes.every((n) => typeof n === 'number' && Number.isFinite(n) && n >= 0)) return null;
   if (typeof disks !== 'number' || !Number.isInteger(disks) || disks < 1) return null;
-  return {
+  const out: DiskWaitEventData = {
     key,
     path,
     freeBytes: freeBytes as number,
@@ -2714,6 +2724,9 @@ export function diskWaitData(data: Record<string, unknown>): DiskWaitEventData |
     since,
     disks,
   };
+  if (data.reason === ENOSPC_REASON) out.reason = ENOSPC_REASON;
+  if (isEnospcStep(data.step)) out.step = data.step;
+  return out;
 }
 
 /**
@@ -2740,6 +2753,99 @@ export function diskWaitOf(low: readonly LowDisk[]): DiskWaitEventData | null {
   if (!disk) return null;
   const { key, path, freeBytes, totalBytes, lowBytes, okBytes, since } = disk;
   return { key, path, freeBytes, totalBytes, lowBytes, okBytes, since, disks: low.length };
+}
+
+/**
+ * The wordings of a full disk: the errno name ENOSPC as a word of its own (not inside an
+ * identifier such as `MY_ENOSPC_X`), POSIX's "No space left on device", "disk full" or "disk is
+ * full", and Windows' "There is not enough space on the disk".
+ */
+const DISK_FULL_PATTERNS: readonly RegExp[] = [
+  /\bENOSPC\b/i,
+  /\bno\s+space\s+left\s+on\s+device\b/i,
+  /\bdisk\s+(?:is\s+)?full\b/i,
+  /\bnot\s+enough\s+space\s+on\s+the\s+disk\b/i,
+];
+
+/**
+ * Whether an error or a command's output says a disk is full: one of the few wordings of it
+ * (`DISK_FULL_PATTERNS`), whatever the case. The engine asks it of a Master internal error, the
+ * output of a failed setup or verify command, and git's error when a merge fails other than by a
+ * conflict, and sends the Run back to the queue for room instead of failing it or reworking it.
+ * Kept strict on purpose: taken for a full disk, a Run that truly fails goes back to the queue
+ * again and again, doing nothing, until `MAX_ENOSPC_REQUEUES` stops it, so it only knows what
+ * says the disk is full. A disk quota exceeded (EDQUOT), "quota", "space" alone or numbers do
+ * not count: room on the disk would not change them.
+ */
+export function outOfDiskSpace(text: string): boolean {
+  return DISK_FULL_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+/** The `reason` of the events a Run records when a step of it failed for a full disk. */
+export const ENOSPC_REASON = 'enospc';
+
+/**
+ * The steps of a Run that go back to the queue when they fail for a full disk (`outOfDiskSpace`):
+ * its setup commands, its verify commands, git while merging, and a Master internal error.
+ */
+export const ENOSPC_STEPS = ['setup', 'check', 'merge', 'internal'] as const;
+
+/** A step of a Run that went back to the queue for a full disk (`ENOSPC_STEPS`). */
+export type EnospcStep = (typeof ENOSPC_STEPS)[number];
+
+function isEnospcStep(step: unknown): step is EnospcStep {
+  return typeof step === 'string' && (ENOSPC_STEPS as readonly string[]).includes(step);
+}
+
+/**
+ * The event a Run records when a step of it failed for a full disk (`outOfDiskSpace`) but a look
+ * at the disks right then found none low (a temporary file filled it a moment, say): it goes back
+ * to the queue and starts again at once, nothing used up. When one is found low, it records
+ * `run.waiting_disk` with `reason` and `step` instead, and waits for room.
+ */
+export const ENOSPC_REQUEUE_EVENT = 'run.requeued_enospc';
+
+/** The data of `run.requeued_enospc` (`ENOSPC_REQUEUE_EVENT`): the step that failed. */
+export interface EnospcRequeueEventData {
+  reason: typeof ENOSPC_REASON;
+  step: EnospcStep;
+}
+
+/** `data` of `run.requeued_enospc` when both fields are there with their values, else null. */
+export function enospcRequeueData(data: Record<string, unknown>): EnospcRequeueEventData | null {
+  const { reason, step } = data;
+  if (reason !== ENOSPC_REASON || !isEnospcStep(step)) return null;
+  return { reason, step };
+}
+
+/**
+ * How many times in a row a Run may go back to the queue for a full disk (`enospcRequeuesInARow`)
+ * before the next one fails it as the step's failure would have without: a failure taken for a
+ * full disk by mistake must not keep the Run going round for ever.
+ */
+export const MAX_ENOSPC_REQUEUES = 3;
+
+/**
+ * How many times in a row a Run went back to the queue for a full disk, by its events: its
+ * `run.waiting_disk` with `reason` enospc and its `run.requeued_enospc` since its latest
+ * `task.passed` or `stage.passed` (by event id, whatever order `events` come in), since the Run
+ * got on then. An event whose data cannot be read is as if it were not there. Read from the store,
+ * so a restarted Master counts on.
+ */
+export function enospcRequeuesInARow(
+  events: readonly Pick<EventRow, 'id' | 'type' | 'data'>[],
+): number {
+  let passed = Number.NEGATIVE_INFINITY;
+  for (const e of events) {
+    if ((e.type === 'task.passed' || e.type === 'stage.passed') && e.id > passed) passed = e.id;
+  }
+  let count = 0;
+  for (const e of events) {
+    if (e.id <= passed) continue;
+    if (e.type === DISK_WAIT_EVENT && diskWaitData(e.data)?.reason === ENOSPC_REASON) count++;
+    else if (e.type === ENOSPC_REQUEUE_EVENT && enospcRequeueData(e.data)) count++;
+  }
+  return count;
 }
 
 /**

@@ -8,17 +8,25 @@ import {
   DISK_LOW_FREE_BYTES,
   DISK_OK_EVENT,
   DISK_OK_FREE_BYTES,
+  DISK_WAIT_EVENT,
   diskEventData,
   diskHealth,
   diskHealthChange,
   diskWaitData,
   diskWaitOf,
+  ENOSPC_REQUEUE_EVENT,
+  ENOSPC_STEPS,
+  enospcRequeueData,
+  enospcRequeuesInARow,
   lowDisks,
+  MAX_ENOSPC_REQUEUES,
+  outOfDiskSpace,
   waitsForDisk,
 } from '../src/config/flow.js';
 import { homePaths } from '../src/config/load.js';
 import { TemplateSchema } from '../src/config/schema.js';
 import { attemptEventsPath } from '../src/engine/engine.js';
+import { diskWaitSpans } from '../src/engine/times.js';
 import {
   type DiskFoundLow,
   DiskWatch,
@@ -235,6 +243,39 @@ describe('lowDisks, waitsForDisk and the wait a queued Run records', () => {
     expect(diskWaitData({})).toBeNull();
   });
 
+  it('reads the reason and the step of a wait a full disk sent the Run back for', () => {
+    const wait = diskWaitOf(lowDisks([ev(1, DISK_LOW_EVENT, data('/a'))]));
+    if (!wait) throw new Error('no wait');
+    for (const step of ENOSPC_STEPS) {
+      expect(diskWaitData({ ...wait, reason: 'enospc', step })).toEqual({
+        ...wait,
+        reason: 'enospc',
+        step,
+      });
+    }
+    // Missing: the wait of a queued Run, read as before.
+    expect(diskWaitData({ ...wait })).toEqual(wait);
+    expect(diskWaitData({ ...wait })).not.toHaveProperty('reason');
+    // Of another value: left out, the rest still read.
+    for (const bad of [
+      { reason: 'ENOSPC', step: 'verify' },
+      { reason: 1, step: null },
+      { reason: 'quota', step: ['setup'] },
+    ]) {
+      expect(diskWaitData({ ...wait, ...bad })).toEqual(wait);
+    }
+    expect(diskWaitData({ ...wait, reason: 'enospc', step: 'build' })).toEqual({
+      ...wait,
+      reason: 'enospc',
+    });
+    expect(diskWaitData({ ...wait, reason: 'other', step: 'merge' })).toEqual({
+      ...wait,
+      step: 'merge',
+    });
+    // The fields it must have still decide.
+    expect(diskWaitData({ ...wait, key: '', reason: 'enospc', step: 'setup' })).toBeNull();
+  });
+
   it("words the automatic scout's wait, in either language", () => {
     const low = lowDisks([
       ev(1, DISK_LOW_EVENT, data('/data', 1.5 * GiB)),
@@ -253,6 +294,160 @@ describe('lowDisks, waitsForDisk and the wait a queued Run records', () => {
       'Low on disk space (only 1.50 GB left on the disk of /data, and 1 more disk is low); waiting for room',
     ]);
     for (const text of texts) expect(text).not.toMatch(/[一-鿿]/);
+  });
+});
+
+describe('outOfDiskSpace', () => {
+  it('knows the wordings of a full disk, whatever the case, within longer errors', () => {
+    for (const text of [
+      'ENOSPC',
+      "Error: ENOSPC: no space left on device, write '/tmp/x'",
+      'npm ERR! code ENOSPC\nnpm ERR! syscall write\nnpm ERR! errno -28',
+      'errno=enospc',
+      '(ENOSPC)',
+      'fatal: write error: No space left on device',
+      "error: unable to write file src/a.ts: No space left on device\nfatal: cannot create '.git/index.lock'",
+      'cp: error writing /out/big.bin: NO SPACE LEFT ON DEVICE',
+      'no space\tleft  on\ndevice',
+      'Disk full',
+      'write failed: the disk is full',
+      'DISK IS FULL',
+      'There is not enough space on the disk.',
+      'error MSB3021: Not Enough Space On The Disk',
+    ]) {
+      expect(outOfDiskSpace(text), text).toBe(true);
+    }
+  });
+
+  it('takes no quota, no other mention of space, no number and no identifier for one', () => {
+    for (const text of [
+      '',
+      'Disk quota exceeded',
+      "error: unable to create '/home/x/.git/index': Disk quota exceeded",
+      'EDQUOT',
+      'Error: EDQUOT: disk quota exceeded, write',
+      'quota',
+      'You have exceeded your quota of 100 requests',
+      'space',
+      'expected 2 spaces, got 4',
+      'no space between tokens',
+      'Not enough memory',
+      'src/engine/engine.ts:28:5 - error TS2322: Type number is not assignable',
+      'Tests: 1 failed, 28 passed, 29 total\nexit code 28',
+      'errno -28',
+      'MY_ENOSPC_X is not defined',
+      'ENOSPC_RETRY = 3',
+      'ENOSPCS',
+      'diskfull',
+      'the disk fullness check ran',
+      'hard disk fully encrypted',
+      'left on device',
+    ]) {
+      expect(outOfDiskSpace(text), text).toBe(false);
+    }
+  });
+});
+
+describe('the requeues of a Run for a full disk', () => {
+  const ev = (id: number, type: string, d: Record<string, unknown> = {}) =>
+    ({ id, type, data: d }) satisfies Pick<EventRow, 'id' | 'type' | 'data'>;
+  const wait = {
+    key: '/a',
+    path: '/a',
+    freeBytes: GiB,
+    totalBytes: 100 * GiB,
+    lowBytes: DISK_LOW_FREE_BYTES,
+    okBytes: DISK_OK_FREE_BYTES,
+    since: 'T1',
+    disks: 1,
+  };
+
+  it('reads the data of run.requeued_enospc only when both fields have their values', () => {
+    for (const step of ENOSPC_STEPS) {
+      expect(enospcRequeueData({ reason: 'enospc', step })).toEqual({ reason: 'enospc', step });
+    }
+    expect(enospcRequeueData({ reason: 'enospc', step: 'check', extra: 1 })).toEqual({
+      reason: 'enospc',
+      step: 'check',
+    });
+    expect(enospcRequeueData({ reason: 'enospc' })).toBeNull();
+    expect(enospcRequeueData({ step: 'setup' })).toBeNull();
+    expect(enospcRequeueData({ reason: 'ENOSPC', step: 'setup' })).toBeNull();
+    expect(enospcRequeueData({ reason: 'enospc', step: 'verify' })).toBeNull();
+    expect(enospcRequeueData({})).toBeNull();
+  });
+
+  it('counts both events since the Run last got on, by id whatever the order', () => {
+    expect(enospcRequeuesInARow([])).toBe(0);
+    const events = [
+      ev(1, ENOSPC_REQUEUE_EVENT, { reason: 'enospc', step: 'setup' }),
+      ev(2, DISK_WAIT_EVENT, { ...wait, reason: 'enospc', step: 'setup' }),
+      ev(3, 'task.passed'),
+      ev(4, ENOSPC_REQUEUE_EVENT, { reason: 'enospc', step: 'check' }),
+      ev(5, DISK_WAIT_EVENT, { ...wait, reason: 'enospc', step: 'check' }),
+      // A queued Run's wait, other events and data that cannot be read are not counted.
+      ev(6, DISK_WAIT_EVENT, { ...wait }),
+      ev(7, 'run.status', { status: 'queued' }),
+      ev(8, ENOSPC_REQUEUE_EVENT, { reason: 'enospc', step: 'nowhere' }),
+      ev(9, DISK_WAIT_EVENT, { reason: 'enospc', step: 'merge' }),
+      ev(10, 'task.failed'),
+      ev(11, 'run.blocked', { reason: 'enospc' }),
+      ev(12, ENOSPC_REQUEUE_EVENT, { reason: 'enospc', step: 'internal' }),
+    ];
+    expect(enospcRequeuesInARow(events)).toBe(3);
+    expect(enospcRequeuesInARow([...events].reverse())).toBe(3);
+    expect(enospcRequeuesInARow(events.slice(0, 2))).toBe(2);
+    expect(enospcRequeuesInARow(events.slice(0, 3))).toBe(0);
+    // A stage passed counts from zero too, wherever it comes in the list.
+    const staged = [ev(13, 'stage.passed'), ...events];
+    expect(enospcRequeuesInARow(staged)).toBe(0);
+    expect(enospcRequeuesInARow([...events, ev(14, 'stage.passed')])).toBe(0);
+    expect(
+      enospcRequeuesInARow([
+        ...staged,
+        ev(15, DISK_WAIT_EVENT, { ...wait, reason: 'enospc', step: 'merge' }),
+      ]),
+    ).toBe(1);
+  });
+
+  it('allows a few in a row', () => {
+    expect(Number.isInteger(MAX_ENOSPC_REQUEUES)).toBe(true);
+    expect(MAX_ENOSPC_REQUEUES).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe('times of a Run that went back to the queue for a full disk', () => {
+  it('counts its run.waiting_disk with the reason and the step as any other', () => {
+    const wait = {
+      key: '/a',
+      path: '/a',
+      freeBytes: GiB,
+      totalBytes: 100 * GiB,
+      lowBytes: DISK_LOW_FREE_BYTES,
+      okBytes: DISK_OK_FREE_BYTES,
+      since: '2026-12-02T10:00:00.000Z',
+      disks: 1,
+    };
+    const spans = diskWaitSpans([
+      {
+        id: 1,
+        type: DISK_WAIT_EVENT,
+        ts: '2026-12-02T10:00:00.000Z',
+        data: { ...wait, reason: 'enospc', step: 'setup' },
+      },
+      { id: 2, type: 'run.status', ts: '2026-12-02T10:05:00.000Z', data: { status: 'running' } },
+    ]);
+    expect(spans).toEqual([
+      {
+        ...wait,
+        reason: 'enospc',
+        step: 'setup',
+        fromId: 1,
+        from: '2026-12-02T10:00:00.000Z',
+        toId: 2,
+        to: '2026-12-02T10:05:00.000Z',
+      },
+    ]);
   });
 });
 
