@@ -4,7 +4,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AGENT_GH_TOKEN } from '../src/adapters/process.js';
-import type { RunDetail } from '../src/api/types.js';
+import type { RunDetail, RunSummary } from '../src/api/types.js';
 import {
   adjustedPlan,
   closeoutSuggestions,
@@ -150,6 +150,8 @@ interface ConfigOptions {
   push?: boolean;
   /** deliver; omitted = the default (push). */
   deliver?: 'push' | 'pr';
+  /** watch_ci; omitted = the default (off). */
+  watchCi?: boolean;
   /** null = no daily limit. */
   budget?: number | null;
   template?: string;
@@ -182,6 +184,7 @@ ${maxPerDay === null ? '' : `        max_per_day: ${maxPerDay}`}
       auto_merge: ${opts.autoMerge ?? false}
       push: ${opts.push ?? false}
 ${opts.deliver === undefined ? '' : `      deliver: ${opts.deliver}`}
+${opts.watchCi === undefined ? '' : `      watch_ci: ${opts.watchCi}`}
 ${opts.budget === null ? '' : `      daily_budget_usd: ${opts.budget ?? 20}`}
 ${opts.maxAttempts === undefined ? '' : `      max_run_attempts: ${opts.maxAttempts}`}
 `;
@@ -5758,6 +5761,145 @@ describe('issues: the CI of the target branch on GitHub', () => {
     gh.failing.set(`commitChecks ${sha}`, 'HTTP 403: Resource not accessible by integration');
     await t.master.issues.poll();
     expect(told()).toHaveLength(2);
+  });
+
+  describe('as the health of the target branch (watch_ci)', () => {
+    const healthEvents = (t: Harness, type: 'repo.target_broken' | 'repo.target_fixed') =>
+      t.master.store.listEventsOfType(type, '');
+    /** A new commit on main, which the next poll pushes. */
+    const commitOnMain = (t: Harness, file: string) => {
+      writeFile(join(t.repoDir, file), `${file}\n`);
+      git(t.repoDir, 'add', '-A');
+      git(t.repoDir, 'commit', '-q', '-m', file);
+      return head(t);
+    };
+    const listedWait = async (t: Harness, id: string) => {
+      const runs = (await (await t.master.app.request('/api/runs')).json()) as RunSummary[];
+      return runs.find((r) => r.id === id)?.waitingForTarget;
+    };
+
+    it('holds the queued Runs back while the CI fails, and lets them go once it passes on a newer commit', async () => {
+      const t = await start(config({ push: true, watchCi: true, maxRisk: 'none' }));
+      const { store, engine } = t.master;
+      const red = head(t);
+      const secret = 'ci-s3cr3t-value';
+      writeRepoEnv(t.master.paths, t.repo.id, { TOKEN: secret });
+      gh.setCommitChecks(red, [
+        passing('lint'),
+        failing('test'),
+        failing('deploy', `https://ci.example/${secret}/log`),
+      ]);
+      await t.master.issues.poll();
+      const [broken, ...more] = healthEvents(t, 'repo.target_broken');
+      expect(more).toEqual([]);
+      expect(broken?.data).toEqual({
+        repo: 'demo',
+        commit: red,
+        phase: 'ci',
+        command: 'test、deploy',
+        outputTail:
+          'test: FAILURE https://github.com/me/demo/runs/test\ndeploy: FAILURE https://ci.example/***/log',
+      });
+      if (!broken) throw new Error('not broken');
+      // The requirement to fix it is filed at once; under no auto-accept it waits for a human.
+      await waitFor(() => gh.issues.size === 1, 'the issue to fix main');
+      expect(parseTargetRepair(gh.get(1).body)).toEqual({ brokenAt: broken.ts, commit: red });
+      expect(gh.get(1).body).not.toContain(secret);
+
+      // A Run taken meanwhile waits for main, on the CI.
+      gh.add({ title: '加 feature', labels: [LABELS.ready] });
+      await t.master.issues.poll();
+      const [run] = store.listRuns().filter((r) => !r.fixesTarget);
+      if (!run) throw new Error('no Run');
+      await waitFor(
+        () => store.listEvents(run.id).some((e) => e.type === 'run.waiting_target'),
+        'the Run to wait for main',
+      );
+      const wait = {
+        repo: 'demo',
+        commit: red,
+        phase: 'ci',
+        command: 'test、deploy',
+        since: broken.ts,
+      };
+      expect(engine.waitingForTarget(store.getRun(run.id))).toEqual(wait);
+      expect(store.getRun(run.id).status).toBe('queued');
+      expect(await listedWait(t, run.id)).toEqual(wait);
+      // Read again, still red: nothing more recorded, the Run still waits.
+      await t.master.issues.poll();
+      expect(healthEvents(t, 'repo.target_broken')).toHaveLength(1);
+      expect(store.getRun(run.id).status).toBe('queued');
+
+      // A newer commit, pending first: still broken.
+      const green = commitOnMain(t, 'fix.txt');
+      gh.setCommitChecks(green, [passing('lint'), running('test'), running('deploy')]);
+      await t.master.issues.poll();
+      expect(gh.pushes.at(-1)).toBe(green);
+      expect(healthEvents(t, 'repo.target_fixed')).toEqual([]);
+      expect(store.getRun(run.id).status).toBe('queued');
+
+      // Passed there: fixed, and the Run goes on.
+      gh.setCommitChecks(green, [passing('lint'), passing('test'), passing('deploy')]);
+      await t.master.issues.poll();
+      expect(healthEvents(t, 'repo.target_fixed').map((e) => e.data)).toEqual([
+        { repo: 'demo', commit: green, phase: 'ci', brokenAt: broken.ts, waiting: 1 },
+      ]);
+      await t.waitStatus(run.id, 'waiting_approval');
+      expect(engine.waitingForTarget(store.getRun(run.id))).toBeNull();
+      expect(await listedWait(t, run.id)).toBeNull();
+      // The issue to fix it, no longer needed, is closed.
+      await waitFor(() => gh.get(1).state === 'closed', 'the issue to fix main closed');
+
+      // Read again: recorded once.
+      await t.master.issues.poll();
+      expect(healthEvents(t, 'repo.target_fixed')).toHaveLength(1);
+      expect(healthEvents(t, 'repo.target_broken')).toHaveLength(1);
+      expect(t.master.issues.status().lastError).toBeNull();
+    });
+
+    it('records nothing of the health without watch_ci: the Runs go on with the CI red', async () => {
+      const t = await start(config({ push: true, maxRisk: 'none' }));
+      const { store, engine } = t.master;
+      gh.setCommitChecks(head(t), [failing('test')]);
+      await t.master.issues.poll();
+      expect(recorded(t).map((d) => d.state)).toEqual(['failed']);
+      expect(healthEvents(t, 'repo.target_broken')).toEqual([]);
+
+      gh.add({ title: '加 feature', labels: [LABELS.ready] });
+      await t.master.issues.poll();
+      const [run] = store.listRuns();
+      if (!run) throw new Error('no Run');
+      await t.waitStatus(run.id, 'waiting_approval');
+      expect(engine.waitingForTarget(store.getRun(run.id))).toBeNull();
+      expect(store.listEvents(run.id).some((e) => e.type === 'run.waiting_target')).toBe(false);
+      expect(healthEvents(t, 'repo.target_broken')).toEqual([]);
+      expect(gh.issues.size).toBe(1);
+    });
+
+    it('only warns when the engine cannot record it, and the round goes on', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const t = await start(config({ push: true, watchCi: true, maxRisk: 'none' }));
+      const record = vi
+        .spyOn(t.master.engine, 'recordTargetBrokenFromCi')
+        .mockImplementation(() => {
+          throw new Error('database is locked');
+        });
+      gh.setCommitChecks(head(t), [failing('test')]);
+      await t.master.issues.poll();
+      expect(record).toHaveBeenCalledTimes(1);
+      expect(recorded(t).map((d) => d.state)).toEqual(['failed']);
+      expect(healthEvents(t, 'repo.target_broken')).toEqual([]);
+      expect(t.master.store.listGlobalEventsOfType('github.error')).toEqual([]);
+      expect(t.master.issues.status().lastError).toBeNull();
+      expect(warn.mock.calls.map(([message]) => String(message))).toContain(
+        'demo 的目标分支在 GitHub 上的 CI 失败了，没能记为目标分支坏了，下一轮再试：database is locked',
+      );
+
+      // The next round tries again, with the CI as recorded.
+      record.mockRestore();
+      await t.master.issues.poll();
+      expect(healthEvents(t, 'repo.target_broken').map((e) => e.data.phase)).toEqual(['ci']);
+    });
   });
 });
 

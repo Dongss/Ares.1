@@ -35,16 +35,19 @@ import {
   repoDeliversByPr,
   rollbackTarget,
   TARGET_CI_EVENT,
+  TARGET_HEALTH_EVENTS,
   TARGET_REPAIR_CANCELLED_EVENT,
   TARGET_REPAIR_CLOSED_EVENT,
   TARGET_REPAIR_DUE_EVENTS,
   TARGET_REPAIR_FILED_EVENT,
+  type TargetCiHealthChange,
   type TargetFixedEventData,
   type TargetRepairBasis,
   type TargetRepairClosedEventData,
   type TargetRepairFiledEventData,
   targetBrokenStart,
   targetCiChanged,
+  targetCiHealthChange,
   targetCiOf,
   targetCiPlatform,
   targetCiState,
@@ -836,10 +839,11 @@ export class IssueBridge {
    * was dropped, turned down when a human closed their issue, summed up once done), pass on
    * replies to the assessments' questions, carry out the commands trusted humans wrote on issues
    * (approve, reject, retry, confirm, resume, cancel), push the target branches and read the CI
-   * of the commits they point at on GitHub (`followTargetCi`), start a scout where the repo is
-   * idle. With the work switch off only the pulling, the pull requests, the closing of issues no
-   * longer needed, the terminating, the catching up, the pushing and the reading of CI happen:
-   * none of them starts new work.
+   * of the commits they point at on GitHub (`followTargetCi`), recording a target branch broken
+   * when it failed (`watch_ci`) or fixed when it passed on a newer commit, start a scout where the
+   * repo is idle. With the work switch off only the pulling, the pull requests, the closing of
+   * issues no longer needed, the terminating, the catching up, the pushing and the reading of CI
+   * happen: none of them starts new work.
    */
   poll(): Promise<void> {
     return this.serial(async () => {
@@ -909,7 +913,9 @@ export class IssueBridge {
         await this.pushTarget(name);
       });
       // After the push, so that the commit just pushed is the one whose CI is read. With the work
-      // switch off too, as it only reads; it never fails the round.
+      // switch off too, as it starts nothing: what it records of the branch's health (broken or
+      // fixed by the CI) only holds Runs back or lets them go. It never fails the round; the
+      // requirement to fix a branch it finds broken is filed at once (the Master's listener).
       for (const name of Object.keys(section.repos)) await this.followTargetCi(name);
       if (working) await each((name) => this.maybeAutoScout(name));
       else {
@@ -1629,12 +1635,17 @@ export class IssueBridge {
    * points at there, as this round's fetch or push found it (`platformHeads`), summed up
    * (`targetCiState`) and recorded as `repo.target_ci` when that changed since the one recorded
    * last (`targetCiChanged`), the failed checks' names, links and conclusions `publishable`
-   * first. Only for the repos whose CI the Master follows on this platform (`targetCiPlatform`),
-   * with the work switch off too, as it only reads. Nothing is read when nothing was fetched or
-   * pushed this round: a Run merges, the fetch failed, or the platform has no such branch. A read
-   * that fails (no access, the network, gh or glab) is only warned of, each message once per
-   * streak (`ciWarned`): it records no github.error and fails nothing, the other repos and the
-   * Runs go on.
+   * first. Then what the latest `repo.target_ci` says of the branch's health
+   * (`targetCiHealthChange`) is recorded through the engine (`followTargetHealth`): with the
+   * repo's `watch_ci`, the CI failing records the branch broken (phase ci), and the repo's queued
+   * Runs wait; broken in phase ci, the CI passing on a newer commit records it fixed, whether or
+   * not `watch_ci` is still on, and they go on. Only for the repos whose CI the Master follows on
+   * this platform (`targetCiPlatform`), with the work switch off too: it starts nothing, and what
+   * the CI says holds all the same. Nothing is read when nothing was fetched or pushed this round:
+   * a Run merges, the fetch failed, or the platform has no such branch. A read that fails (no
+   * access, the network, gh or glab) is only warned of, each message once per streak
+   * (`ciWarned`): it records no github.error and fails nothing, the other repos and the Runs go
+   * on.
    */
   private async followTargetCi(name: string): Promise<void> {
     if (targetCiPlatform(this.cfg.master, name) !== this.platform.platform) return;
@@ -1666,10 +1677,51 @@ export class IssueBridge {
         })),
     };
     const store = this.deps.store;
-    store.tx(() => {
+    const change = store.tx(() => {
       const last = targetCiOf(store.latestGlobalEventsByRepo(TARGET_CI_EVENT), name);
       if (targetCiChanged(last, ci)) this.hostEvent(null, TARGET_CI_EVENT, { repo: name, ...ci });
+      // What the latest repo.target_ci, the one just recorded or the same as it, says of the
+      // branch's health. Its names and links are publishable already; the output made of them
+      // is masked again with what the repo has now, then cut.
+      return targetCiHealthChange(
+        name,
+        cfg.watch_ci,
+        TARGET_HEALTH_EVENTS.flatMap((type) => store.listEventsOfType(type, '')),
+        targetCiOf(store.latestGlobalEventsByRepo(TARGET_CI_EVENT), name),
+        (text) => this.publishable(text, about),
+      );
     });
+    await this.followTargetHealth(name, change);
+  }
+
+  /**
+   * Record what the CI of the repo's target branch says of the branch's health (`change`, from
+   * `targetCiHealthChange`) through the engine, which reads the health again as it records it:
+   * broken, `repo.target_broken` (phase ci) and the repo's queued Runs wait for the fix; fixed,
+   * `repo.target_fixed`, the fixing Runs no longer needed cancelled and the waiting Runs going on.
+   * A failure there (the store) is only warned of: like a failed read of the CI, it fails nothing
+   * and the next round reads the CI again.
+   */
+  private async followTargetHealth(name: string, change: TargetCiHealthChange): Promise<void> {
+    if (change.change === 'none') return;
+    try {
+      if (change.change === 'broken') this.deps.engine.recordTargetBrokenFromCi(name, change.data);
+      else await this.deps.engine.recordTargetFixedFromCi(name, change.commit, change.broken);
+    } catch (err) {
+      const host = this.platform.name;
+      const message = errorMessage(err);
+      console.warn(
+        change.change === 'broken'
+          ? t({
+              zh: `${name} 的目标分支在 ${host} 上的 CI 失败了，没能记为目标分支坏了，下一轮再试：${message}`,
+              en: `The CI of ${name}'s target branch failed on ${host}, but the branch could not be recorded as broken; the next round tries again: ${message}`,
+            })
+          : t({
+              zh: `${name} 的目标分支在 ${host} 上的 CI 在新提交上通过了，没能记为目标分支修好了，下一轮再试：${message}`,
+              en: `The CI of ${name}'s target branch passed on a newer commit on ${host}, but the branch could not be recorded as fixed; the next round tries again: ${message}`,
+            }),
+      );
+    }
   }
 
   /** Warn of a failed read of the CI of a repo's target branch, once per streak and message. */

@@ -8,7 +8,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AGENT_GH_TOKEN, AGENT_GITLAB_TOKEN } from '../src/adapters/process.js';
-import type { GitHubStatus } from '../src/api/types.js';
+import type { GitHubStatus, RunSummary } from '../src/api/types.js';
 import {
   startOrder,
   TARGET_REPAIR_CANCELLED_EVENT,
@@ -1890,6 +1890,86 @@ gitlab:
       '没能读到 demo 的目标分支在 GitLab 上的 CI：glab api: 404 Project Not Found',
     ]);
     warn.mockRestore();
+  });
+
+  describe('as the health of the target branch (watch_ci)', () => {
+    const WATCHING = `${CONFIG}      watch_ci: true
+`;
+    const healthEvents = (t: Harness, type: 'repo.target_broken' | 'repo.target_fixed') =>
+      t.master.store.listEventsOfType(type, '');
+    const listedWait = async (t: Harness, id: string) => {
+      const runs = (await (await t.master.app.request('/api/runs')).json()) as RunSummary[];
+      return runs.find((r) => r.id === id)?.waitingForTarget;
+    };
+
+    it('holds the queued Runs back while the pipeline fails, and lets them go once it passes on a newer commit', async () => {
+      const t = await start(WATCHING);
+      const { store, engine } = t.master;
+      const red = head(t);
+      gl.setCommitChecks(red, [job('build', 'success'), job('test', 'failed')]);
+      await t.master.gitlabIssues.poll();
+      const [broken, ...more] = healthEvents(t, 'repo.target_broken');
+      expect(more).toEqual([]);
+      expect(broken?.data).toEqual({
+        repo: 'demo',
+        commit: red,
+        phase: 'ci',
+        command: 'test',
+        outputTail: 'test: failed https://gitlab.com/grp/sub/demo/-/jobs/test',
+      });
+      if (!broken) throw new Error('not broken');
+      await waitFor(() => gl.issues.size === 1, 'the issue to fix main');
+      expect(parseTargetRepair(gl.get(1).body)).toEqual({ brokenAt: broken.ts, commit: red });
+
+      gl.add({ title: '加 feature', labels: [LABELS.ready] });
+      await t.master.gitlabIssues.poll();
+      const [run] = store.listRuns().filter((r) => !r.fixesTarget);
+      if (!run) throw new Error('no Run');
+      await waitFor(
+        () => store.listEvents(run.id).some((e) => e.type === 'run.waiting_target'),
+        'the Run to wait for main',
+      );
+      const wait = { repo: 'demo', commit: red, phase: 'ci', command: 'test', since: broken.ts };
+      expect(engine.waitingForTarget(store.getRun(run.id))).toEqual(wait);
+      expect(store.getRun(run.id).status).toBe('queued');
+      expect(await listedWait(t, run.id)).toEqual(wait);
+
+      writeFile(join(t.repoDir, 'fix.txt'), 'fix\n');
+      git(t.repoDir, 'add', '-A');
+      git(t.repoDir, 'commit', '-q', '-m', 'fix');
+      const green = head(t);
+      gl.setCommitChecks(green, [job('build', 'success'), job('test', 'success')]);
+      await t.master.gitlabIssues.poll();
+      expect(gl.pushes.at(-1)).toBe(green);
+      expect(healthEvents(t, 'repo.target_fixed').map((e) => e.data)).toEqual([
+        { repo: 'demo', commit: green, phase: 'ci', brokenAt: broken.ts, waiting: 1 },
+      ]);
+      await t.waitStatus(run.id, 'waiting_approval');
+      expect(await listedWait(t, run.id)).toBeNull();
+      await waitFor(() => gl.get(1).state === 'closed', 'the issue to fix main closed');
+
+      await t.master.gitlabIssues.poll();
+      expect(healthEvents(t, 'repo.target_fixed')).toHaveLength(1);
+      expect(healthEvents(t, 'repo.target_broken')).toHaveLength(1);
+      expect(t.master.gitlabIssues.status().lastError).toBeNull();
+    });
+
+    it('records nothing of the health without watch_ci: the Runs go on with the pipeline red', async () => {
+      const t = await start();
+      const { store, engine } = t.master;
+      gl.setCommitChecks(head(t), [job('test', 'failed')]);
+      await t.master.gitlabIssues.poll();
+      expect(recorded(t).map((d) => d.state)).toEqual(['failed']);
+      expect(healthEvents(t, 'repo.target_broken')).toEqual([]);
+
+      gl.add({ title: '加 feature', labels: [LABELS.ready] });
+      await t.master.gitlabIssues.poll();
+      const run = onlyRun(t);
+      await t.waitStatus(run.id, 'waiting_approval');
+      expect(engine.waitingForTarget(store.getRun(run.id))).toBeNull();
+      expect(store.listEvents(run.id).some((e) => e.type === 'run.waiting_target')).toBe(false);
+      expect(healthEvents(t, 'repo.target_broken')).toEqual([]);
+    });
   });
 });
 

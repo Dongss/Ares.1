@@ -617,11 +617,17 @@ export interface ConflictWait {
 export interface TargetWait {
   /** The repo's name. */
   repo: string;
-  /** The target branch's commit the command failed on, with none of any Run's changes. */
+  /**
+   * The target branch's commit the command failed on, with none of any Run's changes; for phase
+   * ci, the commit whose CI checks failed on the code host.
+   */
   commit: string;
-  /** Whether a setup command or a task's verify command failed there. */
+  /**
+   * Whether a setup command or a task's verify command failed there, or (ci) the CI checks on the
+   * code host (a repo with `watch_ci`).
+   */
   phase: TargetBrokenPhase;
-  /** The command that failed. */
+  /** The command that failed; for phase ci, the names of the failed checks. */
   command: string;
   /** When the target branch was found broken (ISO): the time of that `repo.target_broken`. */
   since: string;
