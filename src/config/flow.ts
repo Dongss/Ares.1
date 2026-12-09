@@ -2608,23 +2608,86 @@ function endedBeforeRawLogKeep(endedAt: string | null, now: number): boolean {
 }
 
 /**
+ * Whether a Run is over as far as its raw logs go, so the Master may delete them: it finished
+ * (completed, failed, cancelled or dropped). Never while it may still go on: queued, running,
+ * waiting for approval, blocked, paused, or failed and waiting for its issue to be redone
+ * (`awaitingRedo`).
+ */
+export function runRawLogsOver(run: Pick<Run, 'status' | 'issue'>): boolean {
+  return FINISHED_RUN_STATUSES.includes(run.status) && !awaitingRedo(run);
+}
+
+/** Whether a scout is over as far as its raw log goes: it is not running any more. */
+export function scoutRawLogOver(scout: Pick<Scout, 'status'>): boolean {
+  return scout.status !== 'running';
+}
+
+/**
  * Whether the raw logs of a Run's executions are past retention at `now` (epoch ms), so the Master
- * deletes them: the Run finished (completed, failed, cancelled or dropped) over RAW_LOG_KEEP_DAYS
- * ago. Never while it may still go on: queued, running, waiting for approval, blocked, paused, or
- * failed and waiting for its issue to be redone (`awaitingRedo`), however old.
+ * deletes them: the Run is over (`runRawLogsOver`) and finished over RAW_LOG_KEEP_DAYS ago. Never
+ * while it may still go on, however old.
  */
 export function runRawLogsExpired(
   run: Pick<Run, 'status' | 'issue' | 'finishedAt'>,
   now: number,
 ): boolean {
-  if (!FINISHED_RUN_STATUSES.includes(run.status) || awaitingRedo(run)) return false;
-  return endedBeforeRawLogKeep(run.finishedAt, now);
+  return runRawLogsOver(run) && endedBeforeRawLogKeep(run.finishedAt, now);
 }
 
 /** Whether a scout's raw log is past retention at `now`: it ended over RAW_LOG_KEEP_DAYS ago. */
 export function scoutRawLogExpired(scout: Pick<Scout, 'status' | 'endedAt'>, now: number): boolean {
-  return scout.status !== 'running' && endedBeforeRawLogKeep(scout.endedAt, now);
+  return scoutRawLogOver(scout) && endedBeforeRawLogKeep(scout.endedAt, now);
 }
+
+/** Whose raw logs the Master may delete before retention: a Run's or a scout's, by id. */
+export type RawLogOwner = { kind: 'run'; id: string } | { kind: 'scout'; id: string };
+
+/**
+ * Whose raw logs the Master deletes, in this order, when the disk of its data directory is still
+ * low (below DISK_OK_FREE_BYTES) once the raw logs past retention and its leftovers are gone:
+ * the Runs and scouts that are over (`runRawLogsOver` / `scoutRawLogOver`), the one that ended
+ * longest ago first. A Run ended at its `finishedAt`, else at its `updatedAt`; a scout at its
+ * `endedAt`, else when it started. A Run or scout that may still go on is never among them, however
+ * old. Those ended at the same time go Runs first, then by id, so the order is the same every time.
+ * The Master deletes one Run's or scout's raw logs at a time and looks at the disk again after
+ * each, stopping once it has DISK_OK_FREE_BYTES or there is no one left.
+ */
+export function rawLogsToFreeSpace(
+  runs: readonly Pick<Run, 'id' | 'status' | 'issue' | 'finishedAt' | 'updatedAt'>[],
+  scouts: readonly Pick<Scout, 'id' | 'status' | 'endedAt' | 'startedAt'>[],
+): RawLogOwner[] {
+  const ended = (at: string | null | undefined): number => {
+    const ms = at ? Date.parse(at) : Number.NaN;
+    return Number.isFinite(ms) ? ms : Number.POSITIVE_INFINITY;
+  };
+  const owners: { owner: RawLogOwner; at: number }[] = [
+    ...runs.filter(runRawLogsOver).map((run) => ({
+      owner: { kind: 'run', id: run.id } as const,
+      at: ended(run.finishedAt ?? run.updatedAt),
+    })),
+    ...scouts.filter(scoutRawLogOver).map((scout) => ({
+      owner: { kind: 'scout', id: scout.id } as const,
+      at: ended(scout.endedAt ?? scout.startedAt),
+    })),
+  ];
+  return owners
+    .sort(
+      (a, b) =>
+        a.at - b.at ||
+        (a.owner.kind === b.owner.kind ? 0 : a.owner.kind === 'run' ? -1 : 1) ||
+        (a.owner.id < b.owner.id ? -1 : a.owner.id > b.owner.id ? 1 : 0),
+    )
+    .map((o) => o.owner);
+}
+
+/**
+ * Why the Master deleted raw logs, as its `logs.pruned` event records it (`reason`): `retention`,
+ * the round at start and then daily, deleting those past retention; `disk_low`, the round right
+ * after a disk was recorded low, which also deletes the raw logs of Runs and scouts that are over
+ * before retention when the disk of the data directory is still low (`rawLogsToFreeSpace`).
+ * Events recorded before there was a reason are `retention`.
+ */
+export type LogsPrunedReason = 'retention' | 'disk_low';
 
 /**
  * Why the Master removes the worktree and branch a failed or cancelled Run of an issue or of a

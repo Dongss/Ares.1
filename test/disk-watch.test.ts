@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -12,7 +12,15 @@ import {
   diskHealthChange,
 } from '../src/config/flow.js';
 import { homePaths } from '../src/config/load.js';
-import { DiskWatch, diskPaths, realDiskProbe } from '../src/host/disk-watch.js';
+import { TemplateSchema } from '../src/config/schema.js';
+import { attemptEventsPath } from '../src/engine/engine.js';
+import {
+  type DiskFoundLow,
+  DiskWatch,
+  type DiskWatchOptions,
+  diskPaths,
+  realDiskProbe,
+} from '../src/host/disk-watch.js';
 import { setLang } from '../src/i18n.js';
 import { Store } from '../src/store/store.js';
 import type { EventRow } from '../src/store/types.js';
@@ -24,6 +32,7 @@ import {
   harness,
   tmpDir,
   waitFor,
+  writeFile,
 } from './helpers.js';
 
 const stores: Store[] = [];
@@ -46,7 +55,7 @@ const HOME = '/h/.ares1';
 const PATHS = homePaths(HOME);
 
 /** A watch on `store` with a fake probe and a timer the test fires; nothing looked at yet. */
-function setup(store: Store = newStore()) {
+function setup(store: Store = newStore(), onLow?: DiskWatchOptions['onLow']) {
   const disks = fakeDiskProbe();
   const timer = fakeSleepTimer();
   const warnings: string[] = [];
@@ -56,6 +65,7 @@ function setup(store: Store = newStore()) {
     probe: disks.probe,
     timer: timer.timer,
     warn: (message) => warnings.push(message),
+    onLow,
   });
   return { store, disks, timer, warnings, watch };
 }
@@ -321,6 +331,66 @@ describe('DiskWatch', () => {
     expect(diskEvents(second.store).map((e) => e.type)).toEqual([DISK_LOW_EVENT, DISK_OK_EVENT]);
   });
 
+  it('tells of a disk right after recording it low, not of one low already', async () => {
+    const file = join(tmpDir('ares1-disk-'), 'ares1.db');
+    const told: DiskFoundLow[] = [];
+    const first = setup(newStore(file), (disk) => told.push(disk));
+    await first.watch.check();
+    expect(told).toEqual([]);
+
+    first.disks.room(GiB);
+    await first.watch.check();
+    expect(told).toEqual([
+      {
+        key: HOME,
+        paths: [HOME, `${HOME}/worktrees`, `${HOME}/tmp`],
+        freeBytes: GiB,
+        totalBytes: 500 * GiB,
+        look: expect.any(Function),
+      },
+    ]);
+    // It looks at the disk again, now.
+    first.disks.room(3 * GiB);
+    expect(await told[0]?.look()).toMatchObject({ dev: 1, freeBytes: 3 * GiB });
+    // Still low, or lower: not again.
+    first.disks.room(GiB / 2);
+    await first.watch.check();
+    expect(told).toHaveLength(1);
+    first.watch.stop();
+    first.store.close();
+    stores.splice(stores.indexOf(first.store), 1);
+
+    // Restarted with the disk still low: recorded before, so not told again.
+    const toldAfter: string[] = [];
+    const second = setup(newStore(file), (disk) => toldAfter.push(disk.key));
+    second.disks.room(GiB);
+    await second.watch.check();
+    expect(toldAfter).toEqual([]);
+    // Fine again, then low again: told again.
+    second.disks.room(10 * GiB);
+    await second.watch.check();
+    second.disks.room(GiB);
+    await second.watch.check();
+    expect(toldAfter).toEqual([HOME]);
+  });
+
+  it('tells of each disk recorded low, and only writes down what the one told throws', async () => {
+    const told: string[] = [];
+    const { store, disks, watch, warnings } = setup(newStore(), (disk) => {
+      told.push(disk.key);
+      throw new Error('no cleaner');
+    });
+    addRepo(store, 'other', '/mnt/data/other');
+    disks.mount('/mnt/data', 2);
+    disks.room(GiB, 2);
+    await watch.check();
+    expect(told).toEqual(['/mnt/data/other']);
+    expect(watch.disks().map((d) => d.low)).toEqual([false, true]);
+    expect(store.listGlobalEventsOfType(DISK_LOW_EVENT)).toHaveLength(1);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('no cleaner');
+  });
+
   it('writes down an event it could not record, and records it at the next look', async () => {
     const store = newStore();
     let fail = true;
@@ -334,21 +404,26 @@ describe('DiskWatch', () => {
     };
     const disks = fakeDiskProbe();
     const warnings: string[] = [];
+    const told: string[] = [];
     const watch = new DiskWatch({
       store: failing,
       paths: PATHS,
       probe: disks.probe,
       timer: fakeSleepTimer().timer,
       warn: (message) => warnings.push(message),
+      onLow: (disk) => told.push(disk.key),
     });
     disks.room(GiB);
     await watch.check();
     expect(warnings).toEqual([expect.stringContaining('database is locked')]);
     expect(watch.disks()[0]?.low).toBe(false);
+    // Not recorded: not told either, until it is.
+    expect(told).toEqual([]);
     fail = false;
     await watch.check();
     expect(diskEvents(store)).toEqual([{ type: DISK_LOW_EVENT, free: GiB }]);
     expect(watch.disks()[0]?.low).toBe(true);
+    expect(told).toEqual([HOME]);
   });
 
   it('looks at start and at each tick of its timer, and stops for good', async () => {
@@ -451,4 +526,84 @@ describe('the Master', () => {
     h = undefined;
     expect(timer.active()).toBe(false);
   });
+
+  it('cleans up at once when it records a disk low, deleting raw logs early only for its own', async () => {
+    const disks = fakeDiskProbe();
+    const timer = fakeSleepTimer();
+    h = await harness({ master: { diskProbe: disks.probe, diskTimer: timer.timer } });
+    const t = h;
+    const store = t.master.store;
+    await t.master.diskWatch.check();
+    // A Run that ended two days ago, its raw log well within retention, and one executing.
+    const ended = runWithRawLog(t, 'completed');
+    const executing = runWithRawLog(t, 'running');
+    const prunedEvents = () => store.listGlobalEventsOfType('logs.pruned');
+
+    // The repo's disk alone is low: the usual round at once, but deleting raw logs frees nothing
+    // there.
+    disks.mount(t.repoDir, 2);
+    disks.room(GiB, 2);
+    await t.master.diskWatch.check();
+    expect(store.listGlobalEventsOfType(DISK_LOW_EVENT).map((e) => e.data.key)).toEqual([
+      t.repoDir,
+    ]);
+
+    // Then the data directory's disk, with room that never comes back: its round comes after the
+    // repo's, and deletes the raw logs of every Run that is over.
+    disks.room(GiB, 1);
+    await t.master.diskWatch.check();
+    await waitFor(() => prunedEvents().length === 1, 'the raw logs deleted for the low disk');
+    expect(prunedEvents()[0]?.data).toEqual({
+      reason: 'disk_low',
+      runs: 1,
+      scouts: 0,
+      files: 1,
+      bytes: 4,
+      key: t.home,
+      freeBytes: GiB,
+    });
+    expect(existsSync(ended.logPath)).toBe(false);
+    expect(existsSync(attemptEventsPath(ended.logPath))).toBe(true);
+    expect(existsSync(executing.logPath)).toBe(true);
+  });
 });
+
+const template = TemplateSchema.parse({ id: 't', stages: [{ id: 'a', agent: 'x' }] });
+
+/** A Run of the harness's repo with one execution, its raw log and events written. */
+function runWithRawLog(t: Harness, status: 'completed' | 'running') {
+  const store = t.master.store;
+  const run = store.createRun({
+    repoId: t.repo.id,
+    templateId: 't',
+    template,
+    goal: 'g',
+    overrides: {},
+  });
+  const sr = store.createStageRun(run.id, 'a', null);
+  const task = store.createTask({
+    runId: run.id,
+    stageRunId: sr.id,
+    title: 'x',
+    instructions: 'x',
+    agentId: 'x',
+  });
+  const logPath = join(t.master.paths.logsDir, run.id, `att_${run.id}.jsonl`);
+  store.createAttempt({
+    id: `att_${run.id}`,
+    taskId: task.id,
+    runId: run.id,
+    agentId: 'x',
+    prompt: 'p',
+    logPath,
+    sessionId: null,
+  });
+  writeFile(logPath, 'raw\n');
+  writeFile(attemptEventsPath(logPath), 'events\n');
+  store.updateRun(run.id, {
+    status,
+    queuePos: null,
+    finishedAt: status === 'completed' ? new Date(Date.now() - 2 * 86_400_000).toISOString() : null,
+  });
+  return { id: run.id, logPath };
+}

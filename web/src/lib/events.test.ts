@@ -48,6 +48,18 @@ const SAMPLES: [string, Record<string, unknown>][] = [
   ['master.working', { on: false }],
   ['logs.pruned', { runs: 3, scouts: 2, files: 12, bytes: 5 * 1024 * 1024 }],
   [
+    'logs.pruned',
+    {
+      reason: 'disk_low',
+      runs: 3,
+      scouts: 2,
+      files: 12,
+      bytes: 5 * 1024 * 1024,
+      key: '/h/.ares1',
+      freeBytes: 6 * GiB,
+    },
+  ],
+  [
     'service.leftover_killed',
     { runId: 'run-gone', stageRunId: 'stage-1', pgid: 4321, command: 'npm start' },
   ],
@@ -438,6 +450,49 @@ describe('globalEventText', () => {
     expect(text('logs.pruned', { runs: 0, scouts: 1, files: 1, bytes: 100 })).toBe(
       'Deleted 1 raw log file past retention (100 B), from 1 scout; the scouts on the Issues page are not affected',
     );
+  });
+
+  it('tells the daily round from cleaning up at once for a low disk', () => {
+    const retention = { reason: 'retention', runs: 1, scouts: 0, files: 2, bytes: 2048 };
+    expect(text('logs.pruned', retention)).toBe(
+      '删除了 2 个超过保留期的原始日志（2.0 KB），涉及 1 个 Run；各 Run 详情页里的 Agent 输出不受影响',
+    );
+    const low = {
+      reason: 'disk_low',
+      runs: 3,
+      scouts: 2,
+      files: 12,
+      bytes: 5 * 1024 * 1024,
+      key: '/h/.ares1',
+      freeBytes: 6 * GiB,
+    };
+    expect(text('logs.pruned', low)).toBe(
+      '/h/.ares1 所在的磁盘空间偏低，立即清理，从最早结束的 Run 和侦察删起：删除了 12 个原始日志（5.0 MB），涉及 3 个 Run、2 次侦察，清理后剩 6.00 GB；各 Run 详情页里的 Agent 输出不受影响',
+    );
+    // Without the room it was left with, and only scouts.
+    const scouts = { reason: 'disk_low', runs: 0, scouts: 1, files: 1, bytes: 100, key: '/w' };
+    expect(text('logs.pruned', scouts)).toBe(
+      '/w 所在的磁盘空间偏低，立即清理，从最早结束的 Run 和侦察删起：删除了 1 个原始日志（100 B），涉及 1 次侦察；「需求」页上的侦察记录不受影响',
+    );
+    expect(text('logs.pruned', { reason: 'disk_low' })).toBe(
+      '磁盘空间偏低，立即清理，从最早结束的 Run 和侦察删起：删除了原始日志；各 Run 详情页里的 Agent 输出不受影响',
+    );
+    setLang('en');
+    expect(text('logs.pruned', retention)).toBe(
+      "Deleted 2 raw log files past retention (2.0 KB), from 1 Run; the agent output on each Run's page is not affected",
+    );
+    expect(text('logs.pruned', low)).toBe(
+      "The disk of /h/.ares1 was low on room, so the Master cleaned up at once, from the Runs and scouts that ended longest ago: deleted 12 raw log files (5.0 MB), from 3 Runs and 2 scouts, leaving 6.00 GB free; the agent output on each Run's page is not affected",
+    );
+    expect(text('logs.pruned', scouts)).toBe(
+      'The disk of /w was low on room, so the Master cleaned up at once, from the Runs and scouts that ended longest ago: deleted 1 raw log file (100 B), from 1 scout; the scouts on the Issues page are not affected',
+    );
+    expect(text('logs.pruned', { reason: 'disk_low' })).toBe(
+      "A disk was low on room, so the Master cleaned up at once, from the Runs and scouts that ended longest ago: deleted raw logs; the agent output on each Run's page is not affected",
+    );
+    for (const data of [retention, low, scouts]) {
+      expect(text('logs.pruned', data)).not.toMatch(/[一-鿿]/);
+    }
   });
 
   it("names the previous Master's pid and start time after an unexpected restart", () => {

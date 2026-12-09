@@ -6,7 +6,8 @@
 // low once (the global event `master.disk_low`); it is recorded fine again (`master.disk_ok`) only
 // once it has DISK_OK_FREE_BYTES again, so a disk hovering around the low mark is not recorded at
 // every look. Whether a disk is low is read from those events (`diskHealth`), so a restarted Master
-// neither records it again nor forgets it. A path that is missing or cannot be looked at is left
+// neither records it again nor forgets it. Right after recording a disk low it tells `onLow`, with
+// which the Master cleans up at once. A path that is missing or cannot be looked at is left
 // out of that look, written down once until it can be again: it fails nothing. The latest look is
 // kept in memory for GET /api/health (`disks`).
 
@@ -64,6 +65,24 @@ export interface DiskWatchOptions {
   timer?: DiskWatchTimer;
   /** Where a path that cannot be looked at, or an event not recorded, is written (console.warn). */
   warn?: (message: string) => void;
+  /**
+   * Told of each disk right after its `master.disk_low` is recorded, so that the Master can clean
+   * up at once; not of a disk that was low already (recorded before a restart, say). Not waited
+   * for; what it throws is written down.
+   */
+  onLow?: (disk: DiskFoundLow) => void;
+}
+
+/** A disk just recorded low, as `DiskWatchOptions.onLow` is told of it. */
+export interface DiskFoundLow {
+  /** Which disk (`DiskEventData.key`). */
+  key: string;
+  /** Every path the Master checks that is on it, in the order it checks them. */
+  paths: string[];
+  freeBytes: number;
+  totalBytes: number;
+  /** Looks again how much room is left on it, now; rejects when it cannot. */
+  look: () => Promise<DiskSpace>;
 }
 
 const realTimer: DiskWatchTimer = {
@@ -221,9 +240,9 @@ export class DiskWatch {
       lowBytes: DISK_LOW_FREE_BYTES,
       okBytes: DISK_OK_FREE_BYTES,
     };
+    let event: { ts: string };
     try {
-      const event = this.opts.store.event(null, type, { ...data });
-      return type === DISK_LOW_EVENT ? { low: true, since: event.ts } : { low: false, since: null };
+      event = this.opts.store.event(null, type, { ...data });
     } catch (err) {
       this.warn(
         t({
@@ -232,6 +251,30 @@ export class DiskWatch {
         }),
       );
       return health;
+    }
+    if (type !== DISK_LOW_EVENT) return { low: false, since: null };
+    this.tellLow(disk);
+    return { low: true, since: event.ts };
+  }
+
+  /** Tells `onLow` of a disk just recorded low; what it throws is only written down. */
+  private tellLow(disk: Disk): void {
+    if (!this.opts.onLow) return;
+    try {
+      this.opts.onLow({
+        key: disk.key,
+        paths: [...disk.paths],
+        freeBytes: disk.space.freeBytes,
+        totalBytes: disk.space.totalBytes,
+        look: () => this.probe(disk.key),
+      });
+    } catch (err) {
+      this.warn(
+        t({
+          zh: `[磁盘] ${disk.key} 所在磁盘空间偏低，立即清理没能开始：${errorMessage(err)}`,
+          en: `[disks] The disk of ${disk.key} is low on room, and cleaning up at once could not start: ${errorMessage(err)}`,
+        }),
+      );
     }
   }
 
