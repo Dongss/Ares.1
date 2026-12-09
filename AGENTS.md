@@ -98,6 +98,9 @@ src/
                       caffeinate on macOS, systemd-inhibit on Linux
     sleep-watch.ts    tells when the machine slept from gaps between looks at the clock, and
                       records each sleep (master.slept)
+    disk-watch.ts     looks how much room is left on the disks the Master writes to, records a
+                      disk low or fine again (master.disk_low / master.disk_ok), keeps the latest
+                      look for the API
   github/
     client.ts         GitHub through the gh CLI, implementing CodeHost: GitHub's fields turned into
                       the neutral ones (trust, review verdict, failed checks) (FakeGitHub in tests)
@@ -234,6 +237,11 @@ test/
     whether a human asked the Run to try its agent all the same (`humanAskedToTry`),
     how often the Master looks at the clock, which gap between two looks is a sleep of the
     machine and which sleeps are one (`SLEEP_CHECK_MS` / `SLEEP_GAP_MS` / `SLEEP_MERGE_MS`),
+    how often the Master looks how much room is left on its disks, below how much a disk is low
+    and from how much it is fine again (`DISK_CHECK_MS` / `DISK_LOW_FREE_BYTES` /
+    `DISK_OK_FREE_BYTES`), whether a disk is low now and since when, by its latest
+    `master.disk_low` or `master.disk_ok` (`diskHealth` / `diskEventData`), and which of the two a
+    look records (`diskHealthChange`),
     how long a CLI's `--version` may take when the Master checks for it (`CLI_VERSION_TIMEOUT_MS`),
     how long a trial run of an agent may take (`AGENT_TRIAL_TIMEOUT_MS`),
     the redo wait of issues and local proposals (`redoDelayMs` / `redoDueAfter` / `redoDueAt` /

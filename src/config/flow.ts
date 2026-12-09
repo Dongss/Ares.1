@@ -19,8 +19,9 @@
 // waits for an agent that could not reach its API, when a human is told of an agent's outage (it
 // could not reach its API) and of its end, whether an agent is out of quota across its Runs and
 // scouts and when the quota is expected back, how often the Master looks at the clock to tell that
-// the machine slept and which gaps are one sleep, how long a CLI's `--version` may take when the
-// Master checks whether it is on this machine, how long the raw output of agents is kept, which
+// the machine slept and which gaps are one sleep, how often it looks how much room is left on its
+// disks, when a disk is low and when it is fine again, how long a CLI's `--version` may take when
+// the Master checks whether it is on this machine, how long the raw output of agents is kept, which
 // worktrees of failed or cancelled Runs of issues are left over for the Master to remove, where a
 // repo's requirements come from (GitHub, GitLab or the local backlog) and how often that source is
 // polled, whether a repo delivers
@@ -2483,6 +2484,113 @@ export const SLEEP_GAP_MS = 2 * 60_000;
  * (`master.slept`): until then the next could still be part of it.
  */
 export const SLEEP_MERGE_MS = 5 * 60_000;
+
+/**
+ * How often the Master looks how much room is left on the disks it writes to: its data
+ * directory's, that of its worktrees/ and tmp/, and each registered repo's
+ * (`src/host/disk-watch.ts`).
+ */
+export const DISK_CHECK_MS = 60_000;
+
+/**
+ * Below this much room left for an ordinary user (statfs's bavail × bsize), a disk is low: the
+ * Master records `master.disk_low`. Worktrees, installs, builds and logs need more than that to
+ * go on for long.
+ */
+export const DISK_LOW_FREE_BYTES = 2 * 1024 ** 3;
+
+/**
+ * A low disk is fine again only once it has this much room left (`master.disk_ok`): well above
+ * DISK_LOW_FREE_BYTES, so that a disk hovering around the low mark is not recorded low and fine
+ * again at every look.
+ */
+export const DISK_OK_FREE_BYTES = 5 * 1024 ** 3;
+
+/** The event that records a disk found low (`DiskEventData`). */
+export const DISK_LOW_EVENT = 'master.disk_low';
+
+/** The event that records a low disk with room enough again (`DiskEventData`). */
+export const DISK_OK_EVENT = 'master.disk_ok';
+
+/** The data of `master.disk_low` and `master.disk_ok`: which disk, and the room on it. */
+export interface DiskEventData {
+  /**
+   * Which disk: the first of its paths the Master checks (the data directory first, then its
+   * worktrees/ and tmp/, then the repos' paths in order), kept across checks and restarts, where
+   * the device number may change.
+   */
+  key: string;
+  /** The path whose room was measured: the first of `paths`. */
+  path: string;
+  /** Every path the Master checks that is on this disk, in the order it checks them. */
+  paths: string[];
+  /** Room left for an ordinary user, in bytes. */
+  freeBytes: number;
+  /** Size of the disk, in bytes. */
+  totalBytes: number;
+  /** Below this, the disk is low (DISK_LOW_FREE_BYTES when recorded). */
+  lowBytes: number;
+  /** A low disk is fine again from this up (DISK_OK_FREE_BYTES when recorded). */
+  okBytes: number;
+}
+
+/** `data` of `master.disk_low` or `master.disk_ok` when every field has its type, else null. */
+export function diskEventData(data: Record<string, unknown>): DiskEventData | null {
+  const { key, path, paths, freeBytes, totalBytes, lowBytes, okBytes } = data;
+  if (typeof key !== 'string' || key === '' || typeof path !== 'string') return null;
+  if (!Array.isArray(paths) || !paths.every((p) => typeof p === 'string')) return null;
+  const sizes = [freeBytes, totalBytes, lowBytes, okBytes];
+  if (!sizes.every((n) => typeof n === 'number' && Number.isFinite(n) && n >= 0)) return null;
+  return {
+    key,
+    path,
+    paths: paths as string[],
+    freeBytes: freeBytes as number,
+    totalBytes: totalBytes as number,
+    lowBytes: lowBytes as number,
+    okBytes: okBytes as number,
+  };
+}
+
+/** Whether a disk is low now, and since when (the time of its `master.disk_low`, ISO). */
+export type DiskHealth = { low: false; since: null } | { low: true; since: string };
+
+/**
+ * Whether the disk `key` (`DiskEventData.key`) is low now: by the latest of its
+ * `master.disk_low` and `master.disk_ok`, latest by event id whatever order `events` come in.
+ * `master.disk_low` makes it low since its time (`ts`); `master.disk_ok`, or none of them, not.
+ * An event whose data lacks a field is skipped, as if it were not there. Read from the store, so
+ * a restarted Master neither records a low disk again nor forgets one.
+ */
+export function diskHealth(
+  events: readonly Pick<EventRow, 'id' | 'type' | 'data' | 'ts'>[],
+  key: string,
+): DiskHealth {
+  let latest: { id: number; health: DiskHealth } | undefined;
+  for (const e of events) {
+    if (e.type !== DISK_LOW_EVENT && e.type !== DISK_OK_EVENT) continue;
+    if (latest && e.id <= latest.id) continue;
+    if (diskEventData(e.data)?.key !== key) continue;
+    latest = {
+      id: e.id,
+      health: e.type === DISK_LOW_EVENT ? { low: true, since: e.ts } : { low: false, since: null },
+    };
+  }
+  return latest?.health ?? { low: false, since: null };
+}
+
+/**
+ * Which event a look at a disk records, if any: `master.disk_low` once it has less than
+ * DISK_LOW_FREE_BYTES left while not low; `master.disk_ok` once a low disk has DISK_OK_FREE_BYTES
+ * or more again. Nothing between the two marks, nor while it stays on the same side of them.
+ */
+export function diskHealthChange(
+  health: DiskHealth,
+  probe: { freeBytes: number },
+): typeof DISK_LOW_EVENT | typeof DISK_OK_EVENT | null {
+  if (!health.low) return probe.freeBytes < DISK_LOW_FREE_BYTES ? DISK_LOW_EVENT : null;
+  return probe.freeBytes >= DISK_OK_FREE_BYTES ? DISK_OK_EVENT : null;
+}
 
 /**
  * Days the raw output of agents (the CLI's stream: `<attempt>.jsonl` and its `.stderr` for a

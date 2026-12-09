@@ -29,6 +29,7 @@ import {
   type ReviewState,
   type ReviewVerdict,
 } from '../src/host/code-host.js';
+import type { DiskProbe } from '../src/host/disk-watch.js';
 import type { KeepAwakeSystem } from '../src/host/keep-awake.js';
 import type { SleepWatchTimer } from '../src/host/sleep-watch.js';
 import { Master, type MasterOptions } from '../src/master.js';
@@ -138,6 +139,57 @@ export function fakeSleepTimer() {
     /** Fires the timers not cleared, as their interval would. */
     tick: () => {
       for (const entry of timers.filter((t) => !t.cleared)) entry.fn();
+    },
+  };
+}
+
+export const GiB = 1024 ** 3;
+
+/**
+ * A stand-in for how the Master looks at a path's disk (MasterOptions.diskProbe, DiskWatch's
+ * `probe`): every path is on disk 1, with 100 GiB left of 500 GiB, unless `mount` put it on
+ * another; `room` changes what a disk has left, `remove` makes a path missing.
+ */
+export function fakeDiskProbe() {
+  const disks = new Map<number, { freeBytes: number; totalBytes: number }>([
+    [1, { freeBytes: 100 * GiB, totalBytes: 500 * GiB }],
+  ]);
+  const mounts: { path: string; dev: number }[] = [];
+  const missing = new Set<string>();
+  /** Every path looked at, in order. */
+  const calls: string[] = [];
+  const probe: DiskProbe = async (path) => {
+    calls.push(path);
+    if (missing.has(path)) {
+      throw Object.assign(new Error(`ENOENT: no such file or directory, stat '${path}'`), {
+        code: 'ENOENT',
+      });
+    }
+    const mount = mounts.find((m) => path === m.path || path.startsWith(`${m.path}/`));
+    const dev = mount?.dev ?? 1;
+    return { dev, ...(disks.get(dev) ?? { freeBytes: 100 * GiB, totalBytes: 500 * GiB }) };
+  };
+  return {
+    probe,
+    calls,
+    /** Disk `dev` has `freeBytes` left (of `totalBytes`, else what it had). */
+    room: (freeBytes: number, dev = 1, totalBytes?: number) => {
+      disks.set(dev, {
+        freeBytes,
+        totalBytes: totalBytes ?? disks.get(dev)?.totalBytes ?? 500 * GiB,
+      });
+    },
+    /** `path` and what is under it are on disk `dev`. */
+    mount: (path: string, dev: number) => {
+      mounts.unshift({ path, dev });
+    },
+    /** `path` cannot be looked at: it does not exist. */
+    remove: (path: string) => {
+      missing.add(path);
+    },
+    /** `path` can be looked at again. */
+    restore: (path: string) => {
+      missing.delete(path);
     },
   };
 }
@@ -821,6 +873,10 @@ export async function harness(opts: HarnessOptions = {}): Promise<Harness> {
     keepAwake: fakeKeepAwake().system,
     // Never looks at the clock by itself: tests move theirs on by hours, which is no sleep.
     sleepTimer: fakeSleepTimer().timer,
+    // Plenty of room on every disk, whatever the test machine has left, and never a look by
+    // itself after the one at start: tests of the disks give their own probe and fire the timer.
+    diskProbe: fakeDiskProbe().probe,
+    diskTimer: fakeSleepTimer().timer,
     // `app.request` makes requests with no connection: from this machine unless a test gives
     // the address, as `app.request(path, init, { incoming: { socket: { remoteAddress } } })`.
     remoteAddress: (c) => socketAddress(c) ?? '127.0.0.1',

@@ -1171,6 +1171,33 @@ export interface HealthView {
   version: string | null;
   /** Whether the Master keeps the machine from sleeping now (config.yaml's keep_awake), and why not. */
   keepAwake: KeepAwakeView;
+  /**
+   * The disks the Master writes to, as its latest look found them (src/host/disk-watch.ts), one
+   * entry each however many of the paths it checks are on it; empty before the first look ends.
+   */
+  disks: DiskView[];
+}
+
+/** One disk the Master writes to: the room left on it, and whether it is low. */
+export interface DiskView {
+  /** Which disk: the first of its paths the Master checks (`DiskEventData.key`). */
+  key: string;
+  /**
+   * The paths the Master checks that are on this disk: its data directory, worktrees/ and tmp/,
+   * the registered repos' paths, in that order.
+   */
+  paths: string[];
+  /** Room left for an ordinary user, in bytes. */
+  freeBytes: number;
+  /** Size of the disk, in bytes. */
+  totalBytes: number;
+  /**
+   * Whether it is low: it had less than DISK_LOW_FREE_BYTES left and has not had
+   * DISK_OK_FREE_BYTES since (`diskHealth`).
+   */
+  low: boolean;
+  /** Since when it has been low (ISO); null when it is not. */
+  lowSince: string | null;
 }
 
 /**

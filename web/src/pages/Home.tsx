@@ -1,6 +1,10 @@
-import type { ReactNode } from 'react';
+import { type ReactNode, useEffect } from 'react';
 import type { AgentOutageView, ConfigView, RepoView, RunSummary } from '../../../src/api/types.js';
-import { ITERATION_OPEN_STATUSES, type TargetRepairState } from '../../../src/config/flow.js';
+import {
+  DISK_CHECK_MS,
+  ITERATION_OPEN_STATUSES,
+  type TargetRepairState,
+} from '../../../src/config/flow.js';
 import { t } from '../../../src/i18n.js';
 import type { HostPlatform, Repo } from '../../../src/store/types.js';
 import { AgentProblemsPanel } from '../components/AgentProblems.js';
@@ -15,6 +19,14 @@ import {
   sleepTipTitle,
 } from '../lib/availability.js';
 import { repoSourceOf } from '../lib/config.js';
+import {
+  disksOutdatedBy,
+  lowDiskAlso,
+  lowDisks,
+  lowDisksNote,
+  lowDisksTitle,
+  lowDiskTitle,
+} from '../lib/disks.js';
 import {
   countRunFilters,
   effectiveRunFilter,
@@ -113,6 +125,7 @@ export function HomePage({
     return (
       <div className="home">
         <AgentProblemsPanel />
+        <DisksPanel />
         <TargetBrokenPanel repos={repos} runs={runs} />
         <OutagesPanel />
         <QuotasPanel />
@@ -167,6 +180,7 @@ export function HomePage({
   return (
     <div className="home">
       <AgentProblemsPanel />
+      <DisksPanel />
       <TargetBrokenPanel repos={repos} runs={runs} />
       <OutagesPanel />
       <QuotasPanel />
@@ -328,6 +342,43 @@ function QuotasPanel() {
         ))}
       </ul>
       <p className="hint quotas-note">{quotasNote()}</p>
+    </section>
+  );
+}
+
+/**
+ * The disks low on room now, each with how much is left of how much and since when, the other
+ * paths on it, and what to do; nothing when none is, nor when the health cannot be loaded.
+ */
+function DisksPanel() {
+  const health = useResource(() => api.health(), 'health');
+  useReloadOn(health.reload, (e) => disksOutdatedBy(e.type));
+  const low = lowDisks(health.data?.disks);
+  // The room left changes between the two events: read again as often as the Master looks.
+  const watching = low.length > 0;
+  const { reload } = health;
+  useEffect(() => {
+    if (!watching) return;
+    const timer = setInterval(reload, DISK_CHECK_MS);
+    return () => clearInterval(timer);
+  }, [watching, reload]);
+  if (low.length === 0) return null;
+  const now = new Date();
+  return (
+    <section className="panel panel-attention disks-low" aria-live="polite">
+      <h2>{lowDisksTitle(low.length)}</h2>
+      <ul className="disk-list">
+        {low.map((disk) => {
+          const also = lowDiskAlso(disk);
+          return (
+            <li key={disk.key} className="disk">
+              <div className="disk-title">{lowDiskTitle(disk, now)}</div>
+              {also && <div className="hint">{also}</div>}
+            </li>
+          );
+        })}
+      </ul>
+      <p className="hint disks-note">{lowDisksNote()}</p>
     </section>
   );
 }

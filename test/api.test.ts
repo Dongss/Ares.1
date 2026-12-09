@@ -143,8 +143,10 @@ import {
   type FakeDocker,
   FakeGitHub,
   FakeGitLab,
+  fakeDiskProbe,
   fakeDocker,
   fakeKeepAwake,
+  GiB,
   git,
   type Harness,
   hangingSsh,
@@ -1520,6 +1522,62 @@ describe('HTTP API', () => {
       reason: 'program_missing',
       program: 'caffeinate',
     });
+  });
+
+  it('reports the room left on each disk and whether it is low', async () => {
+    const disks = fakeDiskProbe();
+    h = await harness({ master: { diskProbe: disks.probe } });
+    const t = h;
+    const other = initRepo();
+    t.master.store.createRepo({
+      name: 'other',
+      path: other,
+      targetBranch: 'main',
+      verifyCommands: [],
+      setupCommands: [],
+      mergeMode: 'direct',
+    });
+    disks.mount(other, 2);
+    disks.room(GiB, 2, 64 * GiB);
+    await t.master.diskWatch.check();
+    const health: HealthView = (await call('GET', '/api/health')).json;
+    const [low] = t.master.store.listGlobalEventsOfType('master.disk_low');
+    expect(health.disks).toEqual([
+      {
+        key: t.home,
+        paths: [t.home, join(t.home, 'worktrees'), join(t.home, 'tmp'), t.repoDir],
+        freeBytes: 100 * GiB,
+        totalBytes: 500 * GiB,
+        low: false,
+        lowSince: null,
+      },
+      {
+        key: other,
+        paths: [other],
+        freeBytes: GiB,
+        totalBytes: 64 * GiB,
+        low: true,
+        lowSince: low?.ts,
+      },
+    ]);
+    expect(low?.data).toMatchObject({ key: other, freeBytes: GiB, totalBytes: 64 * GiB });
+
+    // Fine again: not low, and one disk once the repo is on the data directory's.
+    disks.room(6 * GiB, 2);
+    await t.master.diskWatch.check();
+    expect(((await call('GET', '/api/health')).json as HealthView).disks[1]).toMatchObject({
+      key: other,
+      freeBytes: 6 * GiB,
+      low: false,
+      lowSince: null,
+    });
+    expect(t.master.store.listGlobalEventsOfType('master.disk_ok')).toHaveLength(1);
+    disks.mount(other, 1);
+    await t.master.diskWatch.check();
+    const one: HealthView = (await call('GET', '/api/health')).json;
+    expect(one.disks.map((d) => d.paths)).toEqual([
+      [t.home, join(t.home, 'worktrees'), join(t.home, 'tmp'), t.repoDir, other],
+    ]);
   });
 
   it('reports every executing Run, one per repo, and the first as activeRun', async () => {

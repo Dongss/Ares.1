@@ -17,6 +17,17 @@ afterEach(() => setLang('zh'));
 
 const NOW = new Date('2026-11-23T12:00:00Z');
 const STARTED = '2026-11-20T08:30:00Z';
+const GiB = 1024 ** 3;
+/** A `master.disk_low` as the Master records it. */
+const DISK_LOW = {
+  key: '/h/.ares1',
+  path: '/h/.ares1',
+  paths: ['/h/.ares1', '/h/.ares1/worktrees', '/h/.ares1/tmp'],
+  freeBytes: 1.5 * GiB,
+  totalBytes: 500 * GiB,
+  lowBytes: 2 * GiB,
+  okBytes: 5 * GiB,
+};
 const ev = (type: string, data: Record<string, unknown> = {}) => ({ type, data });
 const text = (type: string, data: Record<string, unknown> = {}) =>
   globalEventText(ev(type, data), NOW);
@@ -31,6 +42,8 @@ const SAMPLES: [string, Record<string, unknown>][] = [
   ],
   ['master.keep_awake_unavailable', { platform: 'win32', reason: 'unsupported_platform' }],
   ['master.slept', { from: '2026-11-22T18:50:00Z', to: '2026-11-23T08:45:00Z' }],
+  ['master.disk_low', DISK_LOW],
+  ['master.disk_ok', { ...DISK_LOW, freeBytes: 6 * GiB }],
   ['master.working', { on: true }],
   ['master.working', { on: false }],
   ['logs.pruned', { runs: 3, scouts: 2, files: 12, bytes: 5 * 1024 * 1024 }],
@@ -479,6 +492,29 @@ describe('globalEventText', () => {
     expect(text('master.slept', {})).toBe(
       'The machine slept for a while; the Master could do nothing meanwhile',
     );
+  });
+
+  it('says which disk is low on room, how much is left, and when it is fine again', () => {
+    const ok = { ...DISK_LOW, freeBytes: 6 * GiB };
+    expect(text('master.disk_low', DISK_LOW)).toBe(
+      '/h/.ares1 所在的磁盘空间偏低：只剩 1.50 GB（共 500.00 GB），低于下限 2.00 GB；写满后 Run 会接连失败，回到 5.00 GB 以上才算恢复',
+    );
+    expect(text('master.disk_ok', ok)).toBe(
+      '/h/.ares1 所在的磁盘空间恢复了：剩 6.00 GB（共 500.00 GB），回到 5.00 GB 以上',
+    );
+    expect(text('master.disk_low', { ...DISK_LOW, freeBytes: 'little' })).toBe('有磁盘空间偏低');
+    expect(text('master.disk_ok', {})).toBe('磁盘空间恢复了');
+    expect(globalEventTone(ev('master.disk_low', DISK_LOW))).toBe('attention');
+    expect(globalEventTone(ev('master.disk_ok', ok))).toBe('success');
+    setLang('en');
+    expect(text('master.disk_low', DISK_LOW)).toBe(
+      'The disk of /h/.ares1 is low on room: 1.50 GB left of 500.00 GB, below 2.00 GB; once it is full Runs fail one after another. It counts as fine again from 5.00 GB up',
+    );
+    expect(text('master.disk_ok', ok)).toBe(
+      'The disk of /h/.ares1 has room enough again: 6.00 GB left of 500.00 GB, 5.00 GB or more',
+    );
+    expect(text('master.disk_low', {})).toBe('A disk is low on room');
+    expect(text('master.disk_ok', {})).toBe('A disk has room enough again');
   });
 
   it('names the Run, no longer there, whose service a previous Master left running', () => {

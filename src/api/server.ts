@@ -153,6 +153,7 @@ import type {
   BacklogStatus,
   CliInfo,
   ConfigView,
+  DiskView,
   GitHubStatus,
   HealthBrief,
   HealthView,
@@ -239,6 +240,11 @@ export interface ApiDeps {
   agentTrials: Pick<AgentTrials, 'run'>;
   /** Whether the Master keeps the machine from sleeping now, and why not (`KeepAwake.state`). */
   keepAwake: () => KeepAwakeView;
+  /**
+   * The disks the Master writes to, the room left on each and whether it is low, as the latest
+   * look found them (`DiskWatch.disks`).
+   */
+  disks: () => DiskView[];
   /**
    * Writes where the repo named `repo` takes its requirements from into config.yaml and loads
    * the configuration again (`saveRepoSource`): throws a SourceEditInvalid or a
@@ -1092,6 +1098,7 @@ export function createApi(deps: ApiDeps): Hono {
       webhookNotify: config().master.notify.webhook !== undefined,
       version,
       keepAwake: deps.keepAwake(),
+      disks: deps.disks(),
     };
   };
 

@@ -48,6 +48,7 @@ import { ConfigWatcher } from './config/watch.js';
 import { Engine } from './engine/engine.js';
 import { IssueBridge } from './github/bridge.js';
 import type { CodeHost } from './host/code-host.js';
+import { type DiskProbe, DiskWatch, type DiskWatchTimer } from './host/disk-watch.js';
 import { KeepAwake, type KeepAwakeSystem } from './host/keep-awake.js';
 import { SleepWatch, type SleepWatchTimer } from './host/sleep-watch.js';
 import { type Lang, lang, setLang, t } from './i18n.js';
@@ -196,6 +197,16 @@ export interface MasterOptions {
    * default a real one, every SLEEP_CHECK_MS.
    */
   sleepTimer?: SleepWatchTimer;
+  /**
+   * How a path's disk and the room on it are looked at (tests give a fake one); default node:fs's
+   * stat and statfs.
+   */
+  diskProbe?: DiskProbe;
+  /**
+   * The timer of the looks at the disks (tests fire it themselves); default a real one, every
+   * DISK_CHECK_MS.
+   */
+  diskTimer?: DiskWatchTimer;
   /**
    * The peer address of a request of the API, which tells whether it comes from this machine
    * (tests give one to requests made in-process); default the connection's (`socketAddress`).
@@ -370,6 +381,8 @@ export class Master {
     readonly keepAwake: KeepAwake,
     /** Tells when the machine slept, and records it (`master.slept`). */
     readonly sleepWatch: SleepWatch,
+    /** Looks how much room is left on the disks, and records a disk low or fine again. */
+    readonly diskWatch: DiskWatch,
     /** Whether the adapters' CLIs are on this machine, checked in the background. */
     readonly cliChecks: CliChecks,
     /** Trial runs of the agents from the dashboard, each a tiny task in an empty directory. */
@@ -609,6 +622,12 @@ export class Master {
       system: opts.keepAwake,
     });
     const sleepWatch = new SleepWatch({ store, now: opts.now, timer: opts.sleepTimer });
+    const diskWatch = new DiskWatch({
+      store,
+      paths,
+      probe: opts.diskProbe,
+      timer: opts.diskTimer,
+    });
     const app = createApi({
       store,
       engine,
@@ -635,6 +654,7 @@ export class Master {
       clis: cliChecks,
       agentTrials,
       keepAwake: () => keepAwake.state(),
+      disks: () => diskWatch.disks(),
       sessions: new Sessions(opts.now),
       loginLimiter: new LoginLimiter(opts.now),
       remoteAddress: opts.remoteAddress,
@@ -709,6 +729,7 @@ export class Master {
       newRepos,
       keepAwake,
       sleepWatch,
+      diskWatch,
       cliChecks,
       agentTrials,
       app,
@@ -728,6 +749,8 @@ export class Master {
     keepAwake.refresh();
     // From now on: the time before this Master started, it cannot tell whether the machine slept.
     sleepWatch.start();
+    // A look now, in the background (a slow disk holds nothing up), then every DISK_CHECK_MS.
+    diskWatch.start();
     await engine.start();
     // Before the polls, which may start scouts: the scouts the last Master left are put to rest.
     await scouting.start();
@@ -823,6 +846,8 @@ export class Master {
     this.keepAwake.stop();
     // While the store is open: a sleep it saw and had not recorded yet is recorded now.
     this.sleepWatch.stop();
+    // A look in progress records nothing once the store may be closing.
+    this.diskWatch.stop();
     this.configWatcher.stop();
     this.upgrader.stop();
     this.logPruner.stop();

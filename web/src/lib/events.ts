@@ -1,4 +1,7 @@
 import {
+  DISK_LOW_EVENT,
+  DISK_OK_EVENT,
+  diskEventData,
   TARGET_CI_EVENT,
   TARGET_REPAIR_CLOSED_EVENT,
   TARGET_REPAIR_FILED_EVENT,
@@ -242,6 +245,24 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
             zh: '机器睡眠了一段时间，这段时间 Master 什么也做不了',
             en: 'The machine slept for a while; the Master could do nothing meanwhile',
           });
+    }
+    case DISK_LOW_EVENT: {
+      const disk = diskEventData(d);
+      if (!disk) return t({ zh: '有磁盘空间偏低', en: 'A disk is low on room' });
+      const free = formatBytes(disk.freeBytes);
+      const total = formatBytes(disk.totalBytes);
+      return t({
+        zh: `${disk.path} 所在的磁盘空间偏低：只剩 ${free}（共 ${total}），低于下限 ${formatBytes(disk.lowBytes)}；写满后 Run 会接连失败，回到 ${formatBytes(disk.okBytes)} 以上才算恢复`,
+        en: `The disk of ${disk.path} is low on room: ${free} left of ${total}, below ${formatBytes(disk.lowBytes)}; once it is full Runs fail one after another. It counts as fine again from ${formatBytes(disk.okBytes)} up`,
+      });
+    }
+    case DISK_OK_EVENT: {
+      const disk = diskEventData(d);
+      if (!disk) return t({ zh: '磁盘空间恢复了', en: 'A disk has room enough again' });
+      return t({
+        zh: `${disk.path} 所在的磁盘空间恢复了：剩 ${formatBytes(disk.freeBytes)}（共 ${formatBytes(disk.totalBytes)}），回到 ${formatBytes(disk.okBytes)} 以上`,
+        en: `The disk of ${disk.path} has room enough again: ${formatBytes(disk.freeBytes)} left of ${formatBytes(disk.totalBytes)}, ${formatBytes(disk.okBytes)} or more`,
+      });
     }
     case 'master.working':
       if (d.on === true) {
@@ -1448,8 +1469,11 @@ export function globalEventTone(event: GlobalEvent): Tone {
     case 'agent.quota_exhausted':
     // Every Run that runs the command fails alike until somebody fixes the branch.
     case 'repo.target_broken':
+    // Runs fail one after another once the disk is full, until somebody frees up room.
+    case DISK_LOW_EVENT:
       return 'attention';
     case 'repo.target_fixed':
+    case DISK_OK_EVENT:
       return 'success';
     case TARGET_CI_EVENT:
       // Red CI on the target branch is worth a look; passed, it is good news, as after a fix.
