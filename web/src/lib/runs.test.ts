@@ -886,6 +886,46 @@ describe("waiting for the repo's target branch to be fixed", () => {
     expect(texts[6]).toContain("first merges in the target branch's latest code");
     for (const text of texts) expect(text).not.toMatch(/[一-鿿]/);
   });
+
+  describe('for the CI on the code host (phase ci)', () => {
+    const ci: TargetWait = { ...wait, phase: 'ci', command: 'build、test' };
+
+    it('names the failed checks, and says the CI passing on a newer commit lets it go on', () => {
+      expect(targetWaitText(ci)).toBe(
+        '在等目标分支修好：提交 abc1234d 的 CI 检查在平台上失败（build、test）',
+      );
+      expect(eventText(event({ ...ci }))).toBe(
+        '在等目标分支修好：提交 abc1234d 的 CI 检查在平台上失败（build、test）。这个 Run 在队列里等，不占名额，不算失败，不消耗重试和重做次数；目标分支修好后自动接着做',
+      );
+      const note = targetWaitNote('ci');
+      expect(note).toContain('watch_ci');
+      expect(note).toContain('平台上的 CI 在目标分支更新的提交上通过，就记为修好');
+      expect(note).not.toContain('再跑这条命令');
+      expect(targetWaitWayOut('ci')).toContain('偶发失败');
+      expect(targetWaitWayOut('ci')).not.toContain('复核');
+      // The other phases keep their words.
+      expect(targetWaitNote('verify')).toBe(targetWaitNote());
+      expect(targetWaitWayOut('setup')).toBe(targetWaitWayOut());
+    });
+
+    it('in English', () => {
+      setLang('en');
+      const en = { ...ci, command: 'build, test' };
+      expect(targetWaitText(en)).toBe(
+        'Waiting for the target branch to be fixed: the CI checks of commit abc1234d fail on the code host (build, test)',
+      );
+      const texts = [
+        targetWaitText(en),
+        targetWaitNote('ci'),
+        targetWaitWayOut('ci'),
+        eventText(event({ ...en })),
+      ];
+      for (const text of texts) {
+        expect(text).not.toMatch(/[一-鿿]/);
+        expect(text).not.toMatch(/clean worktree|runs the command again|recheck/);
+      }
+    });
+  });
 });
 
 describe('a program missing from the environment', () => {

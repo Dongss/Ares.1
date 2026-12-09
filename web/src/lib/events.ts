@@ -16,7 +16,7 @@ import {
   LOGIN_FAILURE_NOTIFY_AFTER,
   zhRemote,
 } from '../../../src/notify/notice.js';
-import type { EventRow } from '../../../src/store/types.js';
+import { type EventRow, TARGET_BROKEN_PHASES } from '../../../src/store/types.js';
 import { AGENT_TRIAL_KIND, isAgentTrialKind } from './agent-trial.js';
 import {
   formatBytes,
@@ -1131,14 +1131,22 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
       return trialText(event);
     case 'repo.target_broken': {
       // Recorded once a Run's failing command failed again on its base commit, in a clean
-      // worktree: the branch is broken whatever the Run changed.
+      // worktree: the branch is broken whatever the Run changed. Or, for a repo with watch_ci,
+      // once the CI checks of the branch's commit failed on the code host (phase ci).
       const commit = str(d.commit);
       const command = str(d.command);
-      const phase = d.phase === 'setup' || d.phase === 'verify' ? d.phase : null;
+      const phase = TARGET_BROKEN_PHASES.find((p) => p === d.phase) ?? null;
       const label = targetPhaseLabel(phase);
       const on = commit
         ? t({ zh: `在它的提交 ${shortSha(commit)} 上`, en: ` on its commit ${shortSha(commit)}` })
         : t({ zh: '在它上面', en: '' });
+      if (phase === 'ci') {
+        const checks = command ? t({ zh: `（${command}）`, en: ` (${command})` }) : '';
+        return t({
+          zh: `${branchOf(event)}本身就坏了：${on}，${label}失败了${checks}；平台上的 CI 在更新的提交上通过，就记为修好`,
+          en: `${capitalize(branchOf(event))} is broken by itself: its CI fails on the code host${on}${checks}; once that CI passes on a newer commit, the branch is recorded fixed`,
+        });
+      }
       // Spaced off the Chinese word that follows when it ends with the command.
       const zhWhat = command ? `${label} \`${command}\` ` : phase ? label : '一条命令';
       const enWhat = command ? `the ${label} \`${command}\`` : `a ${label}`;
@@ -1169,6 +1177,13 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
                 en: `; it had been broken since ${formatTime(brokenAt, now)}`,
               })
           : '';
+      // Broken by the CI on the code host: that CI passing tells it fixed.
+      if (d.phase === 'ci') {
+        return t({
+          zh: `${branchOf(event)}修好了：平台上的 CI ${on}通过了${lasted}`,
+          en: `${capitalize(branchOf(event))} is fixed: the CI on the code host passes${on}${lasted}`,
+        });
+      }
       return t({
         zh: `${branchOf(event)}修好了：之前本身就失败的命令${on}通过了${lasted}`,
         en: `${capitalize(branchOf(event))} is fixed: the command that failed on it by itself passes${on}${lasted}`,
@@ -1187,9 +1202,19 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
       }
       const label = targetPhaseLabel(filed.phase);
       const sha = shortSha(filed.commit);
+      const failing =
+        filed.phase === 'ci'
+          ? t({
+              zh: `${label}失败：${filed.command}`,
+              en: `its CI fails on the code host: ${filed.command}`,
+            })
+          : t({
+              zh: `${label} \`${filed.command}\` 失败`,
+              en: `the ${label} \`${filed.command}\` fails`,
+            });
       const what = t({
-        zh: `${branchOf(event)}在提交 ${sha} 上本身就坏了（${label} \`${filed.command}\` 失败）`,
-        en: `${capitalize(branchOf(event))} is broken by itself on commit ${sha} (the ${label} \`${filed.command}\` fails)`,
+        zh: `${branchOf(event)}在提交 ${sha} 上本身就坏了（${failing}）`,
+        en: `${capitalize(branchOf(event))} is broken by itself on commit ${sha} (${failing})`,
       });
       const host = filed.source === 'gitlab' ? 'GitLab' : 'GitHub';
       const where = filed.issue

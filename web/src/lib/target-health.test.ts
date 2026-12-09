@@ -253,3 +253,51 @@ describe('the texts of a broken target branch', () => {
     for (const s of english) expect(s).not.toMatch(/[一-鿿]/);
   });
 });
+
+describe('the texts of a target branch broken by its CI on the code host (phase ci)', () => {
+  const CI: BrokenTarget = {
+    ...BROKEN,
+    phase: 'ci',
+    command: 'build、test',
+    outputTail: 'build: FAILURE https://ci.example/1',
+  };
+
+  it('name the failed checks, and say the CI passing on a newer commit fixes it', () => {
+    expect(targetPhaseLabel('ci')).toBe('平台上的 CI 检查');
+    expect(targetBrokenWhat(CI)).toBe('在提交 abcdef12 上，平台上的 CI 检查失败：build、test');
+    expect(brokenRepoLine({ name: 'demo', health: CI })).toBe(
+      'demo：在提交 abcdef12 上，平台上的 CI 检查失败：build、test',
+    );
+    const note = targetBrokenNote('ci');
+    expect(note).toContain('watch_ci');
+    expect(note).toContain('平台上的 CI 在目标分支更新的提交上通过，就记为修好');
+    expect(note).not.toContain('重新跑');
+    expect(note).not.toContain('再跑这条命令');
+    // The other phases keep their words.
+    expect(targetBrokenNote('verify')).toBe(targetBrokenNote());
+    expect(targetOutputLabel('ci')).toBe('失败检查的结论和链接');
+    expect(targetOutputLabel('setup')).toBe('输出末尾');
+    expect(brokenReposNote()).toContain('watch_ci');
+  });
+
+  it('read in English without Chinese nor a rerun in a clean worktree', () => {
+    setLang('en');
+    const ci = { ...CI, command: 'build, test' };
+    expect(targetPhaseLabel('ci')).toBe('CI checks on the code host');
+    expect(targetBrokenWhat(ci)).toBe(
+      'On commit abcdef12, the CI on the code host fails: build, test',
+    );
+    expect(brokenRepoLine({ name: 'demo', health: ci })).toBe(
+      'demo: on commit abcdef12, the CI on the code host fails: build, test',
+    );
+    const english = [
+      targetPhaseLabel('ci'),
+      targetBrokenWhat(ci),
+      targetBrokenNote('ci'),
+      targetOutputLabel('ci'),
+      brokenReposNote(),
+    ];
+    for (const s of english) expect(s).not.toMatch(/[一-鿿]/);
+    for (const s of english.slice(0, 4)) expect(s).not.toMatch(/clean worktree|runs the command/);
+  });
+});

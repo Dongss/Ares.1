@@ -51,6 +51,7 @@ import {
   type PrReworkKind,
   type RequirementSize,
   type Run,
+  type TargetBrokenPhase,
 } from '../../../src/store/types.js';
 import {
   blockKindText,
@@ -813,11 +814,18 @@ export function conflictWaitText(wait: ConflictWait): string {
 /**
  * 「在等目标分支修好：提交 abc12345 上的检查命令 `npm test` 本身就失败」: why a queued Run waits
  * when `waitingForTarget` (or its `run.waiting_target` event says): its repo's target branch is
- * broken by itself, on this commit, by this setup or verify command.
+ * broken by itself, on this commit, by this setup or verify command, or by these CI checks on the
+ * code host (phase ci).
  */
 export function targetWaitText(wait: Pick<TargetWait, 'commit' | 'phase' | 'command'>): string {
-  const phase = targetPhaseLabel(wait.phase);
   const commit = shortSha(wait.commit);
+  if (wait.phase === 'ci') {
+    return t({
+      zh: `在等目标分支修好：提交 ${commit} 的 CI 检查在平台上失败（${wait.command}）`,
+      en: `Waiting for the target branch to be fixed: the CI checks of commit ${commit} fail on the code host (${wait.command})`,
+    });
+  }
+  const phase = targetPhaseLabel(wait.phase);
   return t({
     zh: `在等目标分支修好：提交 ${commit} 上的${phase} \`${wait.command}\` 本身就失败`,
     en: `Waiting for the target branch to be fixed: the ${phase} \`${wait.command}\` fails by itself on commit ${commit}`,
@@ -844,9 +852,16 @@ export function targetWaitSince(
  * What a Run waiting for its repo's target branch to be fixed (`waitingForTarget`) means, and the
  * ways out of it: it goes on by itself once the branch is found fixed; pausing and resuming lets
  * it through once, without waiting, in case the branch was found broken wrongly; cancelling works
- * as for any Run.
+ * as for any Run. Broken by the CI on the code host (`phase` ci), it is fixed once that CI passes
+ * on a newer commit, nothing being run here.
  */
-export function targetWaitNote(): string {
+export function targetWaitNote(phase?: TargetBrokenPhase): string {
+  if (phase === 'ci') {
+    return t({
+      zh: '这个仓库开了 watch_ci，目标分支的提交在平台上的 CI 检查失败，记为目标分支本身坏了；现在开工，这个 Run 也是在坏了的目标分支上做，白白花钱。所以它在队列里等，不占名额，不算失败，也不消耗重试和重做次数。平台上的 CI 在目标分支更新的提交上通过，就记为修好，这个 Run 自动接着做。',
+      en: 'This repo has watch_ci on, and the CI checks of a commit of its target branch fail on the code host, so the branch counts as broken by itself; started now, this Run would work on a broken branch and spend money for nothing. So it waits in the queue, taking no place: this is not a failure, and no retry or redo is used up. Once the CI on the code host passes on a newer commit of the target branch, the branch is recorded fixed and this Run goes on by itself.',
+    });
+  }
   return t({
     zh: '这个仓库的目标分支本身就坏了，不是哪个 Run 的改动弄坏的；现在开工，这个 Run 也会碰上同样的失败，白白用掉重试和重做次数。所以它在队列里等，不占名额，不算失败，也不消耗重试和重做次数。目标分支前进后（合并、拉取到新提交），Master 在新的头提交上再跑这条命令，通过就记为修好，这个 Run 自动接着做；之前因检查命令停在某个 Task 前的，先合入目标分支的最新代码，再从这个 Task 接着做。',
     en: "This repo's target branch is broken by itself, not by any Run's changes; started now, this Run would meet the same failure and use up its retries and redos for nothing. So it waits in the queue, taking no place: this is not a failure, and no retry or redo is used up. Once the target branch moves on (a merge, new commits pulled), the Master runs the command again on its new head and records the branch fixed when it passes, and this Run goes on by itself; one stopped before a Task by a verify command first merges in the target branch's latest code, then carries on from that Task.",
@@ -855,10 +870,16 @@ export function targetWaitNote(): string {
 
 /**
  * The ways out of a wait for the target branch to be fixed: pausing and resuming lets the Run
- * through once (`targetWaitLifted`), in case the recheck that found the branch broken was wrong;
- * cancelling works as for any Run.
+ * through once (`targetWaitLifted`), in case the recheck that found the branch broken was wrong,
+ * or (`phase` ci) the CI on the code host failed by chance; cancelling works as for any Run.
  */
-export function targetWaitWayOut(): string {
+export function targetWaitWayOut(phase?: TargetBrokenPhase): string {
+  if (phase === 'ci') {
+    return t({
+      zh: '觉得目标分支其实没坏（比如平台上的 CI 只是偶发失败）：暂停再继续，可以让这个 Run 不等、接着做。不想做了就终止，照常生效。',
+      en: 'If you think the target branch is not really broken (the CI on the code host may have failed by chance, say), pause and resume the Run: it is let through to go on without waiting. To stop it, cancel it as any Run.',
+    });
+  }
   return t({
     zh: '觉得目标分支其实没坏（比如复核碰上了一时的网络错误）：暂停再继续，可以让这个 Run 不等、先试一次；又碰上同样的失败，它会回来接着等。不想做了就终止，照常生效。',
     en: 'If you think the target branch is not really broken (the recheck may have met a passing network error, say), pause and resume the Run: it is let through to try once without waiting, and comes back to wait if it meets the same failure again. To stop it, cancel it as any Run.',

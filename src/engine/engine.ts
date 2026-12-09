@@ -133,6 +133,7 @@ import {
   type EventRow,
   FINISHED_RUN_STATUSES,
   type HostPlatform,
+  type RecheckPhase,
   type ReplyEntry,
   type ReplyTimeoutEntry,
   type Repo,
@@ -141,7 +142,6 @@ import {
   type RunPullRequest,
   type RunStatus,
   type StageRun,
-  type TargetBrokenPhase,
   type Task,
 } from '../store/types.js';
 import { errorMessage, executionSlot, newId, nowIso } from '../util.js';
@@ -3006,7 +3006,7 @@ export class Engine {
    */
   private targetWaitFor(
     repo: Pick<Repo, 'name'>,
-    phase: TargetBrokenPhase,
+    phase: RecheckPhase,
     commit: string,
     command: string,
   ): Omit<TargetWaitEventData, 'since'> & { since?: string } {
@@ -3084,7 +3084,7 @@ export class Engine {
    */
   private recheckBaseline(
     run: Pick<Run, 'id' | 'repoId'>,
-    phase: TargetBrokenPhase,
+    phase: RecheckPhase,
     commit: string,
     command: string,
   ): Promise<BaselineVerdict> {
@@ -3106,7 +3106,7 @@ export class Engine {
 
   private async recheckBaselineNow(
     repoId: string,
-    phase: TargetBrokenPhase,
+    phase: RecheckPhase,
     commit: string,
     command: string,
   ): Promise<BaselineVerdict> {
@@ -3178,9 +3178,11 @@ export class Engine {
    * head and the time the branch was found broken. When it fails there still, nothing is recorded
    * (the repo stays broken as it was found) and that head is not rechecked for it again. Not
    * rechecked on the commit it was found broken on, nor while the work switch is off; switching
-   * it on checks again. While some repo stays broken, it checks again every
-   * `TARGET_HEALTH_CHECK_MS`. One check at a time: a call during a check runs after it. Returns
-   * the names of the repos found fixed. Never rejects.
+   * it on checks again. A repo broken by the CI on its code host (phase ci) is passed by: nothing
+   * runs on this machine for it, its CI passing on a newer commit tells it fixed. While some repo
+   * stays broken by a command, it checks again every `TARGET_HEALTH_CHECK_MS`. One check at a
+   * time: a call during a check runs after it. Returns the names of the repos found fixed. Never
+   * rejects.
    */
   checkTargetHealth(): Promise<string[]> {
     const check = this.healthCheck.then(() => this.recheckTargetHealth());
@@ -3219,6 +3221,9 @@ export class Engine {
       this.healthChecked.delete(repo.id);
       return false;
     }
+    // Broken by the code host's CI: whether it is fixed is for that CI to say on a newer commit,
+    // which the bridge follows; nothing runs here.
+    if (health.phase === 'ci') return false;
     // When git cannot read the branch (gone, or the repo moved), the next check tries again.
     const head = await revParse(repo.path, repo.targetBranch).catch(() => null);
     if (this.stopping || !head || head === health.commit) return false;
@@ -3264,7 +3269,8 @@ export class Engine {
    * Records `repo.target_fixed`: the command that broke `repo`'s target branch, as `broken` says
    * (read by `checkTargetHealth` before it rechecked), passed on `commit`, the branch's new head,
    * with when it was first found broken (`targetBrokenStart`), whatever other commands were found
-   * failing since, and how many queued Runs of the repo were waiting for it (`waitingForTarget`).
+   * failing since, the phase it was broken in (`broken.phase`, which its notification goes by),
+   * and how many queued Runs of the repo were waiting for it (`waitingForTarget`).
    * Not recorded when the repo's health changed meanwhile: found fixed already, or broken
    * otherwise since (a Run's recheck recorded another `repo.target_broken`), of which the recheck
    * says nothing. Returns what it recorded and the repo's unfinished Runs that fix its target
@@ -3296,7 +3302,13 @@ export class Engine {
       const waiting = this.store
         .queuedRuns()
         .filter((r) => r.repoId === repo.id && this.waitingForTarget(r) !== null).length;
-      const data: TargetFixedEventData = { repo: repo.name, commit, brokenAt, waiting };
+      const data: TargetFixedEventData = {
+        repo: repo.name,
+        commit,
+        brokenAt,
+        phase: broken.phase,
+        waiting,
+      };
       this.store.event(null, 'repo.target_fixed', { ...data });
       const fixing = this.store
         .listRuns({ repoId: repo.id })
@@ -3416,13 +3428,17 @@ export class Engine {
     return true;
   }
 
-  /** Check again in `TARGET_HEALTH_CHECK_MS` while some repo's target branch is broken. */
+  /**
+   * Check again in `TARGET_HEALTH_CHECK_MS` while some repo's target branch is broken by a command
+   * the engine reruns; one broken by its CI on the code host (phase ci) is the bridge's to follow.
+   */
   private scheduleTargetHealthCheck(): void {
     if (this.stopping || this.healthTimer) return;
     const events = this.targetHealthEvents();
-    const broken = this.store
-      .listRepos()
-      .some((r) => this.targetHealth(r.name, events).status === 'broken');
+    const broken = this.store.listRepos().some((r) => {
+      const health = this.targetHealth(r.name, events);
+      return health.status === 'broken' && health.phase !== 'ci';
+    });
     if (!broken) return;
     const timer = setTimeout(
       () => void this.checkTargetHealth(),

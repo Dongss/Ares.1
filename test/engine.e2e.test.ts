@@ -4340,7 +4340,13 @@ describe('engine: a target branch broken by itself', () => {
     git(t.repoDir, 'commit', '-q', '-m', 'fix main');
     expect(await t.master.engine.checkTargetHealth()).toEqual(['demo']);
     expect(fixedEvents(t).map((e) => e.data)).toEqual([
-      { repo: 'demo', commit: expect.any(String), brokenAt: broken[0]?.ts, waiting: 1 },
+      {
+        repo: 'demo',
+        commit: expect.any(String),
+        brokenAt: broken[0]?.ts,
+        phase: 'verify',
+        waiting: 1,
+      },
     ]);
     expect(told()).toEqual(['目标分支坏了：demo', '目标分支又好了：demo']);
     // The Run that waited goes on by itself and passes.
@@ -4967,6 +4973,67 @@ stages:
     expect(wait?.to).not.toBeNull();
   });
 
+  it('runs nothing again for main broken by its CI on the code host (phase ci): the Run waits on', async () => {
+    const log = join(tmpDir(), 'checks.log');
+    // Passes on main: a recheck would find it fixed, and log that it ran.
+    const command = logged(log, CHECK);
+    h = await rechecking({
+      setupCommands: [command],
+      verifyCommands: [command],
+      master: { targetHealthCheckMs: 20 },
+    });
+    const t = h;
+    const { engine, store } = t.master;
+    const head = git(t.repoDir, 'rev-parse', 'HEAD');
+    const broken = store.event(null, 'repo.target_broken', {
+      repo: 'demo',
+      commit: head,
+      phase: 'ci',
+      command: 'build, test',
+      outputTail: 'build: FAILURE https://ci.example/1\ntest: FAILURE https://ci.example/2',
+    });
+    const run = t.run();
+    const wait = {
+      repo: 'demo',
+      commit: head,
+      phase: 'ci',
+      command: 'build, test',
+      since: broken.ts,
+    };
+    expect(store.getRun(run.id).status).toBe('queued');
+    expect(engine.waitingForTarget(store.getRun(run.id))).toEqual(wait);
+    expect(targetWaits(t, run).map((e) => e.data)).toEqual([wait]);
+
+    // main moves on: whether it is fixed is for the CI on the code host to say, nothing runs here.
+    commitOnMain(t.repoDir, 'other.txt', 'other\n');
+    expect(await engine.checkTargetHealth()).toEqual([]);
+    expect(await engine.checkTargetHealth()).toEqual([]);
+    // Nor by itself later.
+    await delay(100);
+    await engine.targetChecksIdle();
+    expect(rechecksLogged(log)).toEqual([]);
+    expect(fixedEvents(t)).toEqual([]);
+    expect(brokenEvents(t)).toHaveLength(1);
+    expect(health(t)).toMatchObject({ status: 'broken', phase: 'ci', commit: head });
+    expect(store.getRun(run.id).status).toBe('queued');
+    expect(starts(t, run)).toBe(0);
+    expect(t.fake.calls).toEqual([]);
+    expect(engine.waitingForTarget(store.getRun(run.id))).toEqual(wait);
+    expect(targetWaits(t, run)).toHaveLength(1);
+    expect(leftovers(t)).toEqual([]);
+  });
+
+  it('records the phase it was broken in with repo.target_fixed', async () => {
+    h = await rechecking({ verifyCommands: [CHECK] });
+    const t = h;
+    const broken = recordBroken(t, commitOnMain(t.repoDir, 'broken', 'main is broken\n'));
+    const fixed = fixMain(t.repoDir);
+    expect(await t.master.engine.checkTargetHealth()).toEqual(['demo']);
+    expect(fixedEvents(t).map((e) => e.data)).toEqual([
+      { repo: 'demo', commit: fixed, brokenAt: broken.ts, phase: 'verify', waiting: 0 },
+    ]);
+  });
+
   it('records the wait of a Run no room would start either: it waits for main first', async () => {
     h = await rechecking({ config: 'concurrency: { per_repo: 1, max_runs: 1 }\n' });
     const t = h;
@@ -5128,6 +5195,7 @@ stages:
           repo: 'demo',
           commit: git(t.repoDir, 'rev-parse', 'main'),
           brokenAt: broken.ts,
+          phase: 'verify',
           waiting: 1,
         },
       ]);
@@ -5240,7 +5308,7 @@ stages:
       await waitFor(() => fixedEvents(t).length > 0, 'repo.target_fixed');
       const head = git(t.repoDir, 'rev-parse', 'main');
       expect(fixedEvents(t).map((e) => e.data)).toEqual([
-        { repo: 'demo', commit: head, brokenAt: broken.ts, waiting: 1 },
+        { repo: 'demo', commit: head, brokenAt: broken.ts, phase: 'verify', waiting: 1 },
       ]);
       expect(health(t)).toEqual({ status: 'ok' });
       const after = await t.waitStatus(other.id, 'waiting_approval');
@@ -5293,7 +5361,7 @@ stages:
       expect(starts(t, queued)).toBe(0);
       expect(store.listRunTasks(running.id)[0]?.status).toBe('cancelled');
       expect(fixedEvents(t).map((e) => e.data)).toEqual([
-        { repo: 'demo', commit: fixed, brokenAt: broken.ts, waiting: 1 },
+        { repo: 'demo', commit: fixed, brokenAt: broken.ts, phase: 'verify', waiting: 1 },
       ]);
 
       // The Run waiting for main goes on from the fix; the cancelled ones stay so.
@@ -5323,7 +5391,7 @@ stages:
       expect(fixed).toBe(waiting.headCommit);
       expect(await engine.checkTargetHealth()).toEqual(['demo']);
       expect(fixedEvents(t).map((e) => e.data)).toEqual([
-        { repo: 'demo', commit: fixed, brokenAt: broken.ts, waiting: 0 },
+        { repo: 'demo', commit: fixed, brokenAt: broken.ts, phase: 'verify', waiting: 0 },
       ]);
       expect(store.getRun(fix.id).status).toBe('waiting_approval');
       expect(eventsOf(t, fix, TARGET_REPAIR_CANCELLED_EVENT)).toEqual([]);
@@ -5736,7 +5804,7 @@ ${source}:
 
       const fixed = String(fixedEvents(t)[0]?.data.commit);
       expect(fixedEvents(t).map((e) => e.data)).toEqual([
-        { repo: 'demo', commit: fixed, brokenAt: since, waiting: 2 },
+        { repo: 'demo', commit: fixed, brokenAt: since, phase: 'verify', waiting: 2 },
       ]);
       expect(brokenEvents(t)).toHaveLength(1);
       expect(health(t)).toEqual({ status: 'ok' });

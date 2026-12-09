@@ -1202,6 +1202,46 @@ describe('a target branch broken by itself', () => {
     }
   });
 
+  describe('by its CI on the code host (phase ci)', () => {
+    const CI_OUTPUT = 'build: FAILURE https://ci.example/1\ntest: FAILURE https://ci.example/2';
+    const ciBroken = (data: Record<string, unknown> = {}) =>
+      broken({ phase: 'ci', command: 'build、test', outputTail: CI_OUTPUT, ...data });
+
+    it('is told with the failed checks, and that their CI passing fixes it', () => {
+      expect(noticeFor(ciBroken(), undefined)).toEqual({
+        kind: 'target',
+        title: '目标分支坏了：demo',
+        body: 'demo 的目标分支在提交 abc12345 上本身就坏了：平台上的 CI 检查失败了（build、test）。修好之前，这个仓库的 Run 停下来等它修好，不算失败，也不消耗重做次数。Master 会建一条修复需求交给 Agent 去修，它的 Run 不用等，排在最前。平台上的 CI 在目标分支更新的提交上通过后，Master 再通知你，等着的 Run 随后自动接着做。',
+        runId: null,
+        about: 'repos',
+      });
+      const body = noticeFor(ciBroken(), undefined)?.body ?? '';
+      expect(body).not.toContain('重跑');
+      expect(body).not.toContain('再跑这条命令');
+      expect(noticeFor(ciBroken({ repeated: true }), undefined)).toBeNull();
+      expect(noticeFor(fixed({ phase: 'ci' }), undefined)?.body).toBe(
+        '从 2026-12-02 21:25 到 2026-12-02 23:46，目标分支坏了 2 小时 21 分钟；平台上的 CI 在新提交 fedcba98 上通过了，等着它修好的 2 个 Run 自动接着做',
+      );
+    });
+
+    it('is told in English without Chinese nor a rerun in a clean worktree', () => {
+      setLang('en');
+      const notice = noticeFor(ciBroken({ command: 'build, test' }), undefined);
+      expect(notice?.body).toBe(
+        "The target branch of demo is broken by itself on commit abc12345: its CI fails on the code host (build, test). Until it is fixed, the repo's Runs stop and wait for it, neither failing nor using up their redos. The Master files a requirement for an agent to fix it, whose Run waits for nothing and goes first. Once the CI on the code host passes on a newer commit of the branch, the Master tells you, and the waiting Runs then go on by themselves.",
+      );
+      const fixedBody = noticeFor(fixed({ phase: 'ci', brokenAt: undefined }), undefined)?.body;
+      expect(fixedBody).toBe(
+        'The CI on the code host passes on its new commit fedcba98, and the 2 Runs that waited for the fix go on by themselves',
+      );
+      for (const text of [notice?.body, fixedBody]) {
+        expect(text).not.toMatch(/\p{Script=Han}/u);
+        expect(text).not.toMatch(/clean worktree|runs the command again/);
+      }
+      expect(NOTICE_KINDS.target.when).toContain('watch_ci');
+    });
+  });
+
   it('is told in English without Chinese', () => {
     setLang('en');
     expect(noticeFor(broken(), undefined)).toMatchObject({
@@ -1342,6 +1382,20 @@ describe('a requirement to fix the target branch', () => {
         undefined,
       )?.body,
     ).toContain('（准备命令 `npm test` 失败）');
+  });
+
+  it('says the CI checks on the code host failed, for a branch broken by its CI', () => {
+    const ci = filed({ source: 'github', issue, auto: false, phase: 'ci', command: 'build、test' });
+    expect(noticeFor(ci, undefined)?.body).toContain(
+      'demo 的目标分支在提交 abc12345 上本身就坏了（平台上的 CI 检查失败：build、test），',
+    );
+    setLang('en');
+    const en = filed({ source: 'github', issue, auto: false, phase: 'ci', command: 'build, test' });
+    const body = noticeFor(en, undefined)?.body ?? '';
+    expect(body).toContain(
+      'The target branch of demo is broken by itself on commit abc12345 (its CI fails on the code host: build, test), ',
+    );
+    expect(body).not.toMatch(/\p{Script=Han}/u);
   });
 
   it('is not told when accepted at once, closed, or recorded without its fields', () => {

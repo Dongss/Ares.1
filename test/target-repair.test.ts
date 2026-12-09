@@ -107,6 +107,12 @@ describe('the target repair events', () => {
     });
   });
 
+  it('read repo.target_repair_filed of a target branch broken by its CI (phase ci)', () => {
+    expect(
+      targetRepairFiledData(filed({ phase: 'ci', command: 'build、test' }).data),
+    ).toMatchObject({ phase: 'ci', command: 'build、test', issue: { number: 7 } });
+  });
+
   it('skip repo.target_repair_filed a field of which is missing or of another type', () => {
     for (const data of [
       { repo: undefined },
@@ -340,6 +346,21 @@ describe('targetRepairBasis', () => {
       command: 'npm run lint',
       outputTail: 'lint error',
     });
+  });
+
+  it('goes by the CI on the code host when that broke it (phase ci)', () => {
+    const ci = broken(
+      { phase: 'ci', command: 'build', outputTail: 'build: FAILURE https://ci.example/1' },
+      '2026-12-01T10:00:00.000Z',
+    );
+    expect(targetRepairBasis([ci], 'acme/app')).toEqual({
+      brokenAt: '2026-12-01T10:00:00.000Z',
+      commit: 'c0ffee0123456789',
+      phase: 'ci',
+      command: 'build',
+      outputTail: 'build: FAILURE https://ci.example/1',
+    });
+    expect(targetRepairDue([ci], 'acme/app', false)).toMatchObject({ phase: 'ci' });
   });
 });
 
@@ -606,6 +627,58 @@ describe('the requirement to fix a target branch', () => {
     expect(r.title).toContain('…');
     expect(r.why).toContain(long);
     expect(r.acceptance[0]).toContain(long);
+  });
+
+  describe('of a target branch broken by its CI on the code host (phase ci)', () => {
+    const ci: TargetRepairBasis = {
+      ...basis,
+      phase: 'ci',
+      command: 'build, test',
+      outputTail:
+        'build: FAILURE https://github.com/acme/app/runs/1\ntest: FAILURE https://github.com/acme/app/runs/2',
+    };
+
+    it('names the failed checks and gives their conclusions and links, in Chinese', () => {
+      const r = targetRepairRequirement(ci, at);
+      const all = text(r);
+      expect(r.title).toBe('修复目标分支：CI 在 c0ffee01 上失败（build, test）');
+      expect([r.category, r.size, r.risk]).toEqual(['bug', 'S', 'low']);
+      expect(all).toContain(ci.commit);
+      expect(r.why).toContain('平台上的 CI 检查');
+      expect(r.evidence).toContain('失败的 CI 检查：build, test');
+      expect(r.what).toContain(codeBlock(ci.outputTail));
+      expect(r.acceptance[0]).toBe('这些 CI 检查（build, test）在目标分支 main 的新提交上通过');
+      // The checks ran on the code host: nothing of a command run again on this machine.
+      expect(all).not.toContain('重跑');
+      expect(all).not.toContain('干净的工作目录');
+      expect(all).not.toContain('命令');
+    });
+
+    it('reads the same in English, with no Chinese left nor a rerun in a clean worktree', () => {
+      setLang('en');
+      const r = targetRepairRequirement(ci, at);
+      const all = text(r);
+      expect(r.title).toBe('Fix the target branch: CI fails on c0ffee01 (build, test)');
+      expect(r.why).toContain('CI checks on the code host');
+      expect(r.evidence).toContain('Failed CI checks: build, test');
+      expect(r.what).toContain(codeBlock(ci.outputTail));
+      expect(r.acceptance[0]).toBe(
+        'These CI checks (build, test) pass on a new commit of the target branch main',
+      );
+      expect(all).not.toMatch(HAN);
+      expect(all).not.toMatch(/clean worktree|run again|command/i);
+      const silent = text(targetRepairRequirement({ ...ci, outputTail: '' }, at));
+      expect(silent).toContain('gave no conclusion or link');
+      expect(silent).not.toContain('```');
+      expect(silent).not.toMatch(HAN);
+    });
+
+    it('masks the checks and their links', () => {
+      const mask = (s: string) => s.replaceAll('acme', '***');
+      const r = targetRepairRequirement({ ...ci, command: 'acme-build' }, at, mask);
+      expect(r.title).toContain('***-build');
+      expect([r.what, ...r.evidence].join('\n')).not.toContain('github.com/acme');
+    });
   });
 
   describe('as an issue', () => {

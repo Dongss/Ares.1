@@ -21,7 +21,7 @@ import type { HomePaths, LoadedConfig } from '../config/load.js';
 import { maskSecrets } from '../github/redact.js';
 import { t } from '../i18n.js';
 import type { Store } from '../store/store.js';
-import type { Repo, TargetBrokenPhase } from '../store/types.js';
+import type { RecheckPhase, Repo } from '../store/types.js';
 import { errorMessage } from '../util.js';
 import { addDetachedWorktree, dropWorktree, writeRepoFiles } from '../workspace/git.js';
 import {
@@ -43,7 +43,8 @@ export interface BaselineRechecksDeps {
 export interface BaselineRecheckInput {
   /** The Run's base commit: the target branch's commit its worktree was made from. */
   commit: string;
-  phase: TargetBrokenPhase;
+  /** A setup or a verify command: the code host's CI (phase ci) is never run here. */
+  phase: RecheckPhase;
   command: string;
 }
 
@@ -53,9 +54,9 @@ export interface BaselineRecheckResult {
   passed: boolean;
   /**
    * The first command that failed on the base commit and its phase: a setup command when one of
-   * them failed before the verify command ran. When all passed, the input's.
+   * them failed before the verify command ran. When all passed, the input's. Never ci.
    */
-  phase: TargetBrokenPhase;
+  phase: RecheckPhase;
   command: string;
   /**
    * The end of that command's output, masked (`maskSecrets`) and then cut (`targetBrokenTail`):

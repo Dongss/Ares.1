@@ -182,6 +182,7 @@ import {
   type RunStatus,
   type Scout,
   type ScoutProposal,
+  TARGET_BROKEN_PHASES,
 } from '../src/store/types.js';
 import { ASSESS_WORKFLOW_YAML, TEST_WORKFLOW_YAML, tmpDir, writeFile } from './helpers.js';
 
@@ -4618,6 +4619,33 @@ describe('targetBranchHealth', () => {
     });
   });
 
+  it('knows the phases a command or the CI on the code host breaks it in', () => {
+    expect([...TARGET_BROKEN_PHASES]).toEqual(['setup', 'verify', 'ci']);
+  });
+
+  it('is broken after repo.target_broken of phase ci, with the failed checks and their links', () => {
+    const outputTail = 'build: FAILURE https://ci.example/1\ntest: FAILURE https://ci.example/2';
+    const e = broken(
+      { phase: 'ci', commit: 'feed03', command: 'build、test', outputTail },
+      '2026-12-02T09:00:00.000Z',
+    );
+    expect(targetBranchHealth([e], 'acme/app')).toEqual({
+      status: 'broken',
+      commit: 'feed03',
+      phase: 'ci',
+      command: 'build、test',
+      outputTail,
+      since: '2026-12-02T09:00:00.000Z',
+    });
+    // Fixed by its CI passing on a newer commit, the phase kept with it or not.
+    expect(targetBranchHealth([e, fixed({ commit: 'feed04', phase: 'ci' })], 'acme/app')).toEqual({
+      status: 'ok',
+    });
+    expect(targetBranchHealth([e, fixed({ commit: 'feed04' })], 'acme/app')).toEqual({
+      status: 'ok',
+    });
+  });
+
   it('is ok once repo.target_fixed follows, broken again when it breaks once more', () => {
     const first = broken({});
     const back = fixed({});
@@ -4703,6 +4731,13 @@ describe('targetBranchHealth', () => {
       );
     });
 
+    it('starts with the CI on the code host failing, a command found failing since repeated', () => {
+      const ci = broken({ phase: 'ci', command: 'build' }, '2026-12-01T10:00:00.000Z');
+      const verify = broken({ repeated: true }, '2026-12-01T10:30:00.000Z');
+      expect(targetBrokenStart([ci, verify], 'acme/app')).toBe('2026-12-01T10:00:00.000Z');
+      expect(targetBranchHealth([ci, verify], 'acme/app')).toMatchObject({ phase: 'verify' });
+    });
+
     it("skips another repo's events and those a field of which is missing", () => {
       const first = broken({ repo: 'acme/other' }, '2026-12-01T09:00:00.000Z');
       const skipped = broken({ phase: 'deploy' }, '2026-12-01T09:30:00.000Z');
@@ -4744,6 +4779,9 @@ describe('waiting for the target branch to be fixed', () => {
     const queued = { status: 'queued' as const, ...plain };
     expect(waitsForTargetFix(queued, broken, [])).toBe(true);
     expect(waitsForTargetFix(queued, ok, [])).toBe(false);
+    // Broken by the CI on the code host alike.
+    const ci: TargetHealth = { ...broken, phase: 'ci', command: 'build' };
+    expect(waitsForTargetFix(queued, ci, [])).toBe(true);
   });
 
   it('holds back only a queued Run', () => {
@@ -4857,6 +4895,11 @@ describe('waiting for the target branch to be fixed', () => {
       expect(targetWaitData(task)).toEqual(task);
       // Fields it does not know are left behind.
       expect(targetWaitData({ ...data, outputTail: 'FAIL' })).toEqual(data);
+    });
+
+    it('reads a wait for the CI on the code host to pass (phase ci)', () => {
+      const ci = { ...data, phase: 'ci', command: 'build、test' };
+      expect(targetWaitData(ci)).toEqual(ci);
     });
 
     it('is null when a field is missing or of another type', () => {

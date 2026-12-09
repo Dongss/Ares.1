@@ -582,9 +582,22 @@ export interface Proposal {
   targetRepair: TargetRepair | null;
 }
 
-/** Which of a Run's commands failed on the target branch: its setup or a task's verify command. */
-export const TARGET_BROKEN_PHASES = ['setup', 'verify'] as const;
+/**
+ * What failed on the target branch. setup: a Run's setup command; verify: a task's verify
+ * command; both found by running the command again on this machine (a baseline recheck). ci: the
+ * CI checks of the branch's commit on its code host (GitHub, GitLab), recorded only by the bridge
+ * for a repo with `watch_ci`; its `command` is the failed checks' names joined, its `outputTail`
+ * each check's conclusion and link, and whether it is fixed is the code host's CI to say, on a
+ * newer commit.
+ */
+export const TARGET_BROKEN_PHASES = ['setup', 'verify', 'ci'] as const;
 export type TargetBrokenPhase = (typeof TARGET_BROKEN_PHASES)[number];
+
+/**
+ * What a command run again on this machine (a baseline recheck) can find the target branch broken
+ * by: a setup or a verify command, never `ci`, which only the code host's CI tells.
+ */
+export type RecheckPhase = Exclude<TargetBrokenPhase, 'ci'>;
 
 /**
  * One time a repo's target branch was broken by itself, as a requirement to fix it records it:
@@ -596,9 +609,10 @@ export interface TargetRepair {
    * time broken (`targetBrokenStart`), which tells one time from the next.
    */
   brokenAt: string;
-  /** The target branch's commit the command failed on. */
+  /** The target branch's commit the command (or, for phase ci, the CI checks) failed on. */
   commit: string;
   phase: TargetBrokenPhase;
+  /** The command that failed; for phase ci, the failed checks' names joined. */
   command: string;
 }
 

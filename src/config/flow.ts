@@ -51,6 +51,7 @@ import {
   type IterationStatus,
   type Proposal,
   REQUIREMENT_SIZES,
+  type RecheckPhase,
   type RequirementSize,
   type Run,
   type Scout,
@@ -2785,10 +2786,12 @@ export function leftoverServiceContainers(
 }
 
 /**
- * The events that record whether a repo's target branch is broken by itself: a setup or verify
- * command that failed in a Run failed as well on the Run's base commit, with none of the Run's
- * changes (`repo.target_broken`), and the command passed again on a later commit of the target
- * branch (`repo.target_fixed`). Global events (no Run), their `data.repo` the repo's name. What
+ * The events that record whether a repo's target branch is broken by itself
+ * (`repo.target_broken`): a setup or verify command that failed in a Run failed as well on the
+ * Run's base commit, with none of the Run's changes, or (phase ci, a repo with `watch_ci`) the CI
+ * checks of the branch's commit failed on its code host; and whether it was fixed
+ * (`repo.target_fixed`): the command passed again on a later commit of the target branch, or the
+ * CI passed on a newer commit. Global events (no Run), their `data.repo` the repo's name. What
  * `targetBranchHealth` reads, and what the dashboard reloads the repos' health on.
  */
 export const TARGET_HEALTH_EVENTS = ['repo.target_broken', 'repo.target_fixed'] as const;
@@ -2798,11 +2801,15 @@ export type TargetHealthEvent = (typeof TARGET_HEALTH_EVENTS)[number];
 export interface TargetBrokenEventData {
   /** The repo's name. */
   repo: string;
-  /** The target branch's commit the command failed on. */
+  /** The target branch's commit the command, or for phase ci the CI checks, failed on. */
   commit: string;
   phase: TargetBrokenPhase;
+  /** The command that failed; for phase ci, the names of the failed checks joined (`join`). */
   command: string;
-  /** The end of the command's output, masked (`maskSecrets`) and then cut (`targetBrokenTail`). */
+  /**
+   * The end of the command's output, or for phase ci each failed check's conclusion and link;
+   * masked (`maskSecrets`) and then cut (`targetBrokenTail`).
+   */
   outputTail: string;
   /**
    * Recorded while the repo was broken already, by another command: the same time broken, which
@@ -2815,8 +2822,14 @@ export interface TargetBrokenEventData {
 export interface TargetFixedEventData {
   /** The repo's name. */
   repo: string;
-  /** The target branch's commit the command passed on again. */
+  /** The target branch's commit the command, or for phase ci the CI, passed on. */
   commit: string;
+  /**
+   * The phase the branch was broken in when it was found fixed: that of the latest
+   * `repo.target_broken` of the time broken this ends (ci: its CI passed on the code host). Absent
+   * on events recorded before it was kept, so whoever reads it checks it as unknown data.
+   */
+  phase?: TargetBrokenPhase;
   /**
    * When the target branch was found broken: the time of the first `repo.target_broken` of the
    * time broken this ends (`targetBrokenStart`).
@@ -2833,7 +2846,8 @@ export interface TargetFixedEventData {
 /**
  * Whether a repo's target branch is broken by itself now (`targetBranchHealth`): ok, or broken
  * on `commit` by the command `command` of `phase` since `since` (the time `repo.target_broken`
- * was recorded), the end of its output `outputTail`.
+ * was recorded), the end of its output `outputTail`. For phase ci, `command` names the failed CI
+ * checks and `outputTail` gives their conclusions and links.
  */
 export type TargetHealth =
   | { status: 'ok' }
@@ -3066,9 +3080,10 @@ export function targetCiPlatform(
 
 /**
  * The event a Run records when it begins to wait for its repo's target branch to be fixed: queued
- * and not started while the branch is broken (`waitsForTargetFix`), or back in the queue after
- * its setup or a task's verify command failed and the recheck on its base commit found the target
- * branch broken by itself. The Run's time from then until it leaves the queue is that wait's
+ * and not started while the branch is broken (`waitsForTargetFix`, whatever the phase: a command
+ * or the code host's CI), or back in the queue after its setup or a task's verify command failed
+ * and the recheck on its base commit found the target branch broken by itself (only setup or
+ * verify then). The Run's time from then until it leaves the queue is that wait's
  * (`targetWaitSpans` in src/engine/times.ts), and what the dashboard says it waits for is read
  * from it (`targetWaitData`), so that a Master restart loses nothing.
  */
@@ -3078,9 +3093,13 @@ export const TARGET_WAIT_EVENT = 'run.waiting_target';
 export interface TargetWaitEventData {
   /** The repo's name. */
   repo: string;
-  /** The target branch's commit the command failed on, as `targetBranchHealth` says. */
+  /**
+   * The target branch's commit the command (for phase ci, the CI checks) failed on, as
+   * `targetBranchHealth` says.
+   */
   commit: string;
   phase: TargetBrokenPhase;
+  /** The command that failed; for phase ci, the failed checks' names joined. */
   command: string;
   /**
    * When the target branch was found broken: the time of the `repo.target_broken` the Run waits
@@ -3677,7 +3696,7 @@ export function baselineRecheckWorktreeName(repoId: string, suffix: string): str
 export function baselineRecheckKey(
   repoId: string,
   commit: string,
-  phase: TargetBrokenPhase,
+  phase: RecheckPhase,
   command: string,
 ): string {
   return JSON.stringify([repoId, commit, phase, command]);

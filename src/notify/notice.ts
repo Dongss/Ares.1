@@ -259,11 +259,11 @@ export const NOTICE_KINDS: Record<NoticeKind, { label: string; when: string }> =
   target: {
     zh: {
       label: '目标分支坏了',
-      when: 'Run 的准备命令或检查命令失败后，Master 在 Run 出发的基线提交上另建干净的工作目录重跑，同样失败，说明目标分支本身就坏了，不是 Run 的改动弄坏的，标题后面写着仓库名，正文写明哪个提交、准备命令还是检查命令、哪条命令和输出里的一行；这个仓库的 Run 随后停下来等它修好。之后目标分支前进到这条命令又通过的提交上时，再通知一次「目标分支又好了」，写明坏了多久、几个等着的 Run 接着做。坏了、修好每次各只通知一次：修好之前，同一个仓库又有别的命令在目标分支上失败，只记在「事件」页，不再通知。Master 还会为每次坏建一条修复需求（GitHub、GitLab 上是 issue，本地提案池里是提案）交给 Agent 去修：仓库开了自动采纳、当天的自动花费也没用完时直接采纳，不另外通知；否则通知一次「修复目标分支的需求等你采纳」，标题后面写着仓库名，正文写明哪条命令在哪个提交上失败、需求在哪、怎么采纳。修复需求因为目标分支被别的方式修好而关掉时不另外通知',
+      when: 'Run 的准备命令或检查命令失败后，Master 在 Run 出发的基线提交上另建干净的工作目录重跑，同样失败，说明目标分支本身就坏了，不是 Run 的改动弄坏的，标题后面写着仓库名，正文写明哪个提交、准备命令还是检查命令、哪条命令和输出里的一行；这个仓库的 Run 随后停下来等它修好。之后目标分支前进到这条命令又通过的提交上时，再通知一次「目标分支又好了」，写明坏了多久、几个等着的 Run 接着做。开了 watch_ci 的仓库，目标分支的提交在平台（GitHub、GitLab）上的 CI 检查失败也算坏了，同样通知，正文写明失败的检查；平台上的 CI 在更新的提交上通过时，通知「目标分支又好了」。坏了、修好每次各只通知一次：修好之前，同一个仓库又有别的命令在目标分支上失败，只记在「事件」页，不再通知。Master 还会为每次坏建一条修复需求（GitHub、GitLab 上是 issue，本地提案池里是提案）交给 Agent 去修：仓库开了自动采纳、当天的自动花费也没用完时直接采纳，不另外通知；否则通知一次「修复目标分支的需求等你采纳」，标题后面写着仓库名，正文写明哪条命令在哪个提交上失败、需求在哪、怎么采纳。修复需求因为目标分支被别的方式修好而关掉时不另外通知',
     },
     en: {
       label: 'Target branch broken',
-      when: "A setup or verify command that failed in a Run failed as well when run again on the Run's base commit in a clean worktree, so the target branch is broken by itself and no Run's changes broke it, with the repo after the title, and the commit, whether a setup or a verify command, the command and a line of its output in the body; the repo's Runs then stop and wait for it to be fixed. Once the branch moves on to a commit the command passes on, \"Target branch fixed\" says how long it was broken and how many waiting Runs go on. Breaking and getting fixed are each notified once a time: other commands of the repo found failing on the target branch before it is fixed are only recorded on the Events page. The Master also files a requirement for an agent to fix each breakage (an issue on GitHub or GitLab, a proposal in the local backlog): accepted at once without a notification when the repo's auto-accept is on and today's automatic spending is not used up; otherwise \"Requirement to fix the target branch waits for you\" is notified once, with the repo after the title, and which command fails on which commit, where the requirement is and how to accept it in the body. A requirement closed because the branch was fixed another way is not notified",
+      when: 'A setup or verify command that failed in a Run failed as well when run again on the Run\'s base commit in a clean worktree, so the target branch is broken by itself and no Run\'s changes broke it, with the repo after the title, and the commit, whether a setup or a verify command, the command and a line of its output in the body; the repo\'s Runs then stop and wait for it to be fixed. Once the branch moves on to a commit the command passes on, "Target branch fixed" says how long it was broken and how many waiting Runs go on. For a repo with watch_ci, the CI checks of a commit of the target branch failing on the code host (GitHub, GitLab) break it too, notified alike with the failed checks in the body, and "Target branch fixed" comes once that CI passes on a newer commit. Breaking and getting fixed are each notified once a time: other commands of the repo found failing on the target branch before it is fixed are only recorded on the Events page. The Master also files a requirement for an agent to fix each breakage (an issue on GitHub or GitLab, a proposal in the local backlog): accepted at once without a notification when the repo\'s auto-accept is on and today\'s automatic spending is not used up; otherwise "Requirement to fix the target branch waits for you" is notified once, with the repo after the title, and which command fails on which commit, where the requirement is and how to accept it in the body. A requirement closed because the branch was fixed another way is not notified',
     },
   },
   upgrade: {
@@ -879,13 +879,18 @@ function tellingLine(output: string, max: number): string {
 /** A commit as the notifications of a target branch name it, as the Repos page does. */
 const shortCommit = (sha: string) => sha.slice(0, 8);
 
-/** 「准备命令」 / "setup command", 「检查命令」 / "verify command"; another, 「命令」 / "command". */
+/**
+ * 「准备命令」 / "setup command", 「检查命令」 / "verify command", 「平台上的 CI 检查」 / "CI checks
+ * on the code host"; another, 「命令」 / "command".
+ */
 function targetPhaseText(phase: unknown): string {
   switch (phase) {
     case 'setup':
       return t({ zh: '准备命令', en: 'setup command' });
     case 'verify':
       return t({ zh: '检查命令', en: 'verify command' });
+    case 'ci':
+      return t({ zh: '平台上的 CI 检查', en: 'CI checks on the code host' });
     default:
       return t({ zh: '命令', en: 'command' });
   }
@@ -894,8 +899,9 @@ function targetPhaseText(phase: unknown): string {
 /**
  * A repo's target branch was found broken by itself (`repo.target_broken`, the first of a time
  * broken): on which commit, by which command of which phase, and a line of its output (masked
- * when the event was recorded). Titled with the repo; leads to the Repos page, which says whether
- * it is broken still and shows the end of the output.
+ * when the event was recorded); for phase ci, that its CI checks failed on the code host, which
+ * ones, and that it is fixed once the CI passes on a newer commit. Titled with the repo; leads to
+ * the Repos page, which says whether it is broken still and shows the end of the output.
  */
 function targetBrokenNotice(event: EventRow): Notice {
   const d = event.data;
@@ -909,6 +915,20 @@ function targetBrokenNotice(event: EventRow): Notice {
   const branch = repo
     ? t({ zh: `${repo} 的目标分支`, en: `The target branch of ${repo}` })
     : t({ zh: '目标分支', en: 'The target branch' });
+  if (d.phase === 'ci') {
+    // The checks ran on the code host, and its CI tells when the branch is fixed.
+    const checks = command ? t({ zh: `（${command}）`, en: ` (${command})` }) : '';
+    return {
+      kind: 'target',
+      title: titleOf('target', repo ?? undefined),
+      body: t({
+        zh: `${branch}${on}本身就坏了：${phase}失败了${checks}。修好之前，这个仓库的 Run 停下来等它修好，不算失败，也不消耗重做次数。Master 会建一条修复需求交给 Agent 去修，它的 Run 不用等，排在最前。平台上的 CI 在目标分支更新的提交上通过后，Master 再通知你，等着的 Run 随后自动接着做。`,
+        en: `${branch} is broken by itself${on}: its CI fails on the code host${checks}. Until it is fixed, the repo's Runs stop and wait for it, neither failing nor using up their redos. The Master files a requirement for an agent to fix it, whose Run waits for nothing and goes first. Once the CI on the code host passes on a newer commit of the branch, the Master tells you, and the waiting Runs then go on by themselves.`,
+      }),
+      runId: null,
+      about: 'repos',
+    };
+  }
   // Spaced off the Chinese word that follows when it ends with the command.
   const zhWhat = command ? `${phase} \`${command}\` ` : `一条${phase}`;
   const enWhat = command ? `the ${phase} \`${command}\`` : `a ${phase}`;
@@ -937,9 +957,19 @@ function targetBrokenNotice(event: EventRow): Notice {
 function targetRepairFiledNotice(filed: TargetRepairFiledEventData): Notice {
   const phase = targetPhaseText(filed.phase);
   const sha = shortCommit(filed.commit);
+  const failing =
+    filed.phase === 'ci'
+      ? t({
+          zh: `${phase}失败：${filed.command}`,
+          en: `its CI fails on the code host: ${filed.command}`,
+        })
+      : t({
+          zh: `${phase} \`${filed.command}\` 失败`,
+          en: `the ${phase} \`${filed.command}\` fails`,
+        });
   const broken = t({
-    zh: `${filed.repo} 的目标分支在提交 ${sha} 上本身就坏了（${phase} \`${filed.command}\` 失败）`,
-    en: `The target branch of ${filed.repo} is broken by itself on commit ${sha} (the ${phase} \`${filed.command}\` fails)`,
+    zh: `${filed.repo} 的目标分支在提交 ${sha} 上本身就坏了（${failing}）`,
+    en: `The target branch of ${filed.repo} is broken by itself on commit ${sha} (${failing})`,
   });
   const host = filed.source === 'gitlab' ? 'GitLab' : 'GitHub';
   const where = filed.issue
@@ -995,8 +1025,9 @@ function targetWaitersText(waiting: unknown): string {
 
 /**
  * A repo's target branch broken by itself was found fixed (`repo.target_fixed`): on which commit
- * the command passes again, from when to when it was broken, how long, and how many Runs that
- * waited for it go on. Titled with the repo, as the notice of its breaking.
+ * the command passes again (or, broken in phase ci, the CI on the code host passes), from when to
+ * when it was broken, how long, and how many Runs that waited for it go on. Titled with the repo,
+ * as the notice of its breaking.
  */
 function targetFixedNotice(event: EventRow): Notice {
   const d = event.data;
@@ -1008,10 +1039,15 @@ function targetFixedNotice(event: EventRow): Notice {
   const sha = commit ? shortCommit(commit) : null;
   const zhOn = sha ? `在新提交 ${sha} 上` : '在新提交上';
   const enOn = sha ? `on its new commit ${sha}` : 'on a new commit';
-  const passes = `${t({
-    zh: `${zhOn}，弄坏它的那条命令又通过了`,
-    en: `the command that broke it passes again ${enOn}`,
-  })}${targetWaitersText(d.waiting)}`;
+  // Broken by the CI on the code host: that CI passing tells it fixed, not a command run here.
+  const passed =
+    d.phase === 'ci'
+      ? t({ zh: `平台上的 CI ${zhOn}通过了`, en: `the CI on the code host passes ${enOn}` })
+      : t({
+          zh: `${zhOn}，弄坏它的那条命令又通过了`,
+          en: `the command that broke it passes again ${enOn}`,
+        });
+  const passes = `${passed}${targetWaitersText(d.waiting)}`;
   const span =
     sinceIso && since && at ? outageSpan(Date.parse(event.ts) - Date.parse(sinceIso)) : null;
   const body = span

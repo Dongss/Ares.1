@@ -263,8 +263,9 @@ function RepoCard(props: {
 }
 
 /**
- * The repo's target branch broken by itself: on which commit, which command of setup or verify,
- * since when, what that means, and the end of the command's output, folded.
+ * The repo's target branch broken by itself: on which commit, which command of setup or verify
+ * (or which CI checks on the code host), since when, what that means, and the end of the
+ * command's output (the failed checks' conclusions and links), folded.
  */
 function TargetBroken({ health }: { health: BrokenTarget }) {
   // How long it has lasted goes on counting between events.
@@ -274,9 +275,9 @@ function TargetBroken({ health }: { health: BrokenTarget }) {
       <div className="target-broken-title">{targetBrokenTitle()}</div>
       <div>{targetBrokenWhat(health)}</div>
       <div className="target-broken-since">{targetBrokenSince(health)}</div>
-      <p className="hint">{targetBrokenNote()}</p>
+      <p className="hint">{targetBrokenNote(health.phase)}</p>
       {health.outputTail.trim() !== '' && (
-        <Collapsible title={targetOutputLabel()}>
+        <Collapsible title={targetOutputLabel(health.phase)}>
           <Pre>{health.outputTail}</Pre>
         </Collapsible>
       )}

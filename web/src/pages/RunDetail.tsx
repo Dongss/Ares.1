@@ -637,8 +637,8 @@ function TargetWaitPanel({ wait }: { wait: TargetWait }) {
       <p>
         <a href={href.repos}>{targetWaitSince(wait)}</a>
       </p>
-      <p>{targetWaitNote()}</p>
-      <p className="hint">{targetWaitWayOut()}</p>
+      <p>{targetWaitNote(wait.phase)}</p>
+      <p className="hint">{targetWaitWayOut(wait.phase)}</p>
     </div>
   );
 }
