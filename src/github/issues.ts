@@ -1553,7 +1553,7 @@ export function pullRequestText(
   const goal = quote(`${lines.slice(0, PR_GOAL_LINES).join('\n')}${more}`, PR_GOAL_MAX);
   const cost = `$${run.costUsd.toFixed(2)}`;
   const issue = run.issue;
-  // GitHub and GitLab know the English keyword, in either language; an issue is #N on both.
+  // GitHub, GitLab and Gitea know the English keyword, in either language; an issue is #N on all.
   const closes = issue
     ? `Closes ${issue.repo.toLowerCase() === ctx.repo.toLowerCase() ? '' : issue.repo}#${issue.number}`
     : null;

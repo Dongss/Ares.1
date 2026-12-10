@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { FakeAdapter, type FakeContext, type FakeOutcome } from '../src/adapters/fake.js';
 import { socketAddress } from '../src/api/server.js';
-import { giteaAuthor } from '../src/gitea/client.js';
+import { giteaAuthor, giteaReviewVerdict } from '../src/gitea/client.js';
 import { githubAuthor } from '../src/github/client.js';
 import { LABELS } from '../src/github/issues.js';
 import { gitlabAuthor } from '../src/gitlab/client.js';
@@ -1055,9 +1055,9 @@ export interface FakePull extends ChangeRequestStatus {
 }
 
 /**
- * A review a human submits on FakeGitHub's pull request or FakeGitLab's merge request
- * (`reviewPull`); its author is judged as for any FakeAuthor, by `association` on GitHub, by
- * `accessLevel` on GitLab and by `permission` on Gitea.
+ * A review a human submits on FakeGitHub's or FakeGitea's pull request or FakeGitLab's merge
+ * request (`reviewPull`); its author is judged as for any FakeAuthor, by `association` on GitHub,
+ * by `accessLevel` on GitLab and by `permission` on Gitea.
  */
 export interface FakeReview {
   /** Login; null for a deleted account. */
@@ -1072,13 +1072,16 @@ export interface FakeReview {
   body: string;
   /** The commit reviewed; defaults to the pull request's head. */
   commit?: string | null;
-  /** The pull request's review verdict afterwards; left as it is when omitted. */
+  /**
+   * The pull request's review verdict afterwards; when omitted, left as it is, but on FakeGitea
+   * worked out from all its reviews as the Gitea client does.
+   */
   reviewVerdict?: ReviewVerdict | null;
 }
 
 /**
- * A review comment a human writes on a line of FakeGitHub's pull request or FakeGitLab's merge
- * request (`commentPull`), its author judged as in FakeReview.
+ * A review comment a human writes on a line of FakeGitHub's or FakeGitea's pull request or
+ * FakeGitLab's merge request (`commentPull`), its author judged as in FakeReview.
  */
 export interface FakeReviewComment {
   author: string | null;
@@ -1499,8 +1502,8 @@ export class FakeGitHub implements CodeHost {
   /**
    * A human merges the pull request on GitHub: its base branch there moves to `commit` (which
    * must exist in the clone, as for `remoteHead`), and the issues its body closes ("Closes #N")
-   * are closed as completed, unless `closeIssues` is false: a GitLab project can have closing
-   * issues automatically turned off.
+   * are closed as completed, unless `closeIssues` is false: a GitLab project or a Gitea repo can
+   * have closing issues automatically turned off.
    */
   mergePull(number: number, commit: string, opts: { closeIssues?: boolean } = {}): void {
     const pull = this.pull(number);
@@ -1551,9 +1554,13 @@ export class FakeGitLab extends FakeGitHub {
  * linked as Gitea does (<url>/<owner>/<name>/issues/<n>), their authors judged as the Gitea client
  * does, by their permission on the repo (`giteaAuthor`: write and up trusted). Gitea closes an
  * issue without a reason, so one the Master closes as not planned carries LABELS.notPlanned, as
- * the client leaves it (and one closed as completed loses it). Otherwise FakeGitHub's: the calls,
- * the repos they named, the pushes and fetches. The Gitea client has no pull requests yet, so
- * nothing the Master does opens one here.
+ * the client leaves it (and one closed as completed loses it). Pull requests are FakeGitHub's,
+ * linked as Gitea does (<url>/<owner>/<name>/pulls/<n>), numbered from the issues' counter as
+ * Gitea does: opened, found, closed and merged (`mergePull` closing the issues of the body's
+ * "Closes #N"), with reviews and line comments whose authors are judged by their permission, and
+ * a conflict as `mergeable` false. Gitea gives no verdict on the reviews, so the one here is the
+ * client's own (`giteaReviewVerdict`) unless a test sets it. No CI: the Gitea client reads none.
+ * Otherwise FakeGitHub's: the calls, the repos they named, the pushes and fetches.
  */
 export class FakeGitea extends FakeGitHub {
   constructor(project = 'org/demo', url = 'https://gitea.example.com') {
@@ -1564,6 +1571,18 @@ export class FakeGitea extends FakeGitHub {
       authored: (a) => giteaAuthor(a.login, a.permission ?? null),
       owner: GITEA_OWNER,
     });
+  }
+
+  /**
+   * A human submits a review on the pull request, as on FakeGitHub. Its verdict afterwards is what
+   * the Gitea client makes of all its reviews (`giteaReviewVerdict`), unless `reviewVerdict` is
+   * given.
+   */
+  override reviewPull(number: number, review: FakeReview): void {
+    super.reviewPull(number, review);
+    if (review.reviewVerdict !== undefined) return;
+    const pull = this.pull(number);
+    pull.reviewVerdict = giteaReviewVerdict(pull.reviews);
   }
 
   override async close(
