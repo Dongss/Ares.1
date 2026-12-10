@@ -1333,9 +1333,14 @@ export async function worktreeForBranch(repo: string, branch: string): Promise<s
   return undefined;
 }
 
-/** Uncommitted changes to tracked files in a worktree (`git status --porcelain`); '' = none. */
+/**
+ * Uncommitted changes to tracked files in a worktree (`git status --porcelain`); '' = none.
+ * The worktree is a human's checkout of the target branch, looked at again and again while a Run
+ * waits for it: without optional locks, status does not take index.lock to refresh the index, so
+ * a git command the human runs there meanwhile never fails on the Master's lock.
+ */
 function trackedChanges(worktree: string): Promise<string> {
-  return git(worktree, ['status', '--porcelain', '--untracked-files=no']);
+  return git(worktree, ['--no-optional-locks', 'status', '--porcelain', '--untracked-files=no']);
 }
 
 /**

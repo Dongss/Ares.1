@@ -162,7 +162,7 @@ API：
 
 ### 在看板上设置仓库的需求来源
 
-仓库登记好以后，要写进 `config.yaml` 的 `github.repos`、`gitlab.repos`、`gitea.repos` 或 `backlog.repos` 才会有 Run 和侦察。除了 Gitea，这一步可以不手改 `config.yaml`，在看板「仓库」页设置：Master 替你改写 `config.yaml` 里这个仓库的条目，马上重新加载。它改的就是 `config.yaml`，没有另存一份：手改和在看板上改效果完全相同，之后也可以接着手改。Gitea 的仓库只能手改 `config.yaml`（见 [「接入 Gitea」](gitea.md#接入-gitea)）：看板上它的表单只读，写明条目在 `gitea.repos` 里。
+仓库登记好以后，要写进 `config.yaml` 的 `github.repos`、`gitlab.repos`、`gitea.repos` 或 `backlog.repos` 才会有 Run 和侦察。这一步可以不手改 `config.yaml`，在看板「仓库」页设置：Master 替你改写 `config.yaml` 里这个仓库的条目，马上重新加载。它改的就是 `config.yaml`，没有另存一份：手改和在看板上改效果完全相同，之后也可以接着手改。选 Gitea 之前，`config.yaml` 里要先有 `gitea` 一节，写好 Gitea 的地址 `url` 和放 API 令牌的环境变量 `token_env`（见 [「接入 Gitea」](gitea.md#接入-gitea)）：这一节是整个 Gitea 的设置，表单不写它。
 
 #### 看板上的表单
 
@@ -170,8 +170,8 @@ API：
 
 | 表单 | `config.yaml` | 说明 |
 | --- | --- | --- |
-| 平台 | 写在哪一节 | GitHub → `github.repos`，GitLab → `gitlab.repos`，本地提案池 → `backlog.repos`，无 → 几处都删（包括 `gitea.repos`）。没有 Gitea 可选 |
-| `issues_repo` | `issues_repo` | 只有 GitHub、GitLab 有。GitHub 可留空（由 gh 按仓库的远端推断），写 `owner/name`；GitLab 必填，写 `group/name` 或 `group/subgroup/name` |
+| 平台 | 写在哪一节 | GitHub → `github.repos`，GitLab → `gitlab.repos`，Gitea → `gitea.repos`，本地提案池 → `backlog.repos`，无 → 几处都删。选 Gitea 时表单读 `GET /api/gitea`：有 `gitea` 一节就写明是哪个 Gitea（它的地址）、令牌从哪个环境变量读；没有就用提醒色写明先在 `config.yaml` 里写好 `gitea.url` 和 `gitea.token_env`，这时不能保存 |
+| `issues_repo` | `issues_repo` | 只有 GitHub、GitLab、Gitea 有。GitHub 可留空（由 gh 按仓库的远端推断），写 `owner/name`；GitLab 必填，写 `group/name` 或 `group/subgroup/name`；Gitea 必填，写 `owner/name` |
 | 模板 | `template` | 从数据目录的模板和这个仓库自带的模板里选；仓库自带的和数据目录同 id 的只列数据目录那份（Run 用的就是它），选项后面写着来自哪里 |
 | 侦察 `agent` | `scout.agent` | 选「不侦察」就不写 `scout`；只列已启用、CLI 能以只读方式运行的 Agent（`GET /api/config` 的 `clis` 里 `readOnly` 为 true 的），一个都没有时写明原因 |
 | `fallback_agents` | `scout.fallback_agents` | 选了侦察 Agent 才显示。侦察的 Agent 额度用尽时按这个顺序换下一个（见「接入 GitHub」里侦察的后备 Agent）：从下拉框里添加，只列已启用、能只读运行、又不是侦察 Agent 本身的 Agent；列表里每个可以「上移」或「移除」。换侦察 Agent 时，新选的如果在后备里，就从后备里去掉 |
@@ -179,15 +179,15 @@ API：
 | `max_risk`、`max_size`、`max_per_day` | `auto_accept.*` | `max_per_day` 留空表示不限 |
 | `auto_merge`、`max_run_attempts` | 同名 | |
 | `daily_budget_usd` | `daily_budget_usd` | 留空表示不限 |
-| `push` | `push` | GitHub、GitLab：合并后把目标分支推送到 GitHub、GitLab；本地提案池：合并后推送到 git 远端，每轮先从它拉取、快进 |
+| `push` | `push` | GitHub、GitLab、Gitea：合并后把目标分支推送到 GitHub、GitLab、Gitea；本地提案池：合并后推送到 git 远端，每轮先从它拉取、快进 |
 | `remote` | `remote` | 只有本地提案池有，勾上 `push` 才显示：本机仓库的 git 远端名（`git remote` 列出的），留空就是 `origin`。输入框可以从本机仓库现有的远端里选，下面列出每个远端的名字和地址 |
-| `deliver` | `deliver` | 只有 GitHub、GitLab 有；在 GitHub 上是 `push` 或 `pr`，在 GitLab 上是 `push` 或 `mr` |
-| `watch_ci` | `watch_ci` | 只有 GitHub、GitLab 有：目标分支在平台上的 CI 失败时记为目标分支本身坏了，排队的 Run 等它修好（见 [「平台上的 CI 失败时」](runs.md#平台上的-ci-失败时)）。要 `push` 才起作用，勾了它却没勾 `push` 时表单下面写明，但不拦保存（加载配置时只是警告） |
+| `deliver` | `deliver` | 只有 GitHub、GitLab、Gitea 有；在 GitHub 和 Gitea 上是 `push` 或 `pr`，在 GitLab 上是 `push` 或 `mr` |
+| `watch_ci` | `watch_ci` | GitHub、GitLab、Gitea 有：目标分支在平台上的 CI 失败时记为目标分支本身坏了，排队的 Run 等它修好（见 [「平台上的 CI 失败时」](runs.md#平台上的-ci-失败时)）。要 `push` 才起作用，勾了它却没勾 `push` 时表单下面写明，但不拦保存（加载配置时只是警告） |
 
 - 只把和默认值不同的项写进文件（默认值：`auto_accept.max_risk: none`、`auto_accept.max_size: L`、`auto_merge: false`、`max_run_attempts: 3`、`scout.fallback_agents` 为空、`scout.auto: true`、`scout.interval_minutes: 0`、`scout.max_proposals: 5`、`push: false`、`deliver: push`、`watch_ci: false`、`remote: origin`），留空的数字和留空的 `remote` 也不写，`config.yaml` 保持简洁；效果和写上默认值一样。
 - 换平台时表单里填过的其他项都留着，换回来还在；只是保存时只带选定平台有的字段。
 - 本地提案池取消勾选 `push` 时 `remote` 输入框隐藏，条目里原来的 `remote` 照样写回文件，再勾上时还在；这时填的不是合法远端名的不写。
-- 有些问题在发出去之前就能看出来，表单上用提醒色逐条列出，并且「保存」按钮不能点：选了 GitLab 却没填 `issues_repo`、`deliver` 选了 `pr` / `mr` 却没勾 `push`、本地提案池勾了 `push` 而 `remote` 不是合法的 git 远端名（只能有英文字母、数字和 `.` `_` `-`，不能以 `-` 或 `.` 开头等，和 `config.yaml` 的校验一样）或者本机仓库没有这个远端（列出现有的远端；一个远端都没有时提示先 `git remote add`）、没有模板可选、已经设置的侦察 Agent 或后备 Agent 不能只读运行或已不存在、后备 Agent 就是侦察 Agent 本身。
+- 有些问题在发出去之前就能看出来，表单上用提醒色逐条列出，并且「保存」按钮不能点：选了 GitLab 或 Gitea 却没填 `issues_repo`、选了 Gitea 而 `config.yaml` 还没有 `gitea` 一节、`deliver` 选了 `pr` / `mr` 却没勾 `push`、本地提案池勾了 `push` 而 `remote` 不是合法的 git 远端名（只能有英文字母、数字和 `.` `_` `-`，不能以 `-` 或 `.` 开头等，和 `config.yaml` 的校验一样）或者本机仓库没有这个远端（列出现有的远端；一个远端都没有时提示先 `git remote add`）、没有模板可选、已经设置的侦察 Agent 或后备 Agent 不能只读运行或已不存在、后备 Agent 就是侦察 Agent 本身。
 - 本机仓库的远端是表单打开时读的（`GET /api/repos/:id/remotes`，见下面的「API」）。在终端里加了远端之后点远端列表后面的「重新读取远端」，不用关掉表单。读不出来时（目录没了、git 出错）表单写明读不到，不拦保存，由 Master 保存时检查。
 - 保存成功后表单收起，仓库列表和配置都重新读取，「需求来源」一行显示新的来源。
 - Master 拒绝时（400）表单不收起，`problems` 逐条列在表单上；配置当前就加载不了（409）时显示 Master 给的原因，先去「配置」页看是哪里出错、手动改好。
@@ -210,11 +210,12 @@ API 是 `PUT /api/repos/:id/source`（`:id` 是仓库的 id 或名字），请�
 }
 ```
 
-- `platform` 选来源：`github`、`gitlab`、`backlog`（本地提案池）或 `none`（不要来源）。不能选 `gitea`，Gitea 仓库在 `config.yaml` 里手写。
+- `platform` 选来源：`github`、`gitlab`、`gitea`、`backlog`（本地提案池）或 `none`（不要来源）。选 `gitea` 要 `config.yaml` 里已经有 `gitea` 一节（至少写了 `url`），没有时加载不通过，返回 400。
 - 每种来源只收它自己的字段，多带了别的（包括拼错的）返回 400：
-  - 三种来源都有：`template`（必填）、`scout`、`auto_accept`、`auto_merge`、`max_run_attempts`、`daily_budget_usd`。`scout` 是 `{ agent, auto?, interval_minutes?, max_proposals? }`，传 `null` 或不传就是不侦察；`auto_accept` 是 `{ max_risk?, max_size?, max_per_day? }`。
+  - 四种来源都有：`template`（必填）、`scout`、`auto_accept`、`auto_merge`、`max_run_attempts`、`daily_budget_usd`。`scout` 是 `{ agent, auto?, interval_minutes?, max_proposals? }`，传 `null` 或不传就是不侦察；`auto_accept` 是 `{ max_risk?, max_size?, max_per_day? }`。
   - `github` 另有 `issues_repo`（可选，`owner/name`）、`push`、`deliver`（`push` 或 `pr`）、`watch_ci`。
   - `gitlab` 另有 `issues_repo`（必填，`group/name` 或 `group/subgroup/name`）、`push`、`deliver`（`push` 或 `mr`）、`watch_ci`。
+  - `gitea` 另有 `issues_repo`（必填，`owner/name`）、`push`、`deliver`（`push` 或 `pr`）、`watch_ci`。
   - `backlog` 另有 `push`、`remote`（git 远端名，校验和 `config.yaml` 一样），没有 `issues_repo`、`deliver`、`watch_ci`。
   - `none` 只有 `platform`。
 - 每个字段的校验（取值范围、格式）和 `config.yaml` 里的一样，报错文字也一样。
@@ -222,7 +223,7 @@ API 是 `PUT /api/repos/:id/source`（`:id` 是仓库的 id 或名字），请�
 
 Master 这样改写 `config.yaml`：
 
-- 先把这个仓库从其他来源的 `repos` 里删掉（包括 `gitea.repos`），再在选定来源的 `repos` 下写入它的条目：已经有这个仓库的就地替换，没有的加在最后。那一节（比如 `backlog`）不存在时在文件末尾新建，只写 `repos`；`poll_minutes`、`account`、`host` 这些整节的设置不由这里写，要的话手改（新建的 `gitlab` 一节没有 `host`，就是 `gitlab.com`，自建的 GitLab 要自己补上 `gitlab.host`）。`platform` 为 `none` 时几处都删。删到空的 `repos` 留着，写成 `repos: {}`。
+- 先把这个仓库从其他来源的 `repos` 里删掉，再在选定来源的 `repos` 下写入它的条目：已经有这个仓库的就地替换，没有的加在最后。那一节（比如 `backlog`）不存在时在文件末尾新建，只写 `repos`；`poll_minutes`、`account`、`host`、`url`、`token_env` 这些整节的设置不由这里写，要的话手改（新建的 `gitlab` 一节没有 `host`，就是 `gitlab.com`，自建的 GitLab 要自己补上 `gitlab.host`；`gitea` 一节没有 `url` 加载不通过，所以要先手写好这一节）。`platform` 为 `none` 时几处都删。删到空的 `repos` 留着，写成 `repos: {}`。
 - 文件里其余的内容和注释原样保留：没动到的段落一个字节都不变；动到的 `github`、`gitlab`、`gitea`、`backlog` 节里，别的仓库和注释都在，就地替换的条目保留留下来那些行的注释；删掉的条目连同它自己的注释（它上面的、同一行的和里面的）一起删掉。
 - 少数写法下 Master 只改动到的那几节做不到，就把整个文件按 YAML 重新输出一遍：顶层不是普通的缩进式映射（比如整个文件写成 `{ ... }`、顶层的键不是普通的标量），或者只改那几节拼出来的结果读回来和要写的内容不一致（比如一节里的别名引用了别的节里的锚点）。这时内容和注释都还在，但格式可能变：行尾注释的对齐、一节末尾那几行注释（常常是紧跟着的、被注释掉的下一节）的缩进可能被改。接口返回不区分这两种情况，在意格式的话保存后看一眼 `config.yaml`。
 - `config.yaml` 是符号链接时写到它指向的文件，链接本身不动；还没有 `config.yaml` 时按空文件处理，写一个新的。

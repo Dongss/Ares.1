@@ -816,10 +816,26 @@ describe('the source step', () => {
     expect(sourceStepNote(backlog)).toContain('本地提案池');
   });
 
-  it('says a Gitea entry is only shown, to be changed in config.yaml', () => {
+  it('has the form start from a Gitea entry as from the others', () => {
     expect(sourceStepNote(gitea)).toBe(
-      'config.yaml 里已经有这个仓库的条目（需求来源：Gitea（codeberg.org）），这里只显示不修改，要改就直接编辑 config.yaml；这一步可以直接跳过。',
+      'config.yaml 里已经有这个仓库的条目（需求来源：Gitea（codeberg.org）），表单按它填好了；不用改的话可以直接跳过。',
     );
+    setLang('en');
+    expect(sourceStepNote(gitea)).toBe(
+      'config.yaml has an entry for this repo already, its requirements coming from Gitea (codeberg.org); the form starts from it, and this step can be skipped if it needs no change.',
+    );
+  });
+
+  it('offers Gitea among the sources, its section in config.yaml first', () => {
+    const summary = onboardStepSummary('source');
+    expect(summary).toContain('GitHub、GitLab 或 Gitea（Forgejo）上打了 ares1:ready 标签的 issue');
+    expect(summary).toContain('gitea 段');
+    expect(summary).toContain('token_env');
+    setLang('en');
+    const en = onboardStepSummary('source');
+    expect(en).toContain('issues labeled ares1:ready on GitHub, GitLab or Gitea (Forgejo)');
+    expect(en).toContain('the gitea section of config.yaml');
+    expect(en).not.toMatch(/[一-鿿]/);
   });
 });
 

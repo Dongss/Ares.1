@@ -1367,6 +1367,55 @@ describe('globalEventText', () => {
     expect(enFixed).not.toMatch(/[一-鿿]/);
   });
 
+  it('names Gitea where its CI broke, fixed or changed a target branch, in Chinese and in English', () => {
+    const test = {
+      name: 'test',
+      url: 'https://gitea.example.com/org/demo/actions/runs/7/jobs/22',
+      conclusion: 'FAILURE',
+    };
+    const broken = {
+      repo: 'demo',
+      commit: 'abcdef1234567890',
+      phase: 'ci',
+      command: 'test',
+      outputTail: `test: FAILURE ${test.url}`,
+      platform: 'gitea',
+      checks: [test],
+    };
+    const fixed = { repo: 'demo', commit: '1234567890abcdef', phase: 'ci', platform: 'gitea' };
+    const ci = {
+      repo: 'demo',
+      commit: 'abcdef1234567890',
+      state: 'failed',
+      failed: [test],
+      platform: 'gitea',
+    };
+    expect(text('repo.target_broken', broken)).toBe(
+      'demo 的目标分支本身就坏了：在它的提交 abcdef12 上，Gitea 上的 CI 没通过（test），不是本机的命令失败；Gitea 上的 CI 在更新的提交上通过，就记为修好',
+    );
+    expect(globalEventChecks(ev('repo.target_broken', broken))).toEqual([
+      { name: 'test', href: test.url },
+    ]);
+    expect(text('repo.target_fixed', fixed)).toBe(
+      'demo 的目标分支修好了：Gitea 上的 CI 在新提交 12345678 上通过了',
+    );
+    expect(text('repo.target_ci', ci)).toBe(
+      'demo 的目标分支在 Gitea 上的 CI 失败了（提交 abcdef12）：test',
+    );
+    setLang('en');
+    const en = [
+      text('repo.target_broken', broken),
+      text('repo.target_fixed', fixed),
+      text('repo.target_ci', ci),
+    ];
+    expect(en).toEqual([
+      'The target branch of demo is broken by itself: the CI on Gitea fails on its commit abcdef12 (test), no command of this machine; once the CI on Gitea passes on a newer commit, the branch is recorded fixed',
+      'The target branch of demo is fixed: the CI on Gitea passes on its new commit 12345678',
+      'CI of the target branch of demo on Gitea failed (commit abcdef12): test',
+    ]);
+    for (const s of en) expect(s).not.toMatch(/[一-鿿]/);
+  });
+
   it('lists the failed checks of a red CI and of a branch broken by it, linked to the code host', () => {
     const test = { name: 'test', url: 'https://ci.example/1', conclusion: 'FAILURE' };
     const evil = { name: 'evil', url: 'javascript:alert(1)', conclusion: 'FAILURE' };

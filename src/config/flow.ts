@@ -3732,12 +3732,10 @@ export function targetCiChanged(
 
 /**
  * The code host whose CI of the target branch of the repo named `repoName` the Master follows:
- * that of its requirements, GitHub or GitLab (`requirementSource`), when its entry there pushes
- * (`push: true`, whether it delivers by push or through pull or merge requests). Otherwise null:
- * a repo of the local backlog or of none has no code host, and without `push` the Master neither
- * pulls nor pushes the target branch there, so the code need not be on it at all. Null for a repo
- * of Gitea too: reading its CI is not supported yet (loading refuses its `watch_ci: true`), so the
- * bridge never asks the client for checks it cannot give.
+ * that of its requirements, GitHub, GitLab or Gitea (`requirementSource`), when its entry there
+ * pushes (`push: true`, whether it delivers by push or through pull or merge requests). Otherwise
+ * null: a repo of the local backlog or of none has no code host, and without `push` the Master
+ * neither pulls nor pushes the target branch there, so the code need not be on it at all.
  */
 export function targetCiPlatform(
   master: RequirementSources,
@@ -3746,6 +3744,7 @@ export function targetCiPlatform(
   const source = requirementSource(master, repoName);
   if (source === 'github') return master.github?.repos[repoName]?.push ? 'github' : null;
   if (source === 'gitlab') return master.gitlab?.repos[repoName]?.push ? 'gitlab' : null;
+  if (source === 'gitea') return master.gitea?.repos[repoName]?.push ? 'gitea' : null;
   return null;
 }
 

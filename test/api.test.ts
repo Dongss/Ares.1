@@ -3859,14 +3859,15 @@ gitea:
 gitea:
   url: https://gitea.example.com
   repos:
-    demo: { issues_repo: org/demo, template: dev, push: true, watch_ci: true }
+    demo: { issues_repo: org/demo, template: dev, deliver: pr }
 `,
       gitea: new FakeGitea(),
       github: new FakeGitHub(),
     });
     const [repo] = ((await call('GET', '/api/gitea')).json as GitHubStatus).repos;
+    // A pull request needs the Run's branch pushed, as on GitHub.
     expect(repo?.problems).toEqual([
-      'Gitea 上的 CI 还不支持：watch_ci 现在只能是 false。关掉 watch_ci 之前，这个仓库的 Gitea 设置不生效',
+      'deliver: pr 要求 push: true：开 PR 要先把 Run 的分支推送到 Gitea，PR 合并后还要从 Gitea 拉取目标分支',
     ]);
   });
 
@@ -9222,12 +9223,186 @@ describe('PUT /api/repos/:id/source', () => {
     expect(configText()).toContain('# mine');
   });
 
-  it('refuses a body asking for Gitea, which config.yaml sets by hand', async () => {
+  it('moves a repo to gitea.repos, keeping the comments of config.yaml', async () => {
+    const t = await harness({
+      agents: AGENTS,
+      config: [
+        '# mine',
+        '',
+        '# my Gitea',
+        'gitea:',
+        '  url: https://codeberg.org   # Codeberg',
+        '  token_env: MY_GITEA_PAT     # the token',
+        '  repos:',
+        '    other: { issues_repo: org/other, template: dev }   # stays',
+        '',
+        '# issues on GitHub',
+        'github:',
+        '  repos:',
+        '    demo:',
+        '      template: dev   # its Runs',
+        '',
+      ].join('\n'),
+      gitea: new FakeGitea(),
+      github: new FakeGitHub(),
+    });
+    h = t;
+    expect(await listed('/api/github')).toEqual(['demo']);
+
+    const moved = await put({
+      platform: 'gitea',
+      issues_repo: 'org/demo',
+      template: 'dev',
+      push: true,
+      scout: { agent: 'scout', auto: false },
+    });
+    expect(moved.status).toBe(200);
+    expect((moved.json as ConfigView).repoSources.demo).toEqual({
+      source: 'gitea',
+      url: 'https://codeberg.org',
+      issuesRepo: 'org/demo',
+      settings: {
+        template: 'dev',
+        scout: {
+          agent: 'scout',
+          fallback_agents: [],
+          auto: false,
+          interval_minutes: 0,
+          max_proposals: 5,
+        },
+        auto_accept: { max_risk: 'none', max_size: 'L', max_per_day: null },
+        auto_merge: false,
+        max_run_attempts: 3,
+        daily_budget_usd: null,
+        push: true,
+        deliver: 'push',
+        watch_ci: false,
+      },
+    });
+    const errors = Object.keys((moved.json as ConfigView).errors);
+    expect(errors.filter((key) => key.endsWith('.demo'))).toEqual([]);
+    const doc = parseYaml(configText());
+    expect(doc.gitea).toEqual({
+      url: 'https://codeberg.org',
+      token_env: 'MY_GITEA_PAT',
+      repos: {
+        other: { issues_repo: 'org/other', template: 'dev' },
+        demo: {
+          issues_repo: 'org/demo',
+          template: 'dev',
+          scout: { agent: 'scout', auto: false },
+          push: true,
+        },
+      },
+    });
+    expect(doc.github).toEqual({ repos: {} });
+    const text = configText();
+    for (const comment of ['# mine', '# my Gitea', '# Codeberg', '# the token', '# stays']) {
+      expect(text).toContain(comment);
+    }
+    expect(text).toContain('# issues on GitHub');
+    expect(leftovers()).toEqual([]);
+    // In use at once: Gitea lists it, GitHub no longer.
+    expect((await listed('/api/gitea')).sort()).toEqual(['demo', 'other']);
+    expect(await listed('/api/github')).toEqual([]);
+
+    // A Gitea pull request without push is refused, as loading would disable the repo.
+    const before = configText();
+    const pr = await put({
+      platform: 'gitea',
+      issues_repo: 'org/demo',
+      template: 'dev',
+      deliver: 'pr',
+    });
+    expect(pr.status).toBe(400);
+    expect((pr.json as RepoSourceRejected).problems).toEqual([
+      'deliver: pr 要求 push: true：开 PR 要先把 Run 的分支推送到 Gitea，PR 合并后还要从 Gitea 拉取目标分支',
+    ]);
+    expect(configText()).toBe(before);
+    // With push it is saved and in effect.
+    const byPr = await put({
+      platform: 'gitea',
+      issues_repo: 'org/demo',
+      template: 'dev',
+      push: true,
+      deliver: 'pr',
+    });
+    expect(byPr.status).toBe(200);
+    expect((byPr.json as ConfigView).repoSources.demo).toMatchObject({
+      source: 'gitea',
+      settings: { push: true, deliver: 'pr' },
+    });
+    expect(parseYaml(configText()).gitea.repos.demo).toEqual({
+      issues_repo: 'org/demo',
+      template: 'dev',
+      push: true,
+      deliver: 'pr',
+    });
+    // watch_ci is taken: the Master reads Gitea's CI, so the entry is in effect with it.
+    const watching = await put({
+      platform: 'gitea',
+      issues_repo: 'org/demo',
+      template: 'dev',
+      push: true,
+      scout: { agent: 'scout', auto: false },
+      watch_ci: true,
+    });
+    expect(watching.status).toBe(200);
+    const watched = watching.json as ConfigView;
+    expect(watched.repoSources.demo).toMatchObject({
+      source: 'gitea',
+      settings: { push: true, deliver: 'push', watch_ci: true },
+    });
+    expect(Object.keys(watched.errors).filter((key) => key.endsWith('.demo'))).toEqual([]);
+    expect(
+      Object.values(watched.warnings)
+        .flat()
+        .filter((w) => w.includes('demo')),
+    ).toEqual([]);
+    expect(parseYaml(configText()).gitea.repos.demo).toEqual({
+      issues_repo: 'org/demo',
+      template: 'dev',
+      scout: { agent: 'scout', auto: false },
+      push: true,
+      watch_ci: true,
+    });
+    for (const comment of ['# mine', '# my Gitea', '# Codeberg', '# the token', '# stays']) {
+      expect(configText()).toContain(comment);
+    }
+    // deliver: push and watch_ci: false are the defaults, and taken.
+    const defaults = await put({
+      platform: 'gitea',
+      issues_repo: 'org/demo',
+      template: 'dev',
+      push: true,
+      scout: { agent: 'scout', auto: false },
+      deliver: 'push',
+      watch_ci: false,
+    });
+    expect(defaults.status).toBe(200);
+    expect(parseYaml(configText()).gitea.repos.demo).toMatchObject({
+      deliver: 'push',
+      watch_ci: false,
+    });
+    expect(before).not.toBe(configText());
+  });
+
+  it('refuses Gitea while config.yaml has no gitea section, leaving the file as it was', async () => {
     h = await harness({ agents: AGENTS, config: '# mine\n' });
     const before = configText();
     const res = await put({ platform: 'gitea', issues_repo: 'org/demo', template: 'dev' });
     expect(res.status).toBe(400);
+    const problems = (res.json as RepoSourceRejected).problems;
+    expect(problems.join('\n')).toContain('gitea.url');
     expect(configText()).toBe(before);
+    expect(leftovers()).toEqual([]);
+    expect((await call('GET', '/api/gitea')).json).toMatchObject({ enabled: false, host: null });
+    // A body without issues_repo is refused as it is.
+    const bare = await put({ platform: 'gitea', template: 'dev' });
+    expect(bare.status).toBe(400);
+    expect((bare.json as RepoSourceRejected).problems).toEqual([
+      expect.stringMatching(/^issues_repo: /),
+    ]);
   });
 
   it('refuses wrong settings with the problems, leaving config.yaml as it was', async () => {
@@ -9333,6 +9508,81 @@ describe('PUT /api/repos/:id/source', () => {
     expect(await warnings()).toEqual([
       expect.stringMatching(/^仓库 demo 开了 watch_ci，但没开 push: true/),
     ]);
+  });
+
+  it("saves a Gitea repo's watch_ci, keeping it on when the form sends it back", async () => {
+    h = await harness({
+      agents: AGENTS,
+      config: `# mine
+gitea:
+  url: https://codeberg.org   # Codeberg
+  repos:
+    demo:
+      issues_repo: me/demo
+      template: dev
+      push: true
+      watch_ci: true   # read the CI
+`,
+    });
+    const view = async () => (await call('GET', '/api/config')).json as ConfigView;
+    // Written by hand, it loads with no problem, and is in effect.
+    const loaded = await view();
+    expect(loaded.repoSources.demo).toMatchObject({
+      source: 'gitea',
+      settings: { push: true, watch_ci: true },
+    });
+    expect(loaded.errors).toEqual({});
+    expect(loaded.warnings).toEqual({});
+
+    // What the dashboard's form sends for it keeps watch_ci on, and the comments.
+    const sent = await put({
+      platform: 'gitea',
+      issues_repo: 'me/demo',
+      template: 'dev',
+      scout: null,
+      push: true,
+      watch_ci: true,
+    });
+    expect(sent.status).toBe(200);
+    expect(parseYaml(configText()).gitea.repos.demo).toEqual({
+      issues_repo: 'me/demo',
+      template: 'dev',
+      push: true,
+      watch_ci: true,
+    });
+    expect(h.master.config.master.gitea?.repos.demo?.watch_ci).toBe(true);
+    for (const comment of ['# mine', '# Codeberg', '# read the CI']) {
+      expect(configText()).toContain(comment);
+    }
+
+    // Without push it is saved all the same, with a warning that it does nothing.
+    expect(
+      (
+        await put({
+          platform: 'gitea',
+          issues_repo: 'me/demo',
+          template: 'dev',
+          watch_ci: true,
+        })
+      ).status,
+    ).toBe(200);
+    expect((await view()).warnings['config.yaml']).toEqual([
+      expect.stringMatching(
+        /^仓库 demo 开了 watch_ci，但没开 push: true：Master 只读 push: true 的仓库的目标分支在 Gitea 上的 CI/,
+      ),
+    ]);
+
+    // Left out, it is left out of the file, and off.
+    expect(
+      (await put({ platform: 'gitea', issues_repo: 'me/demo', template: 'dev', push: true }))
+        .status,
+    ).toBe(200);
+    expect(parseYaml(configText()).gitea.repos.demo).toEqual({
+      issues_repo: 'me/demo',
+      template: 'dev',
+      push: true,
+    });
+    expect(h.master.config.master.gitea?.repos.demo?.watch_ci).toBe(false);
   });
 
   it("saves a local backlog repo's push and remote, refusing a remote its clone lacks", async () => {

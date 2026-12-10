@@ -401,15 +401,7 @@ export function loadConfig(
         }),
       );
     }
-    // The Gitea client cannot read CI yet: a repo asking for it would count on a CI nobody reads.
-    if (repo.watch_ci) {
-      problems.push(
-        t({
-          zh: 'Gitea 上的 CI 还不支持：watch_ci 现在只能是 false。关掉 watch_ci 之前，这个仓库的 Gitea 设置不生效',
-          en: "Gitea's CI is not supported yet: watch_ci can only be false for now. The repo's Gitea settings are not in effect until watch_ci is turned off",
-        }),
-      );
-    }
+    if (repo.watch_ci && !repo.push) repoWarnings.push(watchCiWithoutPush(name, 'Gitea'));
     if (problems.length > 0) errors[giteaConfigKey(name)] = problems;
   }
   for (const [name, repo] of Object.entries(master.backlog?.repos ?? {})) {
@@ -767,11 +759,11 @@ function missingRemote(remote: string, remotes: RepoRemotes): string {
 }
 
 /**
- * The warning for a GitHub or GitLab repo `name` with watch_ci but without push: the Master
- * follows the CI of repos with push only (`targetCiPlatform`), so the setting does nothing. Only
- * a warning: the repo works as it would without it.
+ * The warning for a GitHub, GitLab or Gitea repo `name` with watch_ci but without push: the
+ * Master follows the CI of repos with push only (`targetCiPlatform`), so the setting does nothing.
+ * Only a warning: the repo works as it would without it.
  */
-function watchCiWithoutPush(name: string, platform: 'GitHub' | 'GitLab'): string {
+function watchCiWithoutPush(name: string, platform: 'GitHub' | 'GitLab' | 'Gitea'): string {
   return t({
     zh: `仓库 ${name} 开了 watch_ci，但没开 push: true：Master 只读 push: true 的仓库的目标分支在 ${platform} 上的 CI，所以 watch_ci 不起作用。想让 CI 失败记为目标分支坏了，就同时开 push: true`,
     en: `Repo ${name} has watch_ci on but not push: true: the Master reads the CI of the target branch on ${platform} only for repos with push: true, so watch_ci has no effect. To have the CI failing count as the target branch broken, turn on push: true too`,

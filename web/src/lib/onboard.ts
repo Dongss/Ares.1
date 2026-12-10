@@ -137,8 +137,8 @@ export function onboardStepSummary(step: OnboardStep): string {
       });
     case 'source':
       return t({
-        zh: '选需求从哪来：GitHub 或 GitLab 上打了 ares1:ready 标签的 issue，或者 Master 自己保存的本地提案池；再选模板、侦察和自动采纳。本地提案池的仓库也能推送：勾上 push，从本机仓库现有的 git 远端里选一个（内网的 Gitea、自建的 git 服务器、另一台机器上的裸仓库都行），Master 每轮先从它拉取，合并后推送上去。Master 把它写进 config.yaml，马上生效。',
-        en: "Choose where requirements come from: issues labeled ares1:ready on GitHub or GitLab, or the local backlog the Master keeps itself; then the template, the scout and auto-accept. A local backlog repo can push too: turn push on and pick one of the git remotes of the repo's local clone (an intranet Gitea, a git server of your own, a bare repo on another machine), and each round the Master pulls from it first and pushes what was merged. The Master writes it into config.yaml and puts it in use at once.",
+        zh: '选需求从哪来：GitHub、GitLab 或 Gitea（Forgejo）上打了 ares1:ready 标签的 issue，或者 Master 自己保存的本地提案池；再选模板、侦察和自动采纳。选 Gitea 要先在 config.yaml 的 gitea 段写好它的地址（url）和放 API 令牌的环境变量（token_env）。本地提案池的仓库也能推送：勾上 push，从本机仓库现有的 git 远端里选一个（自建的 git 服务器、另一台机器上的裸仓库都行），Master 每轮先从它拉取，合并后推送上去。Master 把它写进 config.yaml，马上生效。',
+        en: "Choose where requirements come from: issues labeled ares1:ready on GitHub, GitLab or Gitea (Forgejo), or the local backlog the Master keeps itself; then the template, the scout and auto-accept. Gitea needs its address (url) and the environment variable holding its API token (token_env) in the gitea section of config.yaml first. A local backlog repo can push too: turn push on and pick one of the git remotes of the repo's local clone (a git server of your own, a bare repo on another machine), and each round the Master pulls from it first and pushes what was merged. The Master writes it into config.yaml and puts it in use at once.",
       });
   }
 }
@@ -653,13 +653,6 @@ export function sourceStepNote(current: RepoSourceView | null): string {
     return t({
       zh: '选好后点「保存」；也可以先跳过，以后在仓库卡片上需求来源后面点「设置」。没有需求来源的仓库不会有 Run。',
       en: "Choose and save, or skip for now and use Set by the repo card's requirements later. A repo without a source of requirements gets no Runs.",
-    });
-  }
-  if (current.source === 'gitea') {
-    // Its entry is set in config.yaml by hand; the step only shows it.
-    return t({
-      zh: `config.yaml 里已经有这个仓库的条目（需求来源：${sourceName(current)}），这里只显示不修改，要改就直接编辑 config.yaml；这一步可以直接跳过。`,
-      en: `config.yaml has an entry for this repo already, its requirements coming from ${sourceName(current)}; it is only shown here, so edit config.yaml to change it. This step can be skipped.`,
     });
   }
   return t({

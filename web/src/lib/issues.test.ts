@@ -267,8 +267,8 @@ describe('config.yaml examples', () => {
       expect(githubExample()).toContain('# deliver: pr');
       expect(gitlabExample()).toContain('# deliver: mr');
       expect(gitlabExample()).not.toContain('deliver: pr');
-      // Gitea's: its address and token variable, deliver: pr commented out as GitHub's is, and
-      // no CI, which it does not support yet.
+      // Gitea's: its address and token variable, deliver: pr and watch_ci commented out as
+      // GitHub's are.
       const gitea = GiteaSchema.parse(parseYaml(giteaExample()).gitea);
       expect(gitea).toMatchObject({
         url: 'https://codeberg.org',
@@ -283,7 +283,7 @@ describe('config.yaml examples', () => {
         watch_ci: false,
       });
       expect(giteaExample()).toMatch(/# deliver: pr .*push: true/);
-      expect(giteaExample()).not.toMatch(/watch_ci/);
+      expect(giteaExample()).toMatch(/# watch_ci: true .*push: true/);
     }
   });
 

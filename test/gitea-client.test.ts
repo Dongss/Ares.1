@@ -13,7 +13,7 @@ import {
 import { GhCli } from '../src/github/client.js';
 import { LABELS, labelDefs } from '../src/github/issues.js';
 import { GlabCli } from '../src/gitlab/client.js';
-import type { CodeHost, HostCheck, HostReview, ReviewState } from '../src/host/code-host.js';
+import type { HostCheck, HostReview, ReviewState } from '../src/host/code-host.js';
 import { type CodeHostConfig, CodeHostFactory } from '../src/host/factory.js';
 import { setLang } from '../src/i18n.js';
 import { git, initRepo, tmpDir, writeFile } from './helpers.js';
@@ -905,11 +905,26 @@ function rawReviewComment(id: number, login: string, more: Record<string, unknow
   };
 }
 
-/** The routes of a pull request and of the one page of its reviews. */
-function pullRoutes(pull: { number: number }, reviews: unknown[] = []): Route[] {
+/** The path of the first page of the statuses of commit `sha`. */
+function statusPage(sha: string): string {
+  return `${API}/commits/${sha}/status?page=1&limit=50`;
+}
+
+/**
+ * The routes of a pull request and of the one page of its reviews; while it is open, of its head
+ * commit's statuses too: `statuses`, none unless given.
+ */
+function pullRoutes(
+  pull: { number: number; state: string; head: { sha: string } },
+  reviews: unknown[] = [],
+  statuses: unknown[] | null = null,
+): Route[] {
   return [
     { path: `${API}/pulls/${pull.number}`, json: pull },
     { path: `${API}/pulls/${pull.number}/reviews?page=1&limit=50`, json: reviews },
+    ...(pull.state === 'open'
+      ? [{ path: statusPage(pull.head.sha), total: statuses?.length ?? 0, json: { statuses } }]
+      : []),
   ];
 }
 
@@ -1034,6 +1049,52 @@ describe('GiteaClient pull requests', () => {
     });
     // No line comments are read of a pull request merged or closed.
     expect(sent.filter((s) => s.path.endsWith('/comments'))).toEqual([]);
+  });
+
+  it("getChangeRequest gives an open pull request its head commit's statuses as checks", async () => {
+    const status = (id: number, context: string, state: string, target_url = '') => ({
+      id,
+      status: state,
+      context,
+      target_url,
+      description: '',
+      created_at: '2026-12-10T10:00:00Z',
+    });
+    const { cli, sent } = client([
+      ...pullRoutes(
+        rawPull(7, { head: prBranch('ares1/run-7', 'abc123') }),
+        [],
+        [
+          status(1, 'CI / test (pull_request)', 'failure', '/acme/widgets/actions/runs/5/jobs/12'),
+          status(2, 'woodpecker', 'success', 'https://ci.example.com/7'),
+        ],
+      ),
+      ...pullRoutes(rawPull(8, { state: 'closed', merged: true, merge_commit_sha: 'm8' })),
+    ]);
+
+    expect((await cli.getChangeRequest(REPO, 7)).checks).toEqual([
+      {
+        name: 'CI / test (pull_request)',
+        done: true,
+        failed: true,
+        conclusion: 'FAILURE',
+        url: `${BASE}/acme/widgets/actions/runs/5/jobs/12`,
+        logRef: '5/12/abc123',
+      },
+      {
+        name: 'woodpecker',
+        done: true,
+        failed: false,
+        conclusion: 'SUCCESS',
+        url: 'https://ci.example.com/7',
+      },
+    ]);
+    expect(sent.map((s) => s.path)).toContain(statusPage('abc123'));
+    // Once merged, nothing waits on its checks: they are not read.
+    expect((await cli.getChangeRequest(REPO, 8)).checks).toEqual([]);
+    expect(sent.filter((s) => s.path.includes('/status')).map((s) => s.path)).toEqual([
+      statusPage('abc123'),
+    ]);
   });
 
   it('getChangeRequest takes the mergeability of a work in progress for unknown', async () => {
@@ -1339,21 +1400,247 @@ describe('giteaReviewVerdict', () => {
 });
 
 describe('GiteaClient CI', () => {
-  it('is a code host whose CI methods say they are not supported yet', async () => {
-    const { cli, sent } = client([]);
-    const host: CodeHost = cli;
-    const check: HostCheck = {
+  const SHA = 'c0ffee0123456789abcdef0123456789abcdef01';
+  const STATUS = `${API}/commits/${SHA}/status`;
+  /** A commit status as Gitea gives it. */
+  const status = (id: number, context: string, state: string, target_url = '') => ({
+    id,
+    status: state,
+    target_url,
+    description: '',
+    url: `${BASE}/api/v1${API}/statuses/${SHA}`,
+    context,
+    creator: user('gitea-actions', -2),
+    created_at: '2026-12-01T10:00:00Z',
+    updated_at: '2026-12-01T10:00:00Z',
+  });
+  /** The combined status of the commit, as Gitea answers it. */
+  const combined = (statuses: unknown[] | null, state = 'failure') => ({
+    state,
+    sha: SHA,
+    total_count: statuses?.length ?? 0,
+    statuses,
+    repository: null,
+    commit_url: `${BASE}/api/v1${API}/commits/${SHA}`,
+    url: `${BASE}/api/v1${API}/commits/${SHA}/status`,
+  });
+  /** The link Gitea Actions gives a job's status: relative to the Gitea's address. */
+  const jobLink = (run: number, job: number) => `/acme/widgets/actions/runs/${run}/jobs/${job}`;
+  /** A failed check of Gitea Actions' job 12 of run 5, as `commitChecks` gives it. */
+  const actionsCheck: HostCheck = {
+    name: 'CI / test (push)',
+    done: true,
+    failed: true,
+    conclusion: 'FAILURE',
+    url: `${BASE}/acme/widgets/actions/runs/5/jobs/12`,
+    logRef: `5/12/${SHA}`,
+  };
+  const JOB = `${API}/actions/jobs/12`;
+  /** Job 12 as Gitea gives it. */
+  const job = (fields: Record<string, unknown> = {}) => ({
+    id: 12,
+    run_id: 5,
+    name: 'test',
+    head_sha: SHA,
+    status: 'completed',
+    conclusion: 'failure',
+    ...fields,
+  });
+
+  it("makes the commit's statuses checks: their contexts, how they stand, links made whole", async () => {
+    const { cli, sent } = client([
+      {
+        path: `${STATUS}?page=1&limit=50`,
+        total: 8,
+        json: combined([
+          status(1, 'CI / build (push)', 'success', jobLink(5, 11)),
+          status(2, 'CI / test (push)', 'failure', jobLink(5, 12)),
+          status(3, 'CI / lint (push)', 'warning'),
+          status(4, 'CI / e2e (push)', 'pending', jobLink(5, 13)),
+          status(5, 'CI / docs (push)', 'running'),
+          status(6, 'CI / deploy (push)', 'skipped'),
+          status(7, 'woodpecker', 'error', 'https://ci.example.com/acme/widgets/7'),
+          status(8, '', 'success'),
+        ]),
+      },
+    ]);
+    expect(await cli.commitChecks(REPO, SHA)).toEqual([
+      {
+        name: 'CI / build (push)',
+        done: true,
+        failed: false,
+        conclusion: 'SUCCESS',
+        url: `${BASE}/acme/widgets/actions/runs/5/jobs/11`,
+        logRef: `5/11/${SHA}`,
+      },
+      actionsCheck,
+      { name: 'CI / lint (push)', done: true, failed: false, conclusion: 'WARNING', url: null },
+      {
+        name: 'CI / e2e (push)',
+        done: false,
+        failed: false,
+        conclusion: null,
+        url: `${BASE}/acme/widgets/actions/runs/5/jobs/13`,
+        logRef: `5/13/${SHA}`,
+      },
+      { name: 'CI / docs (push)', done: false, failed: false, conclusion: null, url: null },
+      { name: 'CI / deploy (push)', done: true, failed: false, conclusion: 'SKIPPED', url: null },
+      // Another CI service: its link as it gave it, no log to read.
+      {
+        name: 'woodpecker',
+        done: true,
+        failed: true,
+        conclusion: 'ERROR',
+        url: 'https://ci.example.com/acme/widgets/7',
+      },
+      // Set without a context: Gitea's own name for it.
+      { name: 'default', done: true, failed: false, conclusion: 'SUCCESS', url: null },
+    ]);
+    expect(sent.map((s) => [s.method, s.path])).toEqual([['GET', `${STATUS}?page=1&limit=50`]]);
+    expect(sent[0]?.headers.authorization).toBe(`token ${TOKEN}`);
+  });
+
+  it('keeps the latest status of each context, leaves out states it does not know, pages on', async () => {
+    const { cli, sent } = client([
+      {
+        path: `${STATUS}?page=1&limit=50`,
+        total: 52,
+        json: combined([
+          status(3, 'ci', 'failure'),
+          status(9, 'ci', 'success'),
+          status(4, 'ci', 'pending'),
+          status(5, 'odd', 'exploded'),
+          ...Array.from({ length: 46 }, (_, i) => status(100 + i, `job-${i}`, 'success')),
+        ]),
+      },
+      {
+        path: `${STATUS}?page=2&limit=50`,
+        total: 52,
+        json: combined([status(200, 'late', 'failure'), status(201, 'later', 'success')]),
+      },
+    ]);
+    const checks = await cli.commitChecks(REPO, SHA);
+    // ci once, 46 jobs, late and later; odd left out.
+    expect(checks).toHaveLength(49);
+    expect(checks[0]).toEqual({
       name: 'ci',
       done: true,
-      failed: true,
-      conclusion: 'failure',
+      failed: false,
+      conclusion: 'SUCCESS',
       url: null,
-    };
+    });
+    expect(checks.map((c) => c.name)).not.toContain('odd');
+    expect(checks.filter((c) => c.failed).map((c) => c.name)).toEqual(['late']);
+    expect(sent).toHaveLength(2);
+  });
 
-    const ci = 'Gitea 上的 CI 检查尚未支持：Gitea 仓库的 watch_ci 只能是 false';
-    expect((await giteaError(host.commitChecks(REPO, 'abc'))).message).toBe(ci);
-    expect((await giteaError(host.checkLogTail(REPO, check))).message).toBe(ci);
-    expect(sent).toEqual([]);
+  it('has no checks for a commit without statuses, whatever Gitea answers for none', async () => {
+    const { cli } = client([
+      { path: `${STATUS}?page=1&limit=50`, total: 0, json: combined(null, '') },
+      { path: `${STATUS}?page=1&limit=50`, json: combined([], 'pending') },
+      { path: `${STATUS}?page=1&limit=50`, json: {} },
+    ]);
+    for (let i = 0; i < 3; i++) expect(await cli.commitChecks(REPO, SHA)).toEqual([]);
+  });
+
+  it('links the jobs of a Gitea served under a path, and only those of the repo on it', async () => {
+    const base = 'https://example.com/gitea';
+    const { cli } = client(
+      [
+        {
+          path: `${STATUS}?page=1&limit=50`,
+          json: combined([
+            status(1, 'CI / test (push)', 'failure', '/gitea/ACME/Widgets/actions/runs/5/jobs/12'),
+            status(2, 'other repo', 'failure', '/gitea/acme/other/actions/runs/5/jobs/12'),
+            status(
+              3,
+              'other site',
+              'failure',
+              'https://elsewhere.example/acme/widgets/actions/runs/5/jobs/12',
+            ),
+            status(4, 'not a job', 'failure', '/gitea/acme/widgets/actions/runs/5'),
+          ]),
+        },
+      ],
+      { base },
+    );
+    const checks = await cli.commitChecks(REPO, SHA);
+    expect(checks.map((c) => [c.name, c.url, c.logRef])).toEqual([
+      [
+        'CI / test (push)',
+        'https://example.com/gitea/ACME/Widgets/actions/runs/5/jobs/12',
+        `5/12/${SHA}`,
+      ],
+      ['other repo', 'https://example.com/gitea/acme/other/actions/runs/5/jobs/12', undefined],
+      ['other site', 'https://elsewhere.example/acme/widgets/actions/runs/5/jobs/12', undefined],
+      ['not a job', 'https://example.com/gitea/acme/widgets/actions/runs/5', undefined],
+    ]);
+  });
+
+  it('fails as every call does when the statuses cannot be read', async () => {
+    const { cli } = client([
+      { path: `${STATUS}?page=1&limit=50`, status: 404, json: { message: 'sha not found' } },
+      { path: `${STATUS}?page=1&limit=50`, json: { statuses: [{ id: 1 }] } },
+    ]);
+    expect((await giteaError(cli.commitChecks(REPO, SHA))).status).toBe(404);
+    expect((await giteaError(cli.commitChecks(REPO, SHA))).message).toContain('statuses.0.status');
+  });
+
+  it("reads the end of an Actions job's log once the job is the check's, without the times", async () => {
+    const log = [
+      '2026-12-01T10:00:00.1234567Z > npm test',
+      '2026-12-01T10:00:01.0000000+08:00 FAIL test/a.test.ts',
+      '2026-12-01T10:00:02Z Expected 1, received 2',
+      '',
+    ].join('\n');
+    const { cli, sent } = client([
+      { path: JOB, json: job() },
+      { path: `${JOB}/logs`, text: log },
+    ]);
+    expect(await cli.checkLogTail(REPO, actionsCheck)).toBe(
+      '> npm test\nFAIL test/a.test.ts\nExpected 1, received 2',
+    );
+    expect(sent.map((s) => s.path)).toEqual([JOB, `${JOB}/logs`]);
+    expect(sent.every((s) => s.headers.authorization === `token ${TOKEN}`)).toBe(true);
+  });
+
+  it("reads no log of a job that is not the check's, nor of a check that leads to none", async () => {
+    const { cli, sent } = client([
+      // Of another run: an older Gitea links its jobs by indexes, not ids.
+      { path: JOB, json: job({ run_id: 1 }) },
+      // Of another commit.
+      { path: JOB, json: job({ head_sha: 'beef'.repeat(10) }) },
+      // Named otherwise than in the check's context.
+      { path: JOB, json: job({ name: 'build' }) },
+    ]);
+    for (let i = 0; i < 3; i++) expect(await cli.checkLogTail(REPO, actionsCheck)).toBeNull();
+    expect(sent.map((s) => s.path)).toEqual([JOB, JOB, JOB]);
+    // No logRef, or one the client did not make: nothing asked.
+    const { logRef: _, ...plain } = actionsCheck;
+    expect(await cli.checkLogTail(REPO, plain)).toBeNull();
+    expect(await cli.checkLogTail(REPO, { ...actionsCheck, logRef: '12' })).toBeNull();
+    expect(await cli.checkLogTail(REPO, { ...actionsCheck, logRef: '5/12/../x' })).toBeNull();
+    expect(sent).toHaveLength(3);
+  });
+
+  it('gives null rather than an error when the job or its log cannot be read, an empty log too', async () => {
+    const { cli } = client([
+      // A Gitea or a Forgejo without the endpoint.
+      { path: JOB, status: 404, text: '404 page not found' },
+      // A token that may not read the repo's Actions.
+      {
+        path: JOB,
+        status: 403,
+        json: { message: 'token does not have at least one of required scope(s)' },
+      },
+      { path: JOB, throws: new Error('fetch failed') },
+      { path: JOB, text: '<html>proxy</html>' },
+      { path: JOB, json: job() },
+      { path: `${JOB}/logs`, status: 404, json: { message: 'log not found' } },
+      { path: JOB, json: job() },
+      { path: `${JOB}/logs`, text: '2026-12-01T10:00:00Z \n\n' },
+    ]);
+    for (let i = 0; i < 6; i++) expect(await cli.checkLogTail(REPO, actionsCheck)).toBeNull();
   });
 });
 
@@ -1900,7 +2187,8 @@ describe('GiteaClient in English', () => {
       'No Gitea API token: the environment variable GITEA_TOKEN is not set (gitea.token_env in config.yaml)',
       'A Gitea repo is named owner/name: widgets',
       'Pull request #5 of acme/widgets is merged and cannot be closed',
-      'CI checks on Gitea are not supported yet: watch_ci can only be false for a Gitea repo',
+      // The fake Gitea has no answer for it.
+      'Gitea API GET /repos/acme/widgets/commits/abc/status?page=1&limit=50 failed: HTTP 501: fake gitea: no answer for GET /repos/acme/widgets/commits/abc/status?page=1&limit=50',
     ]);
     // The push, the fetch with its ls-remote, and reading the origin.
     expect(calls()).toHaveLength(4);

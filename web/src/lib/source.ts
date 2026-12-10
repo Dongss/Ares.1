@@ -1,9 +1,9 @@
 import type {
   ConfigView,
+  GitHubStatus,
   RepoGitRemote,
   RepoSourceFieldsInput,
   RepoSourceInput,
-  RepoSourceView,
 } from '../../../src/api/types.js';
 import {
   changeRequestTerms,
@@ -17,14 +17,14 @@ import {
 } from '../../../src/config/flow.js';
 import { join, t } from '../../../src/i18n.js';
 import { repoSourceOf } from './config.js';
-import { hostLabel, sourceHost } from './issues.js';
+import { hostLabel } from './issues.js';
 
 // The form of the Repos page that sets where a repo's requirements come from: what it offers to
 // choose from, what it starts from, the request it sends (PUT /api/repos/:id/source), and the
 // problems it can tell before sending it. The Master checks everything again.
 
 /** The choices of where the requirements come from; `none`: nowhere, so the repo gets no Runs. */
-export const SOURCE_PLATFORMS = ['github', 'gitlab', 'backlog', 'none'] as const;
+export const SOURCE_PLATFORMS = ['github', 'gitlab', 'gitea', 'backlog', 'none'] as const;
 export type SourcePlatform = (typeof SOURCE_PLATFORMS)[number];
 
 export function sourcePlatformLabel(platform: SourcePlatform): string {
@@ -33,11 +33,112 @@ export function sourcePlatformLabel(platform: SourcePlatform): string {
       return 'GitHub';
     case 'gitlab':
       return 'GitLab';
+    case 'gitea':
+      return 'Gitea';
     case 'backlog':
       return t({ zh: '本地提案池', en: 'Local backlog' });
     case 'none':
       return t({ zh: '无', en: 'None' });
   }
+}
+
+/** Which of the form's fields a platform has, besides those every source has. */
+export interface SourcePlatformFields {
+  /**
+   * `issues_repo`: optional on GitHub (gh works it out from the repo's remotes), required on
+   * GitLab and Gitea; null for the local backlog and none.
+   */
+  issuesRepo: 'optional' | 'required' | null;
+  /**
+   * `deliver` through a change request: GitHub's and Gitea's pull requests, GitLab's merge
+   * requests.
+   */
+  deliver: boolean;
+  /** `watch_ci`: the CI of GitHub, GitLab and Gitea. */
+  watchCi: boolean;
+}
+
+/** The fields of `platform` (`SourcePlatformFields`). */
+export function sourcePlatformFields(platform: SourcePlatform): SourcePlatformFields {
+  switch (platform) {
+    case 'github':
+      return { issuesRepo: 'optional', deliver: true, watchCi: true };
+    case 'gitlab':
+      return { issuesRepo: 'required', deliver: true, watchCi: true };
+    case 'gitea':
+      return { issuesRepo: 'required', deliver: true, watchCi: true };
+    default:
+      return { issuesRepo: null, deliver: false, watchCi: false };
+  }
+}
+
+/** The code host a platform of the form is, for its texts; null for the local backlog and none. */
+export function sourceCodeHost(platform: SourcePlatform): 'github' | 'gitlab' | 'gitea' | null {
+  return platform === 'github' || platform === 'gitlab' || platform === 'gitea' ? platform : null;
+}
+
+/** What the form says of the box of `issues_repo` and its placeholder, by the platform. */
+export function issuesRepoHint(platform: SourcePlatform): { hint: string; placeholder: string } {
+  switch (platform) {
+    case 'gitlab':
+      return {
+        hint: t({
+          zh: 'issue 所在的项目，按链接里的路径写',
+          en: 'The project the issues are in, by the path in its link',
+        }),
+        placeholder: 'group/name',
+      };
+    case 'gitea':
+      return {
+        hint: t({
+          zh: 'issue 所在的仓库，按它在 Gitea 上的链接写',
+          en: 'The repo the issues are in, as in its link on Gitea',
+        }),
+        placeholder: 'owner/name',
+      };
+    default:
+      return {
+        hint: t({
+          zh: 'issue 所在的仓库，留空就由 gh 按仓库的远端推断',
+          en: "The repo the issues are in; left empty, gh works it out from the repo's remotes",
+        }),
+        placeholder: 'owner/name',
+      };
+  }
+}
+
+/** The Gitea as GET /api/gitea gives it: whether config.yaml has the section, and its address. */
+export type GiteaSection = Pick<GitHubStatus, 'enabled' | 'host' | 'tokenEnv'>;
+
+/**
+ * Whether config.yaml is known to have no gitea section (`gitea`, from GET /api/gitea; undefined
+ * while it is not known): a repo of `gitea.repos` needs the Gitea's address, which the form does
+ * not set, so the Master would refuse it.
+ */
+export function giteaSectionMissing(gitea: GiteaSection | undefined): boolean {
+  return gitea !== undefined && (!gitea.enabled || !gitea.host);
+}
+
+/**
+ * What the form says under the choice of Gitea, by its section in config.yaml (`gitea`, from GET
+ * /api/gitea; undefined while it is not known): which Gitea the issues are on and where the
+ * Master reads its token from; or, without the section, that config.yaml needs one first
+ * (`giteaSectionMissing`).
+ */
+export function giteaSectionNote(gitea: GiteaSection | undefined): string | null {
+  if (!gitea) return null;
+  if (giteaSectionMissing(gitea)) {
+    return t({
+      zh: 'config.yaml 里还没有 gitea 段：先在 config.yaml 里写上 gitea.url（Gitea 或 Forgejo 的地址，如 https://codeberg.org）和 gitea.token_env（Master 从哪个环境变量读 API 令牌，默认 GITEA_TOKEN），保存后再来这里选 Gitea。',
+      en: 'config.yaml has no gitea section yet: first write gitea.url (the address of the Gitea or Forgejo, such as https://codeberg.org) and gitea.token_env (the environment variable the Master reads the API token from, GITEA_TOKEN by default) in config.yaml, then choose Gitea here once it is saved.',
+    });
+  }
+  const at = hostLabel({ platform: 'gitea', host: gitea.host });
+  const token = gitea.tokenEnv ?? 'GITEA_TOKEN';
+  return t({
+    zh: `issue 在 ${at} 上（config.yaml 的 gitea.url），Master 从环境变量 ${token} 读 API 令牌（gitea.token_env）。`,
+    en: `The issues are on ${at} (gitea.url in config.yaml), and the Master reads the API token from the environment variable ${token} (gitea.token_env).`,
+  });
 }
 
 /** What choosing the platform means, in a sentence. */
@@ -53,6 +154,11 @@ export function sourcePlatformHint(platform: SourcePlatform): string {
         zh: '需求是 GitLab 上打了 ares1:ready 标签的 issue，写进 config.yaml 的 gitlab.repos；自建的 GitLab 要在 config.yaml 里写 gitlab.host',
         en: 'Requirements are the issues labeled ares1:ready on GitLab; written under gitlab.repos in config.yaml. For a self-hosted GitLab, set gitlab.host in config.yaml',
       });
+    case 'gitea':
+      return t({
+        zh: '需求是 Gitea（或 Forgejo，比如 Codeberg）上打了 ares1:ready 标签的 issue，写进 config.yaml 的 gitea.repos；Gitea 的地址和 API 令牌在 config.yaml 的 gitea 段里写（url、token_env）',
+        en: "Requirements are the issues labeled ares1:ready on a Gitea (or a Forgejo, such as Codeberg); written under gitea.repos in config.yaml. The Gitea's address and API token are set in the gitea section of config.yaml (url, token_env)",
+      });
     case 'backlog':
       return t({
         zh: '需求是 Master 自己保存的提案（侦察提的、人写的），不用 GitHub、GitLab 或 Gitea，写进 config.yaml 的 backlog.repos；开启 push 还可以把目标分支推送到 git 远端，并从它拉取',
@@ -64,74 +170,6 @@ export function sourcePlatformHint(platform: SourcePlatform): string {
         en: 'Removed from github.repos, gitlab.repos, gitea.repos and backlog.repos: the repo gets no Runs and no scouts',
       });
   }
-}
-
-/**
- * A source the form only shows, its entry being set in config.yaml by hand: a repo of
- * `gitea.repos`, which the form offers no choice for. Saving the form would move the repo out of
- * gitea.repos, so it is shown read-only instead.
- */
-export type ReadOnlySource = Extract<RepoSourceView, { source: 'gitea' }>;
-
-/** The repo's source when the form only shows it (`ReadOnlySource`); null when it can edit it. */
-export function readOnlySource(
-  view: Pick<ConfigView, 'repoSources'>,
-  repo: string,
-): ReadOnlySource | null {
-  const current = repoSourceOf(view, repo);
-  return current?.source === 'gitea' ? current : null;
-}
-
-/** What the read-only form says of a repo of `gitea.repos`: where to change it, and how. */
-export function readOnlySourceNote(source: ReadOnlySource): string {
-  const where = hostLabel(sourceHost(source));
-  return t({
-    zh: `这个仓库的需求来自 ${where}，条目在 config.yaml 的 gitea.repos 里，看板上不能改：改设置、换来源都直接编辑 config.yaml（换来源时把它从 gitea.repos 里移走），保存后自动生效。`,
-    en: `This repo's requirements come from ${where}, and its entry is under gitea.repos in config.yaml, which the dashboard does not edit: to change its settings or its source, edit config.yaml (moving it out of gitea.repos for another source); it takes effect once saved.`,
-  });
-}
-
-/**
- * The settings of a read-only source's entry, as rows of the form's labels and their values in
- * words: the issues' repo, the template, the scout, auto-accept, auto-merge, the Runs an issue
- * gets, the daily budget and how its work is delivered.
- */
-export function readOnlySourceRows(source: ReadOnlySource): { label: string; value: string }[] {
-  const s = source.settings;
-  const yes = t({ zh: '是', en: 'yes' });
-  const no = t({ zh: '否', en: 'no' });
-  const scout = s.scout
-    ? s.scout.fallback_agents.length > 0
-      ? t({
-          zh: `${s.scout.agent}（后备 ${join(s.scout.fallback_agents)}）${s.scout.auto ? '，自动侦察' : ''}`,
-          en: `${s.scout.agent} (then ${join(s.scout.fallback_agents)})${s.scout.auto ? ', automatic' : ''}`,
-        })
-      : t({
-          zh: `${s.scout.agent}${s.scout.auto ? '，自动侦察' : ''}`,
-          en: `${s.scout.agent}${s.scout.auto ? ', automatic' : ''}`,
-        })
-    : t({ zh: '不侦察', en: 'no scouting' });
-  const perDay = s.auto_accept.max_per_day;
-  const accept = t({
-    zh: `max_risk ${s.auto_accept.max_risk} · max_size ${s.auto_accept.max_size}${perDay === null ? '' : ` · 每天最多 ${perDay} 条`}`,
-    en: `max_risk ${s.auto_accept.max_risk} · max_size ${s.auto_accept.max_size}${perDay === null ? '' : ` · at most ${perDay} a day`}`,
-  });
-  return [
-    { label: 'issues_repo', value: source.issuesRepo },
-    { label: 'template', value: s.template },
-    { label: 'scout', value: scout },
-    { label: 'auto_accept', value: accept },
-    { label: 'auto_merge', value: s.auto_merge ? yes : no },
-    { label: 'max_run_attempts', value: String(s.max_run_attempts) },
-    {
-      label: 'daily_budget_usd',
-      value:
-        s.daily_budget_usd === null ? t({ zh: '不限', en: 'no limit' }) : `$${s.daily_budget_usd}`,
-    },
-    { label: 'push', value: s.push ? yes : no },
-    { label: 'deliver', value: s.deliver },
-    { label: 'watch_ci', value: s.watch_ci ? yes : no },
-  ];
 }
 
 /** A template the form offers, and where the repo's Runs would get it from. */
@@ -309,7 +347,10 @@ export const MAX_SIZES: readonly ProposalSize[] = PROPOSAL_SIZES;
  */
 export interface SourceForm {
   platform: SourcePlatform;
-  /** `issues_repo`; empty: none (GitHub resolves it from the repo's remotes). */
+  /**
+   * `issues_repo`, GitHub's, GitLab's and Gitea's; empty: none (GitHub resolves it from the repo's
+   * remotes).
+   */
   issuesRepo: string;
   template: string;
   /** The scout's agent; empty: no scouting. */
@@ -330,13 +371,13 @@ export interface SourceForm {
   /** To the code host, or for the local backlog to its git remote `remote`. */
   push: boolean;
   /**
-   * `deliver` through a change request rather than `push`: `pr` on GitHub, `mr` on GitLab, so the
-   * choice holds while the platform changes.
+   * `deliver` through a change request rather than `push`: `pr` on GitHub and Gitea, `mr` on
+   * GitLab, so the choice holds while the platform changes.
    */
   byRequest: boolean;
   /**
-   * `watch_ci`, GitHub's and GitLab's only: the platform's CI failing on the target branch counts
-   * as the branch broken. Has an effect only with `push` (`watchCiNote`).
+   * `watch_ci`, GitHub's, GitLab's and Gitea's: the platform's CI failing on the target branch
+   * counts as the branch broken. Has an effect only with `push` (`watchCiNote`).
    */
   watchCi: boolean;
   /** The git remote a local backlog repo's push goes to, as typed; empty: the default. */
@@ -346,8 +387,7 @@ export interface SourceForm {
 /**
  * What the form starts from: the repo's entry in the source its requirements come from now
  * (`RepoSourceView.settings`), else the schema's defaults (`REPO_SOURCE_DEFAULTS`), with no
- * platform, no scout and the first template offered. A repo of `gitea.repos`, which the form
- * only shows (`readOnlySource`), starts from its settings with no platform chosen.
+ * platform, no scout and the first template offered.
  */
 export function sourceFormInit(
   view: Pick<ConfigView, 'repoSources' | 'templates' | 'repoTemplates'>,
@@ -358,7 +398,7 @@ export function sourceFormInit(
   const host = current && current.source !== 'backlog' ? current : null;
   const d = REPO_SOURCE_DEFAULTS;
   return {
-    platform: current && current.source !== 'gitea' ? current.source : 'none',
+    platform: current?.source ?? 'none',
     issuesRepo: host?.issuesRepo ?? '',
     template: s?.template ?? sourceTemplateOptions(view, repo)[0]?.id ?? '',
     scoutAgent: s?.scout?.agent ?? '',
@@ -432,6 +472,16 @@ export function sourceRequest(form: SourceForm): RepoSourceInput {
   }
   const issuesRepo = form.issuesRepo.trim();
   const watchCi = form.watchCi !== d.watch_ci ? { watch_ci: form.watchCi } : {};
+  if (form.platform === 'gitea') {
+    return {
+      platform: 'gitea',
+      issues_repo: issuesRepo,
+      ...fields,
+      ...push,
+      ...(form.byRequest ? { deliver: 'pr' as const } : {}),
+      ...watchCi,
+    };
+  }
   if (form.platform === 'github') {
     return {
       platform: 'github',
@@ -460,7 +510,7 @@ export function sourceRequest(form: SourceForm): RepoSourceInput {
 export function watchCiNote(
   form: Pick<SourceForm, 'platform' | 'push' | 'watchCi'>,
 ): string | null {
-  if (form.platform !== 'github' && form.platform !== 'gitlab') return null;
+  if (!sourcePlatformFields(form.platform).watchCi) return null;
   if (!form.watchCi || form.push) return null;
   const host = sourcePlatformLabel(form.platform);
   return t({
@@ -495,7 +545,7 @@ export function sourceRemote(form: Pick<SourceForm, 'remote'>): string {
 
 /**
  * Whether the form reads the clone's remotes (GET /api/repos/:id/remotes): only while it asks for
- * `remote`, for a local backlog repo that pushes. For a GitHub or GitLab repo, or one that does
+ * `remote`, for a local backlog repo that pushes. For a repo of a code host, or one that does
  * not push, the Master would run git for nothing, and answer 409 when it cannot.
  */
 export function sourceReadsRemotes(form: Pick<SourceForm, 'platform' | 'push'>): boolean {
@@ -564,26 +614,44 @@ export function sourceRemotesNote(
 }
 
 /**
- * What is sure to be refused, told before the form is sent: GitLab without `issues_repo`, a pull
- * or merge request without `push`, no template, a scout agent or fallback agent that cannot scout
- * (`scoutAgents`: the options with those the entry names, `scoutAgentOptions`), a fallback agent
- * that is the scout agent itself, and a local backlog repo's push to a remote whose name git would
- * not take (`gitRemoteNameProblem`) or that its clone does not have, among `remotes` once they are
- * known (`sourceRemoteProblem`). The Master checks everything again, so an empty list does not mean
- * it will take the settings.
+ * What is sure to be refused, told before the form is sent: GitLab or Gitea without
+ * `issues_repo`, Gitea while config.yaml has no gitea section (`gitea`, from GET /api/gitea, once
+ * it is known), a pull or merge request without `push`, no template, a scout agent or fallback
+ * agent that cannot scout (`scoutAgents`: the options with those the entry names,
+ * `scoutAgentOptions`), a fallback agent that is the scout agent itself, and a local backlog
+ * repo's push to a remote whose name git would not take (`gitRemoteNameProblem`) or that its
+ * clone does not have, among `remotes` once they are known (`sourceRemoteProblem`). The Master
+ * checks everything again, so an empty list does not mean it will take the settings.
  */
 export function sourceFormProblems(
   form: SourceForm,
   scoutAgents: readonly ScoutAgentOption[],
   remotes?: readonly RepoGitRemote[],
+  gitea?: GiteaSection,
 ): string[] {
   if (form.platform === 'none') return [];
   const problems: string[] = [];
+  if (form.platform === 'gitea' && giteaSectionMissing(gitea)) {
+    problems.push(
+      t({
+        zh: 'config.yaml 里还没有 gitea 段：先写好 gitea.url 和 gitea.token_env，才能把需求来源设成 Gitea',
+        en: 'config.yaml has no gitea section yet: write gitea.url and gitea.token_env first to take requirements from Gitea',
+      }),
+    );
+  }
   if (form.platform === 'gitlab' && form.issuesRepo.trim() === '') {
     problems.push(
       t({
         zh: 'GitLab 必须填 issues_repo（项目路径，如 group/name）',
         en: "GitLab needs issues_repo (the project's path, such as group/name)",
+      }),
+    );
+  }
+  if (form.platform === 'gitea' && form.issuesRepo.trim() === '') {
+    problems.push(
+      t({
+        zh: 'Gitea 必须填 issues_repo（仓库路径，如 owner/name）',
+        en: "Gitea needs issues_repo (the repo's path, such as owner/name)",
       }),
     );
   }
@@ -626,8 +694,9 @@ export function sourceFormProblems(
   }
   const missing = sourceRemoteProblem(form, remotes);
   if (missing !== null) problems.push(missing);
-  if (form.platform !== 'backlog' && form.byRequest && !form.push) {
-    const terms = changeRequestTerms(form.platform);
+  const host = sourceCodeHost(form.platform);
+  if (host && sourcePlatformFields(host).deliver && form.byRequest && !form.push) {
+    const terms = changeRequestTerms(host);
     problems.push(
       t({
         zh: `deliver: ${terms.deliver} 要求开启 push：开 ${terms.short} 要先把 Run 的分支推送到 ${terms.host}`,

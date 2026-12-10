@@ -209,8 +209,8 @@ export function targetBrokenNote(phase?: TargetBrokenPhase, platform?: HostPlatf
   if (phase === 'ci') {
     if (!platform) {
       return t({
-        zh: '这个仓库开了 watch_ci：目标分支这个提交在代码平台（GitHub 或 GitLab）上的 CI 检查失败了，就记为目标分支坏了。修好之前，这个仓库的 Run 停下来等，只有修复目标分支的 Run 照常做。平台上的 CI 在目标分支更新的提交上通过，就记为修好。',
-        en: "This repo has watch_ci on: the CI checks of this commit of the target branch failed on the code host (GitHub or GitLab), so the branch counts as broken. Until it is fixed, the repo's Runs stop and wait, except the one fixing the target branch. Once the CI on the code host passes on a newer commit of the branch, it is recorded fixed.",
+        zh: '这个仓库开了 watch_ci：目标分支这个提交在代码平台（GitHub、GitLab 或 Gitea）上的 CI 检查失败了，就记为目标分支坏了。修好之前，这个仓库的 Run 停下来等，只有修复目标分支的 Run 照常做。平台上的 CI 在目标分支更新的提交上通过，就记为修好。',
+        en: "This repo has watch_ci on: the CI checks of this commit of the target branch failed on the code host (GitHub, GitLab or Gitea), so the branch counts as broken. Until it is fixed, the repo's Runs stop and wait, except the one fixing the target branch. Once the CI on the code host passes on a newer commit of the branch, it is recorded fixed.",
       });
     }
     const ci = targetCiName(platform);
@@ -259,14 +259,14 @@ export function brokenReposNote(broken: readonly Pick<BrokenRepo, 'health'>[]): 
   const byCi = broken.filter((repo) => repo.health.phase === 'ci').length;
   if (byCi > 0 && byCi === broken.length) {
     return t({
-      zh: '这些仓库开了 watch_ci，目标分支在平台（GitHub 或 GitLab）上的 CI 没通过，不是哪个 Run 的改动弄坏的，也不是本机的准备命令或检查命令失败：到平台上看失败的检查。修好之前，这个仓库的 Run 停下来等，只有修复目标分支的 Run 照常做：Master 每次坏建一条修复需求交给 Agent 去修，仓库开了自动采纳时直接采纳，没开时等你采纳。平台上的 CI 在目标分支更新的提交上通过，仓库就从这里消失。',
-      en: "These repos have watch_ci on, and the CI of their target branch fails on the platform (GitHub or GitLab): no Run's changes broke it, and no setup or verify command fails on this machine: see the failed checks there. Until it is fixed, the repo's Runs stop and wait, except the one fixing the target branch: each time a branch breaks, the Master files a requirement for an agent to fix it, accepted at once under the repo's auto-accept and otherwise waiting for you to accept it. A repo leaves this list once the CI passes on a newer commit of its target branch.",
+      zh: '这些仓库开了 watch_ci，目标分支在平台（GitHub、GitLab 或 Gitea）上的 CI 没通过，不是哪个 Run 的改动弄坏的，也不是本机的准备命令或检查命令失败：到平台上看失败的检查。修好之前，这个仓库的 Run 停下来等，只有修复目标分支的 Run 照常做：Master 每次坏建一条修复需求交给 Agent 去修，仓库开了自动采纳时直接采纳，没开时等你采纳。平台上的 CI 在目标分支更新的提交上通过，仓库就从这里消失。',
+      en: "These repos have watch_ci on, and the CI of their target branch fails on the platform (GitHub, GitLab or Gitea): no Run's changes broke it, and no setup or verify command fails on this machine: see the failed checks there. Until it is fixed, the repo's Runs stop and wait, except the one fixing the target branch: each time a branch breaks, the Master files a requirement for an agent to fix it, accepted at once under the repo's auto-accept and otherwise waiting for you to accept it. A repo leaves this list once the CI passes on a newer commit of its target branch.",
     });
   }
   if (byCi > 0) {
     return t({
-      zh: '这些仓库的目标分支本身就坏了，不是哪个 Run 的改动弄坏的：有的是准备命令或检查命令在目标分支上本身就失败，有的是开了 watch_ci 的仓库在平台（GitHub 或 GitLab）上的 CI 没通过，要到平台上看失败的检查。修好之前，这个仓库的 Run 停下来等，只有修复目标分支的 Run 照常做：Master 每次坏建一条修复需求交给 Agent 去修，仓库开了自动采纳时直接采纳，没开时等你采纳。命令失败的，目标分支前进后 Master 会再跑一次，通过就从这里消失；CI 没通过的，等平台上的 CI 在更新的提交上通过才消失。',
-      en: "The target branches of these repos are broken by themselves, not by any Run's changes: for some, a setup or verify command fails on the target branch by itself; for others, with watch_ci on, the CI fails on the platform (GitHub or GitLab), whose failed checks are to be seen there. Until it is fixed, the repo's Runs stop and wait, except the one fixing the target branch: each time a branch breaks, the Master files a requirement for an agent to fix it, accepted at once under the repo's auto-accept and otherwise waiting for you to accept it. A repo broken by a command leaves this list once the branch moves on and the Master finds the command passing; one broken by its CI, once that CI passes on a newer commit.",
+      zh: '这些仓库的目标分支本身就坏了，不是哪个 Run 的改动弄坏的：有的是准备命令或检查命令在目标分支上本身就失败，有的是开了 watch_ci 的仓库在平台（GitHub、GitLab 或 Gitea）上的 CI 没通过，要到平台上看失败的检查。修好之前，这个仓库的 Run 停下来等，只有修复目标分支的 Run 照常做：Master 每次坏建一条修复需求交给 Agent 去修，仓库开了自动采纳时直接采纳，没开时等你采纳。命令失败的，目标分支前进后 Master 会再跑一次，通过就从这里消失；CI 没通过的，等平台上的 CI 在更新的提交上通过才消失。',
+      en: "The target branches of these repos are broken by themselves, not by any Run's changes: for some, a setup or verify command fails on the target branch by itself; for others, with watch_ci on, the CI fails on the platform (GitHub, GitLab or Gitea), whose failed checks are to be seen there. Until it is fixed, the repo's Runs stop and wait, except the one fixing the target branch: each time a branch breaks, the Master files a requirement for an agent to fix it, accepted at once under the repo's auto-accept and otherwise waiting for you to accept it. A repo broken by a command leaves this list once the branch moves on and the Master finds the command passing; one broken by its CI, once that CI passes on a newer commit.",
     });
   }
   return t({

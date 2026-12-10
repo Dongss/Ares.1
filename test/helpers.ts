@@ -13,7 +13,12 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { FakeAdapter, type FakeContext, type FakeOutcome } from '../src/adapters/fake.js';
 import { socketAddress } from '../src/api/server.js';
-import { giteaAuthor, giteaReviewVerdict } from '../src/gitea/client.js';
+import {
+  type GiteaCommitStatus,
+  giteaAuthor,
+  giteaChecks,
+  giteaReviewVerdict,
+} from '../src/gitea/client.js';
 import { githubAuthor } from '../src/github/client.js';
 import { LABELS } from '../src/github/issues.js';
 import { gitlabAuthor } from '../src/gitlab/client.js';
@@ -1559,11 +1564,17 @@ export class FakeGitLab extends FakeGitHub {
  * Gitea does: opened, found, closed and merged (`mergePull` closing the issues of the body's
  * "Closes #N"), with reviews and line comments whose authors are judged by their permission, and
  * a conflict as `mergeable` false. Gitea gives no verdict on the reviews, so the one here is the
- * client's own (`giteaReviewVerdict`) unless a test sets it. No CI: the Gitea client reads none.
- * Otherwise FakeGitHub's: the calls, the repos they named, the pushes and fetches.
+ * client's own (`giteaReviewVerdict`) unless a test sets it. A commit's CI is set as its commit
+ * statuses (`setCommitStatuses`), made checks as the client makes them, and a check's log is read
+ * only where the client could read one (its `logRef`); a pull request's checks, the statuses of
+ * its head commit, are set apart (`setPullStatuses`). Otherwise FakeGitHub's: the calls, the repos
+ * they named, the pushes and fetches.
  */
 export class FakeGitea extends FakeGitHub {
-  constructor(project = 'org/demo', url = 'https://gitea.example.com') {
+  constructor(
+    project = 'org/demo',
+    readonly url = 'https://gitea.example.com',
+  ) {
     super({
       project,
       issueUrl: (n) => `${url}/${project}/issues/${n}`,
@@ -1583,6 +1594,30 @@ export class FakeGitea extends FakeGitHub {
     if (review.reviewVerdict !== undefined) return;
     const pull = this.pull(number);
     pull.reviewVerdict = giteaReviewVerdict(pull.reviews);
+  }
+
+  /**
+   * The commit statuses of commit `sha`, the latest of each context among them, as Gitea gives
+   * them: the checks of the commit are what the client makes of them (`giteaChecks`), linked
+   * against this Gitea's address.
+   */
+  setCommitStatuses(sha: string, statuses: readonly GiteaCommitStatus[]): void {
+    this.setCommitChecks(sha, giteaChecks(statuses, { url: this.url, repo: this.project, sha }));
+  }
+
+  /**
+   * The commit statuses of the pull request's head commit as it is now, which are its checks as
+   * the client makes them (`giteaChecks`); a new head has none until a test sets them.
+   */
+  setPullStatuses(number: number, statuses: readonly GiteaCommitStatus[]): void {
+    const sha = this.pull(number).headRefOid;
+    this.setChecks(number, giteaChecks(statuses, { url: this.url, repo: this.project, sha }));
+  }
+
+  /** As the client: no log for a check that leads to no job of Gitea Actions. */
+  override async checkLogTail(repo: string, check: HostCheck): Promise<string | null> {
+    const log = await super.checkLogTail(repo, check);
+    return check.logRef ? log : null;
   }
 
   override async close(

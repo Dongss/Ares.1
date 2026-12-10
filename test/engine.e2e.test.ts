@@ -50,6 +50,7 @@ import {
 } from '../src/engine/contracts.js';
 import { AGENT_RETRY_BACKOFF, attemptEventsPath, InvalidStateError } from '../src/engine/engine.js';
 import { storedRunTimes, targetWaitSpans } from '../src/engine/times.js';
+import { giteaChecks } from '../src/gitea/client.js';
 import {
   codeBlock,
   LABELS,
@@ -82,6 +83,7 @@ import {
   done,
   FAKE_DOCKER_MISSING_IMAGE,
   type FakeDocker,
+  FakeGitea,
   FakeGitHub,
   FakeGitLab,
   fakeDiskProbe,
@@ -6137,8 +6139,8 @@ ${source}:
         selfHeals(name, true));
     });
 
-    describe.each(['github', 'gitlab'] as const)('broken by its CI on %s', (platform) => {
-      const hostName = platform === 'github' ? 'GitHub' : 'GitLab';
+    describe.each(['github', 'gitlab', 'gitea'] as const)('broken by its CI on %s', (platform) => {
+      const hostName = { github: 'GitHub', gitlab: 'GitLab', gitea: 'Gitea' }[platform];
       /**
        * demo's requirements from `platform`: its target branch pushed there (deliver: push), the CI
        * of the commit it points at followed as the branch's health (watch_ci), auto-accept taking
@@ -6149,9 +6151,9 @@ ${source}:
 notify:
   system: true
 ${platform}:
-  repos:
+${platform === 'gitea' ? '  url: https://gitea.example.com\n' : ''}  repos:
     demo:
-${platform === 'gitlab' ? '      issues_repo: grp/sub/demo\n' : ''}      template: dev
+${platform === 'gitlab' ? '      issues_repo: grp/sub/demo\n' : ''}${platform === 'gitea' ? '      issues_repo: org/demo\n' : ''}      template: dev
       push: true
       deliver: push
       watch_ci: true
@@ -6159,8 +6161,27 @@ ${platform === 'gitlab' ? '      issues_repo: grp/sub/demo\n' : ''}      templat
         max_risk: low
       auto_merge: true
 `;
+      type CiState = 'passed' | 'failed' | 'running';
+      /** How each check of a commit stands, by its name. */
+      type Ci = readonly (readonly [string, CiState])[];
+      /**
+       * A check as a commit status on Gitea: set by Gitea Actions for its job of the name, linked
+       * relative to the Gitea's address, as Gitea Actions links it.
+       */
+      const giteaStatus = ([name, state]: readonly [string, CiState], i: number) => ({
+        id: i + 1,
+        status: { passed: 'success', failed: 'failure', running: 'pending' }[state],
+        context: name,
+        target_url: `/org/demo/actions/runs/7/jobs/${name === 'lint' ? 21 : 22}`,
+      });
       /** A CI check of the commit, as the platform words and links it. */
-      const check = (name: string, state: 'passed' | 'failed' | 'running'): HostCheck => {
+      const check = (name: string, state: CiState): HostCheck => {
+        if (platform === 'gitea') {
+          const at = { url: 'https://gitea.example.com', repo: 'org/demo', sha: 'c0ffee' };
+          const [made] = giteaChecks([giteaStatus([name, state], 0)], at);
+          if (!made) throw new Error(`no check of ${name}`);
+          return made;
+        }
         const words =
           platform === 'github'
             ? { passed: 'SUCCESS', failed: 'FAILURE' }
@@ -6176,8 +6197,23 @@ ${platform === 'gitlab' ? '      issues_repo: grp/sub/demo\n' : ''}      templat
               : `https://gitlab.com/grp/sub/demo/-/jobs/${name}`,
         };
       };
-      const red = [check('lint', 'passed'), check('test', 'failed')];
-      const green = [check('lint', 'passed'), check('test', 'passed')];
+      /** The commit's CI on the platform: on Gitea its commit statuses, else its checks. */
+      const setCi = (host: FakeGitHub, sha: string, ci: Ci) => {
+        if (host instanceof FakeGitea) host.setCommitStatuses(sha, ci.map(giteaStatus));
+        else
+          host.setCommitChecks(
+            sha,
+            ci.map(([name, state]) => check(name, state)),
+          );
+      };
+      const red: Ci = [
+        ['lint', 'passed'],
+        ['test', 'failed'],
+      ];
+      const green: Ci = [
+        ['lint', 'passed'],
+        ['test', 'passed'],
+      ];
       /** The failed check as the records, the waits and the notices link it. */
       const { name, url, conclusion } = check('test', 'failed');
       const failedCheck = { name, url, conclusion };
@@ -6198,7 +6234,12 @@ ${platform === 'gitlab' ? '      issues_repo: grp/sub/demo\n' : ''}      templat
        * Runs wait for main to be fixed and the Run of the requirement filed to fix it is at work.
        */
       const brokenByCi = async () => {
-        const host = platform === 'github' ? new FakeGitHub() : new FakeGitLab();
+        const host =
+          platform === 'github'
+            ? new FakeGitHub()
+            : platform === 'gitlab'
+              ? new FakeGitLab()
+              : new FakeGitea();
         const sent: string[] = [];
         const told = () => sent.filter((title) => title.startsWith('目标分支'));
         let ready = (_: Harness) => {};
@@ -6208,14 +6249,18 @@ ${platform === 'gitlab' ? '      issues_repo: grp/sub/demo\n' : ''}      templat
         const fixing = gate();
         const t = await rechecking({
           config,
-          ...(platform === 'github' ? { github: host } : { gitlab: host }),
+          ...{ [platform]: host },
           verifyCommands: ['true'],
           scripts: { coder: coder(opened, fixing.opened), reviewer: () => review() },
           master: { notice: (title) => sent.push(title) },
         });
         ready(t);
         h = t;
-        const bridge = platform === 'github' ? t.master.issues : t.master.gitlabIssues;
+        const bridge = {
+          github: t.master.issues,
+          gitlab: t.master.gitlabIssues,
+          gitea: t.master.giteaIssues,
+        }[platform];
         /** Looks at the platform as the bridge's timer would. */
         const poll = async () => {
           await bridge.sync();
@@ -6231,7 +6276,7 @@ ${platform === 'gitlab' ? '      issues_repo: grp/sub/demo\n' : ''}      templat
         t.master.engine.hold(true);
         const a = await take('加第一个文件');
         const brokenCommit = commitOnMain(t.repoDir, 'broken', 'main is broken\n');
-        host.setCommitChecks(brokenCommit, red);
+        setCi(host, brokenCommit, red);
         host.setCheckLog('test', LOG);
         await poll();
         expect(host.pushes.at(-1)).toBe(brokenCommit);
@@ -6310,11 +6355,26 @@ ${platform === 'gitlab' ? '      issues_repo: grp/sub/demo\n' : ''}      templat
         expect(repair.title).toBe(`修复目标分支：CI 在 ${brokenCommit.slice(0, 8)} 上失败（test）`);
         expect(parseTargetRepair(repair.body)).toEqual({ brokenAt: since, commit: brokenCommit });
         expect(repair.body).toContain(codeBlock(outputTail));
-        expect(repair.body).toContain('这是代码平台（GitHub 或 GitLab）上跑的 CI 失败了');
+        expect(repair.body).toContain(`这是 ${hostName} 上跑的 CI 失败了`);
         expect(host.issues.size).toBe(3);
         expect(store.listRuns()).toHaveLength(3);
         // Told once that main's CI failed; the issue accepted at once asks nothing of a human.
         expect(told()).toEqual([`目标分支在 ${hostName} 上的 CI 没通过：demo`]);
+        // In English too: the platform named, its failed check linked, no Chinese left.
+        setLang('en');
+        try {
+          const notice = broken ? noticeFor(broken, undefined) : null;
+          expect(notice?.title).toBe(`Target branch CI failed on ${hostName}: demo`);
+          expect(notice?.body).toContain(
+            `The CI on ${hostName} failed for the target branch of demo: test (commit ${brokenCommit.slice(0, 8)}).`,
+          );
+          expect(notice?.body).toContain(
+            `See the failed checks on ${hostName}: test (${failedCheck.url}).`,
+          );
+          expect(`${notice?.title}\n${notice?.body}`).not.toMatch(/[一-鿿]/);
+        } finally {
+          setLang('zh');
+        }
         const [filedEvent] = store.listEventsOfType('repo.target_repair_filed', '');
         expect(filedEvent && noticeFor(filedEvent, undefined)).toBeNull();
         return { t, host, poll, fixing, told, a, b, fix, repair, brokenCommit, since };
@@ -6333,7 +6393,10 @@ ${platform === 'gitlab' ? '      issues_repo: grp/sub/demo\n' : ''}      templat
         const fixed = git(t.repoDir, 'rev-parse', 'main');
         expect(fixed).not.toBe(brokenCommit);
         expect(host.pushes.at(-1)).toBe(fixed);
-        host.setCommitChecks(fixed, [check('lint', 'passed'), check('test', 'running')]);
+        setCi(host, fixed, [
+          ['lint', 'passed'],
+          ['test', 'running'],
+        ]);
         await poll();
         expect(ciRecorded(t).at(-1)).toEqual([fixed, 'pending']);
         expect(fixedEvents(t)).toEqual([]);
@@ -6347,7 +6410,7 @@ ${platform === 'gitlab' ? '      issues_repo: grp/sub/demo\n' : ''}      templat
         expect(host.get(repair.number).stateReason).toBe('completed');
 
         // The CI passes on it: main is found fixed and told so, and both Runs go on from it.
-        host.setCommitChecks(fixed, green);
+        setCi(host, fixed, green);
         await poll();
         expect(fixedEvents(t).map((e) => e.data)).toEqual([
           { repo: 'demo', commit: fixed, brokenAt: since, phase: 'ci', platform, waiting: 2 },
@@ -6422,7 +6485,7 @@ ${platform === 'gitlab' ? '      issues_repo: grp/sub/demo\n' : ''}      templat
         const fixed = git(t.repoDir, 'rev-parse', 'HEAD');
         git(t.repoDir, 'checkout', '-q', 'main');
         host.remoteHead = fixed;
-        host.setCommitChecks(fixed, green);
+        setCi(host, fixed, green);
         await poll();
 
         // Pulled, and found fixed by the CI on it: the fixing Run, no longer needed, is cancelled

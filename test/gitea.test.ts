@@ -1858,6 +1858,79 @@ gitea:
     expect([...ge.projects]).toEqual(['org/demo']);
   });
 
+  it("sends the Run back once the CI on the pull request's head finished with a failure, then pushes to the same pull request", async () => {
+    const t = await start(PR);
+    const store = t.master.store;
+    const prompts = coderPrompts(t);
+    const { run, pr, ref } = await prOpened(t);
+    const branch = run.branch as string;
+    const first = run.headCommit as string;
+    const jobUrl = 'https://gitea.example.com/org/demo/actions/runs/5/jobs/12';
+    const status = (id: number, context: string, state: string, target_url = '') => ({
+      id,
+      status: state,
+      context,
+      target_url,
+    });
+    const failed = status(
+      1,
+      'CI / test (pull_request)',
+      'failure',
+      '/org/demo/actions/runs/5/jobs/12',
+    );
+    ge.setPullStatuses(pr.number, [failed, status(2, 'CI / lint (pull_request)', 'running')]);
+    await t.master.giteaIssues.poll();
+    // A job still runs: nothing yet.
+    expect(store.getRun(run.id)).toMatchObject({ status: 'blocked', blocked: run.blocked });
+    expect(runEvents(t, run.id, 'github.pr_rework')).toEqual([]);
+
+    ge.setPullStatuses(pr.number, [failed, status(2, 'CI / lint (pull_request)', 'success')]);
+    await t.master.giteaIssues.poll();
+    expect(runEvents(t, run.id, 'github.pr_rework')).toEqual([
+      {
+        ...ref,
+        head: first,
+        kinds: ['ci'],
+        reviewers: [],
+        checks: [{ name: 'CI / test (pull_request)', url: jobUrl }],
+        platform: 'gitea',
+      },
+    ]);
+    const reworked = ge.get(1).comments.filter((c) => c.includes('需要返工'));
+    expect(reworked).toHaveLength(1);
+    expect(reworked[0]).toContain(
+      `PR #${pr.number} 需要返工：CI 检查没通过：CI / test (pull_request)`,
+    );
+    expect(isMasterComment(reworked[0] ?? '')).toBe(true);
+
+    const again = await waitingAgain(t, run);
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain(`PR #${pr.number} 需要返工：${pr.url}`);
+    expect(prompts[1]).toContain(`- \`CI / test (pull_request)\`（FAILURE）：${jobUrl}`);
+    expect(prompts[1]).not.toContain('CI / lint');
+    expect(again.headCommit).not.toBe(first);
+
+    // Force-pushed to the same pull request, whose new head has no statuses yet.
+    await t.master.giteaIssues.poll();
+    expect(ge.remoteBranches.get(branch)).toBe(again.headCommit);
+    expect(ge.pull(pr.number)).toMatchObject({
+      state: 'open',
+      headRefOid: again.headCommit,
+      checks: [],
+    });
+    expect(ge.pulls.size).toBe(1);
+    expect(runEvents(t, run.id, 'github.pr_updated')).toEqual([
+      { ...ref, head: again.headCommit, platform: 'gitea' },
+    ]);
+    // The CI passes on it: the Run waits for the merge, sent back no more.
+    ge.setPullStatuses(pr.number, [status(3, 'CI / test (pull_request)', 'success')]);
+    await t.master.giteaIssues.poll();
+    expect(store.getRun(run.id)).toMatchObject({ status: 'blocked', blocked: again.blocked });
+    expect(runEvents(t, run.id, 'github.pr_rework')).toHaveLength(1);
+    expect(ge.calls).not.toContain('push main');
+    expect(t.master.giteaIssues.status().lastError).toBeNull();
+  });
+
   it('completes the Run once the pull request is merged, closing the issue Gitea left open', async () => {
     const t = await start(PR);
     const { run, pr, ref } = await prOpened(t);

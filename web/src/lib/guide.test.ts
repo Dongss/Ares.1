@@ -279,13 +279,13 @@ describe('the cycle', () => {
     );
     expect(autonomy(onGitea(partialRepo)).auto).toContain('推送到 Gitea');
     for (const step of cycleSteps(onGitea(autoRepo))) expect(step.text).not.toContain('GitHub');
-    // deliver: pr opens a pull request on Gitea that a human merges; only changes asked for and a
-    // conflict send the Run back, Gitea's CI not being read yet.
+    // deliver: pr opens a pull request on Gitea that a human merges; changes asked for by those
+    // with write access, failed checks and a conflict send the Run back.
     const pr = byId(onGitea({ ...partialRepo, deliver: 'pr' })).push;
     expect(pr?.name).toBe('推送并开 PR');
     expect(pr?.actors).toEqual(['master', 'human']);
     expect(pr?.text).toBe(
-      '检查通过后 Master 推送 Run 的分支、开一个合并到目标分支（main）的 PR，正文用 Closes 关联 issue；你在 Gitea 上合并它之后，Master 把本地的目标分支（main）快进，Run 完成、issue 关闭；仓库里有写权限的人在 PR 上要求修改（PR 上的 CI 暂不触发返工）或和目标分支（main）冲突时，Run 自动回去返工（计入回退上限），改好后推送到同一个 PR；PR 没合并就被关掉时 Run 失败。目标分支（main）本身 Master 从不推送',
+      '检查通过后 Master 推送 Run 的分支、开一个合并到目标分支（main）的 PR，正文用 Closes 关联 issue；你在 Gitea 上合并它之后，Master 把本地的目标分支（main）快进，Run 完成、issue 关闭；仓库里有写权限的人在 PR 上要求修改、CI 没过或和目标分支（main）冲突时，Run 自动回去返工（计入回退上限），改好后推送到同一个 PR；PR 没合并就被关掉时 Run 失败。目标分支（main）本身 Master 从不推送',
     );
     expect(autonomy(onGitea({ ...partialRepo, deliver: 'pr' })).you).toContain(
       '在 Gitea 上合并 PR',
@@ -308,7 +308,7 @@ describe('the cycle', () => {
     );
     expect(english.push?.text).toContain('once you merge it on Gitea');
     expect(english.push?.text).toContain(
-      'if someone with write access to the repo asks for changes on it (its CI does not count yet) or it conflicts with the target branch (main)',
+      'if someone with write access to the repo asks for changes on it, its checks fail or it conflicts with the target branch (main)',
     );
     expect(english.push?.text).not.toMatch(/GitHub|not supported/);
     const englishOff = byId(onGitea({ ...partialRepo, deliver: 'pr', push: false })).push;

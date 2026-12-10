@@ -6017,7 +6017,7 @@ describe('issues: the CI of the target branch on GitHub', () => {
           `修复目标分支：CI 在 ${red.slice(0, 8)} 上失败（test、deploy、e2e）`,
         );
         expect(body).toContain(codeBlock(outputTail));
-        expect(body).toContain('这是代码平台（GitHub 或 GitLab）上跑的 CI 失败了');
+        expect(body).toContain('这是 GitHub 上跑的 CI 失败了');
         expect(body).toContain('完整的日志要到它的链接里去看');
         expect(body).toContain('先在本机用仓库自己的命令');
         expect(body).not.toContain(secret);

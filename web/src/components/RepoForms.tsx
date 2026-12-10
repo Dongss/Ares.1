@@ -125,23 +125,24 @@ import {
 import {
   fallbackAgentChoices,
   fallbackAgentRaised,
+  giteaSectionMissing,
+  giteaSectionNote,
+  issuesRepoHint,
   MAX_RISKS,
   MAX_SIZES,
   type MaxRisk,
   maxRiskLabel,
   noScoutAgentNote,
-  type ReadOnlySource,
-  readOnlySource,
-  readOnlySourceNote,
-  readOnlySourceRows,
   remoteOptionLabel,
   SOURCE_PLATFORMS,
   type SourceForm,
   type SourceSaveFailure,
   scoutAgentLabel,
   scoutAgentOptions,
+  sourceCodeHost,
   sourceFormInit,
   sourceFormProblems,
+  sourcePlatformFields,
   sourcePlatformHint,
   sourcePlatformLabel,
   sourceReadsRemotes,
@@ -704,65 +705,17 @@ function TrialRowView({ row }: { row: TrialRow }) {
  * name against before saving. `onSaved` gets the configuration the Master answers with, the
  * repo's new source in it. `cancelLabel`: the text of the button that leaves without saving;
  * `heading`: whether the form says what it is (false where the page around it says so already).
- * A repo of `gitea.repos`, set in config.yaml by hand, is only shown (`readOnlySource`).
+ * Gitea needs the gitea section of config.yaml, which the form reads (GET /api/gitea) while
+ * Gitea is chosen, to say which Gitea it is or that the section is to be written first.
  */
-export function SourceSettings(props: SourceSettingsProps) {
-  const fixed = readOnlySource(props.config, props.repo.name);
-  if (fixed) {
-    return (
-      <ReadOnlySourceSettings
-        source={fixed}
-        heading={props.heading}
-        onCancel={props.onCancel}
-        cancelLabel={props.cancelLabel}
-      />
-    );
-  }
-  return <SourceSettingsForm {...props} />;
-}
-
-interface SourceSettingsProps {
+export function SourceSettings(props: {
   repo: Repo;
   config: ConfigView;
   onSaved: (config: ConfigView) => void;
   onCancel: () => void;
   cancelLabel?: string;
   heading?: boolean;
-}
-
-/** A source the form does not edit: its settings as config.yaml has them, and where to change them. */
-function ReadOnlySourceSettings(props: {
-  source: ReadOnlySource;
-  heading: boolean | undefined;
-  onCancel: () => void;
-  cancelLabel: string | undefined;
 }) {
-  return (
-    <div className="source-form">
-      {props.heading !== false && (
-        <h3>{t({ zh: '需求来源', en: 'Where requirements come from' })}</h3>
-      )}
-      <p className="hint">{readOnlySourceNote(props.source)}</p>
-      <dl className="meta">
-        {readOnlySourceRows(props.source).map((row) => (
-          <div key={row.label}>
-            <dt>
-              <code>{row.label}</code>
-            </dt>
-            <dd>{row.value}</dd>
-          </div>
-        ))}
-      </dl>
-      <div className="form-actions">
-        <button type="button" onClick={props.onCancel}>
-          {props.cancelLabel ?? t({ zh: '关闭', en: 'Close' })}
-        </button>
-      </div>
-    </div>
-  );
-}
-
-function SourceSettingsForm(props: SourceSettingsProps) {
   const { repo, config } = props;
   const [initial] = useState(() => sourceFormInit(config, repo.name));
   const [form, setForm] = useState(initial);
@@ -782,6 +735,16 @@ function SourceSettingsForm(props: SourceSettingsProps) {
   );
   const knownRemotes = remotes.error ? undefined : remotes.data;
   const remotesNote = sourceRemotesNote(knownRemotes, remotes.error !== undefined);
+  // The gitea section of config.yaml, read only while Gitea is chosen, again each time it is.
+  // Not read, the form says nothing of it: the Master refuses a Gitea without its address.
+  const readsGitea = form.platform === 'gitea';
+  const giteaStatus = useResource(
+    () => (readsGitea ? api.gitea() : Promise.resolve(undefined)),
+    `gitea-section:${readsGitea}`,
+  );
+  const gitea = giteaStatus.error ? undefined : giteaStatus.data;
+  const giteaNote = readsGitea ? giteaSectionNote(gitea) : null;
+  const giteaMissing = giteaSectionMissing(gitea);
 
   // What is set now stays offered even when it is no longer valid, so the form shows it.
   const templates = sourceTemplateOptions(config, repo.name, initial.template);
@@ -794,8 +757,11 @@ function SourceSettingsForm(props: SourceSettingsProps) {
     form,
     scoutAgentOptions(config, [initial.scoutAgent, ...initial.scoutFallbackAgents]),
     knownRemotes,
+    gitea,
   );
-  const host = form.platform === 'github' || form.platform === 'gitlab' ? form.platform : null;
+  const host = sourceCodeHost(form.platform);
+  const fields = sourcePlatformFields(form.platform);
+  const issuesRepo = issuesRepoHint(form.platform);
   const terms = changeRequestTerms(host ?? undefined);
   const watchCiHint = watchCiNote(form);
 
@@ -836,35 +802,25 @@ function SourceSettingsForm(props: SourceSettingsProps) {
           </label>
         ))}
         <p className="hint">{sourcePlatformHint(form.platform)}</p>
+        {giteaNote && <p className={giteaMissing ? 'hint text-attention' : 'hint'}>{giteaNote}</p>}
       </fieldset>
 
       {form.platform !== 'none' && (
         <fieldset className="source-fields" disabled={busy}>
-          {host && (
+          {fields.issuesRepo && (
             <label className="field">
               <span>
                 <code>issues_repo</code>
-                {host === 'github'
+                {fields.issuesRepo === 'optional'
                   ? t({ zh: '（可选）', en: ' (optional)' })
                   : t({ zh: '（必填）', en: ' (required)' })}
-                <span className="hint">
-                  {' '}
-                  {host === 'github'
-                    ? t({
-                        zh: 'issue 所在的仓库，留空就由 gh 按仓库的远端推断',
-                        en: "The repo the issues are in; left empty, gh works it out from the repo's remotes",
-                      })
-                    : t({
-                        zh: 'issue 所在的项目，按链接里的路径写',
-                        en: 'The project the issues are in, by the path in its link',
-                      })}
-                </span>
+                <span className="hint"> {issuesRepo.hint}</span>
               </span>
               <input
                 value={form.issuesRepo}
                 onChange={(e) => set('issuesRepo', e.target.value)}
-                placeholder={host === 'github' ? 'owner/name' : 'group/name'}
-                required={host === 'gitlab'}
+                placeholder={issuesRepo.placeholder}
+                required={fields.issuesRepo === 'required'}
               />
             </label>
           )}
@@ -1213,7 +1169,7 @@ function SourceSettingsForm(props: SourceSettingsProps) {
                 </datalist>
               </label>
             )}
-            {host && (
+            {fields.deliver && (
               <label className="field">
                 <span>
                   <code>deliver</code>
@@ -1238,7 +1194,7 @@ function SourceSettingsForm(props: SourceSettingsProps) {
               </label>
             )}
           </div>
-          {host && (
+          {fields.watchCi && (
             <div className="source-row">
               <label className="choice">
                 <input

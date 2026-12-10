@@ -1193,8 +1193,7 @@ function GuardsSection({ input, working }: { input: GuideInput; working: boolean
 /**
  * Delivering through pull requests, for repos whose target branch is protected: deliver: pr on
  * GitHub and Gitea, deliver: mr (merge requests) on GitLab, the code host of the repo the guide is
- * about (`platform`). On Gitea only changes asked for and a conflict send the Run back, its CI not
- * being read yet.
+ * about (`platform`).
  */
 function PullRequestFaq({
   github,
@@ -1228,7 +1227,7 @@ function PullRequestFaq({
               在 <code>config.yaml</code> 的 <code>{section}.repos.&lt;仓库名&gt;</code> 里写{' '}
               <code>deliver: {deliver}</code>（要同时配 <code>push: true</code>
               ，不然这个仓库停用），保存后生效。 {host} 上的
-              {gitlab ? '流水线、评审和审批' : gitea ? '评审和分支保护' : ' CI 和评审'}
+              {gitlab ? '流水线、评审和审批' : gitea ? ' CI、评审和分支保护' : ' CI 和评审'}
               照常起作用：
             </>
           ),
@@ -1240,7 +1239,7 @@ function PullRequestFaq({
               {gitlab
                 ? 'Pipelines, reviews and approvals'
                 : gitea
-                  ? 'Reviews and branch protection'
+                  ? 'CI, reviews and branch protection'
                   : 'CI and reviews'}{' '}
               on {host} work as usual:
             </>
@@ -1280,8 +1279,8 @@ function PullRequestFaq({
         {gitea && (
           <li>
             {t({
-              zh: '仓库所有者或对仓库有写权限的人在 PR 上提交要求修改的评审，或者 PR 和目标分支冲突时，Run 自动回去返工（计入回退上限），改好后推送到同一个 PR；别人写的评审不会交给 Agent。PR 上的 CI 暂不触发返工，只有评审和冲突会：想让 CI 挡住合并，就在 Gitea 的分支保护里要求状态检查通过；要 Run 修，就在 PR 上提交一条要求修改的评审，写明哪里没过。',
-              en: "When the repo's owner or someone with write access to it submits a review asking for changes on the pull request, or the pull request conflicts with the target branch, the Run goes back to work on it (counted toward the rollback limit) and pushes the changes to the same pull request; reviews by anyone else never reach the agents. CI on the pull request does not send the Run back yet, only reviews and conflicts do: to have failing CI block the merge, require status checks in Gitea's branch protection; to have the Run fix it, submit a review asking for changes that says what failed.",
+              zh: '仓库所有者或对仓库有写权限的人在 PR 上提交要求修改的评审，PR 头提交上的 CI（commit status，含 Gitea Actions 的任务）跑完有失败的，或者 PR 和目标分支冲突时，Run 自动回去返工（计入回退上限），改好后推送到同一个 PR；别人写的评审不会交给 Agent。',
+              en: "When the repo's owner or someone with write access to it submits a review asking for changes on the pull request, the CI on its head commit (its commit statuses, Gitea Actions' jobs among them) finishes with a failure, or the pull request conflicts with the target branch, the Run goes back to work on it (counted toward the rollback limit) and pushes the changes to the same pull request; reviews by anyone else never reach the agents.",
             })}
           </li>
         )}

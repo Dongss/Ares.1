@@ -257,9 +257,8 @@ export interface CycleStage {
  * The push step of a repo delivering through pull requests (deliver: pr on GitHub and Gitea;
  * deliver: mr, merge requests, on GitLab: `platform`), `target` the target branch in words: the
  * Master pushes the Run's branch and opens the pull request, a human (or the code host) merges it,
- * and changes asked for on it, failed checks or a conflict send the Run back for more work (on
- * Gitea, whose CI the Master does not read yet, only changes asked for and a conflict). Without
- * push: true the repo is disabled, which the step says.
+ * and changes asked for on it, failed checks or a conflict send the Run back for more work.
+ * Without push: true the repo is disabled, which the step says.
  */
 export function prDeliveryStep(
   github: Pick<GitHubRepoStatus, 'push'>,
@@ -285,12 +284,12 @@ export function prDeliveryStep(
   }
   // Who may ask for changes, and what fails: a GitHub repo's members and its CI checks; a GitLab
   // project's members from Developer up and its pipeline; on Gitea, those with write access to the
-  // repo, its CI not read yet.
+  // repo and the commit statuses of its head.
   const asking =
     platform === 'gitea'
       ? t({
-          zh: `仓库里有写权限的人在 ${short} 上要求修改（${short} 上的 CI 暂不触发返工）`,
-          en: 'someone with write access to the repo asks for changes on it (its CI does not count yet)',
+          zh: `仓库里有写权限的人在 ${short} 上要求修改、CI 没过`,
+          en: 'someone with write access to the repo asks for changes on it, its checks fail',
         })
       : gitlab
         ? t({

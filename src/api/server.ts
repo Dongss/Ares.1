@@ -1553,9 +1553,9 @@ export function createApi(deps: ApiDeps): Hono {
   });
 
   // Where the repo takes its requirements from: its entry under config.yaml's github.repos,
-  // gitlab.repos or backlog.repos (an entry under gitea.repos, which the body cannot ask for, is
-  // removed when another source is chosen), written by the Master with the rest of the file and
-  // its comments left as they are, and put in use at once (`saveRepoSource`). Answers the new
+  // gitlab.repos, gitea.repos or backlog.repos (removed from the others), written by the Master
+  // with the rest of the file and its comments left as they are, and put in use at once
+  // (`saveRepoSource`); gitea.repos needs the gitea section's url, set by hand. Answers the new
   // GET /api/config; 400 with the problems one by one when the body or the settings it asks for
   // are wrong, 409 when the configuration does not load as it is; config.yaml unchanged in both.
   app.put('/api/repos/:id/source', async (c) => {

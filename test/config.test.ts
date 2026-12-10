@@ -1969,8 +1969,6 @@ backlog:
     const URL_SCHEME = 'gitea.url: 应为 http:// 或 https:// 开头的地址';
     const PR_NEEDS_PUSH =
       'deliver: pr 要求 push: true：开 PR 要先把 Run 的分支推送到 Gitea，PR 合并后还要从 Gitea 拉取目标分支';
-    const CI_UNSUPPORTED =
-      'Gitea 上的 CI 还不支持：watch_ci 现在只能是 false。关掉 watch_ci 之前，这个仓库的 Gitea 设置不生效';
     /** The reason told when repo `name` is in `kept`'s repos and also in `dropped`'s. */
     function inBoth(name: string, kept: 'github' | 'gitlab' | 'gitea', dropped: string) {
       const side = { github: 'GitHub', gitlab: 'GitLab', gitea: 'Gitea' }[kept];
@@ -2144,7 +2142,7 @@ backlog:
       );
     });
 
-    it('delivers by pull request with push, and disables a repo without push or asking for CI', () => {
+    it('delivers by pull request with push, and disables a repo asking for one without push', () => {
       const repo = (fields: string, template = 'self-dev') =>
         `gitea:\n  url: https://codeberg.org\n  repos:\n    app: { issues_repo: a/b, template: ${template}${fields} }\n`;
       for (const fields of [
@@ -2166,16 +2164,50 @@ backlog:
         expect(cfg.errors, fields).toEqual({ [giteaConfigKey('app')]: [PR_NEEDS_PUSH] });
         expect(cfg.warnings, fields).toEqual({});
       }
-      expect(load(repo(', watch_ci: true, push: true')).errors).toEqual({
-        [giteaConfigKey('app')]: [CI_UNSUPPORTED],
-      });
       // Told together with the repo's other problems.
-      expect(load(repo(', deliver: pr, watch_ci: true', 'nope')).errors).toEqual({
-        [giteaConfigKey('app')]: ['模板 nope 不存在或无效', PR_NEEDS_PUSH, CI_UNSUPPORTED],
+      expect(load(repo(', deliver: pr', 'nope')).errors).toEqual({
+        [giteaConfigKey('app')]: ['模板 nope 不存在或无效', PR_NEEDS_PUSH],
       });
       // GitLab's word is no Gitea's.
       expect(loadError(repo(', deliver: mr'))).toContain('gitea.repos.app.deliver');
       expect(loadError(repo(', deliver: mr, push: true'))).toContain('gitea.repos.app.deliver');
+    });
+
+    describe('watch_ci', () => {
+      const repo = (fields: string) =>
+        `gitea:\n  url: https://codeberg.org\n  repos:\n    app: { issues_repo: a/b, template: self-dev${fields} }\n`;
+
+      it('is off unless written, and warns of it without push, the repo still working', () => {
+        const base = { issues_repo: 'a/b', template: 'x' };
+        expect(GiteaRepoSchema.parse(base).watch_ci).toBe(false);
+        expect(GiteaRepoSchema.parse({ ...base, watch_ci: true }).watch_ci).toBe(true);
+        for (const fields of ['', ', watch_ci: false', ', watch_ci: true, push: true']) {
+          const cfg = load(repo(fields));
+          expect(cfg.errors, fields).toEqual({});
+          expect(cfg.warnings, fields).toEqual({});
+        }
+        expect(load(repo(', watch_ci: true, push: true')).master.gitea?.repos.app).toMatchObject({
+          watch_ci: true,
+          push: true,
+        });
+        const cfg = load(repo(', watch_ci: true'));
+        expect(cfg.errors).toEqual({});
+        expect(cfg.warnings).toEqual({
+          'config.yaml': [
+            '仓库 app 开了 watch_ci，但没开 push: true：Master 只读 push: true 的仓库的目标分支在 Gitea 上的 CI，所以 watch_ci 不起作用。想让 CI 失败记为目标分支坏了，就同时开 push: true',
+          ],
+        });
+        expect(cfg.master.gitea?.repos.app?.watch_ci).toBe(true);
+        try {
+          expect(load(`language: en\n${repo(', watch_ci: true')}`).warnings).toEqual({
+            'config.yaml': [
+              'Repo app has watch_ci on but not push: true: the Master reads the CI of the target branch on Gitea only for repos with push: true, so watch_ci has no effect. To have the CI failing count as the target branch broken, turn on push: true too',
+            ],
+          });
+        } finally {
+          setLang('zh');
+        }
+      });
     });
 
     it('disables only the repo whose template or scout agent is missing', () => {
@@ -2246,9 +2278,6 @@ backlog:
           ],
           [giteaConfigKey('pr')]: [
             "deliver: pr needs push: true: a pull request needs the Run's branch pushed to Gitea, and the target branch pulled from Gitea once it is merged",
-          ],
-          [giteaConfigKey('ci')]: [
-            "Gitea's CI is not supported yet: watch_ci can only be false for now. The repo's Gitea settings are not in effect until watch_ci is turned off",
           ],
           [backlogConfigKey('both')]: [
             'Repo both is in both gitea.repos and backlog.repos: a repo takes its requirements from one source only (GitHub issues, GitLab issues, Gitea issues or the local backlog). The settings in backlog.repos are not in effect and Gitea keeps working as before; to use the local backlog instead, remove the repo from gitea.repos',
@@ -5857,12 +5886,17 @@ describe('the CI of a target branch', () => {
     expect(targetCiPlatform({}, 'gh')).toBeNull();
   });
 
-  it('follows no repo of Gitea, whose CI the Master cannot read yet, even one that pushes', () => {
+  it('follows the repos of Gitea that push, as those of GitHub and GitLab', () => {
     const master = {
-      gitea: { repos: { tea: { push: true, watch_ci: true }, quiet: { push: false } } },
+      github: { repos: { hub: { push: true } } },
+      gitea: {
+        repos: { tea: { push: true, watch_ci: true }, quiet: { push: false }, hub: { push: true } },
+      },
     } as never;
-    expect(targetCiPlatform(master, 'tea')).toBeNull();
+    expect(targetCiPlatform(master, 'tea')).toBe('gitea');
     expect(targetCiPlatform(master, 'quiet')).toBeNull();
+    // A repo in two sources is the first's: its CI is followed there only.
+    expect(targetCiPlatform(master, 'hub')).toBe('github');
   });
 
   it('reads the code host and the checks of an event, Gitea included', () => {
