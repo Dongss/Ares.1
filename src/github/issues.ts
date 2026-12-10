@@ -42,8 +42,8 @@ export const LABELS = {
    */
   iteration: 'ares1:iteration',
   /**
-   * Closed as not planned. GitLab closes an issue without a reason, so its client marks one
-   * closed as not planned with this label, and reads it back from it. Says how the issue was
+   * Closed as not planned. GitLab and Gitea close an issue without a reason, so their clients mark
+   * one closed as not planned with this label, and read it back from it. Says how the issue was
    * closed, not where it stands: not a status label. GitHub keeps the reason itself; the label
    * is created there too, unused.
    */

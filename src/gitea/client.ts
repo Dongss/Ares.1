@@ -1,0 +1,951 @@
+import { execFile } from 'node:child_process';
+import { z } from 'zod';
+import { LABELS, labelDefs } from '../github/issues.js';
+import { SECRET_MASK } from '../github/redact.js';
+import {
+  type ChangeRequest,
+  type ChangeRequestStatus,
+  type CodeHost,
+  forcePushable,
+  type HostAuthored,
+  type HostCheck,
+  type HostComment,
+  type HostIssue,
+  type LabelDef,
+} from '../host/code-host.js';
+import { t } from '../i18n.js';
+
+/**
+ * A failure of Gitea (or Forgejo), of the network or of git, or what Gitea answered that cannot
+ * be read.
+ */
+export class GiteaError extends Error {
+  constructor(
+    message: string,
+    /** The HTTP status Gitea answered with, when it answered with an error. */
+    readonly status?: number,
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * The most items the client asks a page of Gitea's REST API for: Gitea's own limit by default
+ * (`[api] MAX_RESPONSE_ITEMS`). A Gitea set to give fewer is fine: the pages are followed by the
+ * total Gitea says there is, not by their size.
+ */
+const MAX_PAGE = 50;
+
+/**
+ * The most pages of a list the client reads: a repo's labels, an issue's comments. They have far
+ * fewer; the limit only keeps a server that ignores `page` from being asked forever.
+ */
+const MAX_PAGES = 20;
+
+/** The most comments of an issue the client gives: the latest. */
+const MAX_COMMENTS = 100;
+
+/** The most issues `listIssues` gives, whatever the limit asked for. */
+const MAX_ISSUES = 100;
+
+/**
+ * How long the client keeps what it learned of a person's permission on a repo. Long enough that a
+ * round of the bridge asks once per person, short enough that a change of the repo's
+ * collaborators counts from the next rounds on.
+ */
+const PERMISSION_TTL_MS = 5 * 60_000;
+
+/** How long a request to Gitea may take, its answer read in full, before it fails. */
+const REQUEST_TIMEOUT_MS = 60_000;
+
+/** The id Gitea gives the stand-in for a deleted account ("Ghost"). */
+const GHOST_USER_ID = -1;
+
+/** The permissions on a repo that can push to it: those authors are trusted. */
+const TRUSTED_PERMISSIONS: readonly string[] = ['write', 'admin', 'owner'];
+
+/** The color of a label the Master creates that `labelDefs` does not describe. */
+const PLAIN_LABEL_COLOR = 'ededed';
+
+/**
+ * Who wrote something, from the login and the permission on the repo Gitea gave (none, read,
+ * write, admin, owner): trusted with write and up, as those can change the repo anyway.
+ * `permission` is null for somebody Gitea knows nothing of; `login` is empty when the account is
+ * gone. The role is Gitea's name for the permission in capitals, NONE without one.
+ */
+export function giteaAuthor(
+  login: string | null | undefined,
+  permission: string | null | undefined,
+): HostAuthored {
+  if (!login) return { author: null, trusted: false, role: 'NONE' };
+  const level = (permission ?? '').toLowerCase();
+  if (level === '') return { author: login, trusted: false, role: 'NONE' };
+  return { author: login, trusted: TRUSTED_PERMISSIONS.includes(level), role: level.toUpperCase() };
+}
+
+/**
+ * The environment git pushes to and fetches from a Gitea repo with: `env` with the token as an
+ * `Authorization: token …` header for `url` (the repo's https URL) alone, given through
+ * GIT_CONFIG_COUNT / GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n after the ones `env` has already, so
+ * that the token is in no argument (which other users of the machine can see), no remote URL and
+ * no config file. An empty header first drops the headers git's config adds for that URL, so the
+ * token is the only one; the credential helpers git's config names are dropped (an older login in
+ * the keychain would be asked when Gitea turns the token down, and handed whatever that is), and
+ * neither a terminal nor an askpass program is asked for a password: without a token that works
+ * git fails rather than waits.
+ */
+export function giteaGitEnv(env: NodeJS.ProcessEnv, url: string, token: string): NodeJS.ProcessEnv {
+  const count = (env.GIT_CONFIG_COUNT ?? '').trim();
+  const start = /^\d+$/.test(count) ? Number(count) : 0;
+  const config: [string, string][] = [
+    ['credential.helper', ''],
+    [`http.${url}.extraHeader`, ''],
+    [`http.${url}.extraHeader`, `Authorization: token ${token}`],
+  ];
+  // An empty GIT_ASKPASS, unlike none, keeps git from falling back to core.askPass or
+  // SSH_ASKPASS.
+  const out: NodeJS.ProcessEnv = { ...env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '' };
+  config.forEach(([key, value], i) => {
+    out[`GIT_CONFIG_KEY_${start + i}`] = key;
+    out[`GIT_CONFIG_VALUE_${start + i}`] = value;
+  });
+  out.GIT_CONFIG_COUNT = String(start + config.length);
+  return out;
+}
+
+/**
+ * Whether `repo` is a Gitea repo's "owner/name": of the characters Gitea allows in names, neither
+ * part "." or "..", which would lead a URL elsewhere.
+ */
+function isRepoPath(repo: string): boolean {
+  return /^[\w.-]+\/[\w.-]+$/.test(repo) && repo.split('/').every((p) => p !== '.' && p !== '..');
+}
+
+/**
+ * `repo` split into its owner and name; a GiteaError for anything else, before Gitea or git is
+ * called.
+ */
+function repoParts(repo: string): { owner: string; name: string } {
+  if (!isRepoPath(repo)) {
+    throw new GiteaError(
+      t({
+        zh: `Gitea 仓库应写作 owner/name：${repo}`,
+        en: `A Gitea repo is named owner/name: ${repo}`,
+      }),
+    );
+  }
+  const [owner = '', name = ''] = repo.split('/');
+  return { owner, name };
+}
+
+/** The API path of the repo, under /api/v1: /repos/{owner}/{name}. */
+function repoApi(repo: string): string {
+  const { owner, name } = repoParts(repo);
+  return `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
+}
+
+/** A GiteaError for a force push of a branch `forcePushable` does not allow. */
+function forceRefused(branch: string): GiteaError {
+  return new GiteaError(
+    t({
+      zh: `只能强制推送 ares1/ 开头的 Run 分支，不能强制推送 ${branch}`,
+      en: `Only a Run's branch (ares1/...) may be force-pushed, not ${branch}`,
+    }),
+  );
+}
+
+/** A GiteaError for what the client does not do on Gitea yet: pull requests. */
+function pullRequestsUnsupported(): GiteaError {
+  return new GiteaError(
+    t({
+      zh: 'Gitea 上的 PR 尚未支持：Gitea 仓库只能用 deliver: push',
+      en: 'Pull requests on Gitea are not supported yet: a Gitea repo can only use deliver: push',
+    }),
+  );
+}
+
+/** A GiteaError for what the client does not do on Gitea yet: CI checks. */
+function ciUnsupported(): GiteaError {
+  return new GiteaError(
+    t({
+      zh: 'Gitea 上的 CI 检查尚未支持：Gitea 仓库的 watch_ci 只能是 false',
+      en: 'CI checks on Gitea are not supported yet: watch_ci can only be false for a Gitea repo',
+    }),
+  );
+}
+
+/** Schemes of the remote URLs a Gitea repo is cloned from. */
+const REMOTE_SCHEMES: readonly string[] = ['https:', 'http:', 'ssh:', 'git+ssh:', 'ssh+git:'];
+
+/**
+ * The repo's "owner/name" in a clone's remote URL: https (with a user and a port or without),
+ * `ssh://[user@]host[:port]/path` or scp-like `[user@]host:path`, without ".git" and trailing
+ * slashes, and without `basePath`'s segments in front (a Gitea served under a path, as
+ * https://example.com/gitea, has its repos under it over https); null for anything else, a local
+ * path included. The host is not read: it may be an alias of ~/.ssh/config, and which Gitea the
+ * client talks to is its own setting.
+ */
+function remoteRepoPath(remote: string, basePath: string): string | null {
+  let path: string;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(remote)) {
+    let url: URL;
+    try {
+      url = new URL(remote);
+      path = decodeURIComponent(url.pathname);
+    } catch {
+      return null;
+    }
+    if (!REMOTE_SCHEMES.includes(url.protocol)) return null;
+  } else {
+    // As git does, a colon before any slash makes it scp-like; anything else is a local path.
+    const scp = /^(?:[^@/:]+@)?[^@/:]+:(.*)$/.exec(remote);
+    if (!scp?.[1]) return null;
+    path = scp[1];
+  }
+  let segments = path
+    .replace(/^\/+/, '')
+    .replace(/\/+$/, '')
+    .replace(/\.git$/, '')
+    .split('/');
+  const base = basePath.split('/').filter((s) => s !== '');
+  if (segments.length === base.length + 2 && base.every((s, i) => segments[i] === s)) {
+    segments = segments.slice(base.length);
+  }
+  const repo = segments.join('/');
+  return isRepoPath(repo) ? repo : null;
+}
+
+/** A remote URL without the user and password it may carry, to show in an error. */
+function withoutCredentials(remote: string): string {
+  return remote.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^@/]*@/i, '$1');
+}
+
+/** A label as Gitea gives it: of the repo, or of its organization on an issue. */
+const RawLabel = z.object({
+  id: z.number().int(),
+  name: z.string(),
+  /** "rrggbb", "#rrggbb" before Gitea 1.18. */
+  color: z.string().nullish(),
+  description: z.string().nullish(),
+});
+type RawLabel = z.infer<typeof RawLabel>;
+
+/** Whether the label already has the color and description of `def`. */
+function sameLabel(raw: RawLabel, def: LabelDef): boolean {
+  const color = (c: string) => c.replace(/^#/, '').toLowerCase();
+  return color(raw.color ?? '') === color(def.color) && (raw.description ?? '') === def.description;
+}
+
+/** The author of an issue or a comment; absent when Gitea gave none. */
+const RawUser = z.object({ id: z.number().int(), login: z.string() }).nullish();
+type RawUser = z.infer<typeof RawUser>;
+
+/** The login of a user, none for an account that is gone. */
+function loginOf(user: RawUser): string | null {
+  if (!user || user.id === GHOST_USER_ID || user.login === '') return null;
+  return user.login;
+}
+
+/** An issue as Gitea returns it; a pull request is one too, with `pull_request`. */
+const RawIssue = z.object({
+  number: z.number().int().positive(),
+  title: z.string(),
+  body: z.string().nullish(),
+  /** open or closed. */
+  state: z.string(),
+  labels: z.array(RawLabel).nullish(),
+  html_url: z.string().min(1),
+  user: RawUser,
+  pull_request: z.unknown().nullish(),
+});
+type RawIssue = z.infer<typeof RawIssue>;
+
+/** The names of the labels of an issue. */
+function labelNames(raw: RawIssue): string[] {
+  return (raw.labels ?? []).map((l) => l.name);
+}
+
+/** A comment on an issue as Gitea returns it: people's only, as the endpoint lists them. */
+const RawComment = z.object({
+  id: z.number().int(),
+  body: z.string().nullish(),
+  user: RawUser,
+});
+type RawComment = z.infer<typeof RawComment>;
+
+/** An issue or a pull request Gitea created. */
+const RawCreated = z.object({ number: z.number().int().positive(), html_url: z.string().min(1) });
+
+/** Who wrote an issue or a comment, by the permission the client found for its author. */
+type Authors = (user: RawUser) => HostAuthored;
+
+function fromRawComment(raw: RawComment, authors: Authors): HostComment {
+  return { body: raw.body ?? '', ...authors(raw.user) };
+}
+
+/**
+ * Gitea closes an issue without a reason: one closed as not planned carries LABELS.notPlanned
+ * (as `close` leaves it), any other closed one counts as completed.
+ */
+function fromRawIssue(raw: RawIssue, authors: Authors, comments: HostComment[]): HostIssue {
+  const closed = raw.state === 'closed';
+  const labels = labelNames(raw);
+  return {
+    ...authors(raw.user),
+    number: raw.number,
+    title: raw.title,
+    body: raw.body ?? '',
+    state: closed ? 'closed' : 'open',
+    stateReason: closed ? (labels.includes(LABELS.notPlanned) ? 'not_planned' : 'completed') : null,
+    labels,
+    url: raw.html_url,
+    comments,
+  };
+}
+
+type Method = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+
+/** What Gitea answered a request with. */
+interface Answer {
+  text: string;
+  headers: Headers;
+}
+
+/** The settings a GiteaClient is made with. */
+export interface GiteaClientOptions {
+  /** The Gitea's address, without the trailing / (config.yaml's `gitea.url`). */
+  url: string;
+  /** The environment variable the API token is read from (`gitea.token_env`). */
+  tokenEnv: string;
+  /** The account the token must belong to; checked by `viewer`. */
+  account?: string | undefined;
+  /** What requests go through; the global fetch by default. Tests pass their own. */
+  fetch?: typeof fetch;
+  /** Where the token is read from, and what git runs with; process.env by default. */
+  env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * Gitea (and Forgejo, Codeberg) through its REST API v1 under `${url}/api/v1`, with the token of
+ * the environment variable `tokenEnv` names: read at every request, so the Master never stores it,
+ * and sent in the Authorization header alone, never in a URL. Every error the client throws has
+ * the token's value masked, whatever it carries (Gitea's answer, the network's error, git's
+ * stderr). `repo` is "owner/name", and an issue's number is its index, the one in its link. With
+ * `account`, the client checks the token is that account's. Authors (of issues and comments) are
+ * trusted by their permission on the repo (`giteaAuthor`): its owner always, anybody else by
+ * `/repos/{owner}/{repo}/collaborators/{user}/permission`, which only a repo's admins may ask of
+ * others (so the account needs admin on the repo), kept a few minutes. Gitea's pull requests and
+ * CI are not supported yet: their methods fail with a GiteaError saying so.
+ */
+export class GiteaClient implements CodeHost {
+  private readonly url: string;
+  private readonly tokenEnv: string;
+  private readonly account: string | undefined;
+  private readonly fetchFn: typeof fetch;
+  private readonly env: NodeJS.ProcessEnv;
+  /**
+   * Permissions found, by repo and login (lower case): null for somebody Gitea knows nothing of;
+   * `at` is when it was found (Date.now).
+   */
+  private readonly permissions = new Map<string, { permission: string | null; at: number }>();
+
+  constructor(opts: GiteaClientOptions) {
+    this.url = opts.url.replace(/\/+$/, '');
+    this.tokenEnv = opts.tokenEnv;
+    this.account = opts.account || undefined;
+    this.fetchFn = opts.fetch ?? fetch;
+    this.env = opts.env ?? process.env;
+  }
+
+  /** The API token, from the environment variable `tokenEnv` names, as it is now. */
+  private token(): string {
+    const token = (this.env[this.tokenEnv] ?? '').trim();
+    if (token === '') {
+      throw new GiteaError(
+        t({
+          zh: `没有 Gitea 的 API 令牌：环境变量 ${this.tokenEnv} 没有设置（config.yaml 的 gitea.token_env）`,
+          en: `No Gitea API token: the environment variable ${this.tokenEnv} is not set (gitea.token_env in config.yaml)`,
+        }),
+      );
+    }
+    return token;
+  }
+
+  /** `text` with the token's value masked, as every error the client throws has it. */
+  private mask(text: string, token: string): string {
+    return token === '' ? text : text.split(token).join(SECRET_MASK);
+  }
+
+  /**
+   * A request to Gitea's REST API at `path` (under /api/v1, with its query), the body as JSON.
+   * Anything but a success is a GiteaError with the status and the start of what Gitea wrote.
+   */
+  private async request(method: Method, path: string, body?: unknown): Promise<Answer> {
+    const token = this.token();
+    const command = `Gitea API ${method} ${path}`;
+    const failed = (detail: string, status?: number) =>
+      new GiteaError(
+        this.mask(
+          t({ zh: `${command} 失败：${detail}`, en: `${command} failed: ${detail}` }),
+          token,
+        ),
+        status,
+      );
+    const headers: Record<string, string> = {
+      Authorization: `token ${token}`,
+      Accept: 'application/json',
+    };
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    let text: string;
+    let res: Response;
+    try {
+      res = await this.fetchFn(`${this.url}/api/v1${path}`, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+      text = await res.text();
+    } catch (err) {
+      // fetch says "fetch failed"; why (the address, the connection) is in its cause.
+      const cause = err instanceof Error && err.cause instanceof Error ? err.cause.message : '';
+      const message = err instanceof Error ? err.message : String(err);
+      throw failed(cause ? `${message}: ${cause}` : message);
+    }
+    if (!res.ok) {
+      const said = text.trim().slice(0, 300);
+      throw failed(said ? `HTTP ${res.status}: ${said}` : `HTTP ${res.status}`, res.status);
+    }
+    return { text, headers: res.headers };
+  }
+
+  /**
+   * What Gitea answered as JSON, read with `schema`. Anything else (a proxy's HTML page, fields of
+   * other types) is a GiteaError naming the fields that did not fit, so callers that handle
+   * GiteaError keep working. Fields the schema does not name are left out, so ones Gitea adds
+   * later change nothing.
+   */
+  private parse<T>(text: string, schema: z.ZodType<T>, command: string): T {
+    const token = (this.env[this.tokenEnv] ?? '').trim();
+    let json: unknown;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      throw new GiteaError(
+        this.mask(
+          t({
+            zh: `${command} 返回的不是 JSON：${text.slice(0, 300)}`,
+            en: `${command} returned no JSON: ${text.slice(0, 300)}`,
+          }),
+          token,
+        ),
+      );
+    }
+    const parsed = schema.safeParse(json);
+    if (!parsed.success) {
+      const fields = [
+        ...new Set(parsed.error.issues.map((i) => i.path.map(String).join('.') || '$')),
+      ].join(', ');
+      throw new GiteaError(
+        this.mask(
+          t({
+            zh: `${command} 返回的数据无法识别（${fields}）：${text.slice(0, 300)}`,
+            en: `${command} returned data it cannot read (${fields}): ${text.slice(0, 300)}`,
+          }),
+          token,
+        ),
+      );
+    }
+    return parsed.data;
+  }
+
+  /** What a GET of `path` returns, read with `schema`. */
+  private async read<T>(path: string, schema: z.ZodType<T>): Promise<T> {
+    const { text } = await this.request('GET', path);
+    return this.parse(text, schema, `Gitea API GET ${path}`);
+  }
+
+  /** What a request with a body returns, read with `schema`. */
+  private async send<T>(
+    method: Method,
+    path: string,
+    body: unknown,
+    schema: z.ZodType<T>,
+  ): Promise<T> {
+    const { text } = await this.request(method, path, body);
+    return this.parse(text, schema, `Gitea API ${method} ${path}`);
+  }
+
+  /**
+   * The entries of the list at `path` (with its query or without), each read with `entry`, told
+   * apart by `key`: page after page of `perPage` entries, until Gitea has given as many as it says
+   * there are (X-Total-Count; without it, until a page is not full), a page brings nothing new
+   * (a Gitea that ignores `page`), `enough` says so, or `maxPages` were read.
+   */
+  private async pages<T>(
+    path: string,
+    entry: z.ZodType<T>,
+    key: (item: T) => number,
+    opts: { perPage?: number; maxPages?: number; enough?: (found: readonly T[]) => boolean } = {},
+  ): Promise<T[]> {
+    const perPage = opts.perPage ?? MAX_PAGE;
+    const maxPages = opts.maxPages ?? MAX_PAGES;
+    const sep = path.includes('?') ? '&' : '?';
+    const found: T[] = [];
+    const seen = new Set<number>();
+    let given = 0;
+    for (let page = 1; page <= maxPages; page++) {
+      const pagePath = `${path}${sep}page=${page}&limit=${perPage}`;
+      const { text, headers } = await this.request('GET', pagePath);
+      const items = this.parse(text, z.array(entry), `Gitea API GET ${pagePath}`);
+      given += items.length;
+      const fresh = items.filter((item) => !seen.has(key(item)));
+      for (const item of fresh) {
+        seen.add(key(item));
+        found.push(item);
+      }
+      if (items.length === 0 || fresh.length === 0) break;
+      if (opts.enough?.(found)) break;
+      const total = Number.parseInt(headers.get('x-total-count') ?? '', 10);
+      if (Number.isInteger(total) ? given >= total : items.length < perPage) break;
+    }
+    return found;
+  }
+
+  /** The labels of the repo itself, which issues are labelled with by their ids. */
+  private repoLabels(repo: string): Promise<RawLabel[]> {
+    return this.pages(`${repoApi(repo)}/labels`, RawLabel, (l) => l.id);
+  }
+
+  /** Create the label as `def` describes it; Gitea's label is returned, with its id. */
+  private createLabel(repo: string, def: LabelDef): Promise<RawLabel> {
+    return this.send(
+      'POST',
+      `${repoApi(repo)}/labels`,
+      { name: def.name, color: `#${def.color}`, description: def.description },
+      RawLabel,
+    );
+  }
+
+  /**
+   * The ids of the labels named `names`: of the labels `known` (those an issue carries already,
+   * its organization's included), else of the repo's; one neither has is created first, described
+   * as `labelDefs` describes it, or plain.
+   */
+  private async labelIds(
+    repo: string,
+    names: readonly string[],
+    known: readonly RawLabel[] = [],
+  ): Promise<number[]> {
+    const wanted = [...new Set(names)];
+    if (wanted.length === 0) return [];
+    const labels = [...known];
+    if (wanted.some((name) => !labels.some((l) => l.name === name))) {
+      labels.push(...(await this.repoLabels(repo)));
+    }
+    const ids: number[] = [];
+    for (const name of wanted) {
+      let found = labels.find((l) => l.name === name);
+      if (!found) {
+        const def = labelDefs().find((d) => d.name === name) ?? {
+          name,
+          color: PLAIN_LABEL_COLOR,
+          description: '',
+        };
+        found = await this.createLabel(repo, def);
+        labels.push(found);
+      }
+      ids.push(found.id);
+    }
+    return ids;
+  }
+
+  /** The labels the issue carries, with their ids. */
+  private issueLabels(repo: string, number: number): Promise<RawLabel[]> {
+    return this.read(`${repoApi(repo)}/issues/${number}/labels`, z.array(RawLabel));
+  }
+
+  /**
+   * The permission on the repo of each of the logins (lower case), null for one Gitea knows
+   * nothing of: the repo's owner has it all without asking; the rest from what the client found in
+   * the last few minutes, else asked of Gitea one by one. An account that does not exist (404) has
+   * none; any other failure is a GiteaError, never taken for "no permission".
+   */
+  private async permissionsOf(
+    repo: string,
+    logins: readonly string[],
+  ): Promise<Map<string, string | null>> {
+    const { owner } = repoParts(repo);
+    const now = Date.now();
+    const found = new Map<string, string | null>();
+    for (const login of new Set(logins.map((l) => l.toLowerCase()))) {
+      if (login === owner.toLowerCase()) {
+        found.set(login, 'owner');
+        continue;
+      }
+      const cacheKey = `${repo.toLowerCase()}/${login}`;
+      const known = this.permissions.get(cacheKey);
+      if (known && now - known.at < PERMISSION_TTL_MS) {
+        found.set(login, known.permission);
+        continue;
+      }
+      let permission: string | null;
+      try {
+        const path = `${repoApi(repo)}/collaborators/${encodeURIComponent(login)}/permission`;
+        permission = (await this.read(path, z.object({ permission: z.string() }))).permission;
+      } catch (err) {
+        if (!(err instanceof GiteaError && err.status === 404)) throw err;
+        permission = null;
+      }
+      found.set(login, permission);
+      this.permissions.set(cacheKey, { permission, at: now });
+    }
+    return found;
+  }
+
+  /** Who wrote what the users wrote in the repo, their permissions found first. */
+  private async authors(repo: string, users: readonly RawUser[]): Promise<Authors> {
+    const logins = users.flatMap((u) => {
+      const login = loginOf(u);
+      return login ? [login] : [];
+    });
+    const permissions = await this.permissionsOf(repo, logins);
+    return (user) => {
+      const login = loginOf(user);
+      return giteaAuthor(login, login ? permissions.get(login.toLowerCase()) : null);
+    };
+  }
+
+  /** The latest comments (up to 100) of the issue, oldest first. */
+  private async comments(repo: string, number: number): Promise<RawComment[]> {
+    const all = await this.pages(
+      `${repoApi(repo)}/issues/${number}/comments`,
+      RawComment,
+      (c) => c.id,
+    );
+    return all.sort((a, b) => a.id - b.id).slice(-MAX_COMMENTS);
+  }
+
+  /** The issues as the Master needs them, with their comments when `comments`. */
+  private async issues(
+    repo: string,
+    raws: readonly RawIssue[],
+    comments: boolean,
+  ): Promise<HostIssue[]> {
+    // One at a time: there are at most 100 issues.
+    const found: RawComment[][] = [];
+    for (const raw of raws) found.push(comments ? await this.comments(repo, raw.number) : []);
+    const authors = await this.authors(repo, [
+      ...raws.map((r) => r.user),
+      ...found.flat().map((c) => c.user),
+    ]);
+    const comment = (c: RawComment) => fromRawComment(c, authors);
+    return raws.map((raw, i) => fromRawIssue(raw, authors, (found[i] ?? []).map(comment)));
+  }
+
+  /**
+   * The issues (no pull requests) of `state` with `label`, newest first: at most `limit`, read over
+   * at most as many pages as that takes and `spare` more. Pull requests, other states and other
+   * labels are left out here, whatever Gitea gave: Gitea drops a label it does not know from the
+   * query rather than find nothing, and would list every issue then.
+   */
+  private async findIssues(
+    repo: string,
+    query: { state: 'open' | 'closed'; label?: string | undefined; limit: number; spare: number },
+  ): Promise<RawIssue[]> {
+    const params = [`state=${query.state}`, 'type=issues'];
+    if (query.label) params.push(`labels=${encodeURIComponent(query.label)}`);
+    const fits = (raw: RawIssue) =>
+      raw.pull_request == null &&
+      raw.state === query.state &&
+      (!query.label || labelNames(raw).includes(query.label));
+    const perPage = Math.min(query.limit, MAX_PAGE);
+    const found = await this.pages(
+      `${repoApi(repo)}/issues?${params.join('&')}`,
+      RawIssue,
+      (r) => r.number,
+      {
+        perPage,
+        maxPages: Math.ceil(query.limit / perPage) + query.spare,
+        enough: (all) => all.filter(fits).length >= query.limit,
+      },
+    );
+    // Gitea lists the newest first; an issue's number tells which is newer either way.
+    return found
+      .filter(fits)
+      .sort((a, b) => b.number - a.number)
+      .slice(0, query.limit);
+  }
+
+  async resolveRepo(path: string): Promise<string> {
+    // Read from the clone's config: no credentials needed.
+    const remote = await new Promise<string>((resolve, reject) => {
+      execFile('git', ['remote', 'get-url', 'origin'], { cwd: path }, (err, stdout, stderr) => {
+        if (err) {
+          const detail = stderr.trim() || err.message;
+          reject(
+            new GiteaError(
+              t({
+                zh: `读取 ${path} 的 origin 地址失败：${detail}`,
+                en: `Reading the origin URL of ${path} failed: ${detail}`,
+              }),
+            ),
+          );
+          return;
+        }
+        resolve(stdout.trim());
+      });
+    });
+    const repo = remoteRepoPath(remote, URL.parse(this.url)?.pathname ?? '');
+    if (!repo) {
+      const shown = withoutCredentials(remote);
+      throw new GiteaError(
+        t({
+          zh: `从 origin 的地址读不出 Gitea 仓库（owner/name）：${shown}`,
+          en: `The origin URL names no Gitea repo (owner/name): ${shown}`,
+        }),
+      );
+    }
+    return repo;
+  }
+
+  /**
+   * The login the token belongs to. The token says who the Master acts as, so `account` cannot be
+   * chosen, only checked: acting as anybody else is an error.
+   */
+  async viewer(): Promise<string> {
+    const { login } = await this.read('/user', z.object({ login: z.string().min(1) }));
+    if (this.account && login.toLowerCase() !== this.account.toLowerCase()) {
+      throw new GiteaError(
+        t({
+          zh: `Gitea 令牌（${this.tokenEnv}）属于账号 ${login}，不是配置的 ${this.account}`,
+          en: `The Gitea token (${this.tokenEnv}) belongs to ${login}, not to the configured ${this.account}`,
+        }),
+      );
+    }
+    return login;
+  }
+
+  async ensureLabels(repo: string, labels: readonly LabelDef[]): Promise<void> {
+    const api = repoApi(repo);
+    if (labels.length === 0) return;
+    // What exists is listed rather than told from the error a creation gets, whose text Gitea
+    // may change.
+    const existing = await this.repoLabels(repo);
+    for (const def of labels) {
+      const found = existing.find((l) => l.name === def.name);
+      if (!found) {
+        await this.createLabel(repo, def);
+      } else if (!sameLabel(found, def)) {
+        await this.request('PATCH', `${api}/labels/${found.id}`, {
+          color: `#${def.color}`,
+          description: def.description,
+        });
+      }
+    }
+  }
+
+  async listIssues(
+    repo: string,
+    query: { state: 'open' | 'closed'; label?: string; limit: number; comments?: boolean },
+  ): Promise<HostIssue[]> {
+    const limit = Math.min(Math.max(query.limit, 1), MAX_ISSUES);
+    const raws = await this.findIssues(repo, {
+      state: query.state,
+      label: query.label,
+      limit,
+      spare: 0,
+    });
+    return this.issues(repo, raws, query.comments === true);
+  }
+
+  async listNotPlannedIssues(repo: string, query: { limit: number }): Promise<HostIssue[]> {
+    repoParts(repo);
+    const limit = Math.max(query.limit, 0);
+    if (limit === 0) return [];
+    // The label selects only such issues, so the pages needed are known; one more covers those
+    // reopened or relabelled meanwhile. Never page on and on.
+    const raws = await this.findIssues(repo, {
+      state: 'closed',
+      label: LABELS.notPlanned,
+      limit,
+      spare: 1,
+    });
+    return this.issues(repo, raws, true);
+  }
+
+  async getIssue(repo: string, number: number): Promise<HostIssue> {
+    const raw = await this.read(`${repoApi(repo)}/issues/${number}`, RawIssue);
+    const authors = await this.authors(repo, [raw.user]);
+    return fromRawIssue(raw, authors, []);
+  }
+
+  async listComments(repo: string, number: number): Promise<HostComment[]> {
+    const comments = await this.comments(repo, number);
+    const authors = await this.authors(
+      repo,
+      comments.map((c) => c.user),
+    );
+    return comments.map((c) => fromRawComment(c, authors));
+  }
+
+  /**
+   * Gitea closes an issue without a reason, so LABELS.notPlanned says it was not planned: added
+   * before the closing, or removed when it is closed as completed (as when it was reopened since).
+   * The label goes first, so that an issue closed is never taken for completed for want of it.
+   */
+  async close(repo: string, number: number, reason: 'completed' | 'not_planned'): Promise<void> {
+    const api = `${repoApi(repo)}/issues/${number}`;
+    const current = await this.issueLabels(repo, number);
+    const marked = current.find((l) => l.name === LABELS.notPlanned);
+    if (reason === 'not_planned' && !marked) {
+      const ids = await this.labelIds(repo, [LABELS.notPlanned], current);
+      await this.request('POST', `${api}/labels`, { labels: ids });
+    } else if (reason === 'completed' && marked) {
+      await this.request('DELETE', `${api}/labels/${marked.id}`);
+    }
+    await this.request('PATCH', api, { state: 'closed' });
+  }
+
+  async getLabels(repo: string, number: number): Promise<string[]> {
+    return (await this.issueLabels(repo, number)).map((l) => l.name);
+  }
+
+  /**
+   * Gitea sets an issue's labels by their ids: those of the labels it carries already (its
+   * organization's included), else of the repo's, a missing one created first. None removes them
+   * all.
+   */
+  async setLabels(repo: string, number: number, labels: string[]): Promise<void> {
+    const api = `${repoApi(repo)}/issues/${number}/labels`;
+    if (labels.length === 0) {
+      await this.request('DELETE', api);
+      return;
+    }
+    const current = await this.issueLabels(repo, number);
+    const ids = await this.labelIds(repo, labels, current);
+    await this.request('PUT', api, { labels: ids });
+  }
+
+  async comment(repo: string, number: number, body: string): Promise<void> {
+    await this.request('POST', `${repoApi(repo)}/issues/${number}/comments`, { body });
+  }
+
+  async createIssue(
+    repo: string,
+    issue: { title: string; body: string; labels: string[] },
+  ): Promise<{ number: number; url: string }> {
+    const api = repoApi(repo);
+    const labels = await this.labelIds(repo, issue.labels);
+    const created = await this.send(
+      'POST',
+      `${api}/issues`,
+      { title: issue.title, body: issue.body, labels },
+      RawCreated,
+    );
+    return { number: created.number, url: created.html_url };
+  }
+
+  async editIssue(repo: string, number: number, edit: { body: string }): Promise<void> {
+    await this.request('PATCH', `${repoApi(repo)}/issues/${number}`, { body: edit.body });
+  }
+
+  async findOpenChangeRequest(_repo: string, _head: string): Promise<ChangeRequest | null> {
+    throw pullRequestsUnsupported();
+  }
+
+  async createChangeRequest(
+    _repo: string,
+    _request: { head: string; base: string; title: string; body: string },
+  ): Promise<{ number: number; url: string }> {
+    throw pullRequestsUnsupported();
+  }
+
+  async getChangeRequest(_repo: string, _number: number): Promise<ChangeRequestStatus> {
+    throw pullRequestsUnsupported();
+  }
+
+  async closeChangeRequest(_repo: string, _number: number, _comment: string): Promise<void> {
+    throw pullRequestsUnsupported();
+  }
+
+  async commitChecks(_repo: string, _sha: string): Promise<HostCheck[]> {
+    throw ciUnsupported();
+  }
+
+  async checkLogTail(_repo: string, _check: HostCheck): Promise<string | null> {
+    throw ciUnsupported();
+  }
+
+  /** The URL git reaches the repo at. A repo that is no owner/name fails here. */
+  private gitUrl(repo: string): string {
+    const { owner, name } = repoParts(repo);
+    return `${this.url}/${owner}/${name}.git`;
+  }
+
+  /**
+   * git in the clone at `path`, talking to `url` with the token as its only credential
+   * (`giteaGitEnv`). `failed`: the error's text, before what git wrote to stderr, the token masked.
+   */
+  private gitWithToken(
+    path: string,
+    url: string,
+    args: string[],
+    failed: (detail: string) => string,
+  ): Promise<string> {
+    const token = this.token();
+    const env = giteaGitEnv(this.env, url, token);
+    return new Promise<string>((resolve, reject) => {
+      execFile('git', args, { cwd: path, env }, (err, stdout, stderr) => {
+        if (err) reject(new GiteaError(this.mask(failed(stderr.trim() || err.message), token)));
+        else resolve(stdout.trim());
+      });
+    });
+  }
+
+  async push(
+    path: string,
+    repo: string,
+    branch: string,
+    opts: { force?: boolean } = {},
+  ): Promise<void> {
+    if (opts.force && !forcePushable(branch)) throw forceRefused(branch);
+    const url = this.gitUrl(repo);
+    // A leading + lets this one ref replace what Gitea has; --force-with-lease would need a
+    // remote-tracking ref, which a push to a URL does not have.
+    const refspec = `${opts.force ? '+' : ''}refs/heads/${branch}:refs/heads/${branch}`;
+    await this.gitWithToken(path, url, ['push', '-q', url, refspec], (detail) =>
+      t({
+        zh: `推送 ${branch} 到 ${repo} 失败：${detail}`,
+        en: `Pushing ${branch} to ${repo} failed: ${detail}`,
+      }),
+    );
+  }
+
+  async fetch(path: string, repo: string, branch: string): Promise<string | null> {
+    const url = this.gitUrl(repo);
+    const failed = (detail: string) =>
+      t({
+        zh: `从 ${repo} 拉取 ${branch} 失败：${detail}`,
+        en: `Fetching ${branch} from ${repo} failed: ${detail}`,
+      });
+    const ref = `refs/heads/${branch}`;
+    try {
+      // Into FETCH_HEAD only: no ref of the clone changes, the caller decides what to move.
+      await this.gitWithToken(path, url, ['fetch', '-q', '--no-tags', url, ref], failed);
+    } catch (err) {
+      // Whether Gitea lacks the branch is asked of ls-remote rather than read from fetch's
+      // message, which git may write in the system's language; only after a failure, so a
+      // round still costs one request.
+      let heads: string;
+      try {
+        heads = await this.gitWithToken(path, url, ['ls-remote', '--heads', url, ref], failed);
+      } catch {
+        throw err;
+      }
+      if (heads === '') return null;
+      throw err;
+    }
+    return this.gitWithToken(path, url, ['rev-parse', '--verify', 'FETCH_HEAD^{commit}'], failed);
+  }
+}
