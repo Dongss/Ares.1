@@ -279,19 +279,43 @@ describe('the cycle', () => {
     );
     expect(autonomy(onGitea(partialRepo)).auto).toContain('推送到 Gitea');
     for (const step of cycleSteps(onGitea(autoRepo))) expect(step.text).not.toContain('GitHub');
-    // Its pull requests are not supported yet: deliver: pr disables the repo.
+    // deliver: pr opens a pull request on Gitea that a human merges; only changes asked for and a
+    // conflict send the Run back, Gitea's CI not being read yet.
     const pr = byId(onGitea({ ...partialRepo, deliver: 'pr' })).push;
-    expect(pr?.actors).toEqual(['human']);
-    expect(pr?.text).toBe('Gitea 上的 PR 还不支持：deliver: pr 让这个仓库停用，改成 deliver: push');
+    expect(pr?.name).toBe('推送并开 PR');
+    expect(pr?.actors).toEqual(['master', 'human']);
+    expect(pr?.text).toBe(
+      '检查通过后 Master 推送 Run 的分支、开一个合并到目标分支（main）的 PR，正文用 Closes 关联 issue；你在 Gitea 上合并它之后，Master 把本地的目标分支（main）快进，Run 完成、issue 关闭；仓库里有写权限的人在 PR 上要求修改（PR 上的 CI 暂不触发返工）或和目标分支（main）冲突时，Run 自动回去返工（计入回退上限），改好后推送到同一个 PR；PR 没合并就被关掉时 Run 失败。目标分支（main）本身 Master 从不推送',
+    );
+    expect(autonomy(onGitea({ ...partialRepo, deliver: 'pr' })).you).toContain(
+      '在 Gitea 上合并 PR',
+    );
+    // Without push the repo is disabled, as on GitHub.
+    const prOff = byId(onGitea({ ...partialRepo, deliver: 'pr', push: false })).push;
+    expect(prOff?.actors).toEqual(['human']);
+    expect(prOff?.text).toBe(
+      'deliver: pr 要配 push: true：现在没开 push，这个仓库停用，先修好配置',
+    );
     expect(closesWithoutReason('gitea')).toBe(true);
     expect(closesWithoutReason('gitlab')).toBe(true);
     expect(closesWithoutReason('github')).toBe(false);
 
     setLang('en');
     const english = byId(onGitea({ ...partialRepo, deliver: 'pr' }));
-    expect(english.push?.text).toBe(
-      "Gitea's pull requests are not supported yet: deliver: pr disables the repo; change it to deliver: push",
+    expect(english.push?.name).toBe('Push and open a PR');
+    expect(english.push?.text).toContain(
+      "the Master pushes the Run's branch and opens a pull request into the target branch (main)",
     );
+    expect(english.push?.text).toContain('once you merge it on Gitea');
+    expect(english.push?.text).toContain(
+      'if someone with write access to the repo asks for changes on it (its CI does not count yet) or it conflicts with the target branch (main)',
+    );
+    expect(english.push?.text).not.toMatch(/GitHub|not supported/);
+    const englishOff = byId(onGitea({ ...partialRepo, deliver: 'pr', push: false })).push;
+    expect(englishOff?.text).toBe(
+      'deliver: pr needs push: true: push is off, so the repo is disabled; fix the configuration first',
+    );
+    expect(englishOff?.text).not.toMatch(/[一-鿿]/);
     const pushed = byId(onGitea(partialRepo)).push;
     setLang('zh');
     expect(pushed?.name).toBe('Push to Gitea');
@@ -1568,12 +1592,14 @@ describe('in English', () => {
   it('words the loop, its stages and what is left to you without Chinese', () => {
     setLang('en');
     const gitlab: IssueHost = { platform: 'gitlab', host: 'gitlab.example.com' };
+    const gitea: IssueHost = { platform: 'gitea', host: 'https://codeberg.org' };
     for (const github of repos) {
       for (const [upgrade, host] of [
         [off, GITHUB],
         [on, GITHUB],
         [{ auto: true, installDir: null }, GITHUB],
         [off, gitlab],
+        [off, gitea],
       ] as const) {
         const i = { ...inputEn(github, upgrade), host };
         for (const step of cycleSteps(i)) {

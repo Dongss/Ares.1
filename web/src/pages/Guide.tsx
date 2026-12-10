@@ -1192,8 +1192,9 @@ function GuardsSection({ input, working }: { input: GuideInput; working: boolean
 
 /**
  * Delivering through pull requests, for repos whose target branch is protected: deliver: pr on
- * GitHub, deliver: mr (merge requests) on GitLab, the code host of the repo the guide is about
- * (`platform`); on Gitea, not supported yet.
+ * GitHub and Gitea, deliver: mr (merge requests) on GitLab, the code host of the repo the guide is
+ * about (`platform`). On Gitea only changes asked for and a conflict send the Run back, its CI not
+ * being read yet.
  */
 function PullRequestFaq({
   github,
@@ -1202,10 +1203,10 @@ function PullRequestFaq({
   github: GitHubRepoStatus | null;
   platform: HostPlatform;
 }) {
-  if (platform === 'gitea') return <GiteaPullRequestFaq github={github} />;
   const { host, short, long, deliver } = changeRequestTerms(platform);
   const gitlab = platform === 'gitlab';
-  const section = gitlab ? 'gitlab' : 'github';
+  const gitea = platform === 'gitea';
+  const section = platform;
   return (
     <div>
       <h3>
@@ -1227,7 +1228,8 @@ function PullRequestFaq({
               在 <code>config.yaml</code> 的 <code>{section}.repos.&lt;仓库名&gt;</code> 里写{' '}
               <code>deliver: {deliver}</code>（要同时配 <code>push: true</code>
               ，不然这个仓库停用），保存后生效。 {host} 上的
-              {gitlab ? '流水线、评审和审批' : ' CI 和评审'}照常起作用：
+              {gitlab ? '流水线、评审和审批' : gitea ? '评审和分支保护' : ' CI 和评审'}
+              照常起作用：
             </>
           ),
           en: (
@@ -1235,8 +1237,12 @@ function PullRequestFaq({
               Set <code>deliver: {deliver}</code> under{' '}
               <code>{section}.repos.&lt;repo name&gt;</code> in <code>config.yaml</code> (with{' '}
               <code>push: true</code>, or the repo is disabled); it takes effect when saved.{' '}
-              {gitlab ? 'Pipelines, reviews and approvals' : 'CI and reviews'} on {host} work as
-              usual:
+              {gitlab
+                ? 'Pipelines, reviews and approvals'
+                : gitea
+                  ? 'Reviews and branch protection'
+                  : 'CI and reviews'}{' '}
+              on {host} work as usual:
             </>
           ),
         })}
@@ -1261,11 +1267,24 @@ function PullRequestFaq({
                 zh: 'MR 在 GitLab 上合并后（合并方式不限），Master 把本地的目标分支快进到 GitLab 上的提交，Run 完成、issue 关闭（GitLab 没自动关 issue 时 Master 自己关）。',
                 en: 'Once the merge request is merged on GitLab (by whichever merge method), the Master fast-forwards the local target branch to GitLab’s, the Run completes and the issue is closed (by the Master when GitLab does not close it).',
               })
-            : t({
-                zh: 'PR 在 GitHub 上合并后（merge、squash、rebase 都行），Master 把本地的目标分支快进到 GitHub 上的提交，Run 完成、issue 关闭。',
-                en: 'Once the pull request is merged on GitHub (by a merge, a squash or a rebase), the Master fast-forwards the local target branch to GitHub’s, the Run completes and the issue is closed.',
-              })}
+            : gitea
+              ? t({
+                  zh: 'PR 在 Gitea 上合并后（合并提交、变基、squash、快进都行），Master 把本地的目标分支快进到 Gitea 上的提交，Run 完成、issue 关闭（Gitea 没自动关 issue 时 Master 自己关）。',
+                  en: 'Once the pull request is merged on Gitea (by a merge commit, a rebase, a squash or a fast-forward), the Master fast-forwards the local target branch to Gitea’s, the Run completes and the issue is closed (by the Master when Gitea does not close it).',
+                })
+              : t({
+                  zh: 'PR 在 GitHub 上合并后（merge、squash、rebase 都行），Master 把本地的目标分支快进到 GitHub 上的提交，Run 完成、issue 关闭。',
+                  en: 'Once the pull request is merged on GitHub (by a merge, a squash or a rebase), the Master fast-forwards the local target branch to GitHub’s, the Run completes and the issue is closed.',
+                })}
         </li>
+        {gitea && (
+          <li>
+            {t({
+              zh: '仓库所有者或对仓库有写权限的人在 PR 上提交要求修改的评审，或者 PR 和目标分支冲突时，Run 自动回去返工（计入回退上限），改好后推送到同一个 PR；别人写的评审不会交给 Agent。PR 上的 CI 暂不触发返工，只有评审和冲突会：想让 CI 挡住合并，就在 Gitea 的分支保护里要求状态检查通过；要 Run 修，就在 PR 上提交一条要求修改的评审，写明哪里没过。',
+              en: "When the repo's owner or someone with write access to it submits a review asking for changes on the pull request, or the pull request conflicts with the target branch, the Run goes back to work on it (counted toward the rollback limit) and pushes the changes to the same pull request; reviews by anyone else never reach the agents. CI on the pull request does not send the Run back yet, only reviews and conflicts do: to have failing CI block the merge, require status checks in Gitea's branch protection; to have the Run fix it, submit a review asking for changes that says what failed.",
+            })}
+          </li>
+        )}
         <li>
           {t({
             zh: `${short} 没合并就被关掉时，Run 结束为失败并通知你；还有重做次数（max_run_attempts）时 issue 自动重做，重做的 Run 开新的 ${short}。Run 没做完就结束（失败、被终止，或因 issue 被关掉、内容改了而终止）时，Master 下次检查 ${host} 时关掉它还开着的 ${short}，并在 ${short} 上说明原因，所以一个 issue 同时只有一个开着的 ${short}；已经合并的 ${short} 不动。`,
@@ -1279,48 +1298,6 @@ function PullRequestFaq({
           })}
         </li>
       </ul>
-    </div>
-  );
-}
-
-/** Gitea's pull requests are not supported yet: a repo there with deliver: pr is disabled. */
-function GiteaPullRequestFaq({ github }: { github: GitHubRepoStatus | null }) {
-  return (
-    <div>
-      <h3>
-        {t({
-          zh: '目标分支受保护、只能走 PR 怎么办？',
-          en: 'What if the target branch is protected and only takes pull requests?',
-        })}
-      </h3>
-      {github && (
-        <p className="guide-now">
-          {t({ zh: '现在：', en: 'Now: ' })}
-          {deliveryText(github, 'gitea')}
-        </p>
-      )}
-      <p>
-        {t({
-          zh: (
-            <>
-              Gitea 上的 PR 还不支持：<code>gitea.repos</code> 里写了 <code>deliver: pr</code>{' '}
-              的仓库会停用。要让 Master 交付到 Gitea，就让它能推送目标分支：去掉{' '}
-              <code>deliver</code> 或写 <code>deliver: push</code>，配上 <code>push: true</code>
-              ，并允许令牌对应的账号推送这个分支；不开 <code>push</code>{' '}
-              时合并只留在本地的目标分支，由你推送。
-            </>
-          ),
-          en: (
-            <>
-              Gitea's pull requests are not supported yet: a repo with <code>deliver: pr</code>{' '}
-              under <code>gitea.repos</code> is disabled. For the Master to deliver to Gitea, let it
-              push the target branch: drop <code>deliver</code> or set <code>deliver: push</code>,
-              add <code>push: true</code>, and allow the token's account to push that branch;
-              without <code>push</code>, merges stay in the local target branch and you push them.
-            </>
-          ),
-        })}
-      </p>
     </div>
   );
 }

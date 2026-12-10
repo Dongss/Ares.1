@@ -267,8 +267,8 @@ describe('config.yaml examples', () => {
       expect(githubExample()).toContain('# deliver: pr');
       expect(gitlabExample()).toContain('# deliver: mr');
       expect(gitlabExample()).not.toContain('deliver: pr');
-      // Gitea's: its address and token variable, and neither pull requests nor CI, which it
-      // does not support yet.
+      // Gitea's: its address and token variable, deliver: pr commented out as GitHub's is, and
+      // no CI, which it does not support yet.
       const gitea = GiteaSchema.parse(parseYaml(giteaExample()).gitea);
       expect(gitea).toMatchObject({
         url: 'https://codeberg.org',
@@ -282,7 +282,8 @@ describe('config.yaml examples', () => {
         deliver: 'push',
         watch_ci: false,
       });
-      expect(giteaExample()).not.toMatch(/deliver|watch_ci/);
+      expect(giteaExample()).toMatch(/# deliver: pr .*push: true/);
+      expect(giteaExample()).not.toMatch(/watch_ci/);
     }
   });
 
@@ -828,20 +829,26 @@ describe('how a repo delivers', () => {
     expect(deliveryText({ deliver: 'push', push: true }, 'gitea')).toBe(
       '推送：合并到本地目标分支后自动推送',
     );
-    // Its pull requests are not supported yet, so deliver: pr disables the repo, push or not.
-    for (const push of [true, false]) {
-      expect(deliveryText({ deliver: 'pr', push }, 'gitea')).toBe(
-        'PR：Gitea 上的 PR 还不支持，deliver: pr 让这个仓库现在停用，改成 deliver: push',
-      );
-    }
+    // deliver: pr delivers through Gitea's pull requests, as on GitHub; without push it disables
+    // the repo.
+    expect(deliveryText({ deliver: 'pr', push: true }, 'gitea')).toBe(
+      'PR：推送 Run 的分支、开合并到目标分支的 PR，在 Gitea 上合并后 Run 完成；目标分支不由 Master 推送',
+    );
+    expect(deliveryText({ deliver: 'pr', push: false }, 'gitea')).toBe(
+      'PR，但没开 push：deliver: pr 要配 push: true，这个仓库现在停用',
+    );
     // The platform given wins over the guess from deliver.
     expect(deliveryText({ deliver: 'pr', push: true }, 'github')).toContain('在 GitHub 上合并');
     setLang('en');
     const text = deliveryText({ deliver: 'pr', push: true }, 'gitea');
     expect(text).toBe(
-      "Pull request: Gitea's pull requests are not supported yet, so deliver: pr disables the repo now; change it to deliver: push",
+      "Pull request: the Run's branch is pushed with a pull request into the target branch, and the Run completes once it is merged on Gitea; the Master never pushes the target branch",
     );
-    expect(text).not.toMatch(/[一-鿿]|GitHub/);
+    const off = deliveryText({ deliver: 'pr', push: false }, 'gitea');
+    expect(off).toBe(
+      'Pull request, but push is off: deliver: pr needs push: true, so the repo is disabled now',
+    );
+    for (const s of [text, off]) expect(s).not.toMatch(/[一-鿿]|GitHub|not supported/);
   });
 
   it('names a change request for exactly the repos repoDeliversByPr says deliver through one', () => {

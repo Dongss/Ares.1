@@ -254,12 +254,12 @@ export interface CycleStage {
 }
 
 /**
- * The push step of a repo delivering through pull requests (deliver: pr on GitHub; deliver: mr,
- * merge requests, on GitLab: `platform`), `target` the target branch in words: the Master pushes
- * the Run's branch and opens the pull request, a human (or the code host) merges it, and changes
- * asked for on it, failed checks or a conflict send the Run back for more work. Without push: true
- * the repo is disabled, which the step says; so is a Gitea repo of deliver: pr, Gitea's pull
- * requests not being supported yet.
+ * The push step of a repo delivering through pull requests (deliver: pr on GitHub and Gitea;
+ * deliver: mr, merge requests, on GitLab: `platform`), `target` the target branch in words: the
+ * Master pushes the Run's branch and opens the pull request, a human (or the code host) merges it,
+ * and changes asked for on it, failed checks or a conflict send the Run back for more work (on
+ * Gitea, whose CI the Master does not read yet, only changes asked for and a conflict). Without
+ * push: true the repo is disabled, which the step says.
  */
 export function prDeliveryStep(
   github: Pick<GitHubRepoStatus, 'push'>,
@@ -272,17 +272,6 @@ export function prDeliveryStep(
   const name = gitlab
     ? t({ zh: '推送并开 MR', en: 'Push and open an MR' })
     : t({ zh: '推送并开 PR', en: 'Push and open a PR' });
-  if (platform === 'gitea') {
-    return {
-      id,
-      name,
-      actors: ['human'],
-      text: t({
-        zh: `${host} 上的 ${short} 还不支持：deliver: ${deliver} 让这个仓库停用，改成 deliver: push`,
-        en: `${host}'s ${long}s are not supported yet: deliver: ${deliver} disables the repo; change it to deliver: push`,
-      }),
-    };
-  }
   if (!github.push) {
     return {
       id,
@@ -295,16 +284,23 @@ export function prDeliveryStep(
     };
   }
   // Who may ask for changes, and what fails: a GitHub repo's members and its CI checks; a GitLab
-  // project's members from Developer up and its pipeline.
-  const asking = gitlab
-    ? t({
-        zh: `项目里 Developer 及以上的成员在 ${short} 上要求修改、流水线没过`,
-        en: 'a member of the project from Developer up asks for changes on it, its pipeline fails',
-      })
-    : t({
-        zh: `仓库成员在 ${short} 上要求修改、CI 没过`,
-        en: 'a member of the repo asks for changes on it, its checks fail',
-      });
+  // project's members from Developer up and its pipeline; on Gitea, those with write access to the
+  // repo, its CI not read yet.
+  const asking =
+    platform === 'gitea'
+      ? t({
+          zh: `仓库里有写权限的人在 ${short} 上要求修改（${short} 上的 CI 暂不触发返工）`,
+          en: 'someone with write access to the repo asks for changes on it (its CI does not count yet)',
+        })
+      : gitlab
+        ? t({
+            zh: `项目里 Developer 及以上的成员在 ${short} 上要求修改、流水线没过`,
+            en: 'a member of the project from Developer up asks for changes on it, its pipeline fails',
+          })
+        : t({
+            zh: `仓库成员在 ${short} 上要求修改、CI 没过`,
+            en: 'a member of the repo asks for changes on it, its checks fail',
+          });
   return {
     id,
     name,

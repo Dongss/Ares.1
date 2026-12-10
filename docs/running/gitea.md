@@ -142,7 +142,7 @@ Agent（编码、评审、验收、需求评估、侦察）和准备命令、检
 
 ### 看板
 
-- 「需求」页给 GitHub、GitLab 和 Gitea 各一节，Gitea 那一节的标题带上它的地址（`url` 去掉 `https://`，比如「Gitea（codeberg.org）」），概况里写着令牌从哪个环境变量读（写了 `gitea.account` 时还写着账号），有「立即检查」按钮和仓库卡片，仓库卡片的「交付方式」写「推送」；写了 `deliver: pr` 的仓库写明 Gitea 上的 PR 还不支持、这个仓库停用。没配 `gitea` 时给出配置示例。
+- 「需求」页给 GitHub、GitLab 和 Gitea 各一节，Gitea 那一节的标题带上它的地址（`url` 去掉 `https://`，比如「Gitea（codeberg.org）」），概况里写着令牌从哪个环境变量读（写了 `gitea.account` 时还写着账号），有「立即检查」按钮和仓库卡片，仓库卡片的「交付方式」写明是推送还是 PR：`deliver: pr` 的仓库写 PR（推送 Run 的分支、开 PR，在 Gitea 上合并后 Run 完成），没开 `push` 时写明要配 `push: true`、这个仓库现在停用。「引导」页对 `deliver: pr` 的仓库同样写推送并开 PR，并说明 PR 上的 CI 暂不触发返工，只有评审要求修改和冲突会。没配 `gitea` 时给出配置示例，其中有一行注释掉的 `deliver: pr`。
 - 「仓库」页每个仓库写明需求来源：GitHub、GitLab 和它的 host、Gitea 和它的地址、本地提案池，或者未配置（不会建 Run）。Gitea 仓库的设置表单只读。
 - 「配置」页提到 `gitea.repos`，并列出无效、已停用的配置项，比如 `gitea.repos.<仓库名>`。
 - 迭代页按平台显示，Gitea 的迭代链到 Gitea 上的迭代 issue，在 Gitea 上采纳、关闭。

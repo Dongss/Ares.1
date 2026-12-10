@@ -369,10 +369,9 @@ export function budgetText(budget: GitHubRepoStatus['budget']): string {
 
 /**
  * How the repo's Runs reach its code host (`platform`; `deliver` and `push`): 「推送：合并后自动推送」,
- * 「PR：……」 on GitHub (deliver: pr) or 「MR：……」 on GitLab (deliver: mr). deliver: pr or mr
- * without push: true disables the repo, which its configuration problems say too; so does
- * deliver: pr on Gitea, whose pull requests are not supported yet. Without `platform`, a repo of
- * deliver: mr is GitLab's and any other GitHub's.
+ * 「PR：……」 on GitHub and Gitea (deliver: pr) or 「MR：……」 on GitLab (deliver: mr). deliver: pr
+ * or mr without push: true disables the repo, which its configuration problems say too. Without
+ * `platform`, a repo of deliver: mr is GitLab's and any other GitHub's.
  */
 export function deliveryText(
   repo: Pick<GitHubRepoStatus, 'deliver' | 'push'>,
@@ -380,12 +379,6 @@ export function deliveryText(
 ): string {
   if (repoDeliversByPr(repo)) {
     const { host, short, long, longCapital, deliver } = changeRequestTerms(platform);
-    if (platform === 'gitea') {
-      return t({
-        zh: `${short}：${host} 上的 ${short} 还不支持，deliver: ${deliver} 让这个仓库现在停用，改成 deliver: push`,
-        en: `${longCapital}: ${host}'s ${long}s are not supported yet, so deliver: ${deliver} disables the repo now; change it to deliver: push`,
-      });
-    }
     return repo.push
       ? t({
           zh: `${short}：推送 Run 的分支、开合并到目标分支的 ${short}，在 ${host} 上合并后 Run 完成；目标分支不由 Master 推送`,
@@ -760,9 +753,9 @@ export function gitlabExample(): string {
 }
 
 /**
- * The `gitea` section of config.yaml, as an example to copy. A Gitea repo delivers by push and
- * has no CI followed (`deliver: pr` and `watch_ci: true` are not supported there yet), so the
- * example leaves both out.
+ * The `gitea` section of config.yaml, as an example to copy, with `deliver: pr` commented out as
+ * GitHub's is. Gitea's CI is not followed yet (`watch_ci: true` disables the repo), so the example
+ * leaves `watch_ci` out.
  */
 export function giteaExample(): string {
   return t({
@@ -783,6 +776,7 @@ export function giteaExample(): string {
         max_size: L          # 自动采纳到哪个大小：S / M / L
       auto_merge: false      # 从 issue 来的 Run 合并前不再等你审批
       push: false            # 合并后自动推送到 Gitea
+      # deliver: pr          # 目标分支受保护时：推送 Run 的分支、开 PR，合并后 Run 完成（要配 push: true）
       # daily_budget_usd: 20 # 每天自动花费的上限，不写 = 不限
       max_run_attempts: 3    # 一个 issue 最多跑几次 Run（含第一次），失败后自动重做`,
     en: `gitea:
@@ -802,6 +796,7 @@ export function giteaExample(): string {
         max_size: L          # largest size accepted automatically: S / M / L
       auto_merge: false      # Runs from issues merge without waiting for your approval
       push: false            # push to Gitea after merging
+      # deliver: pr          # protected target branch: push the Run's branch, open a PR, done once merged (needs push: true)
       # daily_budget_usd: 20 # daily limit of automatic spend; omitted = no limit
       max_run_attempts: 3    # Runs an issue gets at most, the first included; failed ones are redone`,
   });
