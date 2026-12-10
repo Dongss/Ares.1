@@ -45,7 +45,8 @@ export function childRuns(
   if (iteration.source !== 'local') {
     if (!child.issue) return [];
     const { number } = child.issue;
-    const platform = iteration.source === 'gitlab' ? { platform: 'gitlab' as const } : {};
+    // A Run of an issue on GitHub records no platform.
+    const platform = iteration.source === 'github' ? {} : { platform: iteration.source };
     return store.runsForIssue({ repo: iteration.issuesRepo, number, ...platform });
   }
   if (!child.proposalId) return [];
@@ -92,8 +93,9 @@ export type ChildOutcome = 'open' | 'redo' | 'done' | 'closed' | 'failed';
 
 /**
  * What every event about an iteration starts with: its repo and id, its issue on the code host,
- * `platform: 'gitlab'` for one on GitLab (none for GitHub, as before GitLab was), and
- * `backlog: true` for one of the local backlog, whose texts point to the dashboard instead.
+ * `platform: 'gitlab'` for one on GitLab and `platform: 'gitea'` for one on Gitea (none for
+ * GitHub, as before GitLab was), and `backlog: true` for one of the local backlog, whose texts
+ * point to the dashboard instead.
  */
 export function iterationEventData(
   iteration: Pick<Iteration, 'id' | 'issue' | 'source'>,
@@ -103,7 +105,9 @@ export function iterationEventData(
     repo,
     iterationId: iteration.id,
     ...(iteration.issue ? { issue: iteration.issue.number } : {}),
-    ...(iteration.source === 'gitlab' ? { platform: 'gitlab' } : {}),
+    ...(iteration.source === 'gitlab' || iteration.source === 'gitea'
+      ? { platform: iteration.source }
+      : {}),
     ...(iteration.source === 'local' ? { backlog: true } : {}),
   };
 }

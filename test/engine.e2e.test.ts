@@ -9104,6 +9104,9 @@ describe("engine: commands in a container of the repo's image", () => {
       await waitFor(() => started === 1, 'the coder to start');
       const dir = runScriptDir(first.master.paths.agentRunDir, run.id);
       const otherDir = runScriptDir(first.master.paths.agentRunDir, other.id);
+      // With the work switch off the next Master starts no agent until the test has looked at
+      // what its start did.
+      first.master.engine.setWorking(false);
       await first.close();
       h = undefined;
       // The coder never ran ares1-run: nothing looked for.
@@ -9136,6 +9139,7 @@ describe("engine: commands in a container of the repo's image", () => {
       // Not at the start: docker is not asked for them then.
       expect(lookups(docker)).toEqual([]);
       expect(existsSync((h as Harness).master.paths.agentRunDir)).toBe(false);
+      (h as Harness).master.engine.setWorking(true);
       await (h as Harness).waitStatus(run.id, 'waiting_approval');
       await (h as Harness).waitStatus(other.id, 'waiting_approval');
       expect(coded).toHaveLength(2);

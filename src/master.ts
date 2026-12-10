@@ -59,7 +59,7 @@ import { RawLogPruner } from './logs/prune.js';
 import { type ExecFile, type SendNotice, SystemNotifier } from './notify/system.js';
 import { type Fetch, saveWebhookCurlFile, WebhookNotifier } from './notify/webhook.js';
 import { backupRestoredNotice, Store } from './store/store.js';
-import type { EventRow } from './store/types.js';
+import type { EventRow, HostPlatform } from './store/types.js';
 import {
   copyUpgradeScript,
   execPathMissing,
@@ -71,6 +71,7 @@ import { dockerBin, sweepEnvFileDirs } from './verify/commands.js';
 import { leftoverServiceGroupsWarning, removeLeftoverServiceContainers } from './verify/serve.js';
 import { RepoTrials } from './verify/trial.js';
 import { git, revParse } from './workspace/git.js';
+import { removeLeftoverMergeDirs } from './workspace/remote-merge.js';
 
 /**
  * The built-in adapters, with the executables config.yaml's `bins` sets, else each CLI's default
@@ -106,9 +107,11 @@ export interface MasterOptions {
   github?: CodeHost;
   /** Replace GitLab's client, glab (tests use an in-memory GitLab). */
   gitlab?: CodeHost;
+  /** Replace Gitea's client, its REST API (tests use an in-memory Gitea). */
+  gitea?: CodeHost;
   /**
-   * Poll GitHub, GitLab and the local backlog on a timer (default true); tests call
-   * `issues.poll()`, `gitlabIssues.poll()` and `backlog.poll()` themselves.
+   * Poll GitHub, GitLab, Gitea and the local backlog on a timer (default true); tests call
+   * `issues.poll()`, `gitlabIssues.poll()`, `giteaIssues.poll()` and `backlog.poll()` themselves.
    */
   pollIssues?: boolean;
   /**
@@ -378,7 +381,9 @@ export class Master {
     readonly issues: IssueBridge,
     /** The issues on GitLab of the repos of gitlab.repos; polls apart from GitHub's. */
     readonly gitlabIssues: IssueBridge,
-    /** The proposals of the repos on neither GitHub nor GitLab (backlog.repos). */
+    /** The issues on Gitea of the repos of gitea.repos; polls apart from the others. */
+    readonly giteaIssues: IssueBridge,
+    /** The proposals of the repos on no code host (backlog.repos). */
     readonly backlog: LocalBacklog,
     readonly notifier: SystemNotifier,
     readonly webhook: WebhookNotifier,
@@ -408,26 +413,37 @@ export class Master {
 
   /**
    * Has the source of the repo named `repoName`'s requirements (`requirementSource`) file the
-   * requirement to fix its target branch if one is due, in the background: GitHub's or GitLab's
-   * bridge opens an issue, the local backlog adds a proposal. A repo of no source gets none.
+   * requirement to fix its target branch if one is due, in the background: GitHub's, GitLab's or
+   * Gitea's bridge opens an issue, the local backlog adds a proposal. A repo of no source gets
+   * none.
    */
   private fileTargetRepair(repoName: string): void {
     const source = requirementSource(this.config.master, repoName);
-    if (source === 'github') void this.issues.fileTargetRepairNow(repoName);
-    else if (source === 'gitlab') void this.gitlabIssues.fileTargetRepairNow(repoName);
-    else if (source === 'backlog') void this.backlog.fileTargetRepairNow(repoName);
+    if (source === 'backlog') void this.backlog.fileTargetRepairNow(repoName);
+    else if (source !== null) void this.bridgeOf(source).fileTargetRepairNow(repoName);
   }
 
   /**
    * Has the source of the repo named `repoName`'s requirements (`requirementSource`) close the
-   * requirements to fix its target branch no longer needed, in the background: GitHub's or
-   * GitLab's bridge closes the issue, the local backlog marks the proposal obsolete.
+   * requirements to fix its target branch no longer needed, in the background: GitHub's,
+   * GitLab's or Gitea's bridge closes the issue, the local backlog marks the proposal obsolete.
    */
   private closeTargetRepairs(repoName: string): void {
     const source = requirementSource(this.config.master, repoName);
-    if (source === 'github') void this.issues.closeTargetRepairsNow(repoName);
-    else if (source === 'gitlab') void this.gitlabIssues.closeTargetRepairsNow(repoName);
-    else if (source === 'backlog') void this.backlog.closeTargetRepairsNow(repoName);
+    if (source === 'backlog') void this.backlog.closeTargetRepairsNow(repoName);
+    else if (source !== null) void this.bridgeOf(source).closeTargetRepairsNow(repoName);
+  }
+
+  /** The bridge of the code host's issues. */
+  private bridgeOf(platform: HostPlatform): IssueBridge {
+    switch (platform) {
+      case 'github':
+        return this.issues;
+      case 'gitlab':
+        return this.gitlabIssues;
+      case 'gitea':
+        return this.giteaIssues;
+    }
   }
 
   /**
@@ -575,7 +591,7 @@ export class Master {
     const masterOrigin = installDir && originUrl ? { installDir, url: originUrl } : null;
     const scouting = new Scouting({ store, engine, paths, config, adapters, masterOrigin });
     // One bridge per code host: each polls, keeps its timers and records its errors on its own.
-    const bridge = (platform: 'github' | 'gitlab', host: CodeHost | undefined) =>
+    const bridge = (platform: HostPlatform, host: CodeHost | undefined) =>
       new IssueBridge({
         store,
         engine,
@@ -589,6 +605,7 @@ export class Master {
       });
     const issues = bridge('github', opts.github);
     const gitlabIssues = bridge('gitlab', opts.gitlab);
+    const giteaIssues = bridge('gitea', opts.gitea);
     const backlog = new LocalBacklog({
       store,
       engine,
@@ -725,6 +742,7 @@ export class Master {
       engine,
       issues,
       gitlabIssues,
+      giteaIssues,
       backlog,
       upgrader,
       trials,
@@ -761,6 +779,7 @@ export class Master {
       scouting,
       issues,
       gitlabIssues,
+      giteaIssues,
       backlog,
       notifier,
       webhook,
@@ -798,8 +817,12 @@ export class Master {
     master.engineStarted = true;
     // Before the polls, which may start scouts: the scouts the last Master left are put to rest.
     await scouting.start();
-    await issues.start({ poll: opts.pollIssues !== false });
-    await gitlabIssues.start({ poll: opts.pollIssues !== false });
+    // Once for every registered repo, whichever source it takes its requirements from: the
+    // bridges and the local backlog all merge a remote's commits in such worktrees.
+    await removeLeftoverMergeDirs(store);
+    issues.start({ poll: opts.pollIssues !== false });
+    gitlabIssues.start({ poll: opts.pollIssues !== false });
+    giteaIssues.start({ poll: opts.pollIssues !== false });
     backlog.start({ poll: opts.pollIssues !== false });
     upgrader.start({ timer: opts.upgradeTimer !== false });
     logPruner.start();
@@ -909,6 +932,7 @@ export class Master {
     await Promise.all([
       this.issues.stop(),
       this.gitlabIssues.stop(),
+      this.giteaIssues.stop(),
       this.backlog.stop(),
       this.scouting.stop(),
       this.trials.stop(),

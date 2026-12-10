@@ -1484,11 +1484,13 @@ export interface GitHubStatus {
   /** Which code host it is. */
   platform: HostPlatform;
   /**
-   * The GitLab's host name (`gitlab.host`: gitlab.com or a self-hosted one), for the links to its
-   * issues; null for GitHub.
+   * Where the platform's issues are linked to: for GitLab its host name (`gitlab.host`:
+   * gitlab.com or a self-hosted one); for Gitea its address (`gitea.url`, e.g.
+   * https://codeberg.org, with the path it is served under if any); null for GitHub, and for Gitea
+   * without a gitea section.
    */
   host: string | null;
-  /** config.yaml has the platform's section (`github` / `gitlab`). */
+  /** config.yaml has the platform's section (`github` / `gitlab` / `gitea`). */
   enabled: boolean;
   account: string | null;
   pollMinutes: number;

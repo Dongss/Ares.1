@@ -205,7 +205,9 @@ export interface ApiDeps {
   issues: IssueBridge;
   /** GitLab Issues as the backlog (gitlab.repos). */
   gitlabIssues: IssueBridge;
-  /** The local backlog of the repos on neither GitHub nor GitLab (backlog.repos). */
+  /** Gitea Issues as the backlog (gitea.repos). */
+  giteaIssues: IssueBridge;
+  /** The local backlog of the repos on no code host (backlog.repos). */
   backlog: LocalBacklog;
   /** The Master upgrading itself. */
   upgrader: Upgrader;
@@ -885,7 +887,8 @@ function sourceRejected(problems: readonly string[]): RepoSourceRejected {
  * no login: it shows its login page when the API answers 401.
  */
 export function createApi(deps: ApiDeps): Hono {
-  const { store, engine, issues, gitlabIssues, backlog, upgrader, version, config } = deps;
+  const { store, engine, issues, gitlabIssues, giteaIssues, backlog, upgrader, version, config } =
+    deps;
   const { configStatus, webDir, sessions, loginLimiter } = deps;
   const platform = deps.platform ?? process.platform;
   const now = deps.now ?? Date.now;
@@ -1851,6 +1854,15 @@ export function createApi(deps: ApiDeps): Hono {
     return c.json(gitlabIssues.status() satisfies GitHubStatus);
   });
 
+  // ---- Gitea issues -----------------------------------------------------
+  app.get('/api/gitea', (c) => c.json(giteaIssues.status() satisfies GitHubStatus));
+
+  // As /api/github/poll, for the repos of gitea.repos.
+  app.post('/api/gitea/poll', async (c) => {
+    await giteaIssues.poll();
+    return c.json(giteaIssues.status() satisfies GitHubStatus);
+  });
+
   app.get('/api/scouts', (c) => {
     const repo = c.req.query('repo');
     const repoId = repo ? store.getRepo(repo).id : undefined;
@@ -1866,16 +1878,10 @@ export function createApi(deps: ApiDeps): Hono {
         return c.json(await issues.startScout(repo, 'manual', goal), 201);
       case 'gitlab':
         return c.json(await gitlabIssues.startScout(repo, 'manual', goal), 201);
+      case 'gitea':
+        return c.json(await giteaIssues.startScout(repo, 'manual', goal), 201);
       case 'backlog':
         return c.json(await backlog.startScout(repo, 'manual', goal), 201);
-      case 'gitea':
-        // No bridge files proposals as Gitea issues yet.
-        throw new ConflictError(
-          t({
-            zh: `仓库 ${repo} 的需求来自 Gitea（config.yaml 的 gitea.repos），Gitea 上的侦察还不支持`,
-            en: `The requirements of ${repo} come from Gitea (gitea.repos of config.yaml), where scouting is not supported yet`,
-          }),
-        );
       default:
         throw new NotFoundError(
           t({

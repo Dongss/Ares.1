@@ -466,9 +466,9 @@ export class LocalBacklog {
   // ---- lifecycle -------------------------------------------------------------
 
   /**
-   * The scouts' own records and leftovers are taken care of by `Scouting.start`, which the
-   * Master runs before this, and the temporary worktrees of merges of a remote's commits a previous
-   * Master left by the bridges' `start` (`removeLeftoverMergeDirs`, for every registered repo).
+   * The scouts' own records and leftovers are taken care of by `Scouting.start`, and the temporary
+   * worktrees of merges of a remote's commits a previous Master left by `removeLeftoverMergeDirs`
+   * (for every registered repo), both of which the Master runs before this.
    * `poll`: poll on a timer (tests call `poll()` themselves). The timer runs without a `backlog`
    * section too, so that one added to config.yaml later takes effect.
    */

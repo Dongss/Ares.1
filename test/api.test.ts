@@ -141,6 +141,7 @@ import {
   done,
   FAKE_DOCKER_MISSING_IMAGE,
   type FakeDocker,
+  FakeGitea,
   FakeGitHub,
   FakeGitLab,
   fakeDiskProbe,
@@ -3719,6 +3720,124 @@ backlog:
     expect(t.master.store.getScout(res.json.id).status).toBe('completed');
     expect([...gl.projects]).toEqual(['grp/sub/demo']);
     expect(gh.calls).toEqual([]);
+  });
+});
+
+describe('GET /api/gitea', () => {
+  const AGENTS = `${TEST_AGENTS_YAML}
+  scout:
+    cli: fake
+    model: scout
+`;
+  const CONFIG = `
+gitea:
+  url: https://git.example.com:3000/gitea/
+  account: ares-bot
+  poll_minutes: 4
+  repos:
+    demo:
+      issues_repo: org/demo
+      template: dev
+      scout: { agent: scout, auto: false }
+      push: true
+`;
+
+  it('gives the platform, its address and its repos, and polls it on demand', async () => {
+    const ge = new FakeGitea('org/demo', 'https://git.example.com:3000/gitea');
+    const gl = new FakeGitLab();
+    const gh = new FakeGitHub();
+    h = await harness({ agents: AGENTS, config: CONFIG, gitea: ge, gitlab: gl, github: gh });
+    const res = await call('GET', '/api/gitea');
+    expect(res.status).toBe(200);
+    const status = res.json as GitHubStatus;
+    // The address as loaded, without the trailing /: the dashboard links to the issues under it.
+    expect(status).toMatchObject({
+      platform: 'gitea',
+      host: 'https://git.example.com:3000/gitea',
+      enabled: true,
+      account: 'ares-bot',
+      pollMinutes: 4,
+      lastPollAt: null,
+      lastError: null,
+    });
+    expect(status.repos).toEqual([
+      expect.objectContaining({
+        name: 'demo',
+        issuesRepo: 'org/demo',
+        push: true,
+        deliver: 'push',
+        problems: [],
+      }),
+    ]);
+    // GitHub's and GitLab's sections are others': none in config.yaml.
+    for (const path of ['/api/github', '/api/gitlab']) {
+      expect((await call('GET', path)).json).toMatchObject({ enabled: false, repos: [] });
+    }
+
+    ge.add({ title: '加 feature', labels: ['ares1:ready'] });
+    const polled = await call('POST', '/api/gitea/poll');
+    expect(polled.status).toBe(200);
+    expect((polled.json as GitHubStatus).lastPollAt).toEqual(expect.any(String));
+    expect(h.master.store.listRuns()[0]?.issue).toMatchObject({
+      repo: 'org/demo',
+      platform: 'gitea',
+      url: 'https://git.example.com:3000/gitea/org/demo/issues/1',
+    });
+    expect([...ge.projects]).toEqual(['org/demo']);
+    expect(gh.calls).toEqual([]);
+    expect(gl.calls).toEqual([]);
+  });
+
+  it('gives Gitea as off without a gitea section', async () => {
+    h = await harness({ gitea: new FakeGitea(), github: new FakeGitHub() });
+    expect((await call('GET', '/api/gitea')).json).toEqual({
+      platform: 'gitea',
+      host: null,
+      enabled: false,
+      account: null,
+      pollMinutes: 5,
+      lastPollAt: null,
+      lastError: null,
+      repos: [],
+    } satisfies GitHubStatus);
+  });
+
+  it('gives the problems of a repo whose Gitea settings are not in effect', async () => {
+    h = await harness({
+      config: `
+gitea:
+  url: https://gitea.example.com
+  repos:
+    demo: { issues_repo: org/demo, template: dev, push: true, watch_ci: true }
+`,
+      gitea: new FakeGitea(),
+      github: new FakeGitHub(),
+    });
+    const [repo] = ((await call('GET', '/api/gitea')).json as GitHubStatus).repos;
+    expect(repo?.problems).toEqual([
+      'Gitea 上的 CI 还不支持：watch_ci 现在只能是 false。关掉 watch_ci 之前，这个仓库的 Gitea 设置不生效',
+    ]);
+  });
+
+  it('starts the scout of a Gitea repo through Gitea', async () => {
+    const ge = new FakeGitea('org/demo', 'https://git.example.com:3000/gitea');
+    const gh = new FakeGitHub();
+    h = await harness({ agents: AGENTS, config: CONFIG, gitea: ge, github: gh });
+    const t = h;
+    t.scripts.scout = () => ({ structured: { gaps: [], proposals: [] } });
+    const res = await call('POST', '/api/scouts', { repo: 'demo' });
+    expect(res.status).toBe(201);
+    expect(res.json as Scout).toMatchObject({ trigger: 'manual', issuesRepo: 'org/demo' });
+    await waitFor(
+      () => t.master.store.getScout(res.json.id).status !== 'running' && !t.master.scouting.running,
+      'scout to finish',
+    );
+    expect(t.master.store.getScout(res.json.id).status).toBe('completed');
+    expect([...ge.projects]).toEqual(['org/demo']);
+    expect(gh.calls).toEqual([]);
+    // Its notification names Gitea, where what it filed is decided.
+    const completed = t.master.store.listEventsOfType('scout.completed', '').map((e) => e.data);
+    expect(completed).toEqual([expect.objectContaining({ repo: 'demo', platform: 'gitea' })]);
   });
 });
 

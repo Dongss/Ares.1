@@ -1030,8 +1030,8 @@ export class Scouting {
           pending: filed.pending,
           // The iteration the scout planned, once written out.
           ...(iteration ? { iteration: { id: iteration.id, auto: iteration.auto } } : {}),
-          // Decided on GitLab or on the dashboard rather than on GitHub (see noticeFor).
-          ...(source.kind === 'gitlab' ? { platform: 'gitlab' } : {}),
+          // Decided on GitLab, Gitea or the dashboard rather than on GitHub (see noticeFor).
+          ...(source.kind === 'gitlab' || source.kind === 'gitea' ? { platform: source.kind } : {}),
           ...(source.kind === 'local' ? { backlog: true } : {}),
         });
       });

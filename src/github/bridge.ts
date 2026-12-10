@@ -23,6 +23,7 @@ import { targetRepairRequirement } from '../backlog/target-repair.js';
 import { brandName } from '../brand.js';
 import {
   attemptsAllowed,
+  changeRequestTerms,
   effectiveDependencies,
   ITERATION_OPEN_STATUSES,
   isAutoAcceptable,
@@ -61,13 +62,19 @@ import {
 } from '../config/flow.js';
 import {
   findTemplate,
+  giteaConfigKey,
   githubConfigKey,
   gitlabConfigKey,
   type HomePaths,
   type LoadedConfig,
 } from '../config/load.js';
 import { repoSecretValues } from '../config/repo-env.js';
-import type { GitHubRepoConfig, GitLabRepoConfig, WorkflowTemplate } from '../config/schema.js';
+import type {
+  GiteaRepoConfig,
+  GitHubRepoConfig,
+  GitLabRepoConfig,
+  WorkflowTemplate,
+} from '../config/schema.js';
 import { type Engine, InvalidStateError } from '../engine/engine.js';
 import { storedRunTimes } from '../engine/times.js';
 import type {
@@ -99,7 +106,7 @@ import {
 } from '../store/types.js';
 import { errorMessage, nowIso } from '../util.js';
 import { isAncestor, git as runGit } from '../workspace/git.js';
-import { RemoteMerges, removeLeftoverMergeDirs } from '../workspace/remote-merge.js';
+import { RemoteMerges } from '../workspace/remote-merge.js';
 import {
   repoMerging,
   runMerging,
@@ -258,9 +265,9 @@ function cancelledAsNotNeeded(store: Store, run: Pick<Run, 'id' | 'status'>): bo
   );
 }
 
-/** The code host an event the bridge recorded is of: GitLab's carry it in their data. */
+/** The code host an event the bridge recorded is of: GitLab's and Gitea's carry it in their data. */
 const eventPlatform = (e: Pick<EventRow, 'data'>): HostPlatform =>
-  e.data.platform === 'gitlab' ? 'gitlab' : 'github';
+  e.data.platform === 'gitlab' || e.data.platform === 'gitea' ? e.data.platform : 'github';
 
 /** What tells an issue to fix a repo's target branch in `repairsFoundClosed`. */
 const repairKey = (name: string, number: number) => JSON.stringify([name, number]);
@@ -371,10 +378,16 @@ function movedOnReason(before: Run, now: Run): string {
 /** The code hosts whose issues a bridge takes requirements from; each bridge works with one. */
 export type HostPlatform = CodeHostPlatform;
 
-/** A repo's settings in its platform's section of config.yaml (`github.repos` / `gitlab.repos`). */
-type HostRepoConfig = GitHubRepoConfig | GitLabRepoConfig;
+/**
+ * A repo's settings in its platform's section of config.yaml (`github.repos` / `gitlab.repos` /
+ * `gitea.repos`).
+ */
+type HostRepoConfig = GitHubRepoConfig | GitLabRepoConfig | GiteaRepoConfig;
 
-/** A platform's section of config.yaml (`github` / `gitlab`), as far as the bridge reads it. */
+/**
+ * A platform's section of config.yaml (`github` / `gitlab` / `gitea`), as far as the bridge reads
+ * it.
+ */
 interface HostSection {
   account?: string | undefined;
   poll_minutes: number;
@@ -412,13 +425,20 @@ class BridgePlatform {
 
   /** The platform's name as people know it, the same in every language. */
   get name(): string {
-    return this.platform === 'github' ? 'GitHub' : 'GitLab';
+    return changeRequestTerms(this.platform).host;
   }
 
   /** The platform's section of config.yaml; undefined when config.yaml has none. */
   section(): HostSection | undefined {
     const master = this.config().master;
-    return this.platform === 'github' ? master.github : master.gitlab;
+    switch (this.platform) {
+      case 'github':
+        return master.github;
+      case 'gitlab':
+        return master.gitlab;
+      case 'gitea':
+        return master.gitea;
+    }
   }
 
   /** The repo's settings in the platform's section; undefined when it is not there. */
@@ -433,7 +453,14 @@ class BridgePlatform {
 
   /** Key of the repo's problems in the loaded config's `errors`. */
   configKey(name: string): string {
-    return this.platform === 'github' ? githubConfigKey(name) : gitlabConfigKey(name);
+    switch (this.platform) {
+      case 'github':
+        return githubConfigKey(name);
+      case 'gitlab':
+        return gitlabConfigKey(name);
+      case 'gitea':
+        return giteaConfigKey(name);
+    }
   }
 
   /** Where the repos' settings are in config.yaml, for messages: `github.repos`. */
@@ -446,7 +473,10 @@ class BridgePlatform {
     return `${this.reposPath()}.${name}`;
   }
 
-  /** The platform's client: gh or glab, as the account the section names. */
+  /**
+   * The platform's client: gh or glab, as the account the section names, or Gitea's REST client
+   * with the token of the variable the section names.
+   */
   client(): CodeHost {
     return this.injected ?? this.hosts.get(this.config().master, this.platform);
   }
@@ -465,7 +495,8 @@ class BridgePlatform {
 
   /**
    * The project the repo's issues are on, as the platform names it: `issues_repo`, which a GitLab
-   * repo always has; for a GitHub repo without it, resolved by gh from the repo's remotes, once.
+   * or Gitea repo always has; for a GitHub repo without it, resolved by gh from the repo's
+   * remotes, once.
    */
   async issuesRepo(repo: Repo, cfg: HostRepoConfig): Promise<string> {
     if (cfg.issues_repo) return cfg.issues_repo;
@@ -482,15 +513,58 @@ class BridgePlatform {
     return cfg.issues_repo ?? (repo ? (this.resolved.get(repo.path) ?? null) : null);
   }
 
-  /** The host the platform's git remotes point at: github.com, or the GitLab's `host`. */
+  /**
+   * The host the platform's git remotes point at: github.com, the GitLab's `host`, or the host
+   * name of the Gitea's `url`, with its port if it has one.
+   */
   remoteHost(): string {
-    if (this.platform === 'github') return 'github.com';
-    return this.config().master.gitlab?.host ?? 'gitlab.com';
+    switch (this.platform) {
+      case 'github':
+        return 'github.com';
+      case 'gitlab':
+        return this.config().master.gitlab?.host ?? 'gitlab.com';
+      case 'gitea': {
+        const url = this.config().master.gitea?.url;
+        return (url ? URL.parse(url)?.host : undefined) ?? '';
+      }
+    }
+  }
+
+  /**
+   * Whether a git remote's URL (`url`, without .git) is of the project `full` on the platform:
+   * over ssh as host:project, over https as host/project. On Gitea the https form has the port
+   * and the path it is served under (https://example.com:3000/gitea/owner/name), and the ssh form
+   * the host name alone, the port of `url` being its web server's.
+   */
+  isRemoteOf(url: string, full: string): boolean {
+    if (this.platform !== 'gitea') {
+      const host = this.remoteHost();
+      return url.endsWith(`${host}:${full}`) || url.endsWith(`${host}/${full}`);
+    }
+    const gitea = URL.parse(this.config().master.gitea?.url ?? '');
+    if (!gitea) return false;
+    const root = `${gitea.host}${gitea.pathname.replace(/\/+$/, '')}`;
+    return url.endsWith(`${gitea.hostname}:${full}`) || url.endsWith(`${root}/${full}`);
+  }
+
+  /**
+   * The Gitea's address (`gitea.url`), which the dashboard links to its issues by; the host name
+   * for GitLab (`gitlab.host`); null for GitHub.
+   */
+  statusHost(): string | null {
+    switch (this.platform) {
+      case 'github':
+        return null;
+      case 'gitlab':
+        return this.remoteHost();
+      case 'gitea':
+        return this.config().master.gitea?.url ?? null;
+    }
   }
 
   /**
    * Whether the Run's issue is on this platform (`RunIssue.platform`), so that this bridge, and
-   * not the other platform's, follows it. False for a Run of no issue.
+   * not another platform's, follows it. False for a Run of no issue.
    */
   ownsRun(run: Pick<Run, 'issue'>): boolean {
     return run.issue !== null && (run.issue.platform ?? 'github') === this.platform;
@@ -498,12 +572,12 @@ class BridgePlatform {
 
   /** What a Run's issue records of the platform: nothing on GitHub, as before GitLab was. */
   issueFields(): Pick<RunIssue, 'platform'> {
-    return this.platform === 'gitlab' ? { platform: 'gitlab' } : {};
+    return this.platform === 'github' ? {} : { platform: this.platform };
   }
 
   /**
    * Issue `number` of `repo` on this platform, as the store looks up its Runs: an issue of the
-   * same path and number on the other platform is another issue.
+   * same path and number on another platform is another issue.
    */
   issueRef(repo: string, number: number): RunIssueKey {
     return { repo, number, ...this.issueFields() };
@@ -511,11 +585,11 @@ class BridgePlatform {
 
   /**
    * The data of an event the bridge records about the platform or an issue on it (`github.*`,
-   * `issue.auto_accepted`), with `platform: 'gitlab'` on GitLab, so that the dashboard and the
-   * notifications tell the two apart; GitHub's go without, as before.
+   * `issue.auto_accepted`), with `platform: 'gitlab'` on GitLab and `platform: 'gitea'` on Gitea,
+   * so that the dashboard and the notifications tell them apart; GitHub's go without, as before.
    */
   eventData(data: Record<string, unknown>): Record<string, unknown> {
-    return this.platform === 'gitlab' ? { ...data, platform: 'gitlab' } : data;
+    return this.platform === 'github' ? data : { ...data, platform: this.platform };
   }
 }
 
@@ -535,7 +609,7 @@ export interface BridgeDeps {
   platform?: HostPlatform;
   /**
    * Tests pass a fake client of the platform; otherwise its client from the config: gh or glab,
-   * as the section's account.
+   * as the section's account, or Gitea's REST client.
    */
   host?: CodeHost;
   /**
@@ -552,10 +626,11 @@ export interface BridgeDeps {
 
 /**
  * The issues of a code host as the backlog of the repos in its section of config.yaml: GitHub's
- * (`github.repos`), or GitLab's (`gitlab.repos`), one platform per bridge (`BridgePlatform`), each
- * polling on its own. The issue protocol is the same on both (labels, hidden markers, iterations,
- * src/github/issues.ts), and so are pull requests: a GitHub repo's with deliver: pr, a GitLab
- * repo's merge requests with deliver: mr (`repoDeliversByPr`).
+ * (`github.repos`), GitLab's (`gitlab.repos`) or Gitea's (`gitea.repos`), one platform per bridge
+ * (`BridgePlatform`), each polling on its own. The issue protocol is the same on all of them
+ * (labels, hidden markers, iterations, src/github/issues.ts), and so are pull requests: a GitHub
+ * repo's with deliver: pr, a GitLab repo's merge requests with deliver: mr (`repoDeliversByPr`);
+ * Gitea's are not supported yet, so its repos deliver by pushing the target branch.
  * - intake: an open issue labeled ares1:ready becomes a Run;
  * - sync: the Run's progress shows on the issue (labels, comments, closed when merged);
  * - stop: a human closing the issue terminates its unfinished Run, and the issue is left alone;
@@ -715,11 +790,11 @@ export class IssueBridge {
   // ---- lifecycle -------------------------------------------------------------
 
   /**
-   * The scouts' own records and leftovers are taken care of by `Scouting.start`, which the
-   * Master runs before this.
+   * The scouts' own records and leftovers are taken care of by `Scouting.start`, and the temporary
+   * worktrees of merges a previous Master left (`removeLeftoverMergeDirs`, which are no
+   * platform's), both of which the Master runs before this, once for all the bridges.
    */
-  async start(opts: { poll: boolean } = { poll: true }): Promise<void> {
-    await removeLeftoverMergeDirs(this.deps.store);
+  start(opts: { poll: boolean } = { poll: true }): void {
     this.deps.store.bus.on('event', this.onEvent);
     if (opts.poll) this.schedulePoll(2_000);
   }
@@ -806,7 +881,7 @@ export class IssueBridge {
   }
 
   /**
-   * Record a `github.*` event of the bridge, with the platform in its data on GitLab
+   * Record a `github.*` event of the bridge, with the platform in its data on GitLab and Gitea
    * (`BridgePlatform.eventData`).
    */
   private hostEvent(runId: string | null, type: string, data: Record<string, unknown>): void {
@@ -2197,8 +2272,7 @@ export class IssueBridge {
   private async trackOrigin(repo: Repo, full: string, head: string): Promise<void> {
     try {
       const url = (await runGit(repo.path, ['remote', 'get-url', 'origin'])).replace(/\.git$/, '');
-      const host = this.platform.remoteHost();
-      if (url.endsWith(`${host}:${full}`) || url.endsWith(`${host}/${full}`)) {
+      if (this.platform.isRemoteOf(url, full)) {
         await runGit(repo.path, ['update-ref', `refs/remotes/origin/${repo.targetBranch}`, head]);
       }
     } catch {
@@ -2236,7 +2310,7 @@ export class IssueBridge {
    * (`mergedThroughPullRequest`). A human changed its title or body: the Run is started over on
    * the new text (`restartForChangedIssue`). Returns false when some issue could not be read or
    * its Run not terminated (retried on the next poll); the Run stays as it is then. Only the Runs
-   * of issues on this bridge's platform: the other platform's bridge follows its own.
+   * of issues on this bridge's platform: each other platform's bridge follows its own.
    */
   private async followIssues(): Promise<boolean> {
     let ok = true;
@@ -3676,7 +3750,7 @@ export class IssueBridge {
     });
     return {
       platform: this.platform.platform,
-      host: this.platform.platform === 'gitlab' ? this.platform.remoteHost() : null,
+      host: this.platform.statusHost(),
       enabled: section !== undefined,
       account: section?.account ?? null,
       pollMinutes: this.platform.pollMinutes(),

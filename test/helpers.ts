@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { FakeAdapter, type FakeContext, type FakeOutcome } from '../src/adapters/fake.js';
 import { socketAddress } from '../src/api/server.js';
+import { giteaAuthor } from '../src/gitea/client.js';
 import { githubAuthor } from '../src/github/client.js';
 import { gitlabAuthor } from '../src/gitlab/client.js';
 import {
@@ -827,6 +828,8 @@ export interface HarnessOptions {
   github?: CodeHost;
   /** In-memory GitLab (FakeGitLab); the harness never polls it on a timer. */
   gitlab?: CodeHost;
+  /** In-memory Gitea (FakeGitea); the harness never polls it on a timer. */
+  gitea?: CodeHost;
   /** More Master options (the harness never runs the upgrade timer). */
   master?: Partial<MasterOptions>;
 }
@@ -859,6 +862,7 @@ export async function harness(opts: HarnessOptions = {}): Promise<Harness> {
     webDir: opts.webDir ?? join(home, 'no-web'),
     github: opts.github,
     gitlab: opts.gitlab,
+    gitea: opts.gitea,
     pollIssues: false,
     upgradeTimer: false,
     notice: () => {},
@@ -919,9 +923,10 @@ export async function harness(opts: HarnessOptions = {}): Promise<Harness> {
 }
 
 /**
- * Who wrote an issue or a comment on FakeGitHub or FakeGitLab. Each works out `trusted` and
- * `role` from it as its platform's client does: FakeGitHub from `association` (`githubAuthor`),
- * FakeGitLab from `accessLevel` (`gitlabAuthor`).
+ * Who wrote an issue or a comment on FakeGitHub, FakeGitLab or FakeGitea. Each works out
+ * `trusted` and `role` from it as its platform's client does: FakeGitHub from `association`
+ * (`githubAuthor`), FakeGitLab from `accessLevel` (`gitlabAuthor`), FakeGitea from `permission`
+ * (`giteaAuthor`).
  */
 export interface FakeAuthor {
   login: string | null;
@@ -932,6 +937,11 @@ export interface FakeAuthor {
    * for somebody who is no member of it.
    */
   accessLevel?: number | null;
+  /**
+   * The author's permission on the repo on Gitea, as Gitea names it (read, write, admin, owner);
+   * null or omitted for somebody Gitea knows nothing of.
+   */
+  permission?: string | null;
 }
 
 /** The owner of "me/demo"; the Master acts as this account unless a test says otherwise. */
@@ -968,11 +978,41 @@ export const GITLAB_STRANGER: FakeAuthor = {
 };
 
 /**
+ * An owner of FakeGitea's repo (of the organization it belongs to); the Master acts as this
+ * account there unless told.
+ */
+export const GITEA_OWNER: FakeAuthor = { login: 'me', association: 'OWNER', permission: 'owner' };
+
+/** A collaborator with write on FakeGitea's repo: may push, trusted. */
+export const GITEA_WRITER: FakeAuthor = {
+  login: 'writer',
+  association: 'WRITE',
+  permission: 'write',
+};
+
+/** A collaborator with read on FakeGitea's repo: cannot push, not trusted. */
+export const GITEA_READER: FakeAuthor = {
+  login: 'reader',
+  association: 'READ',
+  permission: 'read',
+};
+
+/** Somebody with no permission on FakeGitea's repo, as anybody on a public one. */
+export const GITEA_STRANGER: FakeAuthor = {
+  login: 'stranger',
+  association: 'NONE',
+  permission: null,
+};
+
+/**
  * What tells the code hosts FakeGitHub keeps in memory apart: the project its issues are in, the
  * links to them, how an author is judged, and who writes what a test adds without an author.
  */
 interface FakePlatform {
-  /** The project, as the platform names it: "me/demo", or a GitLab path like "grp/sub/demo". */
+  /**
+   * The project, as the platform names it: "me/demo", a GitLab path like "grp/sub/demo", or a
+   * Gitea repo like "org/demo".
+   */
   project: string;
   /** Link to issue #`number`. */
   issueUrl(number: number): string;
@@ -1015,8 +1055,8 @@ export interface FakePull extends ChangeRequestStatus {
 
 /**
  * A review a human submits on FakeGitHub's pull request or FakeGitLab's merge request
- * (`reviewPull`); its author is judged as for any FakeAuthor, by `association` on GitHub and by
- * `accessLevel` on GitLab.
+ * (`reviewPull`); its author is judged as for any FakeAuthor, by `association` on GitHub, by
+ * `accessLevel` on GitLab and by `permission` on Gitea.
  */
 export interface FakeReview {
   /** Login; null for a deleted account. */
@@ -1025,6 +1065,8 @@ export interface FakeReview {
   association: string;
   /** The reviewer's access level to GitLab's project, e.g. 30 for Developer; null: no member. */
   accessLevel?: number | null;
+  /** The reviewer's permission on Gitea's repo, e.g. write; null: none. */
+  permission?: string | null;
   state: ReviewState;
   body: string;
   /** The commit reviewed; defaults to the pull request's head. */
@@ -1042,6 +1084,8 @@ export interface FakeReviewComment {
   association: string;
   /** The author's access level to GitLab's project; null: no member. */
   accessLevel?: number | null;
+  /** The author's permission on Gitea's repo; null: none. */
+  permission?: string | null;
   path: string;
   line: number | null;
   body: string;
@@ -1053,8 +1097,8 @@ export interface FakeReviewComment {
 const CLOSING_REFS = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b/gi;
 
 /**
- * GitHub in memory: issues of one repo, "me/demo". FakeGitLab is the same with GitLab's project
- * path, links and trust.
+ * GitHub in memory: issues of one repo, "me/demo". FakeGitLab and FakeGitea are the same with
+ * their platform's project path, links and trust.
  */
 export class FakeGitHub implements CodeHost {
   readonly issues = new Map<number, FakeIssue>();
@@ -1391,11 +1435,13 @@ export class FakeGitHub implements CodeHost {
     author: string | null;
     association: string;
     accessLevel?: number | null;
+    permission?: string | null;
   }): HostAuthored {
     return this.platform.authored({
       login: by.author,
       association: by.association,
       accessLevel: by.accessLevel,
+      permission: by.permission,
     });
   }
 
@@ -1495,6 +1541,25 @@ export class FakeGitLab extends FakeGitHub {
       pullUrl: (n) => `https://${host}/${project}/-/merge_requests/${n}`,
       authored: (a) => gitlabAuthor(a.login, a.accessLevel ?? null),
       owner: GITLAB_OWNER,
+    });
+  }
+}
+
+/**
+ * Gitea in memory: the issues of one repo, "org/demo" on https://gitea.example.com unless told,
+ * linked as Gitea does (<url>/<owner>/<name>/issues/<n>), their authors judged as the Gitea client
+ * does, by their permission on the repo (`giteaAuthor`: write and up trusted). Otherwise
+ * FakeGitHub's: the calls, the repos they named, the pushes and fetches. The Gitea client has no
+ * pull requests yet, so nothing the Master does opens one here.
+ */
+export class FakeGitea extends FakeGitHub {
+  constructor(project = 'org/demo', url = 'https://gitea.example.com') {
+    super({
+      project,
+      issueUrl: (n) => `${url}/${project}/issues/${n}`,
+      pullUrl: (n) => `${url}/${project}/pulls/${n}`,
+      authored: (a) => giteaAuthor(a.login, a.permission ?? null),
+      owner: GITEA_OWNER,
     });
   }
 }
