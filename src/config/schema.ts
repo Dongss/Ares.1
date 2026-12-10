@@ -5,6 +5,7 @@ import {
   AGENT_DEFAULTS,
   AGENT_LEVELS,
   AGENT_PERMISSIONS,
+  giteaTokenEnvProblem,
   gitRemoteNameProblem,
   PROPOSAL_SIZES,
   REPO_SOURCE_DEFAULTS,
@@ -234,9 +235,6 @@ export const GiteaRepoSchema = z.strictObject({
 });
 export type GiteaRepoConfig = z.infer<typeof GiteaRepoSchema>;
 
-/** An environment variable's name, as a shell takes it: letters, digits and _, no digit first. */
-const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
-
 export const GiteaSchema = z.strictObject({
   /**
    * The Gitea's address, e.g. https://codeberg.org, or with the path it is served under, e.g.
@@ -270,16 +268,15 @@ export const GiteaSchema = z.strictObject({
   /**
    * The environment variable of the Master's the API token is read from (a personal access token
    * of `account`, with the scopes to read and write the repos' issues and to push to them). It
-   * never goes to agents or the commands run on their work.
+   * never goes to agents or the commands run on their work, and no repo may set it
+   * (`hostTokenEnvNames`). Not one the Master sets or needs for something else, nor GitHub's or
+   * GitLab's token variables (`giteaTokenEnvProblem`).
    */
   token_env: z
     .string()
-    .regex(ENV_NAME, {
-      error: () =>
-        t({
-          zh: '应为环境变量名：字母、数字和 _，不以数字开头',
-          en: 'should be an environment variable name: letters, digits and _, not starting with a digit',
-        }),
+    .superRefine((name, ctx) => {
+      const problem = giteaTokenEnvProblem(name);
+      if (problem) ctx.addIssue({ code: 'custom', message: problem });
     })
     .default('GITEA_TOKEN'),
   /** The account the token must belong to; omitted = whichever account it belongs to. */

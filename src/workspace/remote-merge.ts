@@ -636,7 +636,7 @@ export class RemoteMerges {
     // that none of them (a DOCKER_HOST meant for the project's own tests, say) changes where or
     // how docker runs it. No temporary directory of their own: the system's.
     const { paths } = this.deps;
-    const repoEnv = repoCommandEnv(paths, repo, this.deps.config().master.bins);
+    const repoEnv = repoCommandEnv(paths, repo, this.deps.config().master);
     const { files, secrets, container, processEnv: env } = repoEnv;
     // With an image, only the docker executable: this machine's PATH says nothing of the image's.
     const missing = firstMissingCommand(commands, env, container);

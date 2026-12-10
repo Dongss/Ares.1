@@ -104,11 +104,15 @@ const NODE_SERVE_SCRIPTS = ['dev', 'start'] as const;
  * (Node, Python, Go, Rust, Makefile), with no command twice, and the start command of its
  * service: Django's (Python's) before Node's, null when neither suggests one. Empty lists, no
  * start command and a basis telling so when no ecosystem is recognised. Then the variables its
- * example env file lists, with a last line of basis on it; null and no line without one.
+ * example env file lists, with a last line of basis on it; null and no line without one. The
+ * token variables config.yaml names (`tokenVars`: `hostTokenEnvNames`) count as reserved there.
  */
-export function detectProjectCommands(project: ProjectFiles): DetectedCommands {
+export function detectProjectCommands(
+  project: ProjectFiles,
+  tokenVars: readonly string[] = [],
+): DetectedCommands {
   const has = new Set(project.files);
-  const env = detectEnvVars(has, project.contents);
+  const env = detectEnvVars(has, project.contents, tokenVars);
   const envVars = env?.envVars ?? null;
   const envBasis = env ? [env.basis] : [];
   const node = detectNode(has, project.contents);
@@ -572,6 +576,7 @@ function makeTargets(text: string): Set<string> {
 function detectEnvVars(
   has: Set<string>,
   contents: ProjectFiles['contents'],
+  tokenVars: readonly string[],
 ): { envVars: DetectedEnvVars; basis: string } | undefined {
   const present = ENV_EXAMPLE_FILES.filter((name) => has.has(name));
   const file = present.find((name) => contents[name] !== undefined) ?? present[0];
@@ -586,7 +591,7 @@ function detectEnvVars(
       }),
     };
   }
-  const { names, reserved } = envExampleNames(text);
+  const { names, reserved } = envExampleNames(text, tokenVars);
   const lead =
     names.length > 0
       ? t({
@@ -615,12 +620,16 @@ function detectEnvVars(
 /**
  * The names the `KEY=…` lines of an example env file give (`export KEY=…` too, spaces around the
  * `=` allowed), each once, in the file's order: `names` a repo may register, and `reserved` the
- * reserved ones (`isReservedEnvName`), which it may not. Blank lines, comments (`#`) and lines
- * that are not a valid name and an `=` are skipped, and values are never kept. A value opening a
- * quote it does not close on its line goes on to the line that closes it, as dotenv reads it, so
- * that the lines of a multi-line value are not taken for variables.
+ * reserved ones (`isReservedEnvName`, with the token variables config.yaml names: `tokenVars`),
+ * which it may not. Blank lines, comments (`#`) and lines that are not a valid name and an `=`
+ * are skipped, and values are never kept. A value opening a quote it does not close on its line
+ * goes on to the line that closes it, as dotenv reads it, so that the lines of a multi-line value
+ * are not taken for variables.
  */
-export function envExampleNames(text: string): { names: string[]; reserved: string[] } {
+export function envExampleNames(
+  text: string,
+  tokenVars: readonly string[] = [],
+): { names: string[]; reserved: string[] } {
   const names: string[] = [];
   const reserved: string[] = [];
   const lines = text.replace(/^﻿/, '').split(/\r?\n/);
@@ -641,7 +650,7 @@ export function envExampleNames(text: string): { names: string[]; reserved: stri
       .replace(/^export\s+/, '')
       .trimEnd();
     if (!isEnvName(name)) continue;
-    const list = isReservedEnvName(name) ? reserved : names;
+    const list = isReservedEnvName(name, tokenVars) ? reserved : names;
     // Nor a name that cannot be registered for another reason (__proto__).
     if (list === names && repoEnvNameProblem(name) !== null) continue;
     if (!list.includes(name)) list.push(name);

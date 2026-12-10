@@ -825,6 +825,40 @@ agents:
     expect(process.env.GITLAB_TOKEN).toBe('glpat-master');
   });
 
+  it("gives agents and the setup and verify commands no Gitea token, the one gitea.token_env names included, whatever the repo's variables say", async () => {
+    vi.stubEnv('GITEA_TOKEN', 'gitea-master');
+    vi.stubEnv('FORGEJO_TOKEN', 'forgejo-master');
+    vi.stubEnv('CODEBERG_PAT', 'codeberg-master');
+    const out = tmpDir('ares1-env-');
+    h = await harness({
+      config: 'gitea:\n  url: https://codeberg.org\n  token_env: CODEBERG_PAT\n',
+      setupCommands: [`env > ${out}/setup.env`],
+      verifyCommands: [`env > ${out}/verify.env`, 'grep -q ok feature.txt'],
+    });
+    // Saved before token_env named it, or written by hand: never the repo's commands' or agents'.
+    writeRepoEnv(h.master.paths, h.repo.id, { FOO: 'bar', CODEBERG_PAT: 'codeberg-repo' });
+    writeFileSync(
+      repoEnvFile(h.master.paths, h.repo.id),
+      JSON.stringify({ FOO: 'bar', CODEBERG_PAT: 'codeberg-repo', GITEA_TOKEN: 'gitea-repo' }),
+    );
+    const run = h.run();
+    await h.waitStatus(run.id, 'waiting_approval');
+
+    const expectNoGiteaToken = (env: Record<string, string | undefined>) => {
+      expect(env.FOO).toBe('bar');
+      for (const name of ['GITEA_TOKEN', 'FORGEJO_TOKEN', 'CODEBERG_PAT']) {
+        expect(env[name], name).toBeUndefined();
+      }
+    };
+    expect(h.fake.calls.map((c) => c.model)).toEqual(['coder', 'reviewer']);
+    for (const call of h.fake.calls) expectNoGiteaToken(call.env);
+    expectNoGiteaToken(readEnvFile(join(out, 'setup.env')));
+    expectNoGiteaToken(readEnvFile(join(out, 'verify.env')));
+    // The Master keeps its own.
+    expect(process.env.CODEBERG_PAT).toBe('codeberg-master');
+    expect(process.env.GITEA_TOKEN).toBe('gitea-master');
+  });
+
   it("gives the Run's commands and the agents working on its code a temporary directory of its own, outside the worktree", async () => {
     const out = tmpDir('ares1-tmp-seen-');
     // What each command saw as TMPDIR, and a file it left there.

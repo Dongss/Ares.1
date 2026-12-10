@@ -284,7 +284,7 @@ export class RepoTrials {
       // TMPDIR there too, and the docker CLI without them, so that none of the variables (a
       // DOCKER_HOST meant for the project's own tests, say) changes where or how docker runs
       // them. Without one, they all run on this machine with the repo's variables.
-      const repoEnv = repoCommandEnv(paths, repo, this.deps.config().master.bins, tmpDir);
+      const repoEnv = repoCommandEnv(paths, repo, this.deps.config().master, tmpDir);
       secrets = repoEnv.secrets;
       const { container, processEnv: commandEnv } = repoEnv;
       const missing = firstMissing(trial, commandEnv, container);

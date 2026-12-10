@@ -264,6 +264,27 @@ export const GITLAB_TOKEN_VARS = [
 ] as const;
 
 /**
+ * Variables that commonly hold a Gitea or Forgejo token: GITEA_TOKEN, the one the Master reads
+ * its own from unless config.yaml's `gitea.token_env` names another, and FORGEJO_TOKEN. No CLI on
+ * this machine reads them for the Master, so agents and their commands simply go without them
+ * (`agentEnv`), where gh and glab get an invalid token instead.
+ */
+export const GITEA_TOKEN_VARS = ['GITEA_TOKEN', 'FORGEJO_TOKEN'] as const;
+
+/**
+ * The variables config.yaml has the Master read a code host's token from, besides the fixed lists
+ * (`GITHUB_TOKEN_VARS`, `GITLAB_TOKEN_VARS`, `GITEA_TOKEN_VARS`): Gitea's `token_env` when there
+ * is a gitea section, none otherwise. They go the way of the fixed ones: out of the environment of
+ * agents and of the commands run on their work (`AgentEnvOptions.dropEnv`), and no repo may set
+ * them (`isReservedEnvName`'s and `repoEnvNameProblem`'s `tokenVars`).
+ */
+export function hostTokenEnvNames(master: {
+  gitea?: Pick<GiteaConfig, 'token_env'> | undefined;
+}): string[] {
+  return master.gitea ? [master.gitea.token_env] : [];
+}
+
+/**
  * Programs git and ssh ask for a password when there is no terminal. Editors set them to hand
  * out their own logins (VS Code's GIT_ASKPASS answers with its GitHub session).
  */
@@ -287,6 +308,7 @@ const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set([
   'GIT_TERMINAL_PROMPT',
   ...GITHUB_TOKEN_VARS,
   ...GITLAB_TOKEN_VARS,
+  ...GITEA_TOKEN_VARS,
   ...ASKPASS_VARS,
 ]);
 
@@ -296,12 +318,16 @@ const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set([
  * switches, TMPDIR: the Run's own temporary directory, which goes with the Run), it finds
  * programs and logins (PATH, HOME), or it keeps them from the code hosts'
  * credentials (the token, askpass and gh config variables, GIT_TERMINAL_PROMPT, and git's
- * GIT_CONFIG_* config, which could bring back a credential helper). Case-sensitive, like the
- * environment.
+ * GIT_CONFIG_* config, which could bring back a credential helper). `tokenVars`: the token
+ * variables config.yaml names (`hostTokenEnvNames`), reserved as well; without them, the names
+ * reserved whatever the config, as the dashboard knows them. Case-sensitive, like the environment.
  */
-export function isReservedEnvName(name: string): boolean {
+export function isReservedEnvName(name: string, tokenVars: readonly string[] = []): boolean {
   return (
-    RESERVED_ENV_NAMES.has(name) || name.startsWith('GIT_CONFIG_') || name.startsWith('ARES1_')
+    RESERVED_ENV_NAMES.has(name) ||
+    name.startsWith('GIT_CONFIG_') ||
+    name.startsWith('ARES1_') ||
+    tokenVars.includes(name)
   );
 }
 
@@ -322,9 +348,17 @@ const PROTO_KEY = '__proto__';
 
 /**
  * Why `name` cannot be a repo's variable, or null when it can: the API's check, and the
- * dashboard's form's on each row. Names may show; values never.
+ * dashboard's form's on each row. `tokenVars`: the token variables config.yaml names
+ * (`hostTokenEnvNames`), which the dashboard does not know, so only the Master refuses them.
+ * Names may show; values never.
  */
-export function repoEnvNameProblem(name: string): string | null {
+export function repoEnvNameProblem(name: string, tokenVars: readonly string[] = []): string | null {
+  if (tokenVars.includes(name)) {
+    return t({
+      zh: `变量名 ${name} 不能用：Master 从这个变量读 Gitea 的 API 令牌（config.yaml 的 gitea.token_env），Agent 和命令的环境里没有它，仓库不能设置`,
+      en: `${name} cannot be used: the Master reads the Gitea API token from this variable (gitea.token_env in config.yaml), which agents and commands never get, so a repo cannot set it`,
+    });
+  }
   if (!isEnvName(name)) {
     return t({
       zh: `变量名 ${JSON.stringify(name)} 不合法：只能包含字母、数字和 _，且不能以数字开头`,
@@ -355,6 +389,28 @@ export function repoEnvValueProblem(name: string, value: unknown): string | null
     return t({
       zh: `变量 ${name} 的值不能包含空字符（\\0）`,
       en: `The value of ${name} may not contain a null character (\\0)`,
+    });
+  }
+  return null;
+}
+
+/**
+ * Why config.yaml's `gitea.token_env` cannot be `name`, or null when it can: a variable name
+ * (`isEnvName`) the Master does not set or need for something else (PATH, HOME, TMPDIR, PORT, CI,
+ * GIT_CONFIG_*, ARES1_*, ...: `isReservedEnvName`), nor GitHub's or GitLab's token variables,
+ * which gh and glab read. GITEA_TOKEN and FORGEJO_TOKEN (`GITEA_TOKEN_VARS`) may be.
+ */
+export function giteaTokenEnvProblem(name: string): string | null {
+  if (!isEnvName(name) || name === PROTO_KEY) {
+    return t({
+      zh: '应为环境变量名：字母、数字和 _，不以数字开头',
+      en: 'should be an environment variable name: letters, digits and _, not starting with a digit',
+    });
+  }
+  if (isReservedEnvName(name) && !(GITEA_TOKEN_VARS as readonly string[]).includes(name)) {
+    return t({
+      zh: `${name} 不能用：Master 自己设置它、用它找程序和登录，或者它是 GitHub、GitLab 的令牌变量；请用 GITEA_TOKEN 或另一个专门放 Gitea 令牌的变量`,
+      en: `${name} cannot be used: the Master sets it itself or finds programs and logins with it, or it is a GitHub or GitLab token variable; use GITEA_TOKEN or another variable kept for the Gitea token`,
     });
   }
   return null;

@@ -2,7 +2,7 @@ import { type ChildProcess, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
-import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import {
   AGENT_GH_TOKEN,
   AGENT_GITLAB_TOKEN,
@@ -15,8 +15,10 @@ import {
 } from '../src/adapters/process.js';
 import {
   ASKPASS_VARS,
+  GITEA_TOKEN_VARS,
   GITHUB_TOKEN_VARS,
   GITLAB_TOKEN_VARS,
+  hostTokenEnvNames,
   isReservedEnvName,
 } from '../src/config/flow.js';
 import { tmpDir, writeFile } from './helpers.js';
@@ -450,6 +452,42 @@ describe('agentEnv', () => {
     expect(base).toEqual(before);
   });
 
+  it('drops Gitea tokens and those of dropEnv, with nothing in their place, the repo setting them too', () => {
+    const tokens = {
+      GITEA_TOKEN: 'gitea-master',
+      FORGEJO_TOKEN: 'forgejo-master',
+      MY_GITEA_PAT: 'gitea-configured',
+    };
+    // Which Gitea the Master talks to is not a credential and stays.
+    const base = { PATH: '/usr/bin:/bin', GITEA_URL: 'https://codeberg.org', ...tokens };
+    const before = { ...base };
+    // As if they had got past validation, or were saved before token_env named one.
+    const repoEnv = {
+      FOO: 'bar',
+      GITEA_TOKEN: 'gitea-repo',
+      FORGEJO_TOKEN: 'forgejo-repo',
+      MY_GITEA_PAT: 'gitea-configured-repo',
+    };
+    const env = agentEnv(base, '/gh', repoEnv, { dropEnv: ['MY_GITEA_PAT'] });
+    expect(env).toMatchObject({ PATH: '/usr/bin:/bin', GITEA_URL: 'https://codeberg.org' });
+    expect(env.FOO).toBe('bar');
+    for (const name of ['GITEA_TOKEN', 'FORGEJO_TOKEN', 'MY_GITEA_PAT']) {
+      expect(env, name).not.toHaveProperty(name);
+    }
+    // No real token is left under any name.
+    const values = Object.values(env);
+    for (const token of [...Object.values(tokens), ...Object.values(repoEnv).slice(1)]) {
+      expect(values).not.toContain(token);
+    }
+    // The Master's own environment is left alone.
+    expect(base).toEqual(before);
+    // Without dropEnv, the fixed Gitea ones go all the same; another name is the repo's.
+    const plain = agentEnv(base, '/gh', repoEnv);
+    expect(plain).not.toHaveProperty('GITEA_TOKEN');
+    expect(plain).not.toHaveProperty('FORGEJO_TOKEN');
+    expect(plain.MY_GITEA_PAT).toBe('gitea-configured-repo');
+  });
+
   it('adds the empty credential helper after the git config the environment already has', () => {
     const env = agentEnv(
       {
@@ -562,13 +600,23 @@ describe('isReservedEnvName', () => {
       'GIT_CONFIG_GLOBAL',
       ...GITHUB_TOKEN_VARS,
       ...GITLAB_TOKEN_VARS,
+      ...GITEA_TOKEN_VARS,
       ...ASKPASS_VARS,
     ]) {
       expect(isReservedEnvName(name), name).toBe(true);
     }
     expect(GITHUB_TOKEN_VARS).toContain('GH_TOKEN');
     expect(GITLAB_TOKEN_VARS).toContain('GITLAB_TOKEN');
+    expect(GITEA_TOKEN_VARS).toEqual(['GITEA_TOKEN', 'FORGEJO_TOKEN']);
     expect(ASKPASS_VARS).toContain('GIT_ASKPASS');
+  });
+
+  it('reserves the token variables config.yaml names when given them', () => {
+    expect(isReservedEnvName('MY_GITEA_PAT')).toBe(false);
+    expect(isReservedEnvName('MY_GITEA_PAT', ['MY_GITEA_PAT'])).toBe(true);
+    expect(isReservedEnvName('FOO', ['MY_GITEA_PAT'])).toBe(false);
+    expect(hostTokenEnvNames({})).toEqual([]);
+    expect(hostTokenEnvNames({ gitea: { token_env: 'MY_GITEA_PAT' } })).toEqual(['MY_GITEA_PAT']);
   });
 
   it("leaves a repo's own names to it, case-sensitively", () => {
@@ -609,6 +657,26 @@ describe('prepareAgentEnv', () => {
     expect(env.FOO).toBe('bar');
     expect(env.GH_TOKEN).toBe(AGENT_GH_TOKEN);
     expect(env.GH_CONFIG_DIR).toBe(dir);
+  });
+
+  it("leaves out the Master's Gitea tokens and those of dropEnv, set by the repo or not", () => {
+    vi.stubEnv('GITEA_TOKEN', 'gitea-master-token');
+    vi.stubEnv('FORGEJO_TOKEN', 'forgejo-master-token');
+    vi.stubEnv('MY_GITEA_PAT', 'configured-master-token');
+    try {
+      const dir = join(tmp(), 'agent-gh-config');
+      const repoEnv = { FOO: 'bar', GITEA_TOKEN: 'repo-gitea', MY_GITEA_PAT: 'repo-configured' };
+      const env = prepareAgentEnv(dir, repoEnv, { dropEnv: ['MY_GITEA_PAT'] });
+      expect(env.FOO).toBe('bar');
+      for (const name of ['GITEA_TOKEN', 'FORGEJO_TOKEN', 'MY_GITEA_PAT']) {
+        expect(env, name).not.toHaveProperty(name);
+      }
+      // The Master keeps them in its own environment.
+      expect(process.env.GITEA_TOKEN).toBe('gitea-master-token');
+      expect(process.env.MY_GITEA_PAT).toBe('configured-master-token');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("puts ares1-run's directory first in PATH when given one, and leaves PATH alone otherwise", () => {

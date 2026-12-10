@@ -826,6 +826,40 @@ describe('HTTP API', () => {
       expect(whole.error).toBeTruthy();
     });
 
+    it("refuses Gitea's token variables, and the one config.yaml's gitea.token_env names", async () => {
+      h = await harness({
+        config: 'gitea:\n  url: https://codeberg.org\n  token_env: MY_GITEA_PAT\n',
+      });
+      const res = await call('PUT', '/api/repos/demo/env', {
+        env: { OK: 'fine', MY_GITEA_PAT: 'x', GITEA_TOKEN: 'y', FORGEJO_TOKEN: 'z' },
+      });
+      expect(res.status).toBe(400);
+      expect((res.json as RepoEnvRejected).variables).toEqual([
+        { name: 'MY_GITEA_PAT', problem: repoEnvNameProblem('MY_GITEA_PAT', ['MY_GITEA_PAT']) },
+        { name: 'GITEA_TOKEN', problem: repoEnvNameProblem('GITEA_TOKEN') },
+        { name: 'FORGEJO_TOKEN', problem: repoEnvNameProblem('FORGEJO_TOKEN') },
+      ]);
+      expect(res.json.error).toContain(
+        '变量名 MY_GITEA_PAT 不能用：Master 从这个变量读 Gitea 的 API 令牌（config.yaml 的 gitea.token_env）',
+      );
+      expect(existsSync(envFile(h))).toBe(false);
+
+      setLang('en');
+      const english = await call('PUT', '/api/repos/demo/env', { env: { MY_GITEA_PAT: 'x' } });
+      expect(english.status).toBe(400);
+      expect(english.json.error).toContain(
+        'MY_GITEA_PAT cannot be used: the Master reads the Gitea API token from this variable (gitea.token_env in config.yaml)',
+      );
+      expect(english.json.error).not.toMatch(/[一-鿿]/);
+    });
+
+    it('lets a repo have the name of a token variable when no gitea section names it', async () => {
+      h = await harness();
+      const res = await call('PUT', '/api/repos/demo/env', { env: { MY_GITEA_PAT: 'x' } });
+      expect(res.status).toBe(200);
+      expect(readRepoEnv(homePaths(h.home), h.repo.id)).toEqual({ MY_GITEA_PAT: 'x' });
+    });
+
     it('refuses __proto__, which JavaScript would drop silently, with a problem of its own', async () => {
       h = await harness();
       // Parsed from JSON text: an object literal would set the prototype instead of a key.

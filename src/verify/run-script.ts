@@ -45,6 +45,11 @@ export interface RunScriptOptions {
   bin: string;
   /** The names of the repo's variables, which the agent's environment has. Never their values. */
   names: readonly string[];
+  /**
+   * The token variables config.yaml names (`hostTokenEnvNames`): left out of the env-file like
+   * reserved names, as the agent's environment leaves them out.
+   */
+  tokenVars?: readonly string[];
   /** Whether the agent has a service's `PORT` and `ARES1_SERVICE_URL`, which go in as well. */
   service: boolean;
   /**
@@ -133,20 +138,24 @@ export function isDockerCliVar(name: string): boolean {
 
 /**
  * The env-file of `ares1-run`: the repo's variables by name alone, which docker takes from the
- * environment it runs in (a variable not there is left out), reserved names and docker's own
- * (`isDockerCliVar`) left out; a service's `PORT` and `ARES1_SERVICE_URL` by name as well when
- * there is one; and with their values, the variables every command gets in a container, which
- * are the Master's and no secret (`containerCommandEnv`): `CI`, the color switches, `HOME`, and
- * `TMPDIR` with the Run's temporary directory `tmpDir`, a path without line breaks
- * (`writeRunScript` leaves out one that has any).
+ * environment it runs in (a variable not there is left out), reserved names (with the token
+ * variables config.yaml names, `tokenVars`) and docker's own (`isDockerCliVar`) left out; a
+ * service's `PORT` and `ARES1_SERVICE_URL` by name as well when there is one; and with their
+ * values, the variables every command gets in a container, which are the Master's and no secret
+ * (`containerCommandEnv`): `CI`, the color switches, `HOME`, and `TMPDIR` with the Run's
+ * temporary directory `tmpDir`, a path without line breaks (`writeRunScript` leaves out one that
+ * has any).
  */
 export function runEnvFileText(
   names: readonly string[],
   service: boolean,
   tmpDir?: string,
+  tokenVars: readonly string[] = [],
 ): string {
   const repo = [...new Set(names)]
-    .filter((name) => isEnvName(name) && !isReservedEnvName(name) && !isDockerCliVar(name))
+    .filter(
+      (name) => isEnvName(name) && !isReservedEnvName(name, tokenVars) && !isDockerCliVar(name),
+    )
     .sort();
   const lines = [
     ...repo,
@@ -277,7 +286,9 @@ export function writeRunScript(opts: RunScriptOptions): RunScript {
   const prefix = runContainerPrefix(opts.runId);
   const tmpDir = opts.tmpDir && !/[\r\n]/.test(opts.tmpDir) ? resolve(opts.tmpDir) : undefined;
   const envFile = join(dir, 'env');
-  writeFileSync(envFile, runEnvFileText(opts.names, opts.service, tmpDir), { mode: 0o600 });
+  writeFileSync(envFile, runEnvFileText(opts.names, opts.service, tmpDir, opts.tokenVars), {
+    mode: 0o600,
+  });
   const path = join(binDir, RUN_SCRIPT_NAME);
   const marker = join(dir, MARKER_NAME);
   const text = runScriptText({

@@ -16,9 +16,10 @@ import { lstat, opendir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve as resolvePath } from 'node:path';
 import { agentEnv, groupAlive, prepareAgentEnv } from '../adapters/process.js';
-import { isEnvName, isReservedEnvName } from '../config/flow.js';
+import { hostTokenEnvNames, isEnvName, isReservedEnvName } from '../config/flow.js';
 import type { HomePaths } from '../config/load.js';
 import { type RepoFiles, readRepoSecrets } from '../config/repo-env.js';
+import type { MasterConfig } from '../config/schema.js';
 import { maskSecrets, secretStream } from '../github/redact.js';
 import { t } from '../i18n.js';
 import type { ContainerProblemKind, Repo, RepoContainer } from '../store/types.js';
@@ -105,7 +106,7 @@ export interface CommandOptions {
   logPath: string;
   /**
    * Environment of the command. These commands run code the agents wrote, so the engine passes
-   * `prepareAgentEnv` (see `src/adapters/process.ts`): no GitHub or GitLab credentials. With
+   * `prepareAgentEnv` (see `src/adapters/process.ts`): no code host credentials. With
    * `container`, the environment of the docker CLI, which needs this machine's PATH, HOME and
    * DOCKER_* variables; the command itself gets `container.env`.
    */
@@ -128,19 +129,23 @@ export function dockerBin(bins: Readonly<Record<string, string>>): string {
 /**
  * The container a repo's commands run in: its registered image (`Repo.container`) with the
  * docker executable of `bins` (`dockerBin`) and the repo's variables `vars`, reserved names left
- * out as they are of the agents' environment (`isReservedEnvName`), and the Run's temporary
- * directory `tmpDir` when given (`CommandContainer.tmpDir`), made absolute. undefined for a repo
- * without an image, whose commands run in this machine's /bin/sh.
+ * out as they are of the agents' environment (`isReservedEnvName`, with the token variables
+ * config.yaml names, `tokenVars`: `hostTokenEnvNames`), and the Run's temporary directory
+ * `tmpDir` when given (`CommandContainer.tmpDir`), made absolute. undefined for a repo without an
+ * image, whose commands run in this machine's /bin/sh.
  */
 export function commandContainer(
   container: RepoContainer | null | undefined,
   bins: Readonly<Record<string, string>>,
   vars: Readonly<Record<string, string>> = {},
   tmpDir?: string,
+  tokenVars: readonly string[] = [],
 ): CommandContainer | undefined {
   if (!container) return undefined;
   // fromEntries defines each key, so a `__proto__` that got past validation stays a variable.
-  const env = Object.fromEntries(Object.entries(vars).filter(([name]) => !isReservedEnvName(name)));
+  const env = Object.fromEntries(
+    Object.entries(vars).filter(([name]) => !isReservedEnvName(name, tokenVars)),
+  );
   return {
     image: container.image,
     bin: dockerBin(bins),
@@ -156,7 +161,7 @@ export function commandContainer(
  */
 export interface RepoCommandEnv {
   /**
-   * The agents' environment (`prepareAgentEnv`: no GitHub or GitLab credentials) with the repo's
+   * The agents' environment (`prepareAgentEnv`: no code host credentials) with the repo's
    * variables, which cannot undo the isolation, and the temporary directory as TMPDIR when there
    * is one: the commands' own on this machine, and a Run's agents'.
    */
@@ -184,33 +189,42 @@ export interface RepoCommandEnv {
 /**
  * How the commands of `repo` run (`RepoCommandEnv`), read anew: its variables and secret files
  * as it has them now (`readRepoSecrets`), the environment agents get (`prepareAgentEnv`, which
- * empties the agents' gh config directory first), and with an image, its container through the
- * docker executable of `bins`. `tmpDir`, when given, is the commands' TMPDIR, mounted in the
- * container: the Run's, a recheck's or a trial's temporary directory, which the caller makes
- * before any command or container may use it (docker would make a missing one itself).
+ * empties the agents' gh config directory first, without the token variables `master` names:
+ * `hostTokenEnvNames`), and with an image, its container through the docker executable of
+ * `master.bins`. `tmpDir`, when given, is the commands' TMPDIR, mounted in the container: the
+ * Run's, a recheck's or a trial's temporary directory, which the caller makes before any command
+ * or container may use it (docker would make a missing one itself).
  */
 export function repoCommandEnv(
   paths: HomePaths,
   repo: Pick<Repo, 'id' | 'container'>,
-  bins: Readonly<Record<string, string>>,
+  master: Pick<MasterConfig, 'bins' | 'gitea'>,
   tmpDir?: string,
 ): RepoCommandEnv {
   const { vars, files, secrets } = readRepoSecrets(paths, repo.id);
-  const env = prepareAgentEnv(paths.agentGhConfigDir, vars, tmpDir === undefined ? {} : { tmpDir });
-  const container = commandContainer(repo.container, bins, vars, tmpDir);
-  const processEnv = container ? dockerCliEnv(paths.agentGhConfigDir) : env;
+  const dropEnv = hostTokenEnvNames(master);
+  const env = prepareAgentEnv(paths.agentGhConfigDir, vars, {
+    dropEnv,
+    ...(tmpDir === undefined ? {} : { tmpDir }),
+  });
+  const container = commandContainer(repo.container, master.bins, vars, tmpDir, dropEnv);
+  const processEnv = container ? dockerCliEnv(paths.agentGhConfigDir, dropEnv) : env;
   return { env, processEnv, secrets, files, ...(container ? { container } : {}) };
 }
 
 /**
  * The environment of the docker CLI that runs a repo's commands or service in a container of its
- * image: the agents' (no GitHub or GitLab credentials, `agentEnv` with the gh config directory
- * `ghConfigDir`) without the repo's variables, so that none of them (a DOCKER_HOST meant for the
- * project's own tests, say) changes where or how docker runs the container. The repo's variables
- * go to the container itself.
+ * image: the agents' (no code host credentials, `agentEnv` with the gh config directory
+ * `ghConfigDir`, without the token variables config.yaml names, `dropEnv`: `hostTokenEnvNames`)
+ * without the repo's variables, so that none of them (a DOCKER_HOST meant for the project's own
+ * tests, say) changes where or how docker runs the container. The repo's variables go to the
+ * container itself.
  */
-export function dockerCliEnv(ghConfigDir: string): NodeJS.ProcessEnv {
-  return agentEnv(process.env, ghConfigDir);
+export function dockerCliEnv(
+  ghConfigDir: string,
+  dropEnv: readonly string[] = [],
+): NodeJS.ProcessEnv {
+  return agentEnv(process.env, ghConfigDir, {}, { dropEnv });
 }
 
 /**

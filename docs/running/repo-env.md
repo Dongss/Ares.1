@@ -22,6 +22,7 @@
   - 找程序和 Agent CLI 登录信息用的：`PATH`、`HOME`；
   - GitHub 的凭据：`GH_TOKEN`、`GITHUB_TOKEN`、`GH_ENTERPRISE_TOKEN`、`GITHUB_ENTERPRISE_TOKEN`，以及 gh 的配置目录 `GH_CONFIG_DIR`；
   - GitLab 的凭据：`GITLAB_TOKEN`、`GITLAB_ACCESS_TOKEN`、`OAUTH_TOKEN`、`GLAB_TOKEN`、`CI_JOB_TOKEN`、`GITLAB_PRIVATE_TOKEN`、`GITLAB_OAUTH_TOKEN`；
+  - Gitea 和 Forgejo 的凭据：`GITEA_TOKEN`、`FORGEJO_TOKEN`，以及 `config.yaml` 有 `gitea` 段时它的 `token_env` 指定的变量（Master 从这个变量读 Gitea 的 API 令牌）。`token_env` 指定的名字只有 Master 知道，看板的表单不拦它，保存时 Master 拒绝，说明这是读 Gitea 令牌的变量；先登记了这个名字、后来才把 `token_env` 改成它的，变量照样列在看板上等人删，但命令和 Agent 已经拿不到它；
   - git 的：`GIT_ASKPASS`、`SSH_ASKPASS`、`GIT_TERMINAL_PROMPT`，以及所有以 `GIT_CONFIG_` 开头的（`GIT_CONFIG_COUNT`、`GIT_CONFIG_KEY_0` 等能从环境里给 git 加配置，可能把凭据助手加回来）。
 - 值是字符串，可以为空，不能包含空字符（`\0`）。
 

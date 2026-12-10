@@ -22,13 +22,13 @@ import {
   deleteRepoFiles,
   envFileValues,
   RepoEnvNameSchema,
-  RepoEnvSchema,
   RepoFilesSchema,
   readRepoEnv,
   readRepoFiles,
   readRepoSecrets,
   repoEnvFile,
   repoEnvProblem,
+  repoEnvSchema,
   repoFileContentProblem,
   repoFileSecretValues,
   repoFilesFile,
@@ -204,7 +204,7 @@ describe('repo env storage', () => {
 describe('repo env validation', () => {
   it('takes names shells take that the Master does not reserve, and string values', () => {
     const env = { FOO: 'bar', _x: '', DATABASE_URL: 'postgres://db', Api_Key2: 'k' };
-    expect(RepoEnvSchema.parse(env)).toEqual(env);
+    expect(repoEnvSchema().parse(env)).toEqual(env);
     expect(repoEnvProblem(env)).toBeNull();
     expect(repoEnvProblem({})).toBeNull();
     expect(RepoEnvNameSchema.safeParse('FOO').success).toBe(true);
@@ -216,6 +216,8 @@ describe('repo env validation', () => {
       'GITHUB_TOKEN',
       'GITLAB_TOKEN',
       'CI_JOB_TOKEN',
+      'GITEA_TOKEN',
+      'FORGEJO_TOKEN',
       'GIT_ASKPASS',
       'GH_CONFIG_DIR',
       'GIT_TERMINAL_PROMPT',
@@ -236,6 +238,42 @@ describe('repo env validation', () => {
     }
     // TMPDIR is the Run's own temporary directory, which the Master sets.
     expect(repoEnvNameProblem('TMPDIR')).toContain('TMPDIR 是保留的');
+  });
+
+  it('refuses the token variable config.yaml names for Gitea, saying so', () => {
+    const tokenVars = ['MY_GITEA_PAT'];
+    // Not reserved whatever the config: the dashboard's form takes it, the Master does not.
+    expect(repoEnvNameProblem('MY_GITEA_PAT')).toBeNull();
+    expect(repoEnvProblem({ MY_GITEA_PAT: 'x' })).toBeNull();
+    const problem = repoEnvNameProblem('MY_GITEA_PAT', tokenVars);
+    expect(problem).toContain('MY_GITEA_PAT');
+    expect(problem).toContain('gitea.token_env');
+    expect(repoEnvProblem({ FOO: 'bar', MY_GITEA_PAT: 'x' }, tokenVars)).toBe(problem);
+    expect(repoEnvSchema(tokenVars).safeParse({ MY_GITEA_PAT: 'x' }).success).toBe(false);
+    expect(repoEnvProblem({ FOO: 'bar' }, tokenVars)).toBeNull();
+    // The default one says the same, rather than the reserved names' text.
+    expect(repoEnvNameProblem('GITEA_TOKEN', ['GITEA_TOKEN'])).toContain('gitea.token_env');
+
+    const p = paths();
+    expect(() => writeRepoEnv(p, 'repo-a', { MY_GITEA_PAT: 'x' }, tokenVars)).toThrow(
+      'gitea.token_env',
+    );
+    expect(existsSync(repoEnvFile(p, 'repo-a'))).toBe(false);
+    // One saved before token_env named it is still listed, for a human to delete.
+    writeRepoEnv(p, 'repo-a', { MY_GITEA_PAT: 'x', FOO: 'bar' });
+    const warnings: string[] = [];
+    expect(readRepoEnv(p, 'repo-a', (m) => warnings.push(m))).toEqual({
+      MY_GITEA_PAT: 'x',
+      FOO: 'bar',
+    });
+    expect(warnings).toEqual([]);
+
+    setLang('en');
+    const english = repoEnvNameProblem('MY_GITEA_PAT', tokenVars);
+    expect(english).toBe(
+      'MY_GITEA_PAT cannot be used: the Master reads the Gitea API token from this variable (gitea.token_env in config.yaml), which agents and commands never get, so a repo cannot set it',
+    );
+    expect(english).not.toMatch(CJK);
   });
 
   it('refuses names that are not valid', () => {

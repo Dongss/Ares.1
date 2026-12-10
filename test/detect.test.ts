@@ -626,6 +626,15 @@ describe('the variables detectProjectCommands reads from an example env file', (
     );
   });
 
+  it("counts Gitea's token variables and the one config.yaml names as reserved", () => {
+    const example = { '.env.example': 'API_KEY=\nGITEA_TOKEN=\nMY_PAT=\n' };
+    const found = detectProjectCommands(project([], example), ['MY_PAT']);
+    expect(found.envVars?.names).toEqual(['API_KEY']);
+    expect(found.basis.at(-1)).toContain('GITEA_TOKEN、MY_PAT 是保留名');
+    // Without a gitea section naming it, the name is the repo's to register.
+    expect(env(example).envVars?.names).toEqual(['API_KEY', 'MY_PAT']);
+  });
+
   it('does not take the lines of a multi-line quoted value for variables', () => {
     const found = env({
       '.env.example': [

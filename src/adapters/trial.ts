@@ -3,7 +3,7 @@
 // on this machine now, before a Run spends more on it. A CLI found on this machine may still not
 // be logged in, out of quota, or kept from its API by the network; the trial tells which
 // (`trialFailureKind`) for a few cents. Like a scout's, the CLI gets the environment agents get
-// (`prepareAgentEnv`: no GitHub or GitLab credentials) and none of any repo's variables or files;
+// (`prepareAgentEnv`: no code host credentials) and none of any repo's variables or files;
 // the directory is deleted whatever comes of it. One agent tries once at a time; different agents
 // try at once. Each trial is recorded as a global `agent.trialed` event, which also holds its cost.
 
@@ -11,7 +11,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentTrialResult, CliInfo } from '../api/types.js';
-import { AGENT_TRIAL_TIMEOUT_MS } from '../config/flow.js';
+import { AGENT_TRIAL_TIMEOUT_MS, hostTokenEnvNames } from '../config/flow.js';
 import type { HomePaths, LoadedConfig } from '../config/load.js';
 import { allRepoSecretValues } from '../config/repo-env.js';
 import type { AgentConfig } from '../config/schema.js';
@@ -199,7 +199,11 @@ export class AgentTrials {
         timeoutMs: AGENT_TRIAL_TIMEOUT_MS,
         extraArgs: agent.args,
         // No repo's variables and no binDir: the trial is no repo's.
-        env: prepareAgentEnv(this.deps.paths.agentGhConfigDir, {}, { tmpDir: tmp }),
+        env: prepareAgentEnv(
+          this.deps.paths.agentGhConfigDir,
+          {},
+          { tmpDir: tmp, dropEnv: hostTokenEnvNames(this.deps.config().master) },
+        ),
         logPath: join(dir, 'agent.jsonl'),
         onEvent: (event) => {
           if (event.type === 'model') model = event.model;

@@ -20,6 +20,7 @@ import {
 } from '../config/edit-agents.js';
 import {
   containerImageProblem,
+  hostTokenEnvNames,
   type LowDisk,
   PROPOSAL_SIZES,
   RAW_LOG_KEEP_DAYS,
@@ -522,16 +523,17 @@ const RepoEnvBody = z.strictObject({
 
 /**
  * What is wrong with each variable of a body of PUT /api/repos/:id/env, by name: a name that is
- * not valid or is reserved, a value that is not a string without \0 to set nor null to keep.
- * Read from the body's own keys, since a zod record drops `__proto__`. Names the variables,
- * never a value.
+ * not valid or is reserved, the token variables config.yaml names (`tokenVars`:
+ * `hostTokenEnvNames`) included, a value that is not a string without \0 to set nor null to
+ * keep. Read from the body's own keys, since a zod record drops `__proto__`. Names the
+ * variables, never a value.
  */
-function repoEnvBodyProblems(body: unknown): RepoEnvVarProblem[] {
+function repoEnvBodyProblems(body: unknown, tokenVars: readonly string[]): RepoEnvVarProblem[] {
   if (!isPlainObject(body) || !isPlainObject(body.env)) return [];
   const problems: RepoEnvVarProblem[] = [];
   for (const [name, value] of Object.entries(body.env)) {
     const problem =
-      repoEnvNameProblem(name) ??
+      repoEnvNameProblem(name, tokenVars) ??
       (value === null
         ? null
         : typeof value === 'string'
@@ -1436,8 +1438,9 @@ export function createApi(deps: ApiDeps): Hono {
 
   // The repo's environment variables as a whole, kept in their own file under the home's
   // secrets/ (`writeRepoEnv`): a string sets a value, null keeps the one the variable has, a name
-  // left out is deleted. 400 with the file untouched when a name is invalid or reserved, a value
-  // has \0 or null keeps a variable the repo does not have, saying which variables
+  // left out is deleted. 400 with the file untouched when a name is invalid or reserved (the
+  // token variable config.yaml's `gitea.token_env` names too, which the dashboard's form does not
+  // know), a value has \0 or null keeps a variable the repo does not have, saying which variables
   // (`RepoEnvRejected`). Answers the repo with the names only.
   app.put('/api/repos/:id/env', async (c) => {
     const repo = store.getRepo(c.req.param('id'));
@@ -1448,7 +1451,8 @@ export function createApi(deps: ApiDeps): Hono {
     }
     const rejected = (error: string, variables: RepoEnvVarProblem[]) =>
       c.json({ error, variables } satisfies RepoEnvRejected, 400);
-    const problems = repoEnvBodyProblems(raw);
+    const tokenVars = hostTokenEnvNames(config().master);
+    const problems = repoEnvBodyProblems(raw, tokenVars);
     if (problems.length > 0) {
       return rejected(joinProblems(problems.map((p) => `env: ${p.problem}`)), problems);
     }
@@ -1477,7 +1481,7 @@ export function createApi(deps: ApiDeps): Hono {
     }
     // Built from entries: a name such as __proto__ stays a variable.
     const env: RepoEnv = Object.fromEntries(entries);
-    writeRepoEnv(deps.paths, repo.id, env);
+    writeRepoEnv(deps.paths, repo.id, env, tokenVars);
     return c.json(repoView(repo) satisfies RepoView);
   });
 
@@ -1587,7 +1591,7 @@ export function createApi(deps: ApiDeps): Hono {
     return c.json({
       branch: repo.targetBranch,
       commit: root.commit,
-      ...detectProjectCommands(root),
+      ...detectProjectCommands(root, hostTokenEnvNames(config().master)),
       ...detectContainerImage(imageFiles),
     } satisfies RepoDetection);
   });

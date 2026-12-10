@@ -17,6 +17,7 @@ import type { ProposalSourceStatus } from '../api/types.js';
 import {
   autoAcceptsL,
   DISK_HEALTH_EVENTS,
+  hostTokenEnvNames,
   ITERATION_OPEN_STATUSES,
   type LowDisk,
   limitedScout,
@@ -948,8 +949,12 @@ export class Scouting {
         outputSchema: scoutReportJsonSchema(),
         timeoutMs: (agent.timeout_minutes ?? this.cfg.master.defaults.timeout_minutes) * 60_000,
         extraArgs: agent.args,
-        // Read-only, but it still must not get to what untrusted people wrote on GitHub.
-        env: prepareAgentEnv(this.deps.paths.agentGhConfigDir),
+        // Read-only, but it still must not get to what untrusted people wrote on a code host.
+        env: prepareAgentEnv(
+          this.deps.paths.agentGhConfigDir,
+          {},
+          { dropEnv: hostTokenEnvNames(this.cfg.master) },
+        ),
         logPath: scout.logPath,
       });
       entry.exec = exec;

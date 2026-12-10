@@ -338,6 +338,12 @@ describe('ares1-run', () => {
         false,
       ),
     ).toBe(`API_KEY\nZED\n${CONSTANTS}`);
+    // Gitea's token variables, and the one config.yaml names, as the agent's environment has none.
+    expect(
+      runEnvFileText(['API_KEY', 'GITEA_TOKEN', 'FORGEJO_TOKEN', 'MY_PAT'], false, undefined, [
+        'MY_PAT',
+      ]),
+    ).toBe(`API_KEY\n${CONSTANTS}`);
     expect(isDockerCliVar('DOCKER_HOST')).toBe(true);
     expect(isDockerCliVar('MY_DOCKER_HOST')).toBe(false);
     expect(runContainerPrefix('run-ab12')).toBe('ares1-run-ab12-');

@@ -48,6 +48,7 @@ import {
   type EnospcStep,
   enospcRequeuesInARow,
   fullDiskNeedsLowDisk,
+  hostTokenEnvNames,
   humanAskedToTry,
   knownQuotaWait,
   LEFTOVER_WORKSPACE_EVENTS,
@@ -5478,6 +5479,7 @@ export class Engine {
       bin: dockerBin(this.cfg.master.bins),
       // Silent: what is wrong with the file is warned about by `agentEnv` right after.
       names: Object.keys(readRepoEnv(this.deps.paths, run.repoId, () => {})),
+      tokenVars: hostTokenEnvNames(this.cfg.master),
       service,
       ...(serviceContainer ? { network: serviceContainer } : {}),
       tmpDir: this.runTmpDir(run),
@@ -5502,7 +5504,7 @@ export class Engine {
     await removeContainersNamed(
       script.bin,
       script.prefix,
-      dockerCliEnv(this.deps.paths.agentGhConfigDir),
+      dockerCliEnv(this.deps.paths.agentGhConfigDir, hostTokenEnvNames(this.cfg.master)),
     );
   }
 
@@ -7392,6 +7394,7 @@ export class Engine {
     const image = this.store.getRepo(run.repoId).container?.image;
     return {
       names: Object.keys(vars),
+      tokenVars: hostTokenEnvNames(this.cfg.master),
       files: await this.keptOutPaths(run, workdir),
       ...(image ? { image } : {}),
     };
@@ -7867,20 +7870,21 @@ export class Engine {
   }
 
   /**
-   * Environment of agents and of the commands run on their work: no GitHub or GitLab
-   * credentials. With `run`, the variables its repo has now (`readRepoSecrets`, read anew each
-   * time) go in too, as `runEnv` gives them: for the agents that work on its code or check it
-   * (agent, review and acceptance stages). Without, for those that only read it (an assessment,
-   * a plan), as for the scout, and with the system's TMPDIR, not the Run's (`runEnv`).
-   * `binDir`, the directory of the agent's `ares1-run` when it has one (`writeAgentRunScript`),
-   * comes first in PATH.
+   * Environment of agents and of the commands run on their work: no code host credentials, the
+   * token variables config.yaml names now included (`hostTokenEnvNames`). With `run`, the
+   * variables its repo has now (`readRepoSecrets`, read anew each time) go in too, as `runEnv`
+   * gives them: for the agents that work on its code or check it (agent, review and acceptance
+   * stages). Without, for those that only read it (an assessment, a plan), as for the scout, and
+   * with the system's TMPDIR, not the Run's (`runEnv`). `binDir`, the directory of the agent's
+   * `ares1-run` when it has one (`writeAgentRunScript`), comes first in PATH.
    */
   private agentEnv(run?: Pick<Run, 'id' | 'repoId'>, binDir?: string): NodeJS.ProcessEnv {
-    if (!run) return prepareAgentEnv(this.deps.paths.agentGhConfigDir);
+    const dropEnv = hostTokenEnvNames(this.cfg.master);
+    if (!run) return prepareAgentEnv(this.deps.paths.agentGhConfigDir, {}, { dropEnv });
     if (binDir === undefined) return this.runEnv(run).env;
     const { vars } = readRepoSecrets(this.deps.paths, run.repoId);
     const tmpDir = this.runTmpDir(run);
-    return prepareAgentEnv(this.deps.paths.agentGhConfigDir, vars, { binDir, tmpDir });
+    return prepareAgentEnv(this.deps.paths.agentGhConfigDir, vars, { binDir, tmpDir, dropEnv });
   }
 
   /**
@@ -7931,7 +7935,7 @@ export class Engine {
     // Made before any command or container may use it: docker would make a missing one itself.
     const tmpDir = this.runTmpDir(run);
     const repo = this.store.getRepo(run.repoId);
-    return repoCommandEnv(this.deps.paths, repo, this.cfg.master.bins, tmpDir);
+    return repoCommandEnv(this.deps.paths, repo, this.cfg.master, tmpDir);
   }
 
   /**

@@ -40,6 +40,8 @@ import {
   deliversByPr,
   discussionReplyWait,
   effectiveDependencies,
+  GITHUB_TOKEN_VARS,
+  GITLAB_TOKEN_VARS,
   gitRemoteNameProblem,
   holdsScout,
   humanAskedToTry,
@@ -1989,7 +1991,7 @@ backlog:
       expect(empty.warnings).toEqual({});
       const cfg = load(`gitea:
   url: https://git.example.com/gitea/
-  token_env: ARES1_GITEA_TOKEN
+  token_env: CODEBERG_PAT
   account: ares1-bot
   poll_minutes: 2
   repos:
@@ -2011,7 +2013,7 @@ backlog:
       expect(cfg.master.gitea).toEqual({
         // The trailing / is left out, the path the Gitea is served under kept.
         url: 'https://git.example.com/gitea',
-        token_env: 'ARES1_GITEA_TOKEN',
+        token_env: 'CODEBERG_PAT',
         account: 'ares1-bot',
         poll_minutes: 2,
         repos: {
@@ -2081,7 +2083,7 @@ backlog:
         const cfg = load(`gitea: { url: "https://codeberg.org", token_env: ${name} }\n`);
         expect(cfg.master.gitea?.token_env).toBe(name);
       }
-      for (const bad of ['', '2TOKEN', 'MY-TOKEN', 'MY TOKEN', '$GITEA_TOKEN']) {
+      for (const bad of ['', '2TOKEN', 'MY-TOKEN', 'MY TOKEN', '$GITEA_TOKEN', '__proto__']) {
         expect(
           loadError(`gitea: { url: "https://codeberg.org", token_env: "${bad}" }\n`),
           bad,
@@ -2090,6 +2092,36 @@ backlog:
       for (const bad of ['poll_minutes: 0', 'account: ""', 'host: codeberg.org']) {
         expect(loadError(`gitea: { url: "https://codeberg.org", ${bad} }\n`), bad).not.toBe('');
       }
+    });
+
+    it('refuses as token_env a variable the Master uses otherwise, or a GitHub or GitLab token', () => {
+      for (const name of [
+        'PATH',
+        'HOME',
+        'TMPDIR',
+        'PORT',
+        'CI',
+        'NO_COLOR',
+        'GIT_CONFIG_COUNT',
+        'GIT_CONFIG_GLOBAL',
+        'GIT_TERMINAL_PROMPT',
+        'GIT_ASKPASS',
+        'GH_CONFIG_DIR',
+        'ARES1_GITEA_TOKEN',
+        'ARES1_SERVICE_URL',
+        ...GITHUB_TOKEN_VARS,
+        ...GITLAB_TOKEN_VARS,
+      ]) {
+        const error = loadError(`gitea: { url: "https://codeberg.org", token_env: ${name} }\n`);
+        expect(error, name).toContain(`gitea.token_env: ${name} 不能用`);
+        expect(error, name).toContain('GITEA_TOKEN');
+      }
+      setLang('en');
+      const error = loadError('gitea: { url: "https://codeberg.org", token_env: GH_TOKEN }\n');
+      expect(error).toContain(
+        'gitea.token_env: GH_TOKEN cannot be used: the Master sets it itself or finds programs and logins with it, or it is a GitHub or GitLab token variable; use GITEA_TOKEN or another variable kept for the Gitea token',
+      );
+      expect(error).not.toMatch(/[一-鿿]/);
     });
 
     it('needs the repo as owner/name', () => {

@@ -251,7 +251,7 @@ export class BaselineRechecks {
     // the isolation, the recheck's temporary directory as TMPDIR, and what to mask of them and
     // of its secret files; with an image, in containers of it with the repo's variables, and the
     // docker CLI without them, so that none of the variables changes where or how docker runs.
-    const commandEnv = repoCommandEnv(paths, repo, this.deps.config().master.bins, tmp);
+    const commandEnv = repoCommandEnv(paths, repo, this.deps.config().master, tmp);
     const { env, secrets, files, container } = commandEnv;
     const missing = firstMissingCommand(commands, commandEnv.processEnv, container);
     if (missing) {

@@ -4,6 +4,7 @@ import { delimiter, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import {
   ASKPASS_VARS,
+  GITEA_TOKEN_VARS,
   GITHUB_TOKEN_VARS,
   GITLAB_TOKEN_VARS,
   isReservedEnvName,
@@ -27,16 +28,19 @@ export const AGENT_GITLAB_TOKEN = 'ares1-agent-no-gitlab-access';
 /**
  * The environment of agent CLIs and of the commands run on their work (setup and verify
  * commands, which execute code the agents wrote): the Master's own with the repo's variables
- * (`repoEnv`), without access to the code hosts (GitHub, GitLab). The Master reads issues and
- * pushes by itself, so agents need no such credentials; with them they could read what people
- * the Master does not trust wrote, and act as every account logged in on this machine.
- * - the repo's variables go over the Master's own, except reserved ones (`isReservedEnvName`),
- *   which are skipped even if one got past validation; the isolation below comes after them, so
- *   no repo variable can undo it;
+ * (`repoEnv`), without access to the code hosts (GitHub, GitLab, Gitea). The Master reads issues
+ * and pushes by itself, so agents need no such credentials; with them they could read what
+ * people the Master does not trust wrote, and act as every account logged in on this machine.
+ * - the repo's variables go over the Master's own, except reserved ones (`isReservedEnvName`,
+ *   with `opts.dropEnv`), which are skipped even if one got past validation; the isolation below
+ *   comes after them, so no repo variable can undo it;
  * - GitHub tokens are dropped and GH_TOKEN is an invalid one;
  * - gh's config directory is `ghConfigDir`, meant to be an empty directory: gh has no login;
  * - GitLab tokens are dropped and GITLAB_TOKEN is an invalid one, which glab takes over its
  *   stored login;
+ * - Gitea tokens (`GITEA_TOKEN_VARS`) and the variables of `opts.dropEnv` (the one config.yaml's
+ *   `gitea.token_env` names: `hostTokenEnvNames`) are dropped, nothing in their place: no CLI on
+ *   this machine would read them, so there is no stored login to keep it from;
  * - git has no credential helper (keychain, gh) or askpass program and never prompts;
  * - `opts.binDir`, when given, comes first in PATH: the Run's directory holding `ares1-run`
  *   (`src/verify/run-script.ts`), for the agents of a repo that registered an image;
@@ -52,10 +56,10 @@ export function agentEnv(
   repoEnv: Readonly<Record<string, string>> = {},
   opts: AgentEnvOptions = {},
 ): NodeJS.ProcessEnv {
-  const { binDir, tmpDir } = opts;
+  const { binDir, tmpDir, dropEnv = [] } = opts;
   const env: NodeJS.ProcessEnv = { ...base };
   for (const [name, value] of Object.entries(repoEnv)) {
-    if (isReservedEnvName(name)) continue;
+    if (isReservedEnvName(name, dropEnv)) continue;
     // Defined, not assigned: assigning __proto__ (refused by validation, but say one got past
     // it) would set the object's prototype and drop the variable.
     Object.defineProperty(env, name, {
@@ -65,7 +69,13 @@ export function agentEnv(
       configurable: true,
     });
   }
-  for (const name of [...GITHUB_TOKEN_VARS, ...GITLAB_TOKEN_VARS, ...ASKPASS_VARS]) {
+  for (const name of [
+    ...GITHUB_TOKEN_VARS,
+    ...GITLAB_TOKEN_VARS,
+    ...GITEA_TOKEN_VARS,
+    ...ASKPASS_VARS,
+    ...dropEnv,
+  ]) {
     delete env[name];
   }
   env.GH_TOKEN = AGENT_GH_TOKEN;
@@ -93,13 +103,19 @@ export interface AgentEnvOptions {
   binDir?: string;
   /** TMPDIR: the Run's temporary directory (`runTmpDir`), or a trial's, which the caller makes. */
   tmpDir?: string;
+  /**
+   * Variables dropped from the environment, which no repo variable sets either: the token
+   * variables config.yaml names (`hostTokenEnvNames`), besides the fixed lists `agentEnv` drops.
+   */
+  dropEnv?: readonly string[];
 }
 
 /**
  * `agentEnv` of the Master's environment and the repo's variables (`repoEnv`, none by default),
  * with `ghConfigDir` emptied first: whatever an earlier agent wrote there (a gh login, say) does
- * not reach the next one. `opts.binDir` first in PATH and `opts.tmpDir` as TMPDIR when given
- * (`agentEnv`).
+ * not reach the next one. `opts.binDir` first in PATH, `opts.tmpDir` as TMPDIR and
+ * `opts.dropEnv` dropped when given (`agentEnv`): callers pass the token variables of the config
+ * they have now (`hostTokenEnvNames`).
  */
 export function prepareAgentEnv(
   ghConfigDir: string,

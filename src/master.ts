@@ -33,6 +33,7 @@ import {
   type Backoff,
   DISK_LOW_EVENT,
   DISK_OK_EVENT,
+  hostTokenEnvNames,
   type RateLimitWait,
   requirementSource,
   targetBranchMovedBy,
@@ -456,7 +457,14 @@ export class Master {
         if (!imaged() && !this.store.serviceContainersUsed) return [];
         const { removed, remaining } = await removeLeftoverServiceContainers({
           bin: dockerBin(this.config.master.bins),
-          env: agentEnv(process.env, this.paths.agentGhConfigDir),
+          env: agentEnv(
+            process.env,
+            this.paths.agentGhConfigDir,
+            {},
+            {
+              dropEnv: hostTokenEnvNames(this.config.master),
+            },
+          ),
           home: this.paths.home,
           activeRunIds: () => this.engine.activeRunIds,
           trying: () => this.trials.trying(),
@@ -494,7 +502,14 @@ export class Master {
     // code nor any agent's, never calls gh, and its GH_TOKEN, which gh takes before any login kept
     // in that directory, is an invalid one all the same.
     const cliChecks = new CliChecks([...adapters.values()], {
-      env: agentEnv(process.env, paths.agentGhConfigDir),
+      env: agentEnv(
+        process.env,
+        paths.agentGhConfigDir,
+        {},
+        {
+          dropEnv: hostTokenEnvNames(initial.master),
+        },
+      ),
       now: opts.now,
     });
     const store = new Store(paths.dbFile);

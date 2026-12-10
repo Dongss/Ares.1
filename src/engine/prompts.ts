@@ -51,6 +51,11 @@ export interface PromptContext {
 export interface RepoEnvironment {
   /** The names of the repo's variables in the agent's environment. */
   names: readonly string[];
+  /**
+   * The token variables config.yaml names (`hostTokenEnvNames`), which the agent's environment
+   * leaves out of `names` as it leaves the reserved ones out (`isReservedEnvName`).
+   */
+  tokenVars?: readonly string[];
   /** The paths, relative to the repo's root, of the secret files written into its worktree. */
   files: readonly string[];
   /**
@@ -177,7 +182,7 @@ function permissionRules(permission: AgentPermission): string {
 /**
  * Everything the agent should know from the code host is in its prompt, filtered by who wrote it;
  * reading issues itself would bring back what people the Master does not trust wrote. Agents get
- * no GitHub or GitLab credentials either (`prepareAgentEnv`). Both hosts are named whatever the
+ * no code host credentials either (`prepareAgentEnv`). Both hosts are named whatever the
  * Run's platform: the rule is the same, and an agent may try either CLI.
  */
 function noCodeHostRule(): string {
@@ -191,14 +196,17 @@ function noCodeHostRule(): string {
  * The repo's variables and secret files, by name and path, for an agent that works on its code
  * (`task`) or checks it (`review`, `acceptance`): so that it uses them rather than looking for
  * them or making a value up, keeps their values out of everything it writes, and asks a human for
- * what is missing. Reserved names are left out, as the agent's environment leaves them out
- * (`prepareAgentEnv`). '' when the repo has neither, so the prompt stays as it was.
+ * what is missing. Reserved names and the token variables config.yaml names (`tokenVars`) are
+ * left out, as the agent's environment leaves them out (`prepareAgentEnv`). '' when the repo has
+ * neither, so the prompt stays as it was.
  */
 function repoEnvironmentSection(
   env: RepoEnvironment | undefined,
   role: 'task' | 'review' | 'acceptance',
 ): string {
-  const names = [...new Set(env?.names ?? [])].filter((n) => !isReservedEnvName(n)).sort();
+  const names = [...new Set(env?.names ?? [])]
+    .filter((n) => !isReservedEnvName(n, env?.tokenVars))
+    .sort();
   const files = [...new Set(env?.files ?? [])].sort();
   if (names.length === 0 && files.length === 0) return '';
   const quoted = (items: string[]) => join(items.map((i) => `\`${i}\``));

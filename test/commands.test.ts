@@ -15,12 +15,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AGENT_GH_TOKEN, agentEnv } from '../src/adapters/process.js';
 import { homePaths } from '../src/config/load.js';
 import { saveRepoFiles, writeRepoEnv } from '../src/config/repo-env.js';
+import { GiteaSchema } from '../src/config/schema.js';
 import { setLang } from '../src/i18n.js';
 import {
   type CommandContainer,
   commandContainer,
   commandOptions,
   dockerBin,
+  dockerCliEnv,
   ENV_FILE_DIR_MAX_AGE_MS,
   environmentProblem,
   firstMissingCommand,
@@ -835,6 +837,16 @@ describe('runCommand in a container', () => {
       join(process.cwd(), 'rel/tmp'),
     );
     expect(commandContainer({ image: 'node:24' }, {}, {}, '')).not.toHaveProperty('tmpDir');
+    // Gitea's token variables, and the one config.yaml names, stay out of the container.
+    expect(
+      commandContainer(
+        { image: 'node:24' },
+        {},
+        { TOKEN: 'x', GITEA_TOKEN: 'g', FORGEJO_TOKEN: 'f', MY_PAT: 'p' },
+        undefined,
+        ['MY_PAT'],
+      ),
+    ).toEqual({ image: 'node:24', bin: 'docker', env: { TOKEN: 'x' } });
   });
 
   it("reads how a repo's commands run, on this machine or in its image, as every caller does", () => {
@@ -845,7 +857,7 @@ describe('runCommand in a container', () => {
 
     // On this machine: the agents' environment with the repo's variables and TMPDIR, for the
     // commands themselves; nothing for a container.
-    const here = repoCommandEnv(paths, { id: 'r1', container: null }, {}, tmp);
+    const here = repoCommandEnv(paths, { id: 'r1', container: null }, { bins: {} }, tmp);
     expect(here.container).toBeUndefined();
     expect(here.processEnv).toBe(here.env);
     expect(here.env).toMatchObject({ TOKEN: 'sk-repo-1234567890', TMPDIR: tmp });
@@ -868,9 +880,7 @@ describe('runCommand in a container', () => {
     const image = repoCommandEnv(
       paths,
       { id: 'r1', container: { image: 'node:24' } },
-      {
-        docker: '/opt/docker',
-      },
+      { bins: { docker: '/opt/docker' } },
       tmp,
     );
     expect(image.container).toEqual({
@@ -896,9 +906,48 @@ describe('runCommand in a container', () => {
     });
 
     // No temporary directory of their own (the checks of a merge from the remote): the system's.
-    const plain = repoCommandEnv(paths, { id: 'r1', container: { image: 'node:24' } }, {});
+    const plain = repoCommandEnv(
+      paths,
+      { id: 'r1', container: { image: 'node:24' } },
+      { bins: {} },
+    );
     expect(plain.env.TMPDIR).toBe(process.env.TMPDIR);
     expect(plain.container).not.toHaveProperty('tmpDir');
+  });
+
+  it("keeps the Gitea token variables out of a repo's commands, on this machine and in its image", () => {
+    const paths = homePaths(tmpDir());
+    // Saved before config.yaml's token_env named it: still the repo's, never its commands'.
+    writeRepoEnv(paths, 'r1', { TOKEN: 'sk-repo-1234567890', MY_GITEA_PAT: 'repo-value' });
+    const master = {
+      bins: {},
+      gitea: GiteaSchema.parse({ url: 'https://codeberg.org', token_env: 'MY_GITEA_PAT' }),
+    };
+    vi.stubEnv('MY_GITEA_PAT', 'master-gitea-token');
+    vi.stubEnv('GITEA_TOKEN', 'master-default-token');
+    vi.stubEnv('FORGEJO_TOKEN', 'master-forgejo-token');
+    try {
+      const here = repoCommandEnv(paths, { id: 'r1', container: null }, master);
+      expect(here.env.TOKEN).toBe('sk-repo-1234567890');
+      for (const name of ['MY_GITEA_PAT', 'GITEA_TOKEN', 'FORGEJO_TOKEN']) {
+        expect(here.env, name).not.toHaveProperty(name);
+      }
+      const image = repoCommandEnv(paths, { id: 'r1', container: { image: 'node:24' } }, master);
+      expect(image.container?.env).toEqual({ TOKEN: 'sk-repo-1234567890' });
+      for (const name of ['MY_GITEA_PAT', 'GITEA_TOKEN', 'FORGEJO_TOKEN']) {
+        expect(image.processEnv, name).not.toHaveProperty(name);
+      }
+      expect(dockerCliEnv(paths.agentGhConfigDir, ['MY_GITEA_PAT'])).not.toHaveProperty(
+        'MY_GITEA_PAT',
+      );
+      // Without a gitea section, the name is the repo's like any other; the fixed ones never are.
+      const none = repoCommandEnv(paths, { id: 'r1', container: null }, { bins: {} });
+      expect(none.env.MY_GITEA_PAT).toBe('repo-value');
+      expect(none.env).not.toHaveProperty('GITEA_TOKEN');
+      expect(none.env).not.toHaveProperty('FORGEJO_TOKEN');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("mounts the Run's temporary directory at its own path as the container's TMPDIR, the looks into the image too", async () => {

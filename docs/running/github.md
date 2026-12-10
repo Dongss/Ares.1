@@ -441,11 +441,12 @@ GitLab 仓库按作者对项目的权限判断：Developer 及以上（Developer
 
 ### Agent 拿不到 GitHub 和 GitLab 凭据
 
-只把陌生人写的内容挡在提示词外面还不够：Agent 能执行命令，要是继承了本机 gh 的登录，它自己跑一下 `gh issue view 12 --comments`，陌生人的评论就又进来了；它还能以本机登录的所有 GitHub 账号读写这些账号能访问的所有仓库。本机装了 glab 或设置了 GitLab token 时，GitLab 上也是一样。Master 读 issue、发评论、推送都是自己做的，Agent 用不着这些托管平台的凭据，所以 Agent（编码、评审、验收、需求评估、侦察）和准备命令、检查命令（包括命令阶段的命令、分叉时 Master 自动合并后运行的命令，以及看板上试运行的命令）、服务启动命令（命令阶段、验收阶段和试运行起的服务）都在去掉了 GitHub 和 GitLab 凭据的环境里运行：
+只把陌生人写的内容挡在提示词外面还不够：Agent 能执行命令，要是继承了本机 gh 的登录，它自己跑一下 `gh issue view 12 --comments`，陌生人的评论就又进来了；它还能以本机登录的所有 GitHub 账号读写这些账号能访问的所有仓库。本机装了 glab 或设置了 GitLab token 时，GitLab 上也是一样；Master 的环境里有 Gitea 令牌时，Gitea 上也是一样。Master 读 issue、发评论、推送都是自己做的，Agent 用不着这些托管平台的凭据，所以 Agent（编码、评审、验收、需求评估、侦察）和准备命令、检查命令（包括命令阶段的命令、分叉时 Master 自动合并后运行的命令，以及看板上试运行的命令）、服务启动命令（命令阶段、验收阶段和试运行起的服务）都在去掉了 GitHub、GitLab 和 Gitea 凭据的环境里运行：
 
 - 去掉 `GH_TOKEN`、`GITHUB_TOKEN`、`GH_ENTERPRISE_TOKEN`、`GITHUB_ENTERPRISE_TOKEN`，再把 `GH_TOKEN` 设成一个无效的值 `ares1-agent-no-github-access`。gh 优先用 `GH_TOKEN`，GitHub 会拒绝它，gh 也就不会退回去用存在配置文件或 macOS 钥匙串里的登录。
 - `GH_CONFIG_DIR` 指向数据目录下的空目录 `data/agent-gh-config/`，gh 在里面是未登录状态。每次启动 Agent、运行命令之前都会把它清空，Agent 往里面写的东西留不到下一次。
 - 去掉 `GITLAB_TOKEN`、`GITLAB_ACCESS_TOKEN`、`OAUTH_TOKEN`、`GLAB_TOKEN`、`CI_JOB_TOKEN`、`GITLAB_PRIVATE_TOKEN`、`GITLAB_OAUTH_TOKEN`（glab 和 python-gitlab 等工具从这些变量读 token），再把 `GITLAB_TOKEN` 设成一个无效的值 `ares1-agent-no-gitlab-access`。glab 优先用 `GITLAB_TOKEN`，GitLab 会拒绝它，glab 也就不会退回去用存在 `~/.config/glab-cli` 里的登录。`GITLAB_HOST` 这类只说明连哪个 GitLab 的变量不是凭据，照常保留。
+- 去掉 `GITEA_TOKEN`、`FORGEJO_TOKEN`，以及 `config.yaml` 有 `gitea` 段时 `gitea.token_env` 指定的变量（Master 从它读 Gitea 的 API 令牌）。本机没有替 Master 读这些变量的 CLI，没有存着的登录要挡，所以只去掉，不像 `GH_TOKEN` 那样换成无效的值。`gitea.token_env` 不能是 `PATH`、`HOME`、`TMPDIR`、`PORT`、`CI`、`GIT_CONFIG_*`、`ARES1_*` 这类 Master 另有用处的名字，也不能是 GitHub、GitLab 的令牌变量，写了 `config.yaml` 加载时报错。
 - git 的凭据助手（钥匙串、gh 等）全部清掉，去掉 `GIT_ASKPASS`、`SSH_ASKPASS`，并设置 `GIT_TERMINAL_PROMPT=0`：通过 https 访问需要登录的仓库（GitHub、GitLab 都一样）会直接失败，不会弹出要密码的提示。
 - 其他环境变量原样保留，包括 `PATH`、`HOME`，以及 Claude Code、cursor-agent 和 Codex CLI 自己的登录信息（比如 `CODEX_HOME`、`OPENAI_API_KEY`）。只有 `TMPDIR` 例外：Run 里运行代码的命令、服务和 Agent 拿到的是这个 Run 自己的临时目录（见「数据目录」的「Run 的临时目录」）。
 - 仓库登记的环境变量（哪些命令和 Agent 拿得到见「登记仓库」的「仓库的环境变量」）先加进去，上面这几条在它们之后才设，所以仓库变量改不了其中任何一条。

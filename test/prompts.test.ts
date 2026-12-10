@@ -594,6 +594,22 @@ describe("the repo's environment in prompts", () => {
     // Only reserved names: nothing the agent has, so no section.
     const reserved = taskPrompt(withEnv({}, { names: ['PATH'], files: [] }), null, 'full');
     expect(reserved).toBe(taskPrompt(ctx(), null, 'full'));
+    // Gitea's token variables, and the one config.yaml names, are not in its environment either.
+    const tokens = taskPrompt(
+      {
+        ...ctx(),
+        repoEnvironment: {
+          names: ['FOO', 'GITEA_TOKEN', 'MY_PAT'],
+          tokenVars: ['MY_PAT'],
+          files: [],
+        },
+      },
+      null,
+      'full',
+    );
+    expect(tokens).toContain('- 环境变量（已经在你的环境里，按名字读取）：`FOO`\n');
+    expect(tokens).not.toContain('`GITEA_TOKEN`');
+    expect(tokens).not.toContain('`MY_PAT`');
   });
 
   it('leaves the prompts as they were when the repo registers nothing', () => {

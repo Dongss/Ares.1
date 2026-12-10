@@ -34,29 +34,35 @@ export const RepoEnvNameSchema = z.string().superRefine((name, ctx) => {
   if (problem) ctx.addIssue({ code: 'custom', message: problem });
 });
 
-/** A repo's variables: valid names that are not reserved, string values without \0. */
-export const RepoEnvSchema = z
-  .record(z.string(), z.unknown(), {
-    error: () =>
-      t({
-        zh: '应为变量名到值的对象',
-        en: 'Should be an object of variable names to values',
-      }),
-  })
-  .superRefine((env, ctx) => {
-    for (const [name, value] of Object.entries(env)) {
-      const problem = repoEnvNameProblem(name) ?? repoEnvValueProblem(name, value);
-      if (problem) ctx.addIssue({ code: 'custom', message: problem, path: [name] });
-    }
-  })
-  .transform((env) => env as RepoEnv);
+/**
+ * A repo's variables: valid names that are not reserved, nor one of the token variables
+ * config.yaml names (`tokenVars`: `hostTokenEnvNames`), string values without \0.
+ */
+export function repoEnvSchema(tokenVars: readonly string[] = []) {
+  return z
+    .record(z.string(), z.unknown(), {
+      error: () =>
+        t({
+          zh: '应为变量名到值的对象',
+          en: 'Should be an object of variable names to values',
+        }),
+    })
+    .superRefine((env, ctx) => {
+      for (const [name, value] of Object.entries(env)) {
+        const problem = repoEnvNameProblem(name, tokenVars) ?? repoEnvValueProblem(name, value);
+        if (problem) ctx.addIssue({ code: 'custom', message: problem, path: [name] });
+      }
+    })
+    .transform((env) => env as RepoEnv);
+}
 
 /**
  * The first problem of `input` as a repo's variables (the 400 of the API), or null when it is
- * valid. Says which name, never which value.
+ * valid, a name among the token variables config.yaml names (`tokenVars`) being one. Says which
+ * name, never which value.
  */
-export function repoEnvProblem(input: unknown): string | null {
-  const parsed = RepoEnvSchema.safeParse(input);
+export function repoEnvProblem(input: unknown, tokenVars: readonly string[] = []): string | null {
+  const parsed = repoEnvSchema(tokenVars).safeParse(input);
   return parsed.success ? null : (parsed.error.issues[0]?.message ?? null);
 }
 
@@ -82,7 +88,10 @@ function checkedRepoId(repoId: string): string {
  * A repo's variables; none when it has no file. Entries that are not valid (a reserved name, a
  * value that is not a string, say, written by hand) are skipped with a warning, and so is a file
  * that cannot be read or is not a JSON object: the repo's commands run without them. The
- * warnings name the file and the variables, never a value.
+ * warnings name the file and the variables, never a value. One named as a token variable
+ * config.yaml names now (`hostTokenEnvNames`), saved before `gitea.token_env` named it, is kept,
+ * so that the dashboard lists it for a human to delete; its commands and agents go without it
+ * all the same (`AgentEnvOptions.dropEnv`, `commandContainer`'s `tokenVars`).
  */
 export function readRepoEnv(
   paths: HomePaths,
@@ -123,10 +132,16 @@ export function readRepoEnv(
  * Saves a repo's variables, replacing what it had; with none, deletes its file. The directory is
  * 0700 and the file 0600, whatever the umask: they hold secrets. Written to a temporary file
  * that is renamed over it, so that nobody ever reads half of it. Throws when `env` is not valid
- * or the file cannot be written.
+ * (`repoEnvProblem`, with the token variables config.yaml names: `tokenVars`) or the file cannot
+ * be written.
  */
-export function writeRepoEnv(paths: HomePaths, repoId: string, env: RepoEnv): void {
-  const problem = repoEnvProblem(env);
+export function writeRepoEnv(
+  paths: HomePaths,
+  repoId: string,
+  env: RepoEnv,
+  tokenVars: readonly string[] = [],
+): void {
+  const problem = repoEnvProblem(env, tokenVars);
   if (problem) throw new Error(problem);
   writeSecretObject(paths, repoEnvFile(paths, repoId), env);
 }
