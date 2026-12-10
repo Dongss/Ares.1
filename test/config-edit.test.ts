@@ -301,6 +301,94 @@ describe('editRepoSource', () => {
     expect(editRepoSource(text, 'tool', { platform: 'none' })).toBe(text);
   });
 
+  it('writes a repo under gitea.repos, keeping the section and its comments', () => {
+    const text = [
+      '# Codeberg',
+      'gitea:',
+      '  url: https://codeberg.org   # the address',
+      '  token_env: MY_GITEA_PAT',
+      '  repos:',
+      '    # on Codeberg',
+      '    app:',
+      '      issues_repo: org/app     # where the issues are',
+      '      template: a              # its Runs',
+      '      deliver: pr',
+      '      watch_ci: true',
+      '    other: { issues_repo: org/other, template: b }   # stays',
+      '',
+      '# issues on GitHub',
+      'github:',
+      '  repos:',
+      '    tool: { template: t }   # to move',
+      '',
+    ].join('\n');
+
+    // From GitHub to Gitea: out of github.repos, after the entries Gitea has.
+    const moved = edit(text, 'tool', {
+      platform: 'gitea',
+      issues_repo: 'org/tool',
+      template: 't',
+      push: true,
+    });
+    expect(raw(moved)).toEqual({
+      gitea: {
+        url: 'https://codeberg.org',
+        token_env: 'MY_GITEA_PAT',
+        repos: {
+          app: {
+            issues_repo: 'org/app',
+            template: 'a',
+            deliver: 'pr',
+            watch_ci: true,
+          },
+          other: { issues_repo: 'org/other', template: 'b' },
+          tool: { issues_repo: 'org/tool', template: 't', push: true },
+        },
+      },
+      github: { repos: {} },
+    });
+    for (const comment of [
+      '# Codeberg',
+      '# the address',
+      '# on Codeberg',
+      '# where the issues are',
+      '# stays',
+      '# issues on GitHub',
+    ]) {
+      expect(moved).toContain(comment);
+    }
+
+    // An entry already there is edited where it is: the fields of the request only, so what
+    // Gitea does not support yet goes, and the comments of the lines that stay are kept.
+    const edited = edit(text, 'app', {
+      platform: 'gitea',
+      issues_repo: 'org/app',
+      template: 'a',
+      auto_merge: true,
+    });
+    expect(raw(edited).gitea?.repos).toEqual({
+      app: { issues_repo: 'org/app', template: 'a', auto_merge: true },
+      other: { issues_repo: 'org/other', template: 'b' },
+    });
+    expect(edited).toContain('issues_repo: org/app # where the issues are');
+    expect(edited).toContain('template: a # its Runs');
+    expect(edited).not.toContain('deliver');
+    expect(edited).not.toContain('watch_ci');
+    // The GitHub section is not touched.
+    expect(edited).toContain('    tool: { template: t }   # to move');
+
+    // Without a gitea section, one is made with the repo alone: config.yaml then needs its url.
+    const made = editRepoSource('# mine\n', 'tool', {
+      platform: 'gitea',
+      issues_repo: 'org/tool',
+      template: 't',
+    });
+    expect(raw(made)).toEqual({
+      gitea: { repos: { tool: { issues_repo: 'org/tool', template: 't' } } },
+    });
+    expect(made.startsWith('# mine\n')).toBe(true);
+  });
+
   it('keeps the comments: at the top, in the sections and on the other entries', () => {
     const out = edit(CONFIG, 'app', { platform: 'backlog', template: 'self-dev' });
     for (const comment of [
@@ -542,6 +630,50 @@ describe('RepoSourceInputSchema', () => {
       }).success,
     ).toBe(true);
     expect(RepoSourceInputSchema.safeParse({ platform: 'none' }).success).toBe(true);
+    expect(
+      RepoSourceInputSchema.safeParse({
+        platform: 'gitea',
+        issues_repo: 'org/app',
+        template: 'self-dev',
+        scout: { agent: 'claude' },
+        push: true,
+        deliver: 'push',
+        watch_ci: false,
+      }).success,
+    ).toBe(true);
+  });
+
+  it("refuses Gitea's pull requests and CI, which loading does not take yet", () => {
+    const issue = (body: object) =>
+      RepoSourceInputSchema.safeParse({
+        platform: 'gitea',
+        issues_repo: 'org/app',
+        template: 'a',
+        ...body,
+      }).error?.issues[0];
+    expect(issue({ deliver: 'pr' })).toMatchObject({
+      path: ['deliver'],
+      message: 'Gitea 上的 PR 还不支持，deliver 现在只能是 push',
+    });
+    expect(issue({ watch_ci: true })).toMatchObject({
+      path: ['watch_ci'],
+      message: 'Gitea 上的 CI 还不支持，watch_ci 现在只能是 false',
+    });
+    // Nor GitLab's word for it, nor a local backlog's remote.
+    expect(issue({ deliver: 'mr' })?.path).toEqual(['deliver']);
+    expect(refused({ platform: 'gitea', issues_repo: 'o/a', template: 'a', remote: 'x' })).toBe(
+      true,
+    );
+    // issues_repo is required, as owner/name.
+    expect(refused({ platform: 'gitea', template: 'a' })).toBe(true);
+    expect(issue({ issues_repo: 'group/sub/app' })?.message).toBe('格式应为 owner/name');
+    setLang('en');
+    expect(issue({ deliver: 'pr' })?.message).toBe(
+      "Gitea's pull requests are not supported yet; deliver can only be push for now",
+    );
+    expect(issue({ watch_ci: true })?.message).toBe(
+      "Gitea's CI is not supported yet; watch_ci can only be false for now",
+    );
   });
 
   it('refuses the fields a platform does not have', () => {
@@ -691,6 +823,41 @@ github:
     const text = readFileSync(paths.configFile, 'utf8');
     expect(text).not.toContain('org/site');
     expect(text).toContain('url: https://codeberg.org');
+  });
+
+  it('moves a repo to gitea.repos, which needs the gitea section of config.yaml', () => {
+    // Without the section, the Gitea's address is missing: refused, config.yaml as it was.
+    const bare = home(SAVED);
+    const problems = refusal(() =>
+      bare.save('app', { platform: 'gitea', issues_repo: 'org/app', template: 'dev' }),
+    );
+    expect(problems.join('\n')).toContain('gitea.url');
+    expect(readFileSync(bare.paths.configFile, 'utf8')).toBe(SAVED);
+    expect(leftovers(bare.paths.home)).toEqual([]);
+
+    const withSection = `${SAVED}
+# my Gitea
+gitea:
+  url: https://codeberg.org   # Codeberg
+  repos: {}
+`;
+    const { paths, watcher, save } = home(withSection);
+    expect(
+      save('app', { platform: 'gitea', issues_repo: 'org/app', template: 'dev', push: true }),
+    ).toBe(true);
+    expect(watcher.current.master.github?.repos).toEqual({});
+    expect(watcher.current.master.gitea?.repos.app).toMatchObject({
+      issues_repo: 'org/app',
+      template: 'dev',
+      push: true,
+      deliver: 'push',
+      watch_ci: false,
+    });
+    expect(Object.keys(watcher.current.errors).filter((key) => key.endsWith('.app'))).toEqual([]);
+    const text = readFileSync(paths.configFile, 'utf8');
+    for (const comment of ['# my Master', '# issues on GitHub', '# my Gitea', '# Codeberg']) {
+      expect(text).toContain(comment);
+    }
   });
 
   it('makes config.yaml when there is none, and keeps the permissions of one there', () => {

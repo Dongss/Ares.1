@@ -1,7 +1,7 @@
 // Rewriting where one repo's requirements come from in the text of config.yaml, for setting it
-// on the dashboard: the repo's entry under `github.repos`, `gitlab.repos` or `backlog.repos`
-// (removed from `gitea.repos` as from the others when another is chosen), and the body of the
-// request that asks for it (PUT /api/repos/:id/source).
+// on the dashboard: the repo's entry under `github.repos`, `gitlab.repos`, `gitea.repos` or
+// `backlog.repos` (removed from the others), and the body of the request that asks for it
+// (PUT /api/repos/:id/source).
 //
 // The file is the user's as much as the dashboard's, so the edit leaves everything else as it is
 // written: sections it does not touch stay byte for byte, and in those it touches the other
@@ -29,6 +29,7 @@ import {
 import {
   AutoAcceptSchema,
   BacklogRepoSchema,
+  GiteaRepoSchema,
   GitHubRepoSchema,
   GitLabRepoSchema,
   ProposalSourceSchema,
@@ -83,13 +84,15 @@ const sourceFields = {
 
 const github = GitHubRepoSchema.shape;
 const gitlab = GitLabRepoSchema.shape;
+const gitea = GiteaRepoSchema.shape;
 const backlog = BacklogRepoSchema.shape;
 
 /**
  * Body of PUT /api/repos/:id/source (`RepoSourceInput`). Each platform takes only its own fields:
  * the local backlog has no issues_repo, deliver or watch_ci, and only it has remote (the git
  * remote its push goes to); `none` has nothing else, and deliver is `pr` on GitHub and `mr` on
- * GitLab only.
+ * GitLab only. Gitea takes `deliver: push` and `watch_ci: false` only: loading refuses the others
+ * (its pull requests and CI are not supported yet), so they would save an entry not in effect.
  */
 export const RepoSourceInputSchema = z.discriminatedUnion('platform', [
   z.strictObject({
@@ -109,6 +112,30 @@ export const RepoSourceInputSchema = z.discriminatedUnion('platform', [
     watch_ci: gitlab.watch_ci.unwrap().optional(),
   }),
   z.strictObject({
+    platform: z.literal('gitea'),
+    issues_repo: gitea.issues_repo,
+    ...sourceFields,
+    push: gitea.push.unwrap().optional(),
+    deliver: z
+      .literal('push', {
+        error: () =>
+          t({
+            zh: 'Gitea 上的 PR 还不支持，deliver 现在只能是 push',
+            en: "Gitea's pull requests are not supported yet; deliver can only be push for now",
+          }),
+      })
+      .optional(),
+    watch_ci: z
+      .literal(false, {
+        error: () =>
+          t({
+            zh: 'Gitea 上的 CI 还不支持，watch_ci 现在只能是 false',
+            en: "Gitea's CI is not supported yet; watch_ci can only be false for now",
+          }),
+      })
+      .optional(),
+  }),
+  z.strictObject({
     platform: z.literal('backlog'),
     ...sourceFields,
     push: backlog.push.unwrap().optional(),
@@ -126,7 +153,6 @@ const _sameAsApiType: Same<z.infer<typeof RepoSourceInputSchema>, RepoSourceInpu
 // The edit
 // ---------------------------------------------------------------------------
 
-// gitea is not one the request can ask for yet, but a repo set elsewhere leaves it too.
 const SOURCES = ['github', 'gitlab', 'gitea', 'backlog'] as const;
 type Source = (typeof SOURCES)[number];
 

@@ -1387,7 +1387,7 @@ function proposalsOnHostText(host: string): string {
  * The notification for an event, or null when nobody has to act. Only things that wait for a
  * human: approvals, stuck or failed Runs, proposals the Master may not accept by itself, an
  * iteration blocked by a step that failed or was dropped, failures of the Master's own
- * automation (GitHub or GitLab, a git remote of the local backlog, upgrades, a scout that keeps
+ * automation (GitHub, GitLab or Gitea, a git remote of the local backlog, upgrades, a scout that keeps
  * failing), an agent that has not reached its API for long (and once more when it does again),
  * an agent out of quota for long with work waiting for it (and once more when it is back),
  * a target branch that cannot take the new commits on its code host or git remote by itself, a

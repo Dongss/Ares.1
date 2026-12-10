@@ -803,8 +803,7 @@ export interface ConfigView {
  * ("owner/name" as configured; null = resolved by gh from the repo's remotes), GitLab issues of the
  * project at `issuesRepo` ("group/subgroup/name") on `host`, Gitea issues of the repo at
  * `issuesRepo` ("owner/name") on the Gitea at `url` (`gitea.url`, e.g. https://codeberg.org), or
- * the local backlog. A Gitea repo is set in config.yaml only: the dashboard shows it, and its
- * form does not edit it.
+ * the local backlog.
  */
 export type RepoSourceView =
   | {
@@ -901,9 +900,10 @@ export interface RepoSourceFieldsInput {
 
 /**
  * Body of PUT /api/repos/:id/source: where the repo's requirements come from, written as its
- * entry under config.yaml's `github.repos`, `gitlab.repos` or `backlog.repos` (`none`: under
- * none of them). Field names are config.yaml's; only the fields given are written, so those left
- * out take the schema's defaults, and fields a platform does not have are refused.
+ * entry under config.yaml's `github.repos`, `gitlab.repos`, `gitea.repos` or `backlog.repos`
+ * (`none`: under none of them). Field names are config.yaml's; only the fields given are written,
+ * so those left out take the schema's defaults, and fields a platform does not have are refused.
+ * Gitea's `deliver` and `watch_ci` take their defaults only, as loading refuses the others.
  */
 export type RepoSourceInput =
   | ({
@@ -921,6 +921,15 @@ export type RepoSourceInput =
       deliver?: 'push' | 'mr';
       /** The platform's CI failing on the target branch counts as the branch broken. */
       watch_ci?: boolean;
+    } & RepoSourceFieldsInput)
+  | ({
+      platform: 'gitea';
+      issues_repo: string;
+      push?: boolean;
+      /** push only: Gitea's pull requests are not supported yet. */
+      deliver?: 'push';
+      /** Off only: the Master does not read Gitea's CI yet. */
+      watch_ci?: false;
     } & RepoSourceFieldsInput)
   | ({
       platform: 'backlog';

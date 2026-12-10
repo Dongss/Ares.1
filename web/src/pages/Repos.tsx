@@ -55,7 +55,6 @@ import {
   serveLabel,
 } from '../lib/repos.js';
 import { href } from '../lib/router.js';
-import { readOnlySource } from '../lib/source.js';
 import {
   targetCiCheckHref,
   targetCiFailedTitle,
@@ -176,9 +175,7 @@ function RepoCard(props: {
                 <>
                   {' '}
                   <button type="button" className="link" onClick={() => setSettingSource(true)}>
-                    {readOnlySource(config, repo.name)
-                      ? t({ zh: '查看', en: 'View' })
-                      : t({ zh: '设置', en: 'Set' })}
+                    {t({ zh: '设置', en: 'Set' })}
                   </button>
                 </>
               )}

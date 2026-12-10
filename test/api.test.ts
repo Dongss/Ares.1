@@ -9222,12 +9222,138 @@ describe('PUT /api/repos/:id/source', () => {
     expect(configText()).toContain('# mine');
   });
 
-  it('refuses a body asking for Gitea, which config.yaml sets by hand', async () => {
+  it('moves a repo to gitea.repos, keeping the comments of config.yaml', async () => {
+    const t = await harness({
+      agents: AGENTS,
+      config: [
+        '# mine',
+        '',
+        '# my Gitea',
+        'gitea:',
+        '  url: https://codeberg.org   # Codeberg',
+        '  token_env: MY_GITEA_PAT     # the token',
+        '  repos:',
+        '    other: { issues_repo: org/other, template: dev }   # stays',
+        '',
+        '# issues on GitHub',
+        'github:',
+        '  repos:',
+        '    demo:',
+        '      template: dev   # its Runs',
+        '',
+      ].join('\n'),
+      gitea: new FakeGitea(),
+      github: new FakeGitHub(),
+    });
+    h = t;
+    expect(await listed('/api/github')).toEqual(['demo']);
+
+    const moved = await put({
+      platform: 'gitea',
+      issues_repo: 'org/demo',
+      template: 'dev',
+      push: true,
+      scout: { agent: 'scout', auto: false },
+    });
+    expect(moved.status).toBe(200);
+    expect((moved.json as ConfigView).repoSources.demo).toEqual({
+      source: 'gitea',
+      url: 'https://codeberg.org',
+      issuesRepo: 'org/demo',
+      settings: {
+        template: 'dev',
+        scout: {
+          agent: 'scout',
+          fallback_agents: [],
+          auto: false,
+          interval_minutes: 0,
+          max_proposals: 5,
+        },
+        auto_accept: { max_risk: 'none', max_size: 'L', max_per_day: null },
+        auto_merge: false,
+        max_run_attempts: 3,
+        daily_budget_usd: null,
+        push: true,
+        deliver: 'push',
+        watch_ci: false,
+      },
+    });
+    const errors = Object.keys((moved.json as ConfigView).errors);
+    expect(errors.filter((key) => key.endsWith('.demo'))).toEqual([]);
+    const doc = parseYaml(configText());
+    expect(doc.gitea).toEqual({
+      url: 'https://codeberg.org',
+      token_env: 'MY_GITEA_PAT',
+      repos: {
+        other: { issues_repo: 'org/other', template: 'dev' },
+        demo: {
+          issues_repo: 'org/demo',
+          template: 'dev',
+          scout: { agent: 'scout', auto: false },
+          push: true,
+        },
+      },
+    });
+    expect(doc.github).toEqual({ repos: {} });
+    const text = configText();
+    for (const comment of ['# mine', '# my Gitea', '# Codeberg', '# the token', '# stays']) {
+      expect(text).toContain(comment);
+    }
+    expect(text).toContain('# issues on GitHub');
+    expect(leftovers()).toEqual([]);
+    // In use at once: Gitea lists it, GitHub no longer.
+    expect((await listed('/api/gitea')).sort()).toEqual(['demo', 'other']);
+    expect(await listed('/api/github')).toEqual([]);
+
+    // Gitea's pull requests and CI are refused, so that no entry is saved that is not in effect.
+    const before = configText();
+    for (const body of [{ deliver: 'pr' }, { watch_ci: true }]) {
+      const res = await put({
+        platform: 'gitea',
+        issues_repo: 'org/demo',
+        template: 'dev',
+        ...body,
+      });
+      expect(res.status).toBe(400);
+      const [field] = Object.keys(body);
+      expect((res.json as RepoSourceRejected).problems).toEqual([
+        expect.stringMatching(new RegExp(`^${field}: Gitea 上的 (PR|CI) 还不支持`)),
+      ]);
+    }
+    // deliver: push and watch_ci: false are the defaults, and taken.
+    const defaults = await put({
+      platform: 'gitea',
+      issues_repo: 'org/demo',
+      template: 'dev',
+      push: true,
+      scout: { agent: 'scout', auto: false },
+      deliver: 'push',
+      watch_ci: false,
+    });
+    expect(defaults.status).toBe(200);
+    expect(parseYaml(configText()).gitea.repos.demo).toMatchObject({
+      deliver: 'push',
+      watch_ci: false,
+    });
+    expect(before).not.toBe(configText());
+  });
+
+  it('refuses Gitea while config.yaml has no gitea section, leaving the file as it was', async () => {
     h = await harness({ agents: AGENTS, config: '# mine\n' });
     const before = configText();
     const res = await put({ platform: 'gitea', issues_repo: 'org/demo', template: 'dev' });
     expect(res.status).toBe(400);
+    const problems = (res.json as RepoSourceRejected).problems;
+    expect(problems.join('\n')).toContain('gitea.url');
     expect(configText()).toBe(before);
+    expect(leftovers()).toEqual([]);
+    expect((await call('GET', '/api/gitea')).json).toMatchObject({ enabled: false, host: null });
+    // A body without issues_repo is refused as it is.
+    const bare = await put({ platform: 'gitea', template: 'dev' });
+    expect(bare.status).toBe(400);
+    expect((bare.json as RepoSourceRejected).problems).toEqual([
+      expect.stringMatching(/^issues_repo: /),
+    ]);
   });
 
   it('refuses wrong settings with the problems, leaving config.yaml as it was', async () => {

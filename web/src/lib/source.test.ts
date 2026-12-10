@@ -11,19 +11,22 @@ import { ApiError } from './api.js';
 import {
   fallbackAgentChoices,
   fallbackAgentRaised,
+  giteaSectionMissing,
+  giteaSectionNote,
+  giteaUnsupportedNote,
+  issuesRepoHint,
   MAX_RISKS,
   maxRiskLabel,
   noScoutAgentNote,
-  readOnlySource,
-  readOnlySourceNote,
-  readOnlySourceRows,
   remoteOptionLabel,
   SOURCE_PLATFORMS,
   type SourceForm,
   scoutAgentLabel,
   scoutAgentOptions,
+  sourceCodeHost,
   sourceFormInit,
   sourceFormProblems,
+  sourcePlatformFields,
   sourcePlatformHint,
   sourcePlatformLabel,
   sourceReadsRemotes,
@@ -309,96 +312,209 @@ describe('what the source form starts from', () => {
   });
 });
 
-describe('a repo of gitea.repos, which the source form only shows', () => {
-  const gitea = view({
-    repoSources: {
-      app: {
-        source: 'gitea',
-        url: 'https://codeberg.org',
-        issuesRepo: 'org/app',
-        settings: { ...settings, push: true, deliver: 'push', watch_ci: false },
+describe('Gitea in the source form', () => {
+  const giteaView = (deliver: 'push' | 'pr' = 'push', watchCi = false) =>
+    view({
+      repoSources: {
+        app: {
+          source: 'gitea',
+          url: 'https://codeberg.org',
+          issuesRepo: 'org/app',
+          settings: { ...settings, push: true, deliver, watch_ci: watchCi },
+        },
       },
-      lab: {
-        source: 'gitlab',
-        host: 'gitlab.com',
-        issuesRepo: 'grp/lab',
-        settings: { ...settings, push: false, deliver: 'push', watch_ci: false },
-      },
-    },
-  });
+    });
+  const codeberg = { enabled: true, host: 'https://codeberg.org', tokenEnv: 'MY_GITEA_PAT' };
+  const noSection = { enabled: false, host: null, tokenEnv: null };
 
-  it('is read-only, while the other sources are not', () => {
-    expect(readOnlySource(gitea, 'app')).toEqual(gitea.repoSources.app);
-    expect(readOnlySource(gitea, 'lab')).toBeNull();
-    expect(readOnlySource(gitea, 'nowhere')).toBeNull();
-    // Choosing none for another repo takes it out of gitea.repos as well.
+  it('is a platform of its own, with issues_repo required and no deliver nor watch_ci', () => {
+    expect(SOURCE_PLATFORMS).toEqual(['github', 'gitlab', 'gitea', 'backlog', 'none']);
+    expect(sourcePlatformLabel('gitea')).toBe('Gitea');
+    expect(sourcePlatformHint('gitea')).toBe(
+      '需求是 Gitea（或 Forgejo，比如 Codeberg）上打了 ares1:ready 标签的 issue，写进 config.yaml 的 gitea.repos；Gitea 的地址和 API 令牌在 config.yaml 的 gitea 段里写（url、token_env）',
+    );
+    expect(sourcePlatformFields('gitea')).toEqual({
+      issuesRepo: 'required',
+      deliver: false,
+      watchCi: false,
+    });
+    expect(sourcePlatformFields('github')).toEqual({
+      issuesRepo: 'optional',
+      deliver: true,
+      watchCi: true,
+    });
+    expect(sourcePlatformFields('gitlab')).toEqual({
+      issuesRepo: 'required',
+      deliver: true,
+      watchCi: true,
+    });
+    for (const platform of ['backlog', 'none'] as const) {
+      expect(sourcePlatformFields(platform)).toEqual({
+        issuesRepo: null,
+        deliver: false,
+        watchCi: false,
+      });
+      expect(sourceCodeHost(platform)).toBeNull();
+    }
+    expect(sourceCodeHost('gitea')).toBe('gitea');
+    expect(issuesRepoHint('gitea')).toEqual({
+      hint: 'issue 所在的仓库，按它在 Gitea 上的链接写',
+      placeholder: 'owner/name',
+    });
+    expect(issuesRepoHint('gitlab').placeholder).toBe('group/name');
+    // Choosing none takes a repo out of gitea.repos as well.
     expect(sourcePlatformHint('none')).toBe(
       '从 github.repos、gitlab.repos、gitea.repos 和 backlog.repos 里都删掉，这个仓库不会再有 Run 和侦察',
     );
-    // Should the form start all the same, it has no platform of its own for Gitea.
-    expect(sourceFormInit(gitea, 'app')).toMatchObject({
-      platform: 'none',
+  });
+
+  it("starts from the repo's Gitea entry, and sends it back without deliver and watch_ci", () => {
+    expect(sourceFormInit(giteaView(), 'app')).toMatchObject({
+      platform: 'gitea',
       issuesRepo: 'org/app',
       template: 'e2e',
       push: true,
+      byRequest: false,
+      watchCi: false,
     });
+    expect(sourceRequest(sourceFormInit(giteaView(), 'app'))).toEqual({
+      platform: 'gitea',
+      issues_repo: 'org/app',
+      template: 'e2e',
+      scout: {
+        agent: 'codexer',
+        fallback_agents: ['coder'],
+        auto: false,
+        interval_minutes: 30,
+        max_proposals: 2,
+      },
+      auto_accept: { max_risk: 'low', max_size: 'M', max_per_day: 4 },
+      auto_merge: true,
+      max_run_attempts: 1,
+      daily_budget_usd: 12.5,
+      push: true,
+    });
+    // An entry asking for what Gitea does not support yet is saved without it.
+    const unsupported = sourceFormInit(giteaView('pr', true), 'app');
+    expect(unsupported).toMatchObject({ byRequest: true, watchCi: true });
+    const sent = sourceRequest(unsupported);
+    expect(sent).not.toHaveProperty('deliver');
+    expect(sent).not.toHaveProperty('watch_ci');
+    // Nor anything carried over from another platform but push and issues_repo.
+    expect(
+      sourceRequest(
+        form({
+          platform: 'gitea',
+          issuesRepo: ' org/app ',
+          push: true,
+          byRequest: true,
+          watchCi: true,
+          remote: 'upstream',
+        }),
+      ),
+    ).toEqual({
+      platform: 'gitea',
+      issues_repo: 'org/app',
+      template: 'dev',
+      scout: null,
+      push: true,
+    });
+    expect(sourceRequest(form({ platform: 'gitea', issuesRepo: 'org/app' }))).toEqual({
+      platform: 'gitea',
+      issues_repo: 'org/app',
+      template: 'dev',
+      scout: null,
+    });
+    // A Gitea repo reads no remotes, and watch_ci says nothing there.
+    expect(sourceReadsRemotes(form({ platform: 'gitea', push: true }))).toBe(false);
+    expect(watchCiNote(form({ platform: 'gitea', watchCi: true }))).toBeNull();
   });
 
-  it('says where it is changed, and shows its settings as config.yaml has them', () => {
-    const source = readOnlySource(gitea, 'app');
-    if (!source) throw new Error('read-only');
-    expect(readOnlySourceNote(source)).toBe(
-      '这个仓库的需求来自 Gitea（codeberg.org），条目在 config.yaml 的 gitea.repos 里，看板上不能改：改设置、换来源都直接编辑 config.yaml（换来源时把它从 gitea.repos 里移走），保存后自动生效。',
+  it('tells Gitea without issues_repo, or without its section in config.yaml', () => {
+    const agents = scoutAgentOptions(view());
+    expect(sourceFormProblems(form({ platform: 'gitea', issuesRepo: 'org/app' }), agents)).toEqual(
+      [],
     );
-    expect(readOnlySourceRows(source)).toEqual([
-      { label: 'issues_repo', value: 'org/app' },
-      { label: 'template', value: 'e2e' },
-      { label: 'scout', value: 'codexer（后备 coder）' },
-      { label: 'auto_accept', value: 'max_risk low · max_size M · 每天最多 4 条' },
-      { label: 'auto_merge', value: '是' },
-      { label: 'max_run_attempts', value: '1' },
-      { label: 'daily_budget_usd', value: '$12.5' },
-      { label: 'push', value: '是' },
-      { label: 'deliver', value: 'push' },
-      { label: 'watch_ci', value: '否' },
-    ]);
-    const quiet = {
-      ...source,
-      settings: {
-        ...source.settings,
-        scout: {
-          ...settings.scout,
-          fallback_agents: [],
-          auto: true,
-        } as RepoSourceSettings['scout'],
-        auto_accept: { max_risk: 'none', max_size: 'L', max_per_day: null },
-        daily_budget_usd: null,
-      },
-    } satisfies typeof source;
-    const values = Object.fromEntries(readOnlySourceRows(quiet).map((r) => [r.label, r.value]));
-    expect(values).toMatchObject({
-      scout: 'codexer，自动侦察',
-      auto_accept: 'max_risk none · max_size L',
-      daily_budget_usd: '不限',
-    });
     expect(
-      readOnlySourceRows({ ...source, settings: { ...source.settings, scout: null } })[2],
-    ).toEqual({ label: 'scout', value: '不侦察' });
+      sourceFormProblems(form({ platform: 'gitea', issuesRepo: 'org/app' }), agents, [], codeberg),
+    ).toEqual([]);
+    expect(sourceFormProblems(form({ platform: 'gitea', issuesRepo: ' ' }), agents)).toEqual([
+      'Gitea 必须填 issues_repo（仓库路径，如 owner/name）',
+    ]);
+    expect(
+      sourceFormProblems(
+        form({ platform: 'gitea', issuesRepo: 'org/app' }),
+        agents,
+        undefined,
+        noSection,
+      ),
+    ).toEqual([
+      'config.yaml 里还没有 gitea 段：先写好 gitea.url 和 gitea.token_env，才能把需求来源设成 Gitea',
+    ]);
+    // Only Gitea needs the section.
+    expect(sourceFormProblems(form(), agents, undefined, noSection)).toEqual([]);
+    // Gitea has no deliver to need push.
+    expect(
+      sourceFormProblems(form({ platform: 'gitea', issuesRepo: 'o/a', byRequest: true }), agents),
+    ).toEqual([]);
+  });
+
+  it('says which Gitea it is, or that config.yaml needs its section first', () => {
+    expect(giteaSectionMissing(undefined)).toBe(false);
+    expect(giteaSectionMissing(codeberg)).toBe(false);
+    expect(giteaSectionMissing(noSection)).toBe(true);
+    expect(giteaSectionNote(undefined)).toBeNull();
+    expect(giteaSectionNote(codeberg)).toBe(
+      'issue 在 Gitea（codeberg.org） 上（config.yaml 的 gitea.url），Master 从环境变量 MY_GITEA_PAT 读 API 令牌（gitea.token_env）。Gitea 上的 PR 和 CI 还不支持：deliver 只能是 push，没有 watch_ci。',
+    );
+    expect(giteaSectionNote(noSection)).toBe(
+      'config.yaml 里还没有 gitea 段：先在 config.yaml 里写上 gitea.url（Gitea 或 Forgejo 的地址，如 https://codeberg.org）和 gitea.token_env（Master 从哪个环境变量读 API 令牌，默认 GITEA_TOKEN），保存后再来这里选 Gitea。',
+    );
+  });
+
+  it('says an entry asking for deliver: pr or watch_ci is not in effect', () => {
+    expect(giteaUnsupportedNote(null)).toBeNull();
+    expect(giteaUnsupportedNote(giteaView().repoSources.app ?? null)).toBeNull();
+    expect(giteaUnsupportedNote(giteaView('pr', true).repoSources.app ?? null)).toBe(
+      'config.yaml 里这个仓库写着 deliver: pr、watch_ci: true，Gitea 还不支持，所以它的 Gitea 设置现在不生效。按 Gitea 保存后改回 deliver: push、关掉 watch_ci，设置就生效了。',
+    );
+    expect(giteaUnsupportedNote(giteaView('push', true).repoSources.app ?? null)).toContain(
+      '写着 watch_ci: true，',
+    );
+    // A GitHub repo delivering through pull requests is fine.
+    const github = view({
+      repoSources: {
+        app: {
+          source: 'github',
+          issuesRepo: null,
+          settings: { ...settings, push: true, deliver: 'pr', watch_ci: true },
+        },
+      },
+    });
+    expect(giteaUnsupportedNote(github.repoSources.app ?? null)).toBeNull();
   });
 
   it('in English', () => {
     setLang('en');
-    const source = readOnlySource(gitea, 'app');
-    if (!source) throw new Error('read-only');
-    const note = readOnlySourceNote(source);
-    expect(note).toBe(
-      "This repo's requirements come from Gitea (codeberg.org), and its entry is under gitea.repos in config.yaml, which the dashboard does not edit: to change its settings or its source, edit config.yaml (moving it out of gitea.repos for another source); it takes effect once saved.",
+    const texts = [
+      sourcePlatformHint('gitea'),
+      issuesRepoHint('gitea').hint,
+      giteaSectionNote(codeberg) ?? '',
+      giteaSectionNote(noSection) ?? '',
+      giteaUnsupportedNote(giteaView('pr', true).repoSources.app ?? null) ?? '',
+      ...sourceFormProblems(form({ platform: 'gitea', issuesRepo: '' }), [], [], noSection),
+    ];
+    expect(texts).toContain(
+      "The issues are on Gitea (codeberg.org) (gitea.url in config.yaml), and the Master reads the API token from the environment variable MY_GITEA_PAT (gitea.token_env). Gitea's pull requests and CI are not supported yet: deliver is push only, and there is no watch_ci.",
     );
-    const rows = readOnlySourceRows(source);
-    expect(rows.find((r) => r.label === 'auto_accept')?.value).toBe(
-      'max_risk low · max_size M · at most 4 a day',
+    expect(texts).toContain(
+      'config.yaml gives this repo deliver: pr, watch_ci: true, which Gitea does not support yet, so its Gitea settings are not in effect. Saving it for Gitea puts deliver back to push and turns watch_ci off, and the settings take effect.',
     );
-    for (const text of [note, ...rows.map((r) => r.value)]) expect(text).not.toMatch(/[一-鿿]/);
+    expect(texts).toContain("Gitea needs issues_repo (the repo's path, such as owner/name)");
+    for (const text of texts) {
+      expect(text).not.toBe('');
+      expect(text).not.toMatch(/[一-鿿]/);
+    }
   });
 });
 

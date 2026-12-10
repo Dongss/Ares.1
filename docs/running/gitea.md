@@ -11,7 +11,7 @@
 1. 在 Gitea 上用 Master 要用的账号登录，在「设置 → 应用」里生成一个访问令牌（Access Token），要哪些权限见下面的「令牌和权限」。Gitea 没有 gh、glab 那样的命令行工具，Master 直接调 Gitea 的 REST API（`<url>/api/v1`），用的就是这个令牌。
 2. 把令牌放进启动 Master 的环境变量里，变量名默认是 `GITEA_TOKEN`（`gitea.token_env` 可以换），见下面的「把令牌交给 Master」。Master 不把令牌写进任何文件。
 3. 在看板的「仓库」页登记本地仓库，和接 GitHub 时一样。
-4. 在 `config.yaml` 里加上 `gitea`，把登记的仓库名写进 `repos`：
+4. 在 `config.yaml` 里加上 `gitea`，写好 `url` 和 `token_env`，再把登记的仓库名写进 `repos`：
 
    ```yaml
    gitea:
@@ -25,7 +25,7 @@
          push: true
    ```
 
-   看板「仓库」页只显示 Gitea 仓库的设置，不能改，改设置、换来源都直接编辑 `config.yaml`（见下面的「一个仓库只能有一种需求来源」）。
+   `repos` 里的仓库也可以不手写：`gitea` 一节写好 `url` 和 `token_env` 之后，在看板「仓库」页仓库卡片的需求来源后面点「设置」，平台选 Gitea，填 `issues_repo` 等保存，Master 把条目写进 `gitea.repos`（见 [「在看板上设置仓库的需求来源」](repo-setup.md#在看板上设置仓库的需求来源)）；「接入新项目」向导的需求来源一步也一样。`url`、`token_env`、`account`、`poll_minutes` 这些整节的设置只能手写。
 5. 给要做的 issue 加上 `ares1:ready` 标签。Master 每 `gitea.poll_minutes` 分钟检查一次，把它建成 Run，进展回写到 issue 上，完成后关闭 issue，`push: true` 时把目标分支推送到 Gitea。Master 第一次访问仓库时在仓库里建好 `ares1:*` 标签（见「接入 GitHub」里的表格，另加下面说的 `ares1:not-planned`），已经有的同名标签颜色和说明不对时改过来。
 
 改了保存后自动生效，不用重启；令牌本身在 Master 的环境里，换令牌要重启 Master（见「把令牌交给 Master」）。不写 `gitea` 就不接 Gitea。[`docs/examples/config.yaml`](../examples/config.yaml) 里有一个 Gitea 仓库的完整示例（`my-gitea-app`）。
@@ -49,7 +49,7 @@
 
 同一个仓库名只能写在 `github.repos`、`gitlab.repos`、`gitea.repos`、`backlog.repos` 中的一处，否则几边都会侦察、采纳，同一个需求可能做两遍。Master 按 github → gitlab → gitea → backlog 的顺序检查：第一处照常工作，后出现的那一处报配置错误、整个不生效，看板「配置」页在它的键下（比如 `config.yaml#gitea.repos.<仓库名>`）写明仓库同时写在哪两处、哪一侧照常工作，想换来源就把它从前一处删掉。手动侦察、看板显示的需求来源也都按第一处。
 
-看板「仓库」页的需求来源表单不能选 Gitea：Gitea 仓库的表单只读，写明条目在 `gitea.repos` 里，要改就编辑 `config.yaml`。用 API（`PUT /api/repos/:id/source`，见 [「在看板上设置仓库的需求来源」](repo-setup.md#在看板上设置仓库的需求来源)）给一个 Gitea 仓库换成 GitHub、GitLab、本地提案池或「无」时，Master 照样先把它从 `gitea.repos` 里删掉再写入，不会出现重名。
+在看板「仓库」页的需求来源表单（或 API `PUT /api/repos/:id/source`，见 [「在看板上设置仓库的需求来源」](repo-setup.md#在看板上设置仓库的需求来源)）里换来源时，Master 先把仓库从其他几处删掉再写入选定的一处：换成 Gitea 时从 `github.repos`、`gitlab.repos`、`backlog.repos` 里删掉，从 Gitea 换成 GitHub、GitLab、本地提案池或「无」时从 `gitea.repos` 里删掉，不会出现重名。表单选 Gitea 时没有 `deliver` 和 `watch_ci` 两项（见下面的「还不支持 PR 和 CI」），API 也只收 `deliver: push`、`watch_ci: false`；`config.yaml` 里已经写了 `deliver: pr` 或 `watch_ci: true` 的 Gitea 仓库，表单写明它现在不生效，按 Gitea 保存后这两项回到默认，仓库重新生效。
 
 ### 令牌和权限
 
@@ -122,7 +122,8 @@ Agent（编码、评审、验收、需求评估、侦察）和准备命令、检
 ### 看板
 
 - 「需求」页给 GitHub、GitLab 和 Gitea 各一节，Gitea 那一节的标题带上它的地址（`url` 去掉 `https://`，比如「Gitea（codeberg.org）」），概况里写着令牌从哪个环境变量读（写了 `gitea.account` 时还写着账号），有「立即检查」按钮和仓库卡片，仓库卡片的「交付方式」写「推送」；写了 `deliver: pr` 的仓库写明 Gitea 上的 PR 还不支持、这个仓库停用。没配 `gitea` 时给出配置示例。
-- 「仓库」页每个仓库写明需求来源：GitHub、GitLab 和它的 host、Gitea 和它的地址、本地提案池，或者未配置（不会建 Run）。Gitea 仓库的设置表单只读。
+- 「仓库」页每个仓库写明需求来源：GitHub、GitLab 和它的 host、Gitea 和它的地址、本地提案池，或者未配置（不会建 Run）；Gitea 仓库的 `issues_repo` 链到 `<url>/<owner>/<name>/issues`。需求来源后面的「设置」表单可以选 Gitea：选中时表单读 `GET /api/gitea`，写明 Gitea 的地址和令牌从哪个环境变量读；`config.yaml` 还没有 `gitea` 一节时用提醒色写明要先写好 `gitea.url` 和 `gitea.token_env`，不能保存。
+- Run 详情页「来自 issue」链到 Gitea 返回的 issue 地址（就在 `url` 下面）。
 - 「配置」页提到 `gitea.repos`，并列出无效、已停用的配置项，比如 `gitea.repos.<仓库名>`。
 - 迭代页按平台显示，Gitea 的迭代链到 Gitea 上的迭代 issue，在 Gitea 上采纳、关闭。
 
@@ -131,6 +132,6 @@ Agent（编码、评审、验收、需求评估、侦察）和准备命令、检
 - `GET /api/gitea`：Gitea 一侧的状态，格式和 `GET /api/github` 相同：`platform` 是 `gitea`，`host` 是 `gitea.url`（没有 `gitea` 一节时为 `null`），`enabled` 表示 `config.yaml` 有 `gitea` 一节，`account` 是 `gitea.account`（没写时为 `null`），`tokenEnv` 是 `gitea.token_env`（没有 `gitea` 一节时为 `null`；GitHub、GitLab 的都是 `null`），`pollMinutes` 是 `gitea.poll_minutes`，`lastPollAt`、`lastError` 是这一侧上一轮检查的时间和最近一次失败，`repos` 按 `gitea.repos` 的顺序列出每个仓库（`issuesRepo` 是 `issues_repo`，`deliver` 是 `push` 或 `pr`，其余字段和 `GET /api/github` 的一样）。
 - `POST /api/gitea/poll`：马上检查一轮 Gitea，不等下一轮；返回检查后的状态，格式同上。
 - `GET /api/config` 的 `repoSources` 里，Gitea 仓库是 `{ source: 'gitea', url, issuesRepo, settings }`，`url` 是 `gitea.url`，`settings` 的字段和 GitHub、GitLab 的一样（`push`、`deliver`、`watch_ci` 等）；同一个仓库名出现在多个来源时取第一个（github → gitlab → gitea → backlog）。
-- `PUT /api/repos/:id/source` 的 `platform` 不能是 `gitea`；给 Gitea 仓库换来源时 Master 把它从 `gitea.repos` 里删掉（见上面的「一个仓库只能有一种需求来源」）。
+- `PUT /api/repos/:id/source` 的 `platform` 可以是 `gitea`：另有 `issues_repo`（必填，`owner/name`）、`push`，`deliver` 只收 `push`、`watch_ci` 只收 `false`，写进 `gitea.repos`；`config.yaml` 没有 `gitea` 一节时加载不通过，返回 400，文件不变。给 Gitea 仓库换成别的来源时 Master 把它从 `gitea.repos` 里删掉（见上面的「一个仓库只能有一种需求来源」）。
 - `POST /api/scouts`：手动侦察，`gitea.repos` 里的仓库在 Gitea 上建 issue（见 [「本地提案池的 API」](local-backlog.md#本地提案池的-api)）。
 - 从 Gitea issue 建的 Run，`issue` 里多一个 `platform: 'gitea'`，`repo` 是 `owner/name`。Gitea 的迭代 `source` 是 `gitea`（GitHub 的是 `github`，GitLab 的是 `gitlab`，本地提案池的是 `local`）。
