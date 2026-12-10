@@ -438,6 +438,60 @@ const RepoContainerSchema = z.strictObject({
     }),
 }) satisfies z.ZodType<RepoContainer>;
 
+/** A repo's related repos, each by id or name; `relatedRepoIds` turns them into ids. */
+const RelatedReposSchema = z.array(
+  z
+    .string()
+    .trim()
+    .min(1, {
+      error: () => t({ zh: '相关仓库不能为空', en: 'a related repo is empty' }),
+    }),
+);
+
+/**
+ * The ids of the repos `related` names, by id or name, in the order given and each once. 400,
+ * naming them, when some are not registered or are the repo itself: `self` is the repo PATCH
+ * changes, or for POST only the name the new repo registers with (it has no id yet).
+ */
+function relatedRepoIds(
+  store: Store,
+  related: readonly string[],
+  self: { id?: string; name: string },
+): string[] {
+  const ids: string[] = [];
+  const unknown: string[] = [];
+  let isSelf = false;
+  for (const item of related) {
+    const repo = item === self.name ? undefined : store.findRepo(item);
+    if (item === self.name || (self.id !== undefined && repo?.id === self.id)) isSelf = true;
+    else if (!repo) {
+      if (!unknown.includes(item)) unknown.push(item);
+    } else if (!ids.includes(repo.id)) ids.push(repo.id);
+  }
+  const problems: string[] = [];
+  if (unknown.length > 0) {
+    problems.push(
+      t({
+        zh: `相关仓库 ${joinList(unknown)} 没有登记`,
+        en:
+          unknown.length === 1
+            ? `The related repo ${joinList(unknown)} is not registered`
+            : `The related repos ${joinList(unknown)} are not registered`,
+      }),
+    );
+  }
+  if (isSelf) {
+    problems.push(
+      t({
+        zh: `仓库 ${self.name} 不能是它自己的相关仓库`,
+        en: `Repo ${self.name} cannot be its own related repo`,
+      }),
+    );
+  }
+  if (problems.length > 0) throw new InvalidInputError(joinProblems(problems));
+  return ids;
+}
+
 const RepoInput = z.strictObject({
   name: z.string().regex(/^[\w.-]+$/, {
     error: () =>
@@ -452,6 +506,7 @@ const RepoInput = z.strictObject({
   setupCommands: z.array(z.string()).default([]),
   serve: RepoServeSchema.nullable().optional(),
   container: RepoContainerSchema.nullable().optional(),
+  related: RelatedReposSchema.optional(),
   source: RepoInputSourceSchema.optional(),
 });
 
@@ -498,6 +553,7 @@ const RepoPatch = z.strictObject({
   setupCommands: z.array(z.string()).optional(),
   serve: RepoServeSchema.nullable().optional(),
   container: RepoContainerSchema.nullable().optional(),
+  related: RelatedReposSchema.optional(),
 }) satisfies z.ZodType<unknown, RepoPatchInput>;
 
 /**
@@ -1397,6 +1453,10 @@ export function createApi(deps: ApiDeps): Hono {
         t({ zh: 'path 必须是绝对路径', en: 'path must be an absolute path' }),
       );
     }
+    const relatedOf = () => relatedRepoIds(store, input.related ?? [], { name: input.name });
+    // Checked before anything is cloned or made, and again as the repo is saved: a related repo
+    // may have been removed meanwhile.
+    relatedOf();
     const register = (targetBranch: string): Repo =>
       store.createRepo({
         name: input.name,
@@ -1407,6 +1467,7 @@ export function createApi(deps: ApiDeps): Hono {
         mergeMode: 'direct',
         serve: input.serve ?? null,
         container: input.container ?? null,
+        related: relatedOf(),
       });
     let repo: Repo;
     if (input.source) {
@@ -1435,7 +1496,11 @@ export function createApi(deps: ApiDeps): Hono {
     if (input.targetBranch && !(await branchExists(repo.path, input.targetBranch))) {
       throw new InvalidInputError(noBranch(input.targetBranch));
     }
-    const updated = store.updateRepo(repo.id, input);
+    const { related, ...rest } = input;
+    const updated = store.updateRepo(repo.id, {
+      ...rest,
+      ...(related !== undefined && { related: relatedRepoIds(store, related, repo) }),
+    });
     await deps.reposChanged?.();
     return c.json(repoView(updated) satisfies RepoView);
   });

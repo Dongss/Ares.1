@@ -94,6 +94,11 @@ export interface RepoInput {
   serve?: RepoServeInput | null;
   /** Left out or null: no image, the commands run in this machine's shell. */
   container?: RepoContainer | null;
+  /**
+   * Its related repos, each by id or name: registered repos other than this one. Saved as their
+   * ids, in this order, each once (`Repo.related`). Left out: none.
+   */
+  related?: string[];
   source?: RepoInputSource;
 }
 
@@ -114,6 +119,11 @@ export interface RepoPatchInput {
   setupCommands?: string[];
   serve?: RepoServeInput | null;
   container?: RepoContainer | null;
+  /**
+   * All its related repos, replacing those it had, each by id or name: registered repos other
+   * than this one. Saved as their ids, in this order, each once; `[]` removes them all.
+   */
+  related?: string[];
 }
 
 /** One of a repo's environment variables as the API shows it: its name, never its value. */
@@ -131,8 +141,8 @@ export interface RepoFile {
 
 /**
  * A repo as GET /api/repos lists it, and as POST, PATCH /api/repos/:id, PUT /api/repos/:id/env
- * and PUT /api/repos/:id/files answer: the registration (its service and container image
- * included), the names of its environment variables and the paths of its secret files, each
+ * and PUT /api/repos/:id/files answer: the registration (its service, container image and the ids
+ * of its related repos included), the names of its environment variables and the paths of its secret files, each
  * sorted, and whether its target branch is broken by itself now (`targetBranchHealth` of the
  * repo's name). Their values and contents stay with the Master.
  */

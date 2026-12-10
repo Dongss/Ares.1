@@ -666,6 +666,151 @@ describe('HTTP API', () => {
     });
   });
 
+  describe("a repo's related repos", () => {
+    const register = async (name: string, related?: string[]) => {
+      const res = await call('POST', '/api/repos', { name, path: initRepo(), related });
+      expect(res.status, res.text).toBe(201);
+      return res.json as RepoView;
+    };
+
+    it('saves them by id with PATCH, names and ids alike, in order and each once', async () => {
+      h = await harness();
+      expect(h.master.store.getRepo('demo').related).toEqual([]);
+      expect((await call('GET', '/api/repos')).json[0]).toMatchObject({
+        name: 'demo',
+        related: [],
+      });
+      const api = await register('api');
+      const lib = await register('lib');
+
+      const set = await call('PATCH', '/api/repos/demo', {
+        related: [' lib ', api.id, 'api', lib.id],
+      });
+      expect(set.status).toBe(200);
+      expect(set.json.related).toEqual([lib.id, api.id]);
+      expect(h.master.store.getRepo('demo').related).toEqual([lib.id, api.id]);
+      const listed = (await call('GET', '/api/repos')).json as RepoView[];
+      expect(listed.find((r) => r.name === 'demo')?.related).toEqual([lib.id, api.id]);
+      expect(listed.find((r) => r.name === 'api')?.related).toEqual([]);
+
+      // Left out: as they are, whatever else changes.
+      const other = await call('PATCH', '/api/repos/demo', { verifyCommands: ['true'] });
+      expect(other.json).toMatchObject({ verifyCommands: ['true'], related: [lib.id, api.id] });
+
+      // Two repos may name each other.
+      const back = await call('PATCH', '/api/repos/api', { related: ['demo'] });
+      expect(back.status).toBe(200);
+      expect(back.json.related).toEqual([h.repo.id]);
+
+      // [] removes them all.
+      const cleared = await call('PATCH', '/api/repos/demo', { related: [] });
+      expect(cleared.status).toBe(200);
+      expect(cleared.json.related).toEqual([]);
+      expect(h.master.store.getRepo('demo').related).toEqual([]);
+    });
+
+    it('rejects a repo not registered or the repo itself, changing nothing', async () => {
+      h = await harness();
+      const api = await register('api');
+      await call('PATCH', '/api/repos/demo', { related: ['api'] });
+      const rejected = async (related: unknown) => {
+        const res = await call('PATCH', '/api/repos/demo', { related });
+        expect(res.status, JSON.stringify(related)).toBe(400);
+        return res.json.error as string;
+      };
+      expect(await rejected(['api', 'nope', 'gone', 'nope'])).toContain(
+        '相关仓库 nope、gone 没有登记',
+      );
+      expect(await rejected(['demo'])).toContain('仓库 demo 不能是它自己的相关仓库');
+      expect(await rejected([h.repo.id, 'api'])).toContain('不能是它自己的相关仓库');
+      const both = await rejected(['nope', 'demo']);
+      expect(both).toContain('nope 没有登记');
+      expect(both).toContain('不能是它自己的相关仓库');
+      await rejected(['']);
+      await rejected(['  ']);
+      await rejected('api');
+      await rejected([1]);
+      expect(h.master.store.getRepo('demo').related).toEqual([api.id]);
+
+      setLang('en');
+      try {
+        const english = [
+          [['nope'], 'The related repo nope is not registered'],
+          [['nope', 'gone'], 'The related repos nope, gone are not registered'],
+          [['demo'], 'Repo demo cannot be its own related repo'],
+          [[''], 'a related repo is empty'],
+        ] as const;
+        for (const [value, text] of english) {
+          const error = await rejected(value);
+          expect(error).toContain(text);
+          expect(error).not.toMatch(/[一-鿿]/);
+        }
+      } finally {
+        setLang('zh');
+      }
+      expect(h.master.store.getRepo('demo').related).toEqual([api.id]);
+    });
+
+    it('registers a repo with them, or rejects it before registering anything', async () => {
+      h = await harness();
+      const api = await register('api');
+      const web = await register('web', ['api', h.repo.id, 'api']);
+      expect(web.related).toEqual([api.id, h.repo.id]);
+      expect(h.master.store.getRepo('web').related).toEqual([api.id, h.repo.id]);
+      expect((await register('plain')).related).toEqual([]);
+
+      for (const related of [['nope'], ['bad'], ['api', 'bad']]) {
+        const res = await call('POST', '/api/repos', { name: 'bad', path: initRepo(), related });
+        expect(res.status, JSON.stringify(related)).toBe(400);
+      }
+      expect(h.master.store.findRepo('bad')).toBeUndefined();
+
+      // Nothing is cloned for a registration rejected for them.
+      const source = initRepo();
+      const path = join(tmpDir('ares1-clone-'), 'clone');
+      const cloned = await call('POST', '/api/repos', {
+        name: 'cloned',
+        path,
+        source: { kind: 'clone', url: source },
+        related: ['nope'],
+      });
+      expect(cloned.status).toBe(400);
+      expect(existsSync(path)).toBe(false);
+      expect(h.master.store.findRepo('cloned')).toBeUndefined();
+    });
+
+    it('takes a removed repo out of the related repos that had it, recording each', async () => {
+      h = await harness();
+      const api = await register('api');
+      const lib = await register('lib');
+      const web = await register('web', ['api', 'lib']);
+      await call('PATCH', '/api/repos/demo', { related: ['lib', 'api'] });
+      await call('PATCH', '/api/repos/api', { related: ['lib'] });
+
+      expect((await call('DELETE', '/api/repos/api')).status).toBe(204);
+      const store = h.master.store;
+      expect(store.getRepo('demo').related).toEqual([lib.id]);
+      expect(store.getRepo('web').related).toEqual([lib.id]);
+      expect(store.getRepo('lib').related).toEqual([]);
+      expect(
+        store
+          .listGlobalEventsOfType('repo.related_removed')
+          .map((e) => e.data)
+          .sort((a, b) => String(a.repo).localeCompare(String(b.repo))),
+      ).toEqual([
+        { repo: 'demo', repoId: h.repo.id, removed: api.id, removedName: 'api' },
+        { repo: 'web', repoId: web.id, removed: api.id, removedName: 'api' },
+      ]);
+
+      // A repo with Runs stays, and so does every reference to it.
+      await call('PATCH', '/api/repos/lib', { related: ['demo'] });
+      h.run('anything');
+      expect((await call('DELETE', '/api/repos/demo')).status).toBe(409);
+      expect(store.getRepo('lib').related).toEqual([h.repo.id]);
+      expect(store.listGlobalEventsOfType('repo.related_removed')).toHaveLength(2);
+    });
+  });
+
   describe("a repo's environment variables", () => {
     const SECRET = 'bar-5ecret-7f3c9e';
     const OTHER = 'baz-0ther-a81d2b';

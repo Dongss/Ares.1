@@ -52,6 +52,13 @@ export interface Repo {
    * repo registered before images could be.
    */
   container: RepoContainer | null;
+  /**
+   * The ids of its related repos, in the order they were given, without the repo itself and each
+   * once: other registered repos whose target branch its Runs' agents get a read-only snapshot
+   * of, to work from their code (an API the change calls, a library it uses). Empty for a repo
+   * with none, as for every repo registered before repos could have them.
+   */
+  related: string[];
   createdAt: string;
 }
 

@@ -71,7 +71,7 @@ function issueParams(issue: RunIssueKey): SQLInputValue[] {
 
 /** Columns stored as JSON text. */
 const JSON_COLUMNS: Partial<Record<Table, readonly string[]>> = {
-  repos: ['verify_commands', 'setup_commands'],
+  repos: ['verify_commands', 'setup_commands', 'related'],
   runs: ['template', 'overrides', 'blocked', 'issue', 'discussion'],
   attempts: ['structured'],
   scouts: ['proposals', 'gaps'],
@@ -653,15 +653,19 @@ export class Store {
 
   // ---- repos ---------------------------------------------------------------
 
-  /** `serve` left out: the repo has no service; `container` left out: no image. */
+  /**
+   * `serve` left out: the repo has no service; `container` left out: no image; `related` left
+   * out: no related repos.
+   */
   createRepo(
-    input: Omit<Repo, 'id' | 'createdAt' | 'serve' | 'container'> &
-      Partial<Pick<Repo, 'serve' | 'container'>>,
+    input: Omit<Repo, 'id' | 'createdAt' | 'serve' | 'container' | 'related'> &
+      Partial<Pick<Repo, 'serve' | 'container' | 'related'>>,
   ): Repo {
     const repo: Repo = {
       ...input,
       serve: input.serve ?? null,
       container: input.container ?? null,
+      related: input.related ?? [],
       id: newId('repo'),
       createdAt: nowIso(),
     };
@@ -690,13 +694,20 @@ export class Store {
   updateRepo(
     id: string,
     patch: Partial<
-      Pick<Repo, 'targetBranch' | 'verifyCommands' | 'setupCommands' | 'serve' | 'container'>
+      Pick<
+        Repo,
+        'targetBranch' | 'verifyCommands' | 'setupCommands' | 'serve' | 'container' | 'related'
+      >
     >,
   ): Repo {
     this.patch('repos', id, patch);
     return this.getRepo(id);
   }
 
+  /**
+   * Removes a repo without Runs, with its iterations, proposals and scouts, and takes it out of
+   * the related repos of every repo that had it, recording a `repo.related_removed` for each.
+   */
   deleteRepo(id: string): void {
     const used = this.db.prepare('SELECT COUNT(*) AS n FROM runs WHERE repo_id = ?').get(id) as {
       n: number;
@@ -710,6 +721,17 @@ export class Store {
       );
     }
     this.tx(() => {
+      const removed = this.findRepo(id);
+      for (const repo of this.listRepos()) {
+        if (repo.id === id || !repo.related.includes(id)) continue;
+        this.patch('repos', repo.id, { related: repo.related.filter((r) => r !== id) });
+        this.event(null, 'repo.related_removed', {
+          repo: repo.name,
+          repoId: repo.id,
+          removed: id,
+          removedName: removed?.name ?? id,
+        });
+      }
       this.db.prepare('DELETE FROM iterations WHERE repo_id = ?').run(id);
       this.db.prepare('DELETE FROM proposals WHERE repo_id = ?').run(id);
       this.db.prepare('DELETE FROM scouts WHERE repo_id = ?').run(id);

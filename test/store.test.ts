@@ -180,6 +180,7 @@ describe('store', () => {
       mergeMode: 'direct',
       serve: null,
       container: null,
+      related: [],
       createdAt: 't',
     });
     expect(store.getRun('run')).toMatchObject({ repoId: 'r', goal: 'g', status: 'running' });
@@ -231,6 +232,76 @@ describe('store', () => {
     expect(store.getProposal('old')).toMatchObject({ title: 'a', targetRepair: null });
     store.close();
     expect(readdirSync(dir).filter((f) => f.includes('.bak-v18-'))).toHaveLength(1);
+  });
+
+  it('migrates a v19 database: its repos have no related repos', () => {
+    const dir = tmpDir('ares1-db-');
+    const file = join(dir, 'ares1.db');
+    const old = new DatabaseSync(file);
+    for (const m of MIGRATIONS.slice(0, 19)) old.exec(m);
+    old.exec('PRAGMA user_version = 19');
+    old.exec(`
+      INSERT INTO repos (id, name, path, target_branch, verify_commands, created_at, container_image)
+        VALUES ('r', 'r', '/r', 'main', '["npm test"]', 't', 'node:24');
+      INSERT INTO repos (id, name, path, target_branch, created_at) VALUES ('s', 's', '/s', 'dev', 't');
+    `);
+    old.close();
+
+    const store = new Store(file);
+    expect(
+      (store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version,
+    ).toBe(MIGRATIONS.length);
+    expect(store.getRepo('r')).toMatchObject({
+      related: [],
+      container: { image: 'node:24' },
+      verifyCommands: ['npm test'],
+    });
+    expect(store.listRepos().map((r) => r.related)).toEqual([[], []]);
+    // The column takes them from now on.
+    expect(store.updateRepo('r', { related: ['s'] }).related).toEqual(['s']);
+    expect(store.getRepo('s').related).toEqual([]);
+    store.close();
+    expect(readdirSync(dir).filter((f) => f.includes('.bak-v19-'))).toHaveLength(1);
+  });
+
+  it('keeps the related repos of a repo, none when left out', () => {
+    const store = new Store(':memory:');
+    const base = { path: '/p', targetBranch: 'main', verifyCommands: [], setupCommands: [] };
+    const a = store.createRepo({ ...base, name: 'a', mergeMode: 'direct' });
+    expect(a.related).toEqual([]);
+    const b = store.createRepo({ ...base, name: 'b', mergeMode: 'direct', related: [a.id] });
+    expect(b.related).toEqual([a.id]);
+    expect(store.getRepo('b').related).toEqual([a.id]);
+    expect(store.getRepo('a').related).toEqual([]);
+  });
+
+  it('takes a removed repo out of the related repos of the others, in the same transaction', () => {
+    const store = new Store(':memory:');
+    const base = { path: '/p', targetBranch: 'main', verifyCommands: [], setupCommands: [] };
+    const mk = (name: string, related: string[] = []) =>
+      store.createRepo({ ...base, name, mergeMode: 'direct', related });
+    const a = mk('a');
+    const c = mk('c');
+    const b = mk('b', [c.id, a.id]);
+    const d = mk('d', [a.id]);
+    store.updateRepo(a.id, { related: [b.id] });
+
+    store.deleteRepo(a.id);
+    expect(store.findRepo(a.id)).toBeUndefined();
+    expect(store.getRepo('b').related).toEqual([c.id]);
+    expect(store.getRepo('d').related).toEqual([]);
+    expect(store.getRepo('c').related).toEqual([]);
+    expect(store.listGlobalEventsOfType('repo.related_removed').map((e) => e.data)).toEqual([
+      { repo: 'b', repoId: b.id, removed: a.id, removedName: 'a' },
+      { repo: 'd', repoId: d.id, removed: a.id, removedName: 'a' },
+    ]);
+
+    store.deleteRepo(c.id);
+    expect(store.getRepo('b').related).toEqual([]);
+    expect(store.listGlobalEventsOfType('repo.related_removed')).toHaveLength(3);
+    // Removing a repo nobody names records nothing.
+    store.deleteRepo(d.id);
+    expect(store.listGlobalEventsOfType('repo.related_removed')).toHaveLength(3);
   });
 
   it('keeps whether a Run fixes its target branch, and the breakage a proposal repairs', () => {

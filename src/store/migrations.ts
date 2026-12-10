@@ -302,4 +302,9 @@ export const MIGRATIONS: readonly string[] = [
   ALTER TABLE runs ADD COLUMN fixes_target INTEGER NOT NULL DEFAULT 0;
   ALTER TABLE proposals ADD COLUMN target_repair TEXT;
   `,
+  // v20: a repo's related repos, whose target branches its Runs' agents get a read-only snapshot
+  // of: a JSON array of repo ids, in the order given. Every repo registered before has none ('[]').
+  `
+  ALTER TABLE repos ADD COLUMN related TEXT NOT NULL DEFAULT '[]';
+  `,
 ];
