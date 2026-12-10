@@ -3859,14 +3859,15 @@ gitea:
 gitea:
   url: https://gitea.example.com
   repos:
-    demo: { issues_repo: org/demo, template: dev, push: true, watch_ci: true }
+    demo: { issues_repo: org/demo, template: dev, push: true, deliver: pr, watch_ci: true }
 `,
       gitea: new FakeGitea(),
       github: new FakeGitHub(),
     });
     const [repo] = ((await call('GET', '/api/gitea')).json as GitHubStatus).repos;
+    // Pull requests only: its CI can be watched now.
     expect(repo?.problems).toEqual([
-      'Gitea 上的 CI 还不支持：watch_ci 现在只能是 false。关掉 watch_ci 之前，这个仓库的 Gitea 设置不生效',
+      'Gitea 上的 PR 还不支持：deliver 现在只能是 push。改回 deliver: push 之前，这个仓库的 Gitea 设置不生效',
     ]);
   });
 

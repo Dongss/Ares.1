@@ -113,9 +113,10 @@ export interface HostCheck {
   url: string | null;
   /**
    * What `checkLogTail` reads its log by: on GitHub the id of the GitHub Actions job a check run
-   * of a commit is (the check run's id), on GitLab the job's id. Absent when the client can read
-   * no log of it: a commit status, a check run of another app than GitHub Actions, a check of a
-   * pull request on GitHub.
+   * of a commit is (the check run's id), on GitLab the job's id, on Gitea the run, the job and the
+   * commit of a commit status of Gitea Actions, as its link gives them. Absent when the client can
+   * read no log of it: a commit status on GitHub, or on Gitea one of another CI service, a check
+   * run of another app than GitHub Actions, a check of a pull request on GitHub.
    */
   logRef?: string;
 }
@@ -258,16 +259,19 @@ export interface CodeHost {
   /**
    * The checks of commit `sha` of `repo` as they are now, as for a change request's head: on
    * GitHub its check runs (the latest of each name) and commit statuses (the latest of each
-   * context), on GitLab the jobs of its latest pipeline. Empty when it has none.
+   * context), on GitLab the jobs of its latest pipeline, on Gitea its commit statuses (the latest
+   * of each context). Empty when it has none.
    */
   commitChecks(repo: string, sha: string): Promise<HostCheck[]>;
   /**
    * The end of the log of `check`, a check of a commit of `repo` as `commitChecks` gave it, as
    * `logTail` keeps it: on GitHub the log of its GitHub Actions job
    * (`GET /repos/{repo}/actions/jobs/{id}/logs`), on GitLab its job's trace
-   * (`GET /projects/:id/jobs/:id/trace`). null when the check has no log the client can read (no
-   * `logRef`) or its log is empty. A failure to read it (no access, a log expired or deleted, the
-   * network, gh or glab) is an error, as for every call.
+   * (`GET /projects/:id/jobs/:id/trace`), on Gitea the log of its Gitea Actions job
+   * (`GET /repos/{owner}/{repo}/actions/jobs/{id}/logs`). null when the check has no log the
+   * client can read (no `logRef`) or its log is empty. A failure to read it (no access, a log
+   * expired or deleted, the network, gh or glab) is an error, as for every call; on Gitea, where
+   * the endpoints and the links to jobs differ from version to version, null instead.
    */
   checkLogTail(repo: string, check: HostCheck): Promise<string | null>;
   /**

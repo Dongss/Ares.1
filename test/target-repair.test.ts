@@ -656,8 +656,9 @@ describe('the requirement to fix a target branch', () => {
       expect([r.category, r.size, r.risk]).toEqual(['bug', 'S', 'low']);
       expect(all).toContain(ci.commit);
       expect(r.why).toContain('平台上的 CI 检查');
-      expect(r.why).toContain(
-        '这是代码平台（GitHub 或 GitLab）上跑的 CI 失败了，不是本机的哪条命令失败了',
+      expect(r.why).toContain('这是代码平台上跑的 CI 失败了，不是本机的哪条命令失败了');
+      expect(r.evidence).toContain(
+        '这些检查跑在代码平台上，结论和日志是平台给出的，不是在本机跑出来的',
       );
       expect(r.evidence).toContain('失败的 CI 检查：build, test');
       expect(r.what).toContain(`它们在提交 ${ci.commit} 上的结论、链接和日志末尾`);
@@ -682,7 +683,7 @@ describe('the requirement to fix a target branch', () => {
       expect(r.title).toBe('Fix the target branch: CI fails on c0ffee01 (build, test)');
       expect(r.why).toContain('CI checks on the code host');
       expect(r.why).toContain(
-        'It is the CI on the code host (GitHub or GitLab) that fails, not a command on this machine.',
+        'It is the CI on the code host that fails, not a command on this machine.',
       );
       expect(r.evidence).toContain('Failed CI checks: build, test');
       expect(r.what).toContain(
@@ -703,6 +704,34 @@ describe('the requirement to fix a target branch', () => {
       expect(silent).toContain('see the CI page of that commit on the code host');
       expect(silent).not.toContain('```');
       expect(silent).not.toMatch(HAN);
+    });
+
+    it('names the code host the checks ran on when the time broken says, Gitea included', () => {
+      const failed = { name: 'test', url: null, conclusion: 'FAILURE' };
+      for (const [platform, host] of [
+        ['github', 'GitHub'],
+        ['gitlab', 'GitLab'],
+        ['gitea', 'Gitea'],
+      ] as const) {
+        const on = { ...ci, platform, checks: [failed] };
+        const r = targetRepairRequirement(on, at);
+        expect(r.why, platform).toContain(
+          `这是 ${host} 上跑的 CI 失败了，不是本机的哪条命令失败了`,
+        );
+        expect(r.evidence, platform).toContain(
+          `这些检查跑在 ${host} 上，结论和日志是平台给出的，不是在本机跑出来的`,
+        );
+        setLang('en');
+        const en = targetRepairRequirement(on, at);
+        expect(en.why, platform).toContain(
+          `It is the CI on ${host} that fails, not a command on this machine.`,
+        );
+        expect(en.evidence, platform).toContain(
+          `These checks run on ${host}, which gave their conclusions and logs: they did not run on this machine`,
+        );
+        expect(text(en), platform).not.toMatch(HAN);
+        setLang('zh');
+      }
     });
 
     it('says to look on the code host when it gave nothing of them', () => {

@@ -40,10 +40,10 @@
   - `issues_repo`：必填，仓库在 Gitea 上的 `owner/name`，也就是仓库链接 `<url>/` 后面那一段（`owner` 是用户名或组织名）。Master 不从本地仓库的 remote 推断。少了它或格式不对时 `config.yaml` 校验不通过。
   - `template`、`scout`、`auto_accept`、`auto_merge`、`daily_budget_usd`、`max_run_attempts`：含义、默认值和校验都和 `github.repos` 里的同名字段一样（几种来源用同一份格式定义）；模板也一样先在数据目录的 `workflows/` 里找，再在仓库自带的 `.ares1/workflows/` 里找。
   - `push`：默认 `false`。`true` 时合并后把目标分支推送到 Gitea，每轮检查时先从 Gitea 拉取目标分支，规则和 [「拉取 GitHub 上的新提交」](github.md#拉取-github-上的新提交) 一样（包括分叉时自动合并、交给 Run 合并）。`false` 时只合并到本地目标分支，也不拉取，issue 照样关闭并注明。
-  - `deliver`：只能是 `push`（默认），合并阶段把 Run 合并进本地目标分支，`push: true` 时之后推送目标分支。Gitea 上的 PR 还不支持：写 `pr` 时这个仓库停用（见下面「和 GitHub 不一样的地方」里的「还不支持 PR 和 CI」）。
-  - `watch_ci`：只能是 `false`（默认）。Gitea 上的 CI 还不支持：写 `true` 时这个仓库停用。
+  - `deliver`：只能是 `push`（默认），合并阶段把 Run 合并进本地目标分支，`push: true` 时之后推送目标分支。Gitea 上的 PR 还不支持：写 `pr` 时这个仓库停用（见下面「和 GitHub 不一样的地方」里的「还不支持 PR」）。
+  - `watch_ci`：默认 `false`。`true` 时目标分支在 Gitea 上的 CI（提交上的 commit status，Gitea Actions 的任务也在其中）失败也记为目标分支本身坏了（`phase` 为 `ci`），CI 在更新的提交上通过时记为修好，见下面的「目标分支在 Gitea 上的 CI」。要求 `push: true`，没开时不起作用，加载配置时给一条警告。
 
-`config.yaml` 校验不通过时，整个文件不生效：Master 运行中改坏的，继续用上一份有效的配置，事件列表里记一条 `config.reload_failed`，看板「配置」页写明原因；启动时就不通过的，Master 打印原因后退出。某个仓库配置有误（比如模板不存在、侦察用的 Agent 或后备 Agent 不存在、没启用或 CLI 不能只读运行，或者写了 `deliver: pr`、`watch_ci: true`）时只停用这个仓库，看板「配置」页在 `config.yaml#gitea.repos.<仓库名>` 下写明原因，别的仓库照常工作。
+`config.yaml` 校验不通过时，整个文件不生效：Master 运行中改坏的，继续用上一份有效的配置，事件列表里记一条 `config.reload_failed`，看板「配置」页写明原因；启动时就不通过的，Master 打印原因后退出。某个仓库配置有误（比如模板不存在、侦察用的 Agent 或后备 Agent 不存在、没启用或 CLI 不能只读运行，或者写了 `deliver: pr`）时只停用这个仓库，看板「配置」页在 `config.yaml#gitea.repos.<仓库名>` 下写明原因，别的仓库照常工作。
 
 ### 一个仓库只能有一种需求来源
 
@@ -60,10 +60,10 @@ Gitea 1.20 起（Forgejo 和 Codeberg 也一样）生成令牌时按类别选权
 | 类别 | 选 | 用来 |
 | --- | --- | --- |
 | issue | 读写（`write:issue`） | 读 issue 和评论，建 issue（侦察提案、迭代、修复需求），改标签和正文，写评论，关闭 issue，建和改仓库的 `ares1:*` 标签（Gitea 把标签算在 issue 这一类里） |
-| repository | 读写（`write:repository`）；`push: false` 的仓库只读（`read:repository`）就够 | 查作者在仓库里的权限（判断受不受信任），`push: true` 时拉取和推送目标分支 |
+| repository | 读写（`write:repository`）；`push: false` 的仓库只读（`read:repository`）就够 | 查作者在仓库里的权限（判断受不受信任），`push: true` 时拉取和推送目标分支、读目标分支上的 commit status 和 Gitea Actions 任务的日志（见下面的「目标分支在 Gitea 上的 CI」） |
 | user | 只读（`read:user`） | 没写 `gitea.account` 时查令牌属于哪个账号；写了可以不选 |
 
-更早版本的 Gitea 权限范围不是这样分的，选上能读写仓库和 issue、能读账号信息的范围即可。生成页面上有「仅公开」（public only）一类的选项时，仓库是私有的就别勾。
+更早版本的 Gitea 权限范围不是这样分的，选上能读写仓库和 issue、能读账号信息的范围即可。生成页面上有「仅公开」（public only）一类的选项时，仓库是私有的就别勾。开了 `watch_ci` 时，生成页面上 commit status 或 Actions 要是单独成一类，也给它们读权限，不然读不到 CI 或失败任务的日志。
 
 #### 账号要哪些权限
 
@@ -71,6 +71,7 @@ Gitea 1.20 起（Forgejo 和 Codeberg 也一样）生成令牌时按类别选权
 
 - **是这个仓库的管理员**（admin）：仓库所有者，或者以管理员身份加入的协作者；组织的仓库是组织的所有者，或者在对这个仓库有管理员权限的团队里。Gitea 只让仓库管理员查别人在仓库里的权限，Master 判断 issue 和评论的作者受不受信任靠的就是它（见下面的「受信任的作者」）；只有写权限的账号一读到别人写的 issue 或评论，这一轮就报错（HTTP 403）。
 - **能推送目标分支**（`push: true`）：管理员本来就能推送；目标分支设了保护规则、只允许名单里的人推送时，要把这个账号加进「推送白名单」。Master 不强制推送目标分支。
+- **能看仓库的 Actions**（开了 `watch_ci`、想在修复需求里附上失败任务的日志时）：管理员本来就能看；仓库关了 Actions 时读不到日志，只附检查的链接。
 
 推送被拒、令牌无效或没有权限时，处理见下面的「出错时」。
 
@@ -106,9 +107,10 @@ Agent（编码、评审、验收、需求评估、侦察）和准备命令、检
 
 - **没有命令行工具**：GitHub 靠 gh、GitLab 靠 glab 的登录，Gitea 靠 REST API 和环境变量里的令牌，本机不用装别的程序。推送和拉取走 `https://`（或 `url` 写的 `http://`）地址加令牌，不用 SSH 密钥，也不看本机仓库的 `origin` 指向哪里。
 - **关成「不做」靠标签**：Gitea 关闭 issue 时不带原因，和 GitLab 一样用 `ares1:not-planned` 标签区分。Master 自己把 issue 关成不做时（多次失败后放弃、迭代被关掉时随之不做的子 issue、不再需要的修复需求等）先加上这个标签再关闭，以完成关闭时去掉它；读 issue 时有这个标签的算关成不做，没有的一律算完成。所以你不做某个提案时，先在 issue 右侧给它加上 `ares1:not-planned` 标签，写一条评论说明理由，再关闭。只关闭不加标签的提案，侦察会当成已经做完的需求；迭代的子 issue 只关闭不加标签，会被当作完成，依赖它的子 issue 随之开工。迭代 issue 本身被关掉，不管有没有这个标签，都算人关掉了迭代。
-- **还不支持 PR 和 CI**：Gitea 仓库只能直接推送目标分支交付（`deliver: push`），也不读目标分支在 Gitea 上的 CI。写了 `deliver: pr` 或 `watch_ci: true` 的仓库停用，看板「配置」页在 `config.yaml#gitea.repos.<仓库名>` 下写明「Gitea 上的 PR 还不支持」「Gitea 上的 CI 还不支持」，改回去之前这个仓库没有 Run 和侦察。所以目标分支在 Gitea 上的 CI 失败不会记成目标分支坏了，「目标分支本身坏了」只靠本机在基线提交上复核失败的命令（见 [「目标分支本身坏了时」](runs.md#目标分支本身坏了时)）。
+- **还不支持 PR**：Gitea 仓库只能直接推送目标分支交付（`deliver: push`）。写了 `deliver: pr` 的仓库停用，看板「配置」页在 `config.yaml#gitea.repos.<仓库名>` 下写明「Gitea 上的 PR 还不支持」，改回去之前这个仓库没有 Run 和侦察。
+- **CI 是 commit status**：Gitea 没有 GitHub 的 check run，也没有 GitLab 的流水线接口，目标分支的 CI 读的是提交上的 commit status，Gitea Actions 的每个任务和外部 CI 报上来的都在里面；失败任务的日志能读到才附上，读不到不报错（见下面的「目标分支在 Gitea 上的 CI」）。
 - **链接和编号**：issue 的编号是它在仓库里的编号（链接里的那个），链接是 `<url>/<owner>/<name>/issues/<编号>`；评论、迭代计划里的 `#N` 照样指向同一个仓库里的 issue。看板上「新建 issue」打开 Gitea 的新建页面，不能预先填好标签，要你自己选上 `ares1:ready`；Gitea 的 issue 列表的链接只能按标签的 id 筛选，所以仓库卡片上没有「待审提案」链接，只有「全部 issue」，`ares1:proposal` 的要在 Gitea 上点标签筛出来。
-- **事件和通知**：事件类型和 GitHub 的一样（`github.error`、`github.pushed`、`github.pulled`、`github.diverged` 等，以及 `scout.completed`、`issue.auto_accepted`、`iteration.*`），Gitea 仓库的事件数据里多一个 `platform: 'gitea'`。事件页、Run 详情页和通知都说 Gitea，比如「Gitea 访问失败」「没能拉取 Gitea 上的新提交」，「有提案等你决定」让你去 Gitea 上采纳或关闭；通知的种类不变。Gitea 访问失败和 GitHub、GitLab 的分开去重：各有各的「一串连续失败」（见 [「通知」](notify.md#通知)）。
+- **事件和通知**：事件类型和 GitHub 的一样（`github.error`、`github.pushed`、`github.pulled`、`github.diverged` 等，以及 `scout.completed`、`issue.auto_accepted`、`iteration.*`），Gitea 仓库的事件数据里多一个 `platform: 'gitea'`。事件页、Run 详情页和通知都说 Gitea，比如「Gitea 访问失败」「没能拉取 Gitea 上的新提交」「目标分支在 Gitea 上的 CI 没通过」，「有提案等你决定」让你去 Gitea 上采纳或关闭；通知的种类不变。Gitea 访问失败和 GitHub、GitLab 的分开去重：各有各的「一串连续失败」（见 [「通知」](notify.md#通知)）。
 - **侦察**：提示词里列的是 Gitea 上已有的 issue（被关成不做的按 `ares1:not-planned` 标签找），说的也是 Gitea issue；建出的提案 issue、迭代 issue 和 GitHub 上的格式相同。
 
 ### 出错时
@@ -117,7 +119,18 @@ Agent（编码、评审、验收、需求评估、侦察）和准备命令、检
 
 ### 目标分支坏了时的修复需求
 
-和 GitHub 一样（见 [「目标分支坏了时的修复需求」](github.md#目标分支坏了时的修复需求)），目标分支本身坏了（记下 `repo.target_broken`）后，Master 在 `issues_repo` 这个仓库里开一条修复目标分支的 issue，交给 Agent 去修：什么时候建、同一次坏只建一条、标题和正文、打码、修复 Run 排在前面、修好后复查、被别的方式修好时关掉它（关成不做，加上 `ares1:not-planned`），都和 GitHub 上的一样。Gitea 仓库不读 CI，所以只有本机的准备命令或检查命令在目标分支上失败这一种（`phase` 是 `setup` 或 `verify`）。不做就关闭，同时加上 `ares1:not-planned`（见上面的「和 GitHub 不一样的地方」）。`repo.target_repair_filed` 和 `repo.target_repair_closed` 的 `source` 是 `gitea`，另外多一个 `platform: 'gitea'`；`issue` 的 `number` 是仓库里的编号。
+和 GitHub 一样（见 [「目标分支坏了时的修复需求」](github.md#目标分支坏了时的修复需求)），目标分支本身坏了（记下 `repo.target_broken`）后，Master 在 `issues_repo` 这个仓库里开一条修复目标分支的 issue，交给 Agent 去修：什么时候建、同一次坏只建一条、标题和正文、打码、修复 Run 排在前面、修好后复查、被别的方式修好时关掉它（关成不做，加上 `ares1:not-planned`），都和 GitHub 上的一样。开了 `watch_ci` 的仓库，目标分支在 Gitea 上的 CI 失败也算坏了（`phase` 是 `ci`），这时标题是「修复目标分支：CI 在 <短提交号> 上失败（<检查名>）」，正文写明这是 Gitea 上跑的 CI 失败了、不是本机的哪条命令失败了，列出失败的检查、它们的结论（比如 `FAILURE`）、链接，以及读得到的 Gitea Actions 任务的日志末尾，其余和 GitHub 上 CI 坏了时的一样。不做就关闭，同时加上 `ares1:not-planned`（见上面的「和 GitHub 不一样的地方」）。`repo.target_repair_filed` 和 `repo.target_repair_closed` 的 `source` 是 `gitea`，另外多一个 `platform: 'gitea'`；`issue` 的 `number` 是仓库里的编号。
+
+### 目标分支在 Gitea 上的 CI
+
+和 GitHub 一样（见 [「目标分支在 GitHub 上的 CI」](github.md#目标分支在-github-上的-ci)），`push: true` 的仓库，Master 每轮检查都读一次目标分支在 Gitea 上的 CI，工作开关关着时也读：
+
+- **读哪个提交**：这一轮从 `issues_repo` 这个仓库拉取时目标分支指向的提交，这一轮推送了的就是刚推送上去的提交；这一轮没有拉取也没有推送（有 Run 正在合并、拉取失败了、Gitea 上还没有这个分支）时不读。`push: false` 的仓库不读。
+- **读哪些接口**：用令牌按页读这个提交的 commit status（`GET /api/v1/repos/<owner>/<name>/commits/<提交>/status`），Gitea 给的就是每个 context 最近的一条，Master 也只按每个 context 最近的一条算。Gitea Actions 的每个任务（job）都在提交上记一条 commit status，Woodpecker、Drone 这类外部 CI 报上来的也是，都算进来。检查的名称是 context（Gitea Actions 写成「<工作流> / <任务> (<事件>)」，没写 context 的是 `default`）；`failure`、`error` 算失败，`success`、`warning`、`skipped` 算通过，`pending`、`running` 算还在跑，Gitea 新加、Master 不认识的状态不算；结论记状态的大写写法，比如 `FAILURE`。链接是 status 的 `target_url`，Gitea Actions 给的是相对地址，Master 按 `gitea.url` 补成完整的地址。这个提交没有 commit status 时就是没有检查。
+- **CI 坏了时附上日志**：开了 `watch_ci`、CI 读成失败要记成目标分支坏了时，Master 再读失败的 Gitea Actions 任务的日志末尾附进修复需求，因为修复 Run 的 Agent 拿不到令牌，自己读不了。只读链接指向这个仓库里 Gitea Actions 任务（`<url>/<owner>/<name>/actions/runs/<运行>/jobs/<任务>`）的检查：先读这个任务（`GET /api/v1/repos/<owner>/<name>/actions/jobs/<任务>`），确认它属于链接里的那次运行、跑的是这个提交、任务名和 context 里写的一样，再读它的日志（`…/actions/jobs/<任务>/logs`），去掉每行开头的时间，取末尾，取多少、几个检查怎么分和 GitHub 的一样。这两个接口是较新的 Gitea 才有的：较旧的 Gitea 在链接里写的是运行和任务的序号而不是 id，Forgejo 也未必有这两个接口。对不上、接口不存在（404）、没有权限或者读失败，都只是不附日志，不报错也不警告，修复需求里照样有检查的链接，日志到链接里去看。外部 CI 报上来的检查不读日志。
+- **要什么权限**：见上面的「令牌和权限」：令牌能读这个仓库就能读 commit status，读日志还要账号能看仓库的 Actions。
+- **汇总、记事件、打码、出错时、看板和 API**：和 GitHub 的一样。`repo.target_ci` 的数据里多一个 `platform: 'gitea'`，「事件」页说 Gitea；读不到时警告「没能读到 <仓库> 的目标分支在 Gitea 上的 CI」，不记 `github.error`，Gitea 一侧的这一轮检查照常。「仓库」页的卡片显示「目标分支的 CI」，`GET /api/repos` 的 `targetCi` 也给出 Gitea 仓库的。
+- **`watch_ci`**：和 GitHub 的一样（见 [「目标分支在 GitHub 上的 CI」](github.md#目标分支在-github-上的-ci)里的 `watch_ci`）。`gitea.repos.<name>.watch_ci: true` 的仓库，CI 读成 `failed` 时还记为目标分支本身坏了（`repo.target_broken`，`phase` 为 `ci`，`platform` 为 `gitea`，`command` 是失败检查的名称，`outputTail` 是每个检查的结论和链接，以及读得到的日志末尾）：这个仓库排队的 Run 停下来等，通知「目标分支在 Gitea 上的 CI 没通过」，Master 在 `issues_repo` 里开一条修复 issue（见上面的「目标分支坏了时的修复需求」）；CI 在更新的头提交上读成 `passed` 时记为修好（`repo.target_fixed`），等着的 Run 接着做。同一个提交上重跑通过不算，`pending` 和没有检查时什么也不做。默认关着，免得 CI 偶发失败的仓库被卡住；要求 `push: true`，没开时不起作用，加载配置时给一条警告。Gitea 仓库的设置表单只读，在 `config.yaml` 里开关。细节见 [「平台上的 CI 失败时」](runs.md#平台上的-ci-失败时)。没开 `watch_ci` 时只记 `repo.target_ci`，不改「目标分支本身坏了」的判定。
 
 ### 看板
 

@@ -228,8 +228,12 @@ export const GiteaRepoSchema = z.strictObject({
    */
   deliver: z.enum(['push', 'pr']).default(REPO_SOURCE_DEFAULTS.deliver),
   /**
-   * The CI Gitea runs on the target branch counted as a check of the branch, as on GitHub. Not
-   * supported yet, so loading refuses `watch_ci: true` and the entry is disabled until it is off.
+   * The CI on Gitea of the target branch's head commit, its commit statuses (Gitea Actions' jobs
+   * and those other CI services report), counts as a check of the branch itself: when it fails,
+   * the target branch is broken (phase ci), so the repo's queued Runs wait and a requirement to
+   * fix it is filed, as when a command failed on it here; when it passes on a newer commit, the
+   * branch is fixed. Off by default, so that a repo whose CI fails now and then is not held up.
+   * Needs push: true: the Master follows the CI of repos with push only (`targetCiPlatform`).
    */
   watch_ci: z.boolean().default(REPO_SOURCE_DEFAULTS.watch_ci),
 });

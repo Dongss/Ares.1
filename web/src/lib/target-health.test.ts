@@ -352,7 +352,9 @@ describe('the texts of a target branch broken by its CI on the code host (phase 
     // Both kinds: each told apart.
     const mixed = brokenReposNote([byCommand, byCi]);
     expect(mixed).toContain('有的是准备命令或检查命令在目标分支上本身就失败');
-    expect(mixed).toContain('有的是开了 watch_ci 的仓库在平台（GitHub 或 GitLab）上的 CI 没通过');
+    expect(mixed).toContain(
+      '有的是开了 watch_ci 的仓库在平台（GitHub、GitLab 或 Gitea）上的 CI 没通过',
+    );
     // Only commands: as before.
     expect(brokenReposNote([byCommand])).toMatch(/^这些命令在目标分支上本身就失败/);
   });
