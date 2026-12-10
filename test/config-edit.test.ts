@@ -641,9 +641,19 @@ describe('RepoSourceInputSchema', () => {
         watch_ci: false,
       }).success,
     ).toBe(true);
+    // The Master reads Gitea's CI, so watch_ci takes either value.
+    expect(
+      RepoSourceInputSchema.safeParse({
+        platform: 'gitea',
+        issues_repo: 'org/app',
+        template: 'self-dev',
+        push: true,
+        watch_ci: true,
+      }).success,
+    ).toBe(true);
   });
 
-  it("refuses Gitea's pull requests and CI, which loading does not take yet", () => {
+  it("refuses Gitea's pull requests, which loading does not take yet", () => {
     const issue = (body: object) =>
       RepoSourceInputSchema.safeParse({
         platform: 'gitea',
@@ -655,10 +665,8 @@ describe('RepoSourceInputSchema', () => {
       path: ['deliver'],
       message: 'Gitea 上的 PR 还不支持，deliver 现在只能是 push',
     });
-    expect(issue({ watch_ci: true })).toMatchObject({
-      path: ['watch_ci'],
-      message: 'Gitea 上的 CI 还不支持，watch_ci 现在只能是 false',
-    });
+    expect(issue({ watch_ci: true })).toBeUndefined();
+    expect(issue({ watch_ci: 'yes' })?.path).toEqual(['watch_ci']);
     // Nor GitLab's word for it, nor a local backlog's remote.
     expect(issue({ deliver: 'mr' })?.path).toEqual(['deliver']);
     expect(refused({ platform: 'gitea', issues_repo: 'o/a', template: 'a', remote: 'x' })).toBe(
@@ -670,9 +678,6 @@ describe('RepoSourceInputSchema', () => {
     setLang('en');
     expect(issue({ deliver: 'pr' })?.message).toBe(
       "Gitea's pull requests are not supported yet; deliver can only be push for now",
-    );
-    expect(issue({ watch_ci: true })?.message).toBe(
-      "Gitea's CI is not supported yet; watch_ci can only be false for now",
     );
   });
 
@@ -858,6 +863,26 @@ gitea:
     for (const comment of ['# my Master', '# issues on GitHub', '# my Gitea', '# Codeberg']) {
       expect(text).toContain(comment);
     }
+
+    // watch_ci, which the Master reads Gitea's CI for, is saved and in effect.
+    expect(
+      save('app', {
+        platform: 'gitea',
+        issues_repo: 'org/app',
+        template: 'dev',
+        push: true,
+        watch_ci: true,
+      }),
+    ).toBe(true);
+    expect(watcher.current.master.gitea?.repos.app?.watch_ci).toBe(true);
+    expect(Object.keys(watcher.current.errors).filter((key) => key.endsWith('.app'))).toEqual([]);
+    expect(raw(readFileSync(paths.configFile, 'utf8')).gitea?.repos?.app).toEqual({
+      issues_repo: 'org/app',
+      template: 'dev',
+      push: true,
+      watch_ci: true,
+    });
+    expect(readFileSync(paths.configFile, 'utf8')).toContain('# Codeberg');
   });
 
   it('makes config.yaml when there is none, and keeps the permissions of one there', () => {

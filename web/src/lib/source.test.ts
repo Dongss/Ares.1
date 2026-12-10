@@ -327,7 +327,7 @@ describe('Gitea in the source form', () => {
   const codeberg = { enabled: true, host: 'https://codeberg.org', tokenEnv: 'MY_GITEA_PAT' };
   const noSection = { enabled: false, host: null, tokenEnv: null };
 
-  it('is a platform of its own, with issues_repo required and no deliver nor watch_ci', () => {
+  it('is a platform of its own, with issues_repo required, watch_ci and no deliver', () => {
     expect(SOURCE_PLATFORMS).toEqual(['github', 'gitlab', 'gitea', 'backlog', 'none']);
     expect(sourcePlatformLabel('gitea')).toBe('Gitea');
     expect(sourcePlatformHint('gitea')).toBe(
@@ -336,7 +336,7 @@ describe('Gitea in the source form', () => {
     expect(sourcePlatformFields('gitea')).toEqual({
       issuesRepo: 'required',
       deliver: false,
-      watchCi: false,
+      watchCi: true,
     });
     expect(sourcePlatformFields('github')).toEqual({
       issuesRepo: 'optional',
@@ -368,7 +368,7 @@ describe('Gitea in the source form', () => {
     );
   });
 
-  it("starts from the repo's Gitea entry, and sends it back without deliver and watch_ci", () => {
+  it("starts from the repo's Gitea entry, and sends it back with watch_ci but no deliver", () => {
     expect(sourceFormInit(giteaView(), 'app')).toMatchObject({
       platform: 'gitea',
       issuesRepo: 'org/app',
@@ -394,13 +394,21 @@ describe('Gitea in the source form', () => {
       daily_budget_usd: 12.5,
       push: true,
     });
-    // An entry asking for what Gitea does not support yet is saved without it.
+    // watch_ci, which the Master reads Gitea's CI for, is kept: saving the form leaves it on.
+    const watching = sourceFormInit(giteaView('push', true), 'app');
+    expect(watching.watchCi).toBe(true);
+    expect(sourceRequest(watching)).toMatchObject({
+      platform: 'gitea',
+      push: true,
+      watch_ci: true,
+    });
+    // An entry asking for deliver: pr, which Gitea does not support yet, is saved without it.
     const unsupported = sourceFormInit(giteaView('pr', true), 'app');
     expect(unsupported).toMatchObject({ byRequest: true, watchCi: true });
     const sent = sourceRequest(unsupported);
     expect(sent).not.toHaveProperty('deliver');
-    expect(sent).not.toHaveProperty('watch_ci');
-    // Nor anything carried over from another platform but push and issues_repo.
+    expect(sent).toMatchObject({ watch_ci: true });
+    // Nor anything carried over from another platform but push, watch_ci and issues_repo.
     expect(
       sourceRequest(
         form({
@@ -418,6 +426,7 @@ describe('Gitea in the source form', () => {
       template: 'dev',
       scout: null,
       push: true,
+      watch_ci: true,
     });
     expect(sourceRequest(form({ platform: 'gitea', issuesRepo: 'org/app' }))).toEqual({
       platform: 'gitea',
@@ -425,9 +434,27 @@ describe('Gitea in the source form', () => {
       template: 'dev',
       scout: null,
     });
-    // A Gitea repo reads no remotes, and watch_ci says nothing there.
+    // A Gitea repo reads no remotes.
     expect(sourceReadsRemotes(form({ platform: 'gitea', push: true }))).toBe(false);
-    expect(watchCiNote(form({ platform: 'gitea', watchCi: true }))).toBeNull();
+  });
+
+  it('says watch_ci on Gitea takes effect only with push', () => {
+    expect(watchCiNote(form({ platform: 'gitea', watchCi: true }))).toBe(
+      '要开 push 才起作用：Master 只读开了 push 的仓库在 Gitea 上的 CI',
+    );
+    expect(watchCiNote(form({ platform: 'gitea', watchCi: true, push: true }))).toBeNull();
+    expect(watchCiNote(form({ platform: 'gitea', watchCi: false }))).toBeNull();
+    // Not a problem: the Master takes it, warning only.
+    expect(
+      sourceFormProblems(
+        form({ platform: 'gitea', issuesRepo: 'org/app', watchCi: true }),
+        scoutAgentOptions(view()),
+      ),
+    ).toEqual([]);
+    setLang('en');
+    expect(watchCiNote(form({ platform: 'gitea', watchCi: true }))).toBe(
+      'Takes effect only with push: the Master reads the CI on Gitea of repos with push only',
+    );
   });
 
   it('tells Gitea without issues_repo, or without its section in config.yaml', () => {
@@ -465,22 +492,22 @@ describe('Gitea in the source form', () => {
     expect(giteaSectionMissing(noSection)).toBe(true);
     expect(giteaSectionNote(undefined)).toBeNull();
     expect(giteaSectionNote(codeberg)).toBe(
-      'issue 在 Gitea（codeberg.org） 上（config.yaml 的 gitea.url），Master 从环境变量 MY_GITEA_PAT 读 API 令牌（gitea.token_env）。Gitea 上的 PR 和 CI 还不支持：deliver 只能是 push，没有 watch_ci。',
+      'issue 在 Gitea（codeberg.org） 上（config.yaml 的 gitea.url），Master 从环境变量 MY_GITEA_PAT 读 API 令牌（gitea.token_env）。Gitea 上的 PR 还不支持：deliver 只能是 push。',
     );
     expect(giteaSectionNote(noSection)).toBe(
       'config.yaml 里还没有 gitea 段：先在 config.yaml 里写上 gitea.url（Gitea 或 Forgejo 的地址，如 https://codeberg.org）和 gitea.token_env（Master 从哪个环境变量读 API 令牌，默认 GITEA_TOKEN），保存后再来这里选 Gitea。',
     );
   });
 
-  it('says an entry asking for deliver: pr or watch_ci is not in effect', () => {
+  it('says an entry asking for deliver: pr is not in effect', () => {
     expect(giteaUnsupportedNote(null)).toBeNull();
     expect(giteaUnsupportedNote(giteaView().repoSources.app ?? null)).toBeNull();
-    expect(giteaUnsupportedNote(giteaView('pr', true).repoSources.app ?? null)).toBe(
-      'config.yaml 里这个仓库写着 deliver: pr、watch_ci: true，Gitea 还不支持，所以它的 Gitea 设置现在不生效。按 Gitea 保存后改回 deliver: push、关掉 watch_ci，设置就生效了。',
-    );
-    expect(giteaUnsupportedNote(giteaView('push', true).repoSources.app ?? null)).toContain(
-      '写着 watch_ci: true，',
-    );
+    const note =
+      'config.yaml 里这个仓库写着 deliver: pr，Gitea 还不支持，所以它的 Gitea 设置现在不生效。按 Gitea 保存后改回 deliver: push，设置就生效了。';
+    expect(giteaUnsupportedNote(giteaView('pr').repoSources.app ?? null)).toBe(note);
+    expect(giteaUnsupportedNote(giteaView('pr', true).repoSources.app ?? null)).toBe(note);
+    // watch_ci is in effect on Gitea: nothing to tell.
+    expect(giteaUnsupportedNote(giteaView('push', true).repoSources.app ?? null)).toBeNull();
     // A GitHub repo delivering through pull requests is fine.
     const github = view({
       repoSources: {
@@ -505,10 +532,10 @@ describe('Gitea in the source form', () => {
       ...sourceFormProblems(form({ platform: 'gitea', issuesRepo: '' }), [], [], noSection),
     ];
     expect(texts).toContain(
-      "The issues are on Gitea (codeberg.org) (gitea.url in config.yaml), and the Master reads the API token from the environment variable MY_GITEA_PAT (gitea.token_env). Gitea's pull requests and CI are not supported yet: deliver is push only, and there is no watch_ci.",
+      "The issues are on Gitea (codeberg.org) (gitea.url in config.yaml), and the Master reads the API token from the environment variable MY_GITEA_PAT (gitea.token_env). Gitea's pull requests are not supported yet: deliver is push only.",
     );
     expect(texts).toContain(
-      'config.yaml gives this repo deliver: pr, watch_ci: true, which Gitea does not support yet, so its Gitea settings are not in effect. Saving it for Gitea puts deliver back to push and turns watch_ci off, and the settings take effect.',
+      'config.yaml gives this repo deliver: pr, which Gitea does not support yet, so its Gitea settings are not in effect. Saving it for Gitea puts deliver back to push, and the settings take effect.',
     );
     expect(texts).toContain("Gitea needs issues_repo (the repo's path, such as owner/name)");
     for (const text of texts) {
@@ -640,8 +667,8 @@ describe('the request the source form sends', () => {
     });
   });
 
-  it("sends watch_ci for GitHub and GitLab only, and only when it is not the default's", () => {
-    for (const platform of ['github', 'gitlab'] as const) {
+  it("sends watch_ci for the code hosts only, and only when it is not the default's", () => {
+    for (const platform of ['github', 'gitlab', 'gitea'] as const) {
       const on = form({ platform, issuesRepo: 'grp/app', push: true, watchCi: true });
       expect(sourceRequest(on), platform).toMatchObject({ push: true, watch_ci: true });
       expect(sourceRequest({ ...on, watchCi: false }), platform).not.toHaveProperty('watch_ci');

@@ -182,12 +182,12 @@ API：
 | `push` | `push` | GitHub、GitLab、Gitea：合并后把目标分支推送到 GitHub、GitLab、Gitea；本地提案池：合并后推送到 git 远端，每轮先从它拉取、快进 |
 | `remote` | `remote` | 只有本地提案池有，勾上 `push` 才显示：本机仓库的 git 远端名（`git remote` 列出的），留空就是 `origin`。输入框可以从本机仓库现有的远端里选，下面列出每个远端的名字和地址 |
 | `deliver` | `deliver` | 只有 GitHub、GitLab 有；在 GitHub 上是 `push` 或 `pr`，在 GitLab 上是 `push` 或 `mr`。Gitea 没有这一项：Gitea 上的 PR 还不支持，只能是 `push`，不写进文件 |
-| `watch_ci` | `watch_ci` | 只有 GitHub、GitLab 有：目标分支在平台上的 CI 失败时记为目标分支本身坏了，排队的 Run 等它修好（见 [「平台上的 CI 失败时」](runs.md#平台上的-ci-失败时)）。要 `push` 才起作用，勾了它却没勾 `push` 时表单下面写明，但不拦保存（加载配置时只是警告）。Gitea 没有这一项：Gitea 上的 CI 还不支持 |
+| `watch_ci` | `watch_ci` | GitHub、GitLab、Gitea 有：目标分支在平台上的 CI 失败时记为目标分支本身坏了，排队的 Run 等它修好（见 [「平台上的 CI 失败时」](runs.md#平台上的-ci-失败时)）。要 `push` 才起作用，勾了它却没勾 `push` 时表单下面写明，但不拦保存（加载配置时只是警告） |
 
 - 只把和默认值不同的项写进文件（默认值：`auto_accept.max_risk: none`、`auto_accept.max_size: L`、`auto_merge: false`、`max_run_attempts: 3`、`scout.fallback_agents` 为空、`scout.auto: true`、`scout.interval_minutes: 0`、`scout.max_proposals: 5`、`push: false`、`deliver: push`、`watch_ci: false`、`remote: origin`），留空的数字和留空的 `remote` 也不写，`config.yaml` 保持简洁；效果和写上默认值一样。
 - 换平台时表单里填过的其他项都留着，换回来还在；只是保存时只带选定平台有的字段。
 - 本地提案池取消勾选 `push` 时 `remote` 输入框隐藏，条目里原来的 `remote` 照样写回文件，再勾上时还在；这时填的不是合法远端名的不写。
-- `config.yaml` 里的 Gitea 仓库写了 `deliver: pr` 或 `watch_ci: true`（Gitea 还不支持，这个仓库的 Gitea 设置不生效）时，选着 Gitea 的表单用提醒色写明这一点：按 Gitea 保存后这两项回到默认（`deliver: push`、关掉 `watch_ci`），仓库重新生效。
+- `config.yaml` 里的 Gitea 仓库写了 `deliver: pr`（Gitea 上的 PR 还不支持，这个仓库的 Gitea 设置不生效）时，选着 Gitea 的表单用提醒色写明这一点：按 Gitea 保存后改回默认的 `deliver: push`，仓库重新生效。`watch_ci` 照原样保留。
 - 有些问题在发出去之前就能看出来，表单上用提醒色逐条列出，并且「保存」按钮不能点：选了 GitLab 或 Gitea 却没填 `issues_repo`、选了 Gitea 而 `config.yaml` 还没有 `gitea` 一节、`deliver` 选了 `pr` / `mr` 却没勾 `push`、本地提案池勾了 `push` 而 `remote` 不是合法的 git 远端名（只能有英文字母、数字和 `.` `_` `-`，不能以 `-` 或 `.` 开头等，和 `config.yaml` 的校验一样）或者本机仓库没有这个远端（列出现有的远端；一个远端都没有时提示先 `git remote add`）、没有模板可选、已经设置的侦察 Agent 或后备 Agent 不能只读运行或已不存在、后备 Agent 就是侦察 Agent 本身。
 - 本机仓库的远端是表单打开时读的（`GET /api/repos/:id/remotes`，见下面的「API」）。在终端里加了远端之后点远端列表后面的「重新读取远端」，不用关掉表单。读不出来时（目录没了、git 出错）表单写明读不到，不拦保存，由 Master 保存时检查。
 - 保存成功后表单收起，仓库列表和配置都重新读取，「需求来源」一行显示新的来源。
@@ -216,7 +216,7 @@ API 是 `PUT /api/repos/:id/source`（`:id` 是仓库的 id 或名字），请�
   - 四种来源都有：`template`（必填）、`scout`、`auto_accept`、`auto_merge`、`max_run_attempts`、`daily_budget_usd`。`scout` 是 `{ agent, auto?, interval_minutes?, max_proposals? }`，传 `null` 或不传就是不侦察；`auto_accept` 是 `{ max_risk?, max_size?, max_per_day? }`。
   - `github` 另有 `issues_repo`（可选，`owner/name`）、`push`、`deliver`（`push` 或 `pr`）、`watch_ci`。
   - `gitlab` 另有 `issues_repo`（必填，`group/name` 或 `group/subgroup/name`）、`push`、`deliver`（`push` 或 `mr`）、`watch_ci`。
-  - `gitea` 另有 `issues_repo`（必填，`owner/name`）、`push`、`deliver`（只能是 `push`）、`watch_ci`（只能是 `false`）。Gitea 上的 PR 和 CI 还不支持，加载时会停用写了 `deliver: pr` 或 `watch_ci: true` 的仓库，所以这里直接拒绝，返回 400，免得存下一份不生效的配置。
+  - `gitea` 另有 `issues_repo`（必填，`owner/name`）、`push`、`deliver`（只能是 `push`）、`watch_ci`。Gitea 上的 PR 还不支持，加载时会停用写了 `deliver: pr` 的仓库，所以这里直接拒绝，返回 400，免得存下一份不生效的配置。
   - `backlog` 另有 `push`、`remote`（git 远端名，校验和 `config.yaml` 一样），没有 `issues_repo`、`deliver`、`watch_ci`。
   - `none` 只有 `platform`。
 - 每个字段的校验（取值范围、格式）和 `config.yaml` 里的一样，报错文字也一样。

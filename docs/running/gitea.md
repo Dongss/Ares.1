@@ -49,7 +49,7 @@
 
 同一个仓库名只能写在 `github.repos`、`gitlab.repos`、`gitea.repos`、`backlog.repos` 中的一处，否则几边都会侦察、采纳，同一个需求可能做两遍。Master 按 github → gitlab → gitea → backlog 的顺序检查：第一处照常工作，后出现的那一处报配置错误、整个不生效，看板「配置」页在它的键下（比如 `config.yaml#gitea.repos.<仓库名>`）写明仓库同时写在哪两处、哪一侧照常工作，想换来源就把它从前一处删掉。手动侦察、看板显示的需求来源也都按第一处。
 
-在看板「仓库」页的需求来源表单（或 API `PUT /api/repos/:id/source`，见 [「在看板上设置仓库的需求来源」](repo-setup.md#在看板上设置仓库的需求来源)）里换来源时，Master 先把仓库从其他几处删掉再写入选定的一处：换成 Gitea 时从 `github.repos`、`gitlab.repos`、`backlog.repos` 里删掉，从 Gitea 换成 GitHub、GitLab、本地提案池或「无」时从 `gitea.repos` 里删掉，不会出现重名。表单选 Gitea 时没有 `deliver` 和 `watch_ci` 两项（见下面的「还不支持 PR 和 CI」），API 也只收 `deliver: push`、`watch_ci: false`；`config.yaml` 里已经写了 `deliver: pr` 或 `watch_ci: true` 的 Gitea 仓库，表单写明它现在不生效，按 Gitea 保存后这两项回到默认，仓库重新生效。
+在看板「仓库」页的需求来源表单（或 API `PUT /api/repos/:id/source`，见 [「在看板上设置仓库的需求来源」](repo-setup.md#在看板上设置仓库的需求来源)）里换来源时，Master 先把仓库从其他几处删掉再写入选定的一处：换成 Gitea 时从 `github.repos`、`gitlab.repos`、`backlog.repos` 里删掉，从 Gitea 换成 GitHub、GitLab、本地提案池或「无」时从 `gitea.repos` 里删掉，不会出现重名。表单选 Gitea 时没有 `deliver` 一项（见下面「和 GitHub 不一样的地方」里的「还不支持 PR」），API 也只收 `deliver: push`；`config.yaml` 里已经写了 `deliver: pr` 的 Gitea 仓库，表单写明它现在不生效，按 Gitea 保存后改回 `deliver: push`，仓库重新生效。表单有 `watch_ci` 一项，和 GitHub、GitLab 的一样，要 `push` 才起作用（见下面的「目标分支在 Gitea 上的 CI」）。
 
 ### 令牌和权限
 
@@ -130,12 +130,12 @@ Agent（编码、评审、验收、需求评估、侦察）和准备命令、检
 - **CI 坏了时附上日志**：开了 `watch_ci`、CI 读成失败要记成目标分支坏了时，Master 再读失败的 Gitea Actions 任务的日志末尾附进修复需求，因为修复 Run 的 Agent 拿不到令牌，自己读不了。只读链接指向这个仓库里 Gitea Actions 任务（`<url>/<owner>/<name>/actions/runs/<运行>/jobs/<任务>`）的检查：先读这个任务（`GET /api/v1/repos/<owner>/<name>/actions/jobs/<任务>`），确认它属于链接里的那次运行、跑的是这个提交、任务名和 context 里写的一样，再读它的日志（`…/actions/jobs/<任务>/logs`），去掉每行开头的时间，取末尾，取多少、几个检查怎么分和 GitHub 的一样。这两个接口是较新的 Gitea 才有的：较旧的 Gitea 在链接里写的是运行和任务的序号而不是 id，Forgejo 也未必有这两个接口。对不上、接口不存在（404）、没有权限或者读失败，都只是不附日志，不报错也不警告，修复需求里照样有检查的链接，日志到链接里去看。外部 CI 报上来的检查不读日志。
 - **要什么权限**：见上面的「令牌和权限」：令牌能读这个仓库就能读 commit status，读日志还要账号能看仓库的 Actions。
 - **汇总、记事件、打码、出错时、看板和 API**：和 GitHub 的一样。`repo.target_ci` 的数据里多一个 `platform: 'gitea'`，「事件」页说 Gitea；读不到时警告「没能读到 <仓库> 的目标分支在 Gitea 上的 CI」，不记 `github.error`，Gitea 一侧的这一轮检查照常。「仓库」页的卡片显示「目标分支的 CI」，`GET /api/repos` 的 `targetCi` 也给出 Gitea 仓库的。
-- **`watch_ci`**：和 GitHub 的一样（见 [「目标分支在 GitHub 上的 CI」](github.md#目标分支在-github-上的-ci)里的 `watch_ci`）。`gitea.repos.<name>.watch_ci: true` 的仓库，CI 读成 `failed` 时还记为目标分支本身坏了（`repo.target_broken`，`phase` 为 `ci`，`platform` 为 `gitea`，`command` 是失败检查的名称，`outputTail` 是每个检查的结论和链接，以及读得到的日志末尾）：这个仓库排队的 Run 停下来等，通知「目标分支在 Gitea 上的 CI 没通过」，Master 在 `issues_repo` 里开一条修复 issue（见上面的「目标分支坏了时的修复需求」）；CI 在更新的头提交上读成 `passed` 时记为修好（`repo.target_fixed`），等着的 Run 接着做。同一个提交上重跑通过不算，`pending` 和没有检查时什么也不做。默认关着，免得 CI 偶发失败的仓库被卡住；要求 `push: true`，没开时不起作用，加载配置时给一条警告。Gitea 仓库的设置表单只读，在 `config.yaml` 里开关。细节见 [「平台上的 CI 失败时」](runs.md#平台上的-ci-失败时)。没开 `watch_ci` 时只记 `repo.target_ci`，不改「目标分支本身坏了」的判定。
+- **`watch_ci`**：和 GitHub 的一样（见 [「目标分支在 GitHub 上的 CI」](github.md#目标分支在-github-上的-ci)里的 `watch_ci`）。`gitea.repos.<name>.watch_ci: true` 的仓库，CI 读成 `failed` 时还记为目标分支本身坏了（`repo.target_broken`，`phase` 为 `ci`，`platform` 为 `gitea`，`command` 是失败检查的名称，`outputTail` 是每个检查的结论和链接，以及读得到的日志末尾）：这个仓库排队的 Run 停下来等，通知「目标分支在 Gitea 上的 CI 没通过」，Master 在 `issues_repo` 里开一条修复 issue（见上面的「目标分支坏了时的修复需求」）；CI 在更新的头提交上读成 `passed` 时记为修好（`repo.target_fixed`），等着的 Run 接着做。同一个提交上重跑通过不算，`pending` 和没有检查时什么也不做。默认关着，免得 CI 偶发失败的仓库被卡住；要求 `push: true`，没开时不起作用，加载配置时给一条警告。在看板「仓库」页需求来源的「设置」表单里勾选，或者在 `config.yaml` 里开关。细节见 [「平台上的 CI 失败时」](runs.md#平台上的-ci-失败时)。没开 `watch_ci` 时只记 `repo.target_ci`，不改「目标分支本身坏了」的判定。
 
 ### 看板
 
 - 「需求」页给 GitHub、GitLab 和 Gitea 各一节，Gitea 那一节的标题带上它的地址（`url` 去掉 `https://`，比如「Gitea（codeberg.org）」），概况里写着令牌从哪个环境变量读（写了 `gitea.account` 时还写着账号），有「立即检查」按钮和仓库卡片，仓库卡片的「交付方式」写「推送」；写了 `deliver: pr` 的仓库写明 Gitea 上的 PR 还不支持、这个仓库停用。没配 `gitea` 时给出配置示例。
-- 「仓库」页每个仓库写明需求来源：GitHub、GitLab 和它的 host、Gitea 和它的地址、本地提案池，或者未配置（不会建 Run）；Gitea 仓库的 `issues_repo` 链到 `<url>/<owner>/<name>/issues`。需求来源后面的「设置」表单可以选 Gitea：选中时表单读 `GET /api/gitea`，写明 Gitea 的地址和令牌从哪个环境变量读；`config.yaml` 还没有 `gitea` 一节时用提醒色写明要先写好 `gitea.url` 和 `gitea.token_env`，不能保存。
+- 「仓库」页每个仓库写明需求来源：GitHub、GitLab 和它的 host、Gitea 和它的地址、本地提案池，或者未配置（不会建 Run）；Gitea 仓库的 `issues_repo` 链到 `<url>/<owner>/<name>/issues`。需求来源后面的「设置」表单可以选 Gitea：选中时表单读 `GET /api/gitea`，写明 Gitea 的地址和令牌从哪个环境变量读；`config.yaml` 还没有 `gitea` 一节时用提醒色写明要先写好 `gitea.url` 和 `gitea.token_env`，不能保存。表单有 `issues_repo`（必填）、`push`、`watch_ci` 和各来源共有的设置，没有 `deliver`（只能是 `push`）。
 - Run 详情页「来自 issue」链到 Gitea 返回的 issue 地址（就在 `url` 下面）。
 - 「配置」页提到 `gitea.repos`，并列出无效、已停用的配置项，比如 `gitea.repos.<仓库名>`。
 - 迭代页按平台显示，Gitea 的迭代链到 Gitea 上的迭代 issue，在 Gitea 上采纳、关闭。
@@ -145,6 +145,6 @@ Agent（编码、评审、验收、需求评估、侦察）和准备命令、检
 - `GET /api/gitea`：Gitea 一侧的状态，格式和 `GET /api/github` 相同：`platform` 是 `gitea`，`host` 是 `gitea.url`（没有 `gitea` 一节时为 `null`），`enabled` 表示 `config.yaml` 有 `gitea` 一节，`account` 是 `gitea.account`（没写时为 `null`），`tokenEnv` 是 `gitea.token_env`（没有 `gitea` 一节时为 `null`；GitHub、GitLab 的都是 `null`），`pollMinutes` 是 `gitea.poll_minutes`，`lastPollAt`、`lastError` 是这一侧上一轮检查的时间和最近一次失败，`repos` 按 `gitea.repos` 的顺序列出每个仓库（`issuesRepo` 是 `issues_repo`，`deliver` 是 `push` 或 `pr`，其余字段和 `GET /api/github` 的一样）。
 - `POST /api/gitea/poll`：马上检查一轮 Gitea，不等下一轮；返回检查后的状态，格式同上。
 - `GET /api/config` 的 `repoSources` 里，Gitea 仓库是 `{ source: 'gitea', url, issuesRepo, settings }`，`url` 是 `gitea.url`，`settings` 的字段和 GitHub、GitLab 的一样（`push`、`deliver`、`watch_ci` 等）；同一个仓库名出现在多个来源时取第一个（github → gitlab → gitea → backlog）。
-- `PUT /api/repos/:id/source` 的 `platform` 可以是 `gitea`：另有 `issues_repo`（必填，`owner/name`）、`push`，`deliver` 只收 `push`、`watch_ci` 只收 `false`，写进 `gitea.repos`；`config.yaml` 没有 `gitea` 一节时加载不通过，返回 400，文件不变。给 Gitea 仓库换成别的来源时 Master 把它从 `gitea.repos` 里删掉（见上面的「一个仓库只能有一种需求来源」）。
+- `PUT /api/repos/:id/source` 的 `platform` 可以是 `gitea`：另有 `issues_repo`（必填，`owner/name`）、`push`、`watch_ci`，`deliver` 只收 `push`，写进 `gitea.repos`；`config.yaml` 没有 `gitea` 一节时加载不通过，返回 400，文件不变。给 Gitea 仓库换成别的来源时 Master 把它从 `gitea.repos` 里删掉（见上面的「一个仓库只能有一种需求来源」）。
 - `POST /api/scouts`：手动侦察，`gitea.repos` 里的仓库在 Gitea 上建 issue（见 [「本地提案池的 API」](local-backlog.md#本地提案池的-api)）。
 - 从 Gitea issue 建的 Run，`issue` 里多一个 `platform: 'gitea'`，`repo` 是 `owner/name`。Gitea 的迭代 `source` 是 `gitea`（GitHub 的是 `github`，GitLab 的是 `gitlab`，本地提案池的是 `local`）。

@@ -9,6 +9,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -131,6 +132,21 @@ describe('git workspace', () => {
     // Not checked out anywhere: nothing to disturb.
     git(repo, 'checkout', '-q', '-b', 'other');
     expect(await targetCheckoutDirty(repo, 'main')).toBeUndefined();
+  });
+
+  it("targetCheckoutDirty leaves the checkout's index alone, taking no lock on it", async () => {
+    const repo = initRepo();
+    // The file's stat no longer matches the index: a status with optional locks would take
+    // index.lock to refresh the index and write it back, failing a human's git command meanwhile.
+    const readme = join(repo, 'README.md');
+    const later = new Date(Date.now() + 60_000);
+    utimesSync(readme, later, later);
+    const index = join(repo, '.git', 'index');
+    const before = { bytes: readFileSync(index), mtime: statSync(index).mtimeMs };
+    expect(await targetCheckoutDirty(repo, 'main')).toBeUndefined();
+    expect(readFileSync(index).equals(before.bytes)).toBe(true);
+    expect(statSync(index).mtimeMs).toBe(before.mtime);
+    expect(existsSync(join(repo, '.git', 'index.lock'))).toBe(false);
   });
 
   it('reads the YAML files of a directory as committed, untouched by the worktree', async () => {

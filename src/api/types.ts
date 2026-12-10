@@ -903,7 +903,7 @@ export interface RepoSourceFieldsInput {
  * entry under config.yaml's `github.repos`, `gitlab.repos`, `gitea.repos` or `backlog.repos`
  * (`none`: under none of them). Field names are config.yaml's; only the fields given are written,
  * so those left out take the schema's defaults, and fields a platform does not have are refused.
- * Gitea's `deliver` and `watch_ci` take their defaults only, as loading refuses the others.
+ * Gitea's `deliver` takes its default only, as loading refuses the other.
  */
 export type RepoSourceInput =
   | ({
@@ -928,8 +928,8 @@ export type RepoSourceInput =
       push?: boolean;
       /** push only: Gitea's pull requests are not supported yet. */
       deliver?: 'push';
-      /** Off only: the Master does not read Gitea's CI yet. */
-      watch_ci?: false;
+      /** The platform's CI failing on the target branch counts as the branch broken. */
+      watch_ci?: boolean;
     } & RepoSourceFieldsInput)
   | ({
       platform: 'backlog';

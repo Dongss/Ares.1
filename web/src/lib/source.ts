@@ -52,13 +52,13 @@ export interface SourcePlatformFields {
   issuesRepo: 'optional' | 'required' | null;
   /** `deliver` through a change request: GitHub's pull requests, GitLab's merge requests. */
   deliver: boolean;
-  /** `watch_ci`: the CI of GitHub and GitLab. */
+  /** `watch_ci`: the CI of GitHub, GitLab and Gitea. */
   watchCi: boolean;
 }
 
 /**
- * The fields of `platform` (`SourcePlatformFields`). Gitea has no `deliver` choice nor `watch_ci`:
- * its pull requests and CI are not supported yet, and loading refuses an entry asking for them.
+ * The fields of `platform` (`SourcePlatformFields`). Gitea has no `deliver` choice: its pull
+ * requests are not supported yet, and loading refuses an entry asking for them.
  */
 export function sourcePlatformFields(platform: SourcePlatform): SourcePlatformFields {
   switch (platform) {
@@ -67,7 +67,7 @@ export function sourcePlatformFields(platform: SourcePlatform): SourcePlatformFi
     case 'gitlab':
       return { issuesRepo: 'required', deliver: true, watchCi: true };
     case 'gitea':
-      return { issuesRepo: 'required', deliver: false, watchCi: false };
+      return { issuesRepo: 'required', deliver: false, watchCi: true };
     default:
       return { issuesRepo: null, deliver: false, watchCi: false };
   }
@@ -137,27 +137,21 @@ export function giteaSectionNote(gitea: GiteaSection | undefined): string | null
   const at = hostLabel({ platform: 'gitea', host: gitea.host });
   const token = gitea.tokenEnv ?? 'GITEA_TOKEN';
   return t({
-    zh: `issue 在 ${at} 上（config.yaml 的 gitea.url），Master 从环境变量 ${token} 读 API 令牌（gitea.token_env）。Gitea 上的 PR 和 CI 还不支持：deliver 只能是 push，没有 watch_ci。`,
-    en: `The issues are on ${at} (gitea.url in config.yaml), and the Master reads the API token from the environment variable ${token} (gitea.token_env). Gitea's pull requests and CI are not supported yet: deliver is push only, and there is no watch_ci.`,
+    zh: `issue 在 ${at} 上（config.yaml 的 gitea.url），Master 从环境变量 ${token} 读 API 令牌（gitea.token_env）。Gitea 上的 PR 还不支持：deliver 只能是 push。`,
+    en: `The issues are on ${at} (gitea.url in config.yaml), and the Master reads the API token from the environment variable ${token} (gitea.token_env). Gitea's pull requests are not supported yet: deliver is push only.`,
   });
 }
 
 /**
  * What the form says of a repo of `gitea.repos` whose entry asks for what Gitea does not support
- * yet (`deliver: pr`, `watch_ci: true`), which loading refuses, so that its Gitea settings are not
- * in effect: saving the form for Gitea leaves them out, back to the defaults. null otherwise.
+ * yet (`deliver: pr`), which loading refuses, so that its Gitea settings are not in effect:
+ * saving the form for Gitea leaves it out, back to the default. null otherwise.
  */
 export function giteaUnsupportedNote(current: RepoSourceView | null): string | null {
-  if (current?.source !== 'gitea') return null;
-  const set = [
-    ...(current.settings.deliver === 'pr' ? ['deliver: pr'] : []),
-    ...(current.settings.watch_ci ? ['watch_ci: true'] : []),
-  ];
-  if (set.length === 0) return null;
-  const listed = join(set);
+  if (current?.source !== 'gitea' || current.settings.deliver !== 'pr') return null;
   return t({
-    zh: `config.yaml 里这个仓库写着 ${listed}，Gitea 还不支持，所以它的 Gitea 设置现在不生效。按 Gitea 保存后改回 deliver: push、关掉 watch_ci，设置就生效了。`,
-    en: `config.yaml gives this repo ${listed}, which Gitea does not support yet, so its Gitea settings are not in effect. Saving it for Gitea puts deliver back to push and turns watch_ci off, and the settings take effect.`,
+    zh: 'config.yaml 里这个仓库写着 deliver: pr，Gitea 还不支持，所以它的 Gitea 设置现在不生效。按 Gitea 保存后改回 deliver: push，设置就生效了。',
+    en: 'config.yaml gives this repo deliver: pr, which Gitea does not support yet, so its Gitea settings are not in effect. Saving it for Gitea puts deliver back to push, and the settings take effect.',
   });
 }
 
@@ -396,8 +390,8 @@ export interface SourceForm {
    */
   byRequest: boolean;
   /**
-   * `watch_ci`, GitHub's and GitLab's only: the platform's CI failing on the target branch counts
-   * as the branch broken. Has an effect only with `push` (`watchCiNote`).
+   * `watch_ci`, GitHub's, GitLab's and Gitea's: the platform's CI failing on the target branch
+   * counts as the branch broken. Has an effect only with `push` (`watchCiNote`).
    */
   watchCi: boolean;
   /** The git remote a local backlog repo's push goes to, as typed; empty: the default. */
@@ -447,7 +441,7 @@ function optionalText(n: number | null | undefined): string {
  * The body of PUT /api/repos/:id/source for the form: only the fields the platform has, no
  * scouting as `scout: null`, empty number boxes left out, and fields equal to the schema's
  * defaults left out too, so config.yaml says only what differs (the schema fills in the rest).
- * Gitea's never has `deliver` nor `watch_ci` (`sourcePlatformFields`), whatever the form holds.
+ * Gitea's never has `deliver` (`sourcePlatformFields`), whatever the form holds.
  */
 export function sourceRequest(form: SourceForm): RepoSourceInput {
   if (form.platform === 'none') return { platform: 'none' };
@@ -492,10 +486,10 @@ export function sourceRequest(form: SourceForm): RepoSourceInput {
     return { platform: 'backlog', ...fields, ...push, ...(remote ? { remote } : {}) };
   }
   const issuesRepo = form.issuesRepo.trim();
-  if (form.platform === 'gitea') {
-    return { platform: 'gitea', issues_repo: issuesRepo, ...fields, ...push };
-  }
   const watchCi = form.watchCi !== d.watch_ci ? { watch_ci: form.watchCi } : {};
+  if (form.platform === 'gitea') {
+    return { platform: 'gitea', issues_repo: issuesRepo, ...fields, ...push, ...watchCi };
+  }
   if (form.platform === 'github') {
     return {
       platform: 'github',

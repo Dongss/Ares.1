@@ -91,8 +91,8 @@ const backlog = BacklogRepoSchema.shape;
  * Body of PUT /api/repos/:id/source (`RepoSourceInput`). Each platform takes only its own fields:
  * the local backlog has no issues_repo, deliver or watch_ci, and only it has remote (the git
  * remote its push goes to); `none` has nothing else, and deliver is `pr` on GitHub and `mr` on
- * GitLab only. Gitea takes `deliver: push` and `watch_ci: false` only: loading refuses the others
- * (its pull requests and CI are not supported yet), so they would save an entry not in effect.
+ * GitLab only. Gitea takes `deliver: push` only: loading refuses `pr` (its pull requests are not
+ * supported yet), so it would save an entry not in effect.
  */
 export const RepoSourceInputSchema = z.discriminatedUnion('platform', [
   z.strictObject({
@@ -125,15 +125,7 @@ export const RepoSourceInputSchema = z.discriminatedUnion('platform', [
           }),
       })
       .optional(),
-    watch_ci: z
-      .literal(false, {
-        error: () =>
-          t({
-            zh: 'Gitea 上的 CI 还不支持，watch_ci 现在只能是 false',
-            en: "Gitea's CI is not supported yet; watch_ci can only be false for now",
-          }),
-      })
-      .optional(),
+    watch_ci: gitea.watch_ci.unwrap().optional(),
   }),
   z.strictObject({
     platform: z.literal('backlog'),
