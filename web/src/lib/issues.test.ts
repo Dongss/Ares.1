@@ -2,7 +2,12 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
 import type { BacklogRepoStatus } from '../../../src/api/types.js';
 import { type ProposalSize, type Risk, repoDeliversByPr } from '../../../src/config/flow.js';
-import { BacklogSchema, GitHubSchema, GitLabSchema } from '../../../src/config/schema.js';
+import {
+  BacklogSchema,
+  GiteaSchema,
+  GitHubSchema,
+  GitLabSchema,
+} from '../../../src/config/schema.js';
 import { setLang } from '../../../src/i18n.js';
 import {
   acceptRanges,
@@ -16,12 +21,18 @@ import {
   GITHUB,
   gapsByGoal,
   gapsHeading,
+  giteaExample,
   githubExample,
   gitlabExample,
+  hostAccessText,
+  hostExample,
   hostLabel,
+  hostSetupText,
   issuesUrl,
   issueUrl,
+  linksFilterLabels,
   newIssueUrl,
+  otherSourcesText,
   platformName,
   proposalKindsText,
   RISK,
@@ -33,6 +44,7 @@ import {
   scoutGoalText,
   scoutPlan,
   scoutWaitText,
+  sourceHost,
   upgradeText,
 } from './issues.js';
 
@@ -86,6 +98,152 @@ describe('links to a code host', () => {
     setLang('en');
     expect(hostLabel(gitlab)).toBe('GitLab (gitlab.example.com:8443)');
   });
+
+  const gitea = { platform: 'gitea', host: 'https://git.example.com:3000/gitea' } as const;
+
+  it('links to issues on a Gitea under its address, never on github.com', () => {
+    expect(issuesUrl(gitea, 'org/demo')).toBe('https://git.example.com:3000/gitea/org/demo/issues');
+    // Gitea's links filter labels by id only, so the label is left out.
+    expect(issuesUrl(gitea, 'org/demo', 'ares1:proposal')).toBe(
+      'https://git.example.com:3000/gitea/org/demo/issues',
+    );
+    expect(newIssueUrl(gitea, 'org/demo', 'ares1:ready')).toBe(
+      'https://git.example.com:3000/gitea/org/demo/issues/new',
+    );
+    expect(issueUrl(gitea, 'org/demo', 12)).toBe(
+      'https://git.example.com:3000/gitea/org/demo/issues/12',
+    );
+    const codeberg = { platform: 'gitea', host: 'https://codeberg.org' } as const;
+    expect(issueUrl(codeberg, 'me/tool', 3)).toBe('https://codeberg.org/me/tool/issues/3');
+    for (const url of [
+      issuesUrl(codeberg, 'me/tool', 'ares1:proposal'),
+      newIssueUrl(codeberg, 'me/tool', 'ares1:ready'),
+      issueUrl(codeberg, 'me/tool', 3),
+    ]) {
+      expect(url).not.toContain('github.com');
+    }
+  });
+
+  it('names Gitea with its address, in both languages', () => {
+    expect(platformName('gitea')).toBe('Gitea');
+    expect(hostLabel(gitea)).toBe('Gitea（git.example.com:3000/gitea）');
+    expect(hostLabel({ platform: 'gitea', host: 'https://codeberg.org' })).toBe(
+      'Gitea（codeberg.org）',
+    );
+    expect(hostLabel({ platform: 'gitea', host: 'http://10.0.0.5:3000' })).toBe(
+      'Gitea（10.0.0.5:3000）',
+    );
+    expect(hostLabel({ platform: 'gitea', host: null })).toBe('Gitea');
+    setLang('en');
+    expect(hostLabel(gitea)).toBe('Gitea (git.example.com:3000/gitea)');
+  });
+
+  it("takes a repo's code host from where its requirements come from", () => {
+    const settings = {
+      template: 'dev',
+      scout: null,
+      auto_accept: { max_risk: 'none', max_size: 'L', max_per_day: null },
+      auto_merge: false,
+      max_run_attempts: 3,
+      daily_budget_usd: null,
+      push: false,
+      deliver: 'push',
+      watch_ci: false,
+    } as const;
+    expect(sourceHost({ source: 'github', issuesRepo: null, settings })).toEqual(GITHUB);
+    expect(
+      sourceHost({ source: 'gitlab', host: 'gitlab.example.com', issuesRepo: 'g/a', settings }),
+    ).toEqual({ platform: 'gitlab', host: 'gitlab.example.com' });
+    expect(
+      sourceHost({ source: 'gitea', url: 'https://codeberg.org', issuesRepo: 'o/a', settings }),
+    ).toEqual({ platform: 'gitea', host: 'https://codeberg.org' });
+  });
+});
+
+describe('what a code host needs on this machine', () => {
+  afterEach(() => setLang('zh'));
+
+  it('says gh, glab, or the variable of the Gitea token, never a CLI for Gitea', () => {
+    expect(hostSetupText('github')).toBe('安装并登录 gh');
+    expect(hostSetupText('gitlab')).toBe('安装并登录 glab');
+    expect(hostSetupText('gitea', 'MY_GITEA_PAT')).toBe(
+      '把 API 令牌放进 Master 的环境变量 MY_GITEA_PAT（config.yaml 的 gitea.token_env）',
+    );
+    // The default variable when the status does not say.
+    expect(hostSetupText('gitea')).toContain('GITEA_TOKEN');
+    expect(hostSetupText('gitea')).not.toMatch(/\bgh\b|glab/);
+    setLang('en');
+    expect(hostSetupText('gitea', null)).toBe(
+      "put the API token in the Master's environment variable GITEA_TOKEN (gitea.token_env in config.yaml)",
+    );
+    for (const platform of ['github', 'gitlab', 'gitea'] as const) {
+      expect(hostSetupText(platform)).not.toMatch(/[一-鿿]/);
+    }
+  });
+
+  it("gives each code host's example section", () => {
+    expect(hostExample('github')).toBe(githubExample());
+    expect(hostExample('gitlab')).toBe(gitlabExample());
+    expect(hostExample('gitea')).toBe(giteaExample());
+  });
+
+  it("names the account a CLI acts as, and Gitea's token variable rather than a CLI", () => {
+    const status = (platform: 'github' | 'gitlab' | 'gitea', account: string | null) => ({
+      platform,
+      account,
+      tokenEnv: platform === 'gitea' ? 'MY_GITEA_PAT' : null,
+    });
+    expect(hostAccessText(status('github', 'me'))).toBe('gh 账号 me');
+    expect(hostAccessText(status('gitlab', 'me'))).toBe('glab 账号 me');
+    expect(hostAccessText(status('github', null))).toBeNull();
+    expect(hostAccessText(status('gitea', 'bot'))).toBe(
+      'Gitea 账号 bot · API 令牌：环境变量 MY_GITEA_PAT',
+    );
+    expect(hostAccessText(status('gitea', null))).toBe('API 令牌：环境变量 MY_GITEA_PAT');
+    expect(hostAccessText({ platform: 'gitea', account: null, tokenEnv: null })).toBe(
+      'API 令牌：环境变量 GITEA_TOKEN',
+    );
+    setLang('en');
+    expect(hostAccessText(status('gitea', 'bot'))).toBe(
+      'Gitea account bot · API token: environment variable MY_GITEA_PAT',
+    );
+    expect(hostAccessText(status('gitlab', 'me'))).toBe('glab account me');
+  });
+
+  it('tells how to add the code hosts not set up, each with what it needs first', () => {
+    expect(otherSourcesText(['gitea'], false)).toBe(
+      '托管在 Gitea 上的项目也能这样用 issue 管理需求：在 config.yaml 里加上平台的配置（gitea，见下面的示例），把仓库登记到它的 repos（gitea.repos）；一个仓库只能用一种需求来源。接入前：Gitea 要先把 API 令牌放进 Master 的环境变量 GITEA_TOKEN（config.yaml 的 gitea.token_env）。',
+    );
+    expect(otherSourcesText(['gitlab', 'gitea'], false)).toContain(
+      '托管在 GitLab 或 Gitea 上的项目',
+    );
+    const none = otherSourcesText(['github', 'gitlab', 'gitea'], true);
+    expect(none).toContain('没有接入代码托管平台（GitHub、GitLab 或 Gitea）');
+    expect(none).toContain(
+      '把仓库从 backlog.repos 移到它的 repos（github.repos、gitlab.repos 或 gitea.repos）',
+    );
+    expect(none).toContain(
+      '接入前：GitHub 要先安装并登录 gh；GitLab 要先安装并登录 glab；Gitea 要先把 API 令牌',
+    );
+    // Gitea's needs no CLI.
+    expect(otherSourcesText(['gitea'], false)).not.toMatch(/\bgh\b|glab/);
+    setLang('en');
+    const en = otherSourcesText(['github', 'gitlab', 'gitea'], true);
+    expect(en).toContain('No code host (GitHub, GitLab or Gitea) is connected');
+    expect(en).toContain(
+      'First, for GitHub, install gh and log in; for GitLab, install glab and log in; for Gitea, put the API token',
+    );
+    expect(otherSourcesText(['gitea'], false)).toContain('Projects hosted on Gitea can keep');
+    for (const text of [en, otherSourcesText(['gitea'], false)]) {
+      expect(text).not.toMatch(/[一-鿿]/);
+    }
+  });
+
+  it('filters the issues linked by label on GitHub and GitLab only', () => {
+    expect(linksFilterLabels('github')).toBe(true);
+    expect(linksFilterLabels('gitlab')).toBe(true);
+    expect(linksFilterLabels('gitea')).toBe(false);
+  });
 });
 
 describe('config.yaml examples', () => {
@@ -109,14 +267,31 @@ describe('config.yaml examples', () => {
       expect(githubExample()).toContain('# deliver: pr');
       expect(gitlabExample()).toContain('# deliver: mr');
       expect(gitlabExample()).not.toContain('deliver: pr');
+      // Gitea's: its address and token variable, and neither pull requests nor CI, which it
+      // does not support yet.
+      const gitea = GiteaSchema.parse(parseYaml(giteaExample()).gitea);
+      expect(gitea).toMatchObject({
+        url: 'https://codeberg.org',
+        token_env: 'GITEA_TOKEN',
+        poll_minutes: 5,
+      });
+      expect(gitea.repos['my-repo']).toMatchObject({
+        issues_repo: 'my-org/my-repo',
+        template: 'self-dev',
+        push: false,
+        deliver: 'push',
+        watch_ci: false,
+      });
+      expect(giteaExample()).not.toMatch(/deliver|watch_ci/);
     }
   });
 
   it('say in English that a repo has one source, with no Chinese left', () => {
     setLang('en');
-    expect(gitlabExample()).toContain('not one of github.repos or backlog.repos');
-    expect(backlogExample()).toContain('not one of github.repos or gitlab.repos');
-    for (const text of [githubExample(), gitlabExample(), backlogExample()]) {
+    expect(gitlabExample()).toContain('not one of github.repos, gitea.repos or backlog.repos');
+    expect(giteaExample()).toContain('not one of github.repos, gitlab.repos or backlog.repos');
+    expect(backlogExample()).toContain('not one of github.repos, gitlab.repos or gitea.repos');
+    for (const text of [githubExample(), gitlabExample(), giteaExample(), backlogExample()]) {
       expect(text).not.toMatch(/[一-鿿]/);
     }
   });
@@ -647,6 +822,26 @@ describe('how a repo delivers', () => {
     expect(deliveryText({ deliver: 'mr', push: false })).toBe(
       'MR，但没开 push：deliver: mr 要配 push: true，这个仓库现在停用',
     );
+  });
+
+  it("names Gitea for a Gitea repo's delivery, never GitHub", () => {
+    expect(deliveryText({ deliver: 'push', push: true }, 'gitea')).toBe(
+      '推送：合并到本地目标分支后自动推送',
+    );
+    // Its pull requests are not supported yet, so deliver: pr disables the repo, push or not.
+    for (const push of [true, false]) {
+      expect(deliveryText({ deliver: 'pr', push }, 'gitea')).toBe(
+        'PR：Gitea 上的 PR 还不支持，deliver: pr 让这个仓库现在停用，改成 deliver: push',
+      );
+    }
+    // The platform given wins over the guess from deliver.
+    expect(deliveryText({ deliver: 'pr', push: true }, 'github')).toContain('在 GitHub 上合并');
+    setLang('en');
+    const text = deliveryText({ deliver: 'pr', push: true }, 'gitea');
+    expect(text).toBe(
+      "Pull request: Gitea's pull requests are not supported yet, so deliver: pr disables the repo now; change it to deliver: push",
+    );
+    expect(text).not.toMatch(/[一-鿿]|GitHub/);
   });
 
   it('names a change request for exactly the repos repoDeliversByPr says deliver through one', () => {

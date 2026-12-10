@@ -15,6 +15,7 @@ import {
   autonomy,
   autonomyLevel,
   blockReasons,
+  closesWithoutReason,
   cycleSteps,
   dataPaths,
   GUIDE_SECTIONS,
@@ -223,20 +224,20 @@ describe('the cycle', () => {
     expect(steps.upgrade?.text).toContain('不是从稳定副本的构建（dist/cli.js）启动的');
   });
 
-  it('works without GitHub or GitLab', () => {
+  it('works without GitHub, GitLab or Gitea', () => {
     const steps = byId(input(null));
-    expect(steps.scout?.text).toContain('还没有接入 GitHub 或 GitLab');
+    expect(steps.scout?.text).toContain('还没有接入 GitHub、GitLab 或 Gitea');
     expect(steps.propose?.text).toContain('提不了 issue');
-    expect(steps.propose?.text).toContain('配置 github 或 gitlab');
+    expect(steps.propose?.text).toContain('配置 github、gitlab 或 gitea');
     // Repos with neither have the local backlog, so none says requirements need GitHub.
     expect(steps.propose?.text).toContain('本地提案池');
     // A human can write requirements into it on the dashboard.
     expect(steps.propose?.text).toContain('「需求」页点「写需求」');
     expect(steps.propose?.text).not.toContain('需求只从 GitHub issue 来');
     expect(steps.accept?.text).toBe(
-      '由你来做：接入 GitHub 或 GitLab 后，给要做的 issue 加 ares1:ready',
+      '由你来做：接入 GitHub、GitLab 或 Gitea 后，给要做的 issue 加 ares1:ready',
     );
-    expect(steps.run?.text).toContain('还没有接入 GitHub 或 GitLab，从 issue 建不了 Run');
+    expect(steps.run?.text).toContain('还没有接入 GitHub、GitLab 或 Gitea，从 issue 建不了 Run');
     expect(steps.run?.text).toContain('本地提案池');
     expect(steps.push?.text).toBe('由你来做：合并只到本地的目标分支（main），需要时自己 git push');
     expect(runStages(input(null))).toBeNull();
@@ -264,31 +265,82 @@ describe('the cycle', () => {
     for (const step of cycleSteps(onGitLab(autoRepo))) expect(step.text).not.toContain('GitHub');
   });
 
-  it('chooses among the repos of both code hosts, GitHub first', () => {
+  it('names Gitea for a repo on Gitea, never GitHub', () => {
+    const gitea: IssueHost = { platform: 'gitea', host: 'https://codeberg.org' };
+    const onGitea = (repo: GitHubRepoStatus): GuideInput => ({ ...input(repo), host: gitea });
+    const steps = byId(onGitea(partialRepo));
+    expect(steps.push?.name).toBe('推送到 Gitea');
+    expect(steps.push?.text).toContain('合并后 Master 把目标分支（main）推送到 Gitea');
+    const manual = byId(onGitea({ ...manualRepo, scout: null }));
+    expect(manual.propose?.text).toBe('你在 Gitea 上写 issue');
+    // Gitea closes issues without a reason, as GitLab does: the label marks the ones not planned.
+    expect(manual.accept?.text).toBe(
+      '所有提案都由你来做：给要做的 issue 加 ares1:ready；不做的加上 ares1:not-planned 标签后关闭，并写一句理由',
+    );
+    expect(autonomy(onGitea(partialRepo)).auto).toContain('推送到 Gitea');
+    for (const step of cycleSteps(onGitea(autoRepo))) expect(step.text).not.toContain('GitHub');
+    // Its pull requests are not supported yet: deliver: pr disables the repo.
+    const pr = byId(onGitea({ ...partialRepo, deliver: 'pr' })).push;
+    expect(pr?.actors).toEqual(['human']);
+    expect(pr?.text).toBe('Gitea 上的 PR 还不支持：deliver: pr 让这个仓库停用，改成 deliver: push');
+    expect(closesWithoutReason('gitea')).toBe(true);
+    expect(closesWithoutReason('gitlab')).toBe(true);
+    expect(closesWithoutReason('github')).toBe(false);
+
+    setLang('en');
+    const english = byId(onGitea({ ...partialRepo, deliver: 'pr' }));
+    expect(english.push?.text).toBe(
+      "Gitea's pull requests are not supported yet: deliver: pr disables the repo; change it to deliver: push",
+    );
+    const pushed = byId(onGitea(partialRepo)).push;
+    setLang('zh');
+    expect(pushed?.name).toBe('Push to Gitea');
+    expect(pushed?.text).toContain('pushes the target branch (main) to Gitea');
+    // The texts are English but for the template's name, which is the configuration's.
+    for (const step of Object.values(english)) {
+      expect(step.text.replace('自举开发', '')).not.toMatch(/[一-鿿]/);
+      expect(step.text).not.toContain('GitHub');
+    }
+  });
+
+  it('chooses among the repos of every code host, GitHub first', () => {
     const status = (
-      platform: 'github' | 'gitlab',
+      platform: 'github' | 'gitlab' | 'gitea',
       repos: GitHubRepoStatus[],
       enabled = true,
     ): GitHubStatus => ({
       platform,
-      host: platform === 'gitlab' ? 'gitlab.example.com' : null,
+      host:
+        platform === 'gitlab'
+          ? 'gitlab.example.com'
+          : platform === 'gitea'
+            ? 'https://codeberg.org'
+            : null,
       enabled,
       account: null,
-      pollMinutes: platform === 'gitlab' ? 2 : 5,
+      tokenEnv: platform === 'gitea' ? 'GITEA_TOKEN' : null,
+      pollMinutes: platform === 'gitlab' ? 2 : platform === 'gitea' ? 7 : 5,
       lastPollAt: null,
       lastError: null,
       repos,
     });
     const web = { ...manualRepo, name: 'web' };
     const api = { ...partialRepo, name: 'api', issuesRepo: 'grp/sub/api' };
-    const choices = guideRepos([status('github', [web]), status('gitlab', [api])]);
+    const forge = { ...partialRepo, name: 'forge', issuesRepo: 'org/forge' };
+    const choices = guideRepos([
+      status('github', [web]),
+      status('gitlab', [api]),
+      status('gitea', [forge]),
+    ]);
     expect(choices.map((c) => [c.key, c.status.name, c.host, c.pollMinutes])).toEqual([
       ['github:web', 'web', GITHUB, 5],
       ['gitlab:api', 'api', { platform: 'gitlab', host: 'gitlab.example.com' }, 2],
+      ['gitea:forge', 'forge', { platform: 'gitea', host: 'https://codeberg.org' }, 7],
     ]);
     // A code host config.yaml has no section for offers nothing.
     expect(guideRepos([status('github', [web], false), status('gitlab', [api])])).toHaveLength(1);
     expect(guideRepos([status('github', []), status('gitlab', [], false)])).toEqual([]);
+    expect(guideRepos([status('gitea', [forge], false)])).toEqual([]);
   });
 
   it('says when the template of the issues is missing', () => {
@@ -886,7 +938,9 @@ describe('scoutGuide', () => {
       now: '这个仓库没有配置侦察（scout），不会自己找活。',
       waiting: true,
     });
-    expect(scoutGuide(input(null), now).now).toBe('还没有接入 GitHub 或 GitLab，不会自己找活。');
+    expect(scoutGuide(input(null), now).now).toBe(
+      '还没有接入 GitHub、GitLab 或 Gitea，不会自己找活。',
+    );
   });
 });
 
@@ -1026,12 +1080,12 @@ describe('notifications', () => {
       'ares1:not-planned',
       'ares1:auto',
     ]);
-    // GitLab closes issues without a reason: the label tells not planned from done.
+    // GitLab and Gitea close issues without a reason: the label tells not planned from done.
     const notPlanned = labelHelp(null).find(([label]) => label === 'ares1:not-planned')?.[1];
-    expect(notPlanned).toContain('GitLab 关闭 issue 时不带原因');
+    expect(notPlanned).toContain('GitLab 和 Gitea 关闭 issue 时不带原因');
     expect(notPlanned).toContain('只关闭不加的会被当成已经完成');
     expect(labelHelp(null).find(([label]) => label === 'ares1:proposal')?.[1]).toContain(
-      'GitLab 上关闭时加上 ares1:not-planned',
+      'GitLab 和 Gitea 上关闭时加上 ares1:not-planned',
     );
   });
 
@@ -1547,7 +1601,7 @@ describe('in English', () => {
       'All proposals are up to you: label the issues to do with ares1:ready; close the others with the ares1:not-planned label and a one-line reason',
     );
     expect(byId(inputEn(null)).scout?.text).toBe(
-      'Neither GitHub nor GitLab is set up yet, so there is no AI scout: you decide what to do',
+      'No code host (GitHub, GitLab or Gitea) is set up yet, so there is no AI scout: you decide what to do',
     );
     expect(steps.run?.text).toContain(
       'each repo executes one Run at a time (concurrency.per_repo: 1), while Runs of different repos can execute side by side',

@@ -21,7 +21,12 @@ import {
   sizeMeanings,
 } from '../../../src/config/flow.js';
 import { t } from '../../../src/i18n.js';
-import { PROPOSAL_CATEGORIES, type Scout, type ScoutGap } from '../../../src/store/types.js';
+import {
+  type HostPlatform,
+  PROPOSAL_CATEGORIES,
+  type Scout,
+  type ScoutGap,
+} from '../../../src/store/types.js';
 import { FailedAttempts, RestartAction } from '../components/Attempts.js';
 import { Badge, ConfirmButton, Empty, ErrorBox, TemplateProblems } from '../components/ui.js';
 import { api } from '../lib/api.js';
@@ -37,10 +42,16 @@ import {
   deliveryText,
   gapsByGoal,
   gapsHeading,
+  giteaExample,
   githubExample,
   gitlabExample,
+  hostAccessText,
+  hostExample,
   hostLabel,
+  hostSetupText,
   issuesUrl,
+  linksFilterLabels,
+  otherSourcesText,
   platformName,
   pollText,
   type RemoteSyncLine,
@@ -105,10 +116,10 @@ async function loadProposals(): Promise<ProposalView[]> {
 }
 
 /**
- * Where requirements come from and the AI scouts that propose them: the issues of GitHub and of
- * GitLab, each platform with its own section, and the local backlog of the repos on neither.
- * `config`: the configuration in use (reloaded by the app), for where each repo's template comes
- * from; `proposal`: a local proposal to scroll to and open (`href.proposal`).
+ * Where requirements come from and the AI scouts that propose them: the issues of GitHub, of
+ * GitLab and of Gitea, each platform with its own section, and the local backlog of the repos on
+ * none of them. `config`: the configuration in use (reloaded by the app), for where each repo's
+ * template comes from; `proposal`: a local proposal to scroll to and open (`href.proposal`).
  */
 export function IssuesPage({
   config,
@@ -119,13 +130,15 @@ export function IssuesPage({
 }) {
   const github = useResource(() => api.github(), 'github');
   const gitlab = useResource(() => api.gitlab(), 'gitlab');
+  const gitea = useResource(() => api.gitea(), 'gitea');
   const backlog = useResource(() => api.backlog(), 'backlog');
   const proposals = useResource(loadProposals, 'proposals');
   const upgrade = useResource(() => api.upgrade(), 'upgrade');
   useReloadOn(upgrade.reload, (e) => e.type.startsWith('upgrade.') || e.type === 'run.status');
   const scouts = useResource(() => api.scouts(), 'scouts');
-  // Both platforms' bridges record `github.*` events (GitLab's with `platform: 'gitlab'`). An
-  // iteration's events tell whether a repo has one under way, when a scout takes no direction.
+  // Every platform's bridge records `github.*` events (GitLab's with `platform: 'gitlab'`,
+  // Gitea's with `platform: 'gitea'`). An iteration's events tell whether a repo has one under
+  // way, when a scout takes no direction.
   const relevant = (type: string) =>
     type.startsWith('scout.') ||
     type.startsWith('github.') ||
@@ -134,6 +147,7 @@ export function IssuesPage({
     type === 'run.created';
   useReloadOn(github.reload, (e) => relevant(e.type));
   useReloadOn(gitlab.reload, (e) => relevant(e.type));
+  useReloadOn(gitea.reload, (e) => relevant(e.type));
   useReloadOn(backlog.reload, (e) => backlogOutdatedBy(e.type) || remoteSyncOutdatedBy(e));
   useReloadOn(proposals.reload, (e) => backlogOutdatedBy(e.type));
   useReloadOn(scouts.reload, (e) => e.type.startsWith('scout.'));
@@ -142,23 +156,24 @@ export function IssuesPage({
     proposals.reload();
   };
 
-  if (!github.data || !gitlab.data) {
-    const error = github.error ?? gitlab.error;
+  if (!github.data || !gitlab.data || !gitea.data) {
+    const error = github.error ?? gitlab.error ?? gitea.error;
     return error ? (
       <ErrorBox>{error}</ErrorBox>
     ) : (
       <Empty>{t({ zh: '加载中…', en: 'Loading…' })}</Empty>
     );
   }
-  const sources = {
+  const hostSources: Record<HostPlatform, boolean> = {
     github: github.data.enabled,
     gitlab: gitlab.data.enabled,
-    backlog: backlog.data?.enabled ?? false,
+    gitea: gitea.data.enabled,
   };
-  const none = !sources.github && !sources.gitlab && !sources.backlog;
+  const none = !Object.values(hostSources).some(Boolean) && !(backlog.data?.enabled ?? false);
   const hosts = [
     { status: github.data, reload: github.reload },
     { status: gitlab.data, reload: gitlab.reload },
+    { status: gitea.data, reload: gitea.reload },
   ].filter((h) => h.status.enabled);
   return (
     <div className="issues">
@@ -174,7 +189,7 @@ export function IssuesPage({
           onScoutStarted={scouts.reload}
         />
       ))}
-      {!none && <OtherSources github={sources.github} gitlab={sources.gitlab} />}
+      {!none && <OtherSources enabled={hostSources} />}
       <BacklogSection
         status={backlog.data}
         error={backlog.error ?? proposals.error}
@@ -212,7 +227,10 @@ export function IssuesPage({
   );
 }
 
-/** One code host's section of config.yaml (`github` or `gitlab`): how it goes, then its repos. */
+/**
+ * One code host's section of config.yaml (`github`, `gitlab` or `gitea`): how it goes, then its
+ * repos.
+ */
 function HostSection(props: {
   status: GitHubStatus;
   config: ConfigView | undefined;
@@ -237,12 +255,19 @@ function HostSection(props: {
   );
 }
 
+/** Checks a code host's issues now, by its platform. */
+const POLLS: Record<HostPlatform, () => Promise<GitHubStatus>> = {
+  github: () => api.githubPoll(),
+  gitlab: () => api.gitlabPoll(),
+  gitea: () => api.giteaPoll(),
+};
+
 function Overview({ status, onPolled }: { status: GitHubStatus; onPolled: () => void }) {
   const action = useAction();
   const name = platformName(status.platform);
   const section = `${status.platform}.repos`;
-  const cli = status.platform === 'gitlab' ? 'glab' : 'gh';
-  const poll = status.platform === 'gitlab' ? api.gitlabPoll : api.githubPoll;
+  const access = hostAccessText(status);
+  const poll = POLLS[status.platform];
   return (
     <section className="card">
       <p>
@@ -268,12 +293,7 @@ function Overview({ status, onPolled }: { status: GitHubStatus; onPolled: () => 
       </p>
       <div className="issues-poll">
         <span className="muted">
-          {status.account
-            ? t({
-                zh: `${cli} 账号 ${status.account} · `,
-                en: `${cli} account ${status.account} · `,
-              })
-            : ''}
+          {access ? `${access} · ` : ''}
           {pollText(status.pollMinutes, status.lastPollAt)}
         </span>
         <button
@@ -337,8 +357,11 @@ function UpgradeCard({ status, onChecked }: { status: UpgradeStatus; onChecked: 
   );
 }
 
+/** The code hosts, in the order their sections are shown. */
+const HOST_PLATFORMS: readonly HostPlatform[] = ['github', 'gitlab', 'gitea'];
+
 /** A section of config.yaml to copy, folded under its name. */
-function ExampleSection(props: { section: 'github' | 'gitlab'; example: string }) {
+function ExampleSection(props: { section: HostPlatform; example: string }) {
   return (
     <details className="config-example">
       <summary>
@@ -350,75 +373,20 @@ function ExampleSection(props: { section: 'github' | 'gitlab'; example: string }
 }
 
 /**
- * Some source of requirements is configured, but not both code hosts: how to add the one missing
- * (or both, when only the local backlog is), with its example. Nothing when both are configured.
+ * Some source of requirements is configured, but not every code host: how to add those missing
+ * (all of them, when only the local backlog is), each with its example. Nothing when every code
+ * host is configured.
  */
-function OtherSources({ github, gitlab }: { github: boolean; gitlab: boolean }) {
-  if (github && gitlab) return null;
-  let text: ReactNode;
-  if (!github && !gitlab) {
-    text = t({
-      zh: (
-        <>
-          没有接入 GitHub 或 GitLab：下面「本地提案」里的仓库，需求来自 Master
-          自己保存的本地提案池。想让仓库改用 GitHub 或 GitLab 的 issue 管理需求，在{' '}
-          <code>config.yaml</code> 里加上 <code>github</code> 或 <code>gitlab</code>{' '}
-          配置（需要先安装并登录 gh 或 glab），把仓库从 <code>backlog.repos</code> 移到{' '}
-          <code>github.repos</code> 或 <code>gitlab.repos</code>：一个仓库只能用一种需求来源。
-        </>
-      ),
-      en: (
-        <>
-          Neither GitHub nor GitLab is connected: the requirements of the repos under Local backlog
-          below come from the local backlog the Master keeps. To have a repo use GitHub or GitLab
-          issues instead, add a <code>github</code> or <code>gitlab</code> section to{' '}
-          <code>config.yaml</code> (install gh or glab and log in first) and move the repo from{' '}
-          <code>backlog.repos</code> to <code>github.repos</code> or <code>gitlab.repos</code>: a
-          repo has one source of requirements only.
-        </>
-      ),
-    });
-  } else if (!gitlab) {
-    text = t({
-      zh: (
-        <>
-          托管在 GitLab（gitlab.com 或自建的）上的项目也能这样用 issue 管理需求：在{' '}
-          <code>config.yaml</code> 里加上 <code>gitlab</code> 配置（需要先安装并登录
-          glab），把仓库登记到 <code>gitlab.repos</code>；一个仓库只能用一种需求来源。
-        </>
-      ),
-      en: (
-        <>
-          Projects hosted on GitLab (gitlab.com or a self-hosted one) can keep their backlog in
-          issues too: add a <code>gitlab</code> section to <code>config.yaml</code> (install glab
-          and log in first) and list the repo under <code>gitlab.repos</code>; a repo has one source
-          of requirements only.
-        </>
-      ),
-    });
-  } else {
-    text = t({
-      zh: (
-        <>
-          托管在 GitHub 上的项目也能这样用 issue 管理需求：在 <code>config.yaml</code> 里加上{' '}
-          <code>github</code> 配置（需要先安装并登录 gh），把仓库登记到 <code>github.repos</code>
-          ；一个仓库只能用一种需求来源。
-        </>
-      ),
-      en: (
-        <>
-          Projects hosted on GitHub can keep their backlog in issues too: add a <code>github</code>{' '}
-          section to <code>config.yaml</code> (install gh and log in first) and list the repo under{' '}
-          <code>github.repos</code>; a repo has one source of requirements only.
-        </>
-      ),
-    });
-  }
+function OtherSources({ enabled }: { enabled: Record<HostPlatform, boolean> }) {
+  const missing = HOST_PLATFORMS.filter((p) => !enabled[p]);
+  if (missing.length === 0) return null;
+  const none = missing.length === HOST_PLATFORMS.length;
   return (
     <section className="card">
-      <p className={github || gitlab ? 'muted' : undefined}>{text}</p>
-      {!github && <ExampleSection section="github" example={githubExample()} />}
-      {!gitlab && <ExampleSection section="gitlab" example={gitlabExample()} />}
+      <p className={none ? undefined : 'muted'}>{otherSourcesText(missing, none)}</p>
+      {missing.map((p) => (
+        <ExampleSection key={p} section={p} example={hostExample(p)} />
+      ))}
     </section>
   );
 }
@@ -431,19 +399,19 @@ function NotConfigured() {
         {t({
           zh: (
             <>
-              还没有需求来源，现在建不了 Run：Run 只从 GitHub 或 GitLab 的 issue、或本地提案池来，
-              看板不提供手动建 Run。在 <code>config.yaml</code>{' '}
-              里加上下面三种配置之一，保存后自动生效；一个仓库只能用一种，只有列在{' '}
+              还没有需求来源，现在建不了 Run：Run 只从 GitHub、GitLab 或 Gitea 的
+              issue、或本地提案池来，看板不提供手动建 Run。在 <code>config.yaml</code>{' '}
+              里加上下面四种配置之一，保存后自动生效；一个仓库只能用一种，只有列在{' '}
               <code>repos</code> 里的仓库才会建 Run。
             </>
           ),
           en: (
             <>
-              No source of requirements yet, so no Run can be created: Runs only come from GitHub or
-              GitLab issues or the local backlog, and the dashboard does not create Runs by hand.
-              Add one of the three sections below to <code>config.yaml</code> and it takes effect by
-              itself; a repo uses one of them only, and only repos listed under <code>repos</code>{' '}
-              get Runs.
+              No source of requirements yet, so no Run can be created: Runs only come from GitHub,
+              GitLab or Gitea issues or the local backlog, and the dashboard does not create Runs by
+              hand. Add one of the four sections below to <code>config.yaml</code> and it takes
+              effect by itself; a repo uses one of them only, and only repos listed under{' '}
+              <code>repos</code> get Runs.
             </>
           ),
         })}
@@ -483,6 +451,25 @@ function NotConfigured() {
         })}
       </p>
       <pre className="pre">{gitlabExample()}</pre>
+      <p>
+        {t({
+          zh: (
+            <>
+              接 Gitea 或 Forgejo（Codeberg 或自建的，需要先{hostSetupText('gitea')}
+              ）：同样是带 <code>ares1:ready</code> 标签的 issue 建成 Run，平台地址写在{' '}
+              <code>url</code> 里，仓库的 owner/name 写在 <code>issues_repo</code> 里。
+            </>
+          ),
+          en: (
+            <>
+              With Gitea or Forgejo (Codeberg or a self-hosted one; first, {hostSetupText('gitea')}
+              ): issues labeled <code>ares1:ready</code> become Runs as well, with the platform's
+              address in <code>url</code> and the repo's owner/name in <code>issues_repo</code>.
+            </>
+          ),
+        })}
+      </p>
+      <pre className="pre">{giteaExample()}</pre>
       <p>
         {t({
           zh: '不接代码托管（只在本机的仓库，或托管在别处的项目）：AI 侦察把提案写进本地提案池，自动采纳范围内的直接建成 Run，其余的在这一页采纳或拒绝；你也可以在这一页写自己要做的需求。',
@@ -670,13 +657,15 @@ function RepoIssues(props: {
         </span>
         {repo.issuesRepo && (
           <span className="issues-links">
-            <a
-              href={issuesUrl(host, repo.issuesRepo, 'ares1:proposal')}
-              target="_blank"
-              rel="noreferrer"
-            >
-              {t({ zh: '待审提案', en: 'Proposals to review' })}
-            </a>
+            {linksFilterLabels(host.platform) && (
+              <a
+                href={issuesUrl(host, repo.issuesRepo, 'ares1:proposal')}
+                target="_blank"
+                rel="noreferrer"
+              >
+                {t({ zh: '待审提案', en: 'Proposals to review' })}
+              </a>
+            )}
             <a href={issuesUrl(host, repo.issuesRepo)} target="_blank" rel="noreferrer">
               {t({ zh: '全部 issue', en: 'All issues' })}
             </a>
@@ -690,7 +679,7 @@ function RepoIssues(props: {
         extra={
           <div className="wide">
             <dt>{t({ zh: '交付方式', en: 'Delivery' })}</dt>
-            <dd>{deliveryText(repo)}</dd>
+            <dd>{deliveryText(repo, host.platform)}</dd>
           </div>
         }
       />
@@ -700,7 +689,7 @@ function RepoIssues(props: {
 }
 
 /**
- * The local backlog of the repos on neither GitHub nor GitLab (backlog.repos): a card per repo
+ * The local backlog of the repos on no code host (backlog.repos): a card per repo
  * with its settings and its proposals, pending ones first. Also shown, without the settings, for
  * repos taken out of backlog.repos that still have proposals, so that pending ones can be rejected.
  */
@@ -746,24 +735,24 @@ function BacklogOverview({ status, onPolled }: { status: BacklogStatus; onPolled
         {t({
           zh: (
             <>
-              <code>backlog.repos</code> 里的仓库不接 GitHub 或 GitLab（不能同时列在{' '}
-              <code>github.repos</code> 或 <code>gitlab.repos</code> 里），需求来自 Master
-              自己保存的本地提案池：AI 侦察读代码、文档和 Run
+              <code>backlog.repos</code> 里的仓库不接 GitHub、GitLab 或 Gitea（不能同时列在{' '}
+              <code>github.repos</code>、<code>gitlab.repos</code> 或 <code>gitea.repos</code>{' '}
+              里），需求来自 Master 自己保存的本地提案池：AI 侦察读代码、文档和 Run
               记录，把值得做的事写成提案；在自动采纳范围内的直接建成
               Run，其余的等你在下面采纳，或者填上理由拒绝。拒绝的理由会交给这个仓库之后的侦察，免得换个说法再提。你自己要做的事，在仓库卡片上点「写需求」写进去，马上开工或者先存着。
             </>
           ),
           en: (
             <>
-              The repos of <code>backlog.repos</code> use neither GitHub nor GitLab (they cannot be
-              listed under <code>github.repos</code> or <code>gitlab.repos</code> as well): their
-              requirements come from the local backlog the Master keeps. The AI scout reads the
-              code, the docs and the Run records and writes down what is worth doing as proposals;
-              those within auto-accept become Runs right away, and the others wait for you to accept
-              them below or reject them with a reason. The reason goes to the repo's later scouts,
-              so that they do not propose the same thing in other words. To have something of your
-              own done, click "Write a requirement" on the repo's card, and start it at once or keep
-              it for later.
+              The repos of <code>backlog.repos</code> use none of GitHub, GitLab and Gitea (they
+              cannot be listed under <code>github.repos</code>, <code>gitlab.repos</code> or{' '}
+              <code>gitea.repos</code> as well): their requirements come from the local backlog the
+              Master keeps. The AI scout reads the code, the docs and the Run records and writes
+              down what is worth doing as proposals; those within auto-accept become Runs right
+              away, and the others wait for you to accept them below or reject them with a reason.
+              The reason goes to the repo's later scouts, so that they do not propose the same thing
+              in other words. To have something of your own done, click "Write a requirement" on the
+              repo's card, and start it at once or keep it for later.
             </>
           ),
         })}
@@ -902,7 +891,7 @@ const REMOTE_SYNC_CLASS: Record<RemoteSyncLine['tone'], string> = {
  * A requirement a human writes into the repo's local backlog (POST /api/proposals): a button that
  * opens the form, which starts it at once or keeps it pending for the human to accept. Disabled,
  * saying why, while the repo has problems. Only cards of backlog.repos have it: the repos of
- * GitHub and GitLab take their requirements as issues there.
+ * GitHub, GitLab and Gitea take their requirements as issues there.
  */
 function WriteRequirement({ repo, onWritten }: { repo: BacklogRepoStatus; onWritten: () => void }) {
   const action = useAction();

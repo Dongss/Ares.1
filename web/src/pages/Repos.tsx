@@ -55,6 +55,7 @@ import {
   serveLabel,
 } from '../lib/repos.js';
 import { href } from '../lib/router.js';
+import { readOnlySource } from '../lib/source.js';
 import {
   targetCiCheckHref,
   targetCiFailedTitle,
@@ -175,7 +176,9 @@ function RepoCard(props: {
                 <>
                   {' '}
                   <button type="button" className="link" onClick={() => setSettingSource(true)}>
-                    {t({ zh: '设置', en: 'Set' })}
+                    {readOnlySource(config, repo.name)
+                      ? t({ zh: '查看', en: 'View' })
+                      : t({ zh: '设置', en: 'Set' })}
                   </button>
                 </>
               )}
@@ -327,8 +330,8 @@ function TargetCiView({ ci }: { ci: TargetCi }) {
 }
 
 /**
- * Where the repo's requirements come from by config.yaml: GitHub or GitLab (with its host) and a
- * link to the issues there, the local backlog, or none, which keeps it from getting Runs.
+ * Where the repo's requirements come from by config.yaml: GitHub, GitLab or Gitea (with its host)
+ * and a link to the issues there, the local backlog, or none, which keeps it from getting Runs.
  */
 function RequirementSource({ repo, config }: { repo: string; config: ConfigView }) {
   const source = repoSourceInfo(config, repo);

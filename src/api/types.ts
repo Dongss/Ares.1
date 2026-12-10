@@ -13,6 +13,7 @@ import type {
   AgentConfig,
   AgentEntry,
   AutoAcceptConfig,
+  GiteaRepoConfig,
   GitHubRepoConfig,
   GitLabRepoConfig,
   ScoutConfig,
@@ -784,8 +785,8 @@ export interface ConfigView {
    */
   repoTemplates: RepoTemplatesView[];
   /**
-   * Where each repo named under config.yaml's `github.repos`, `gitlab.repos` or `backlog.repos`
-   * takes its requirements from, by repo name (`requirementSource`: a name in more than one is
+   * Where each repo named under config.yaml's `github.repos`, `gitlab.repos`, `gitea.repos` or
+   * `backlog.repos` takes its requirements from, by repo name (`requirementSource`: a name in more than one is
    * the first's). A registered repo missing here has no source, so no Run is created for it.
    */
   repoSources: Record<string, RepoSourceView>;
@@ -800,7 +801,10 @@ export interface ConfigView {
 /**
  * Where a repo's requirements come from (`requirementSource`): GitHub issues of `issuesRepo`
  * ("owner/name" as configured; null = resolved by gh from the repo's remotes), GitLab issues of the
- * project at `issuesRepo` ("group/subgroup/name") on `host`, or the local backlog.
+ * project at `issuesRepo` ("group/subgroup/name") on `host`, Gitea issues of the repo at
+ * `issuesRepo` ("owner/name") on the Gitea at `url` (`gitea.url`, e.g. https://codeberg.org), or
+ * the local backlog. A Gitea repo is set in config.yaml only: the dashboard shows it, and its
+ * form does not edit it.
  */
 export type RepoSourceView =
   | {
@@ -813,6 +817,12 @@ export type RepoSourceView =
       host: string;
       issuesRepo: string;
       settings: RepoHostSettings<GitLabRepoConfig['deliver']>;
+    }
+  | {
+      source: 'gitea';
+      url: string;
+      issuesRepo: string;
+      settings: RepoHostSettings<GiteaRepoConfig['deliver']>;
     }
   | { source: 'backlog'; settings: RepoBacklogSettings };
 
@@ -1493,6 +1503,12 @@ export interface GitHubStatus {
   /** config.yaml has the platform's section (`github` / `gitlab` / `gitea`). */
   enabled: boolean;
   account: string | null;
+  /**
+   * The environment variable of the Master's the platform's API token is read from: Gitea's
+   * `gitea.token_env`; null for GitHub and GitLab, whose CLIs (gh, glab) keep their logins
+   * themselves, and for Gitea without a gitea section.
+   */
+  tokenEnv: string | null;
   pollMinutes: number;
   lastPollAt: string | null;
   /** The last call to the code host that failed; cleared by a poll without errors. */

@@ -3509,12 +3509,14 @@ ${lines}`;
     expect(json.errors[githubConfigKey('demo')]).toEqual([problem]);
   });
 
-  it('says which platform it is, GitHub without a host', async () => {
+  it('says which platform it is, GitHub without a host or a token variable', async () => {
     h = await harness({ config: 'github:\n  repos: {}\n', github: new FakeGitHub() });
     expect((await call('GET', '/api/github')).json).toMatchObject({
       platform: 'github',
       host: null,
       enabled: true,
+      // gh keeps its login itself.
+      tokenEnv: null,
     } satisfies Partial<GitHubStatus>);
   });
 });
@@ -3549,6 +3551,7 @@ gitlab:
       host: 'gitlab.example.com:8443',
       enabled: true,
       account: null,
+      tokenEnv: null,
       pollMinutes: 3,
       lastPollAt: null,
       lastError: null,
@@ -3628,13 +3631,25 @@ gitlab:
   repos:
     lab: { issues_repo: grp/sub/lab, template: dev, push: true, deliver: mr, watch_ci: true }
     hub: { issues_repo: grp/hub, template: dev }
+gitea:
+  url: https://example.com/gitea/
+  repos:
+    forge: { issues_repo: org/forge, template: dev, push: true, auto_merge: true }
+    lab: { issues_repo: org/lab, template: dev }
+    tea: { issues_repo: org/tea, template: dev }
 backlog:
   repos:
     local: { template: dev, scout: { agent: reviewer, max_proposals: 3 } }
     lab: { template: dev }
     mirrored: { template: dev, push: true, remote: upstream }
+    tea: { template: dev }
 `;
-    h = await harness({ config, gitlab: new FakeGitLab(), github: new FakeGitHub() });
+    h = await harness({
+      config,
+      gitea: new FakeGitea(),
+      gitlab: new FakeGitLab(),
+      github: new FakeGitHub(),
+    });
     const { json } = (await call('GET', '/api/config')) as { json: ConfigView };
     // The entries as loaded: the schema's defaults filled in, what is left out null.
     const defaults = {
@@ -3679,6 +3694,13 @@ backlog:
         issuesRepo: 'grp/sub/lab',
         settings: { ...defaults, push: true, deliver: 'mr', watch_ci: true },
       },
+      // Gitea's address as loaded, without the trailing /: the dashboard links under it.
+      forge: {
+        source: 'gitea',
+        url: 'https://example.com/gitea',
+        issuesRepo: 'org/forge',
+        settings: { ...defaults, auto_merge: true, push: true, deliver: 'push', watch_ci: false },
+      },
       local: {
         source: 'backlog',
         settings: {
@@ -3698,9 +3720,21 @@ backlog:
         source: 'backlog',
         settings: { ...defaults, push: true, remote: 'upstream' },
       },
+      // Gitea comes after GitLab and before the local backlog.
+      tea: {
+        source: 'gitea',
+        url: 'https://example.com/gitea',
+        issuesRepo: 'org/tea',
+        settings: { ...defaults, push: false, deliver: 'push', watch_ci: false },
+      },
     });
     expect(Object.keys(json.errors)).toEqual(
-      expect.arrayContaining(['config.yaml#gitlab.repos.hub', 'config.yaml#backlog.repos.lab']),
+      expect.arrayContaining([
+        'config.yaml#gitlab.repos.hub',
+        'config.yaml#backlog.repos.lab',
+        'config.yaml#gitea.repos.lab',
+        'config.yaml#backlog.repos.tea',
+      ]),
     );
   });
 
@@ -3756,6 +3790,8 @@ gitea:
       host: 'https://git.example.com:3000/gitea',
       enabled: true,
       account: 'ares-bot',
+      // The token's variable by default, which the dashboard names rather than a CLI's login.
+      tokenEnv: 'GITEA_TOKEN',
       pollMinutes: 4,
       lastPollAt: null,
       lastError: null,
@@ -3795,11 +3831,26 @@ gitea:
       host: null,
       enabled: false,
       account: null,
+      tokenEnv: null,
       pollMinutes: 5,
       lastPollAt: null,
       lastError: null,
       repos: [],
     } satisfies GitHubStatus);
+  });
+
+  it('gives the token variable gitea.token_env names', async () => {
+    h = await harness({
+      config: 'gitea:\n  url: https://codeberg.org\n  token_env: MY_GITEA_PAT\n',
+      gitea: new FakeGitea(),
+      github: new FakeGitHub(),
+    });
+    expect((await call('GET', '/api/gitea')).json).toMatchObject({
+      platform: 'gitea',
+      host: 'https://codeberg.org',
+      enabled: true,
+      tokenEnv: 'MY_GITEA_PAT',
+    } satisfies Partial<GitHubStatus>);
   });
 
   it('gives the problems of a repo whose Gitea settings are not in effect', async () => {
@@ -9130,6 +9181,53 @@ describe('PUT /api/repos/:id/source', () => {
     const { loadedAt: _a, ...answered } = none.json as ConfigView;
     const { loadedAt: _b, ...current } = (await call('GET', '/api/config')).json as ConfigView;
     expect(answered).toEqual(current);
+  });
+
+  it('moves a repo of gitea.repos to another source, leaving no entry of the same name', async () => {
+    const t = await harness({
+      agents: AGENTS,
+      config: [
+        '# mine',
+        'gitea:',
+        '  url: https://codeberg.org',
+        '  repos:',
+        '    demo: { issues_repo: org/demo, template: dev }   # on Codeberg',
+        '    other: { issues_repo: org/other, template: dev }',
+        '',
+      ].join('\n'),
+      gitea: new FakeGitea(),
+      github: new FakeGitHub(),
+    });
+    h = t;
+    expect((await call('GET', '/api/config')).json.repoSources.demo).toMatchObject({
+      source: 'gitea',
+      url: 'https://codeberg.org',
+      issuesRepo: 'org/demo',
+    });
+    expect(await listed('/api/gitea')).toEqual(['demo', 'other']);
+
+    const moved = await put({ platform: 'backlog', template: 'dev' });
+    expect(moved.status).toBe(200);
+    expect((moved.json as ConfigView).repoSources.demo).toMatchObject({ source: 'backlog' });
+    const doc = parseYaml(configText());
+    expect(doc.gitea).toEqual({
+      url: 'https://codeberg.org',
+      repos: { other: { issues_repo: 'org/other', template: 'dev' } },
+    });
+    expect(doc.backlog.repos).toEqual({ demo: { template: 'dev' } });
+    // No problem of a name in two sources, and Gitea no longer lists it.
+    const errors = Object.keys((moved.json as ConfigView).errors);
+    expect(errors.filter((key) => key.endsWith('.demo'))).toEqual([]);
+    expect(await listed('/api/gitea')).toEqual(['other']);
+    expect(configText()).toContain('# mine');
+  });
+
+  it('refuses a body asking for Gitea, which config.yaml sets by hand', async () => {
+    h = await harness({ agents: AGENTS, config: '# mine\n' });
+    const before = configText();
+    const res = await put({ platform: 'gitea', issues_repo: 'org/demo', template: 'dev' });
+    expect(res.status).toBe(400);
+    expect(configText()).toBe(before);
   });
 
   it('refuses wrong settings with the problems, leaving config.yaml as it was', async () => {

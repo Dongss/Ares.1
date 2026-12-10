@@ -459,6 +459,12 @@ describe('where a repo gets its requirements', () => {
         issuesRepo: 'grp/sub/lab',
         settings: hosted,
       },
+      forge: {
+        source: 'gitea',
+        url: 'https://example.com/gitea',
+        issuesRepo: 'org/forge',
+        settings: hosted,
+      },
       local: { source: 'backlog', settings: { ...settings, push: false, remote: 'origin' } },
     },
   };
@@ -482,6 +488,13 @@ describe('where a repo gets its requirements', () => {
       url: 'https://gitlab.example.com/grp/sub/lab/-/issues?state=opened',
       hint: null,
     });
+    // A Gitea's issues under its address, the path it is served under included: never GitHub's.
+    expect(repoSourceInfo(sources, 'forge')).toEqual({
+      label: 'Gitea（example.com/gitea）',
+      issuesRepo: 'org/forge',
+      url: 'https://example.com/gitea/org/forge/issues',
+      hint: null,
+    });
     expect(repoSourceInfo(sources, 'local')).toMatchObject({ label: '本地提案池', url: null });
   });
 
@@ -492,7 +505,7 @@ describe('where a repo gets its requirements', () => {
         label: '未配置',
         issuesRepo: null,
         url: null,
-        hint: '不在 config.yaml 的 github.repos、gitlab.repos 和 backlog.repos 里，不会建 Run',
+        hint: '不在 config.yaml 的 github.repos、gitlab.repos、gitea.repos 和 backlog.repos 里，不会建 Run',
       });
     }
     expect(repoSourceOf(sources, 'lab')).toEqual(sources.repoSources.lab);
@@ -500,7 +513,7 @@ describe('where a repo gets its requirements', () => {
 
   it('in English', () => {
     setLang('en');
-    const texts = ['hub', 'lab', 'local', 'nowhere'].flatMap((name) => {
+    const texts = ['hub', 'lab', 'forge', 'local', 'nowhere'].flatMap((name) => {
       const info = repoSourceInfo(sources, name);
       return [info.label, info.hint ?? ''];
     });
@@ -509,10 +522,12 @@ describe('where a repo gets its requirements', () => {
       '',
       'GitLab (gitlab.example.com)',
       '',
+      'Gitea (example.com/gitea)',
+      '',
       'Local backlog',
       '',
       'None',
-      'In none of github.repos, gitlab.repos and backlog.repos of config.yaml, so it gets no Runs',
+      'In none of github.repos, gitlab.repos, gitea.repos and backlog.repos of config.yaml, so it gets no Runs',
     ]);
     for (const text of texts) expect(text).not.toMatch(/[一-鿿]/);
   });

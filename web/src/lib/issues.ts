@@ -2,6 +2,7 @@ import type {
   BacklogRepoStatus,
   GitHubRepoStatus,
   GitHubStatus,
+  RepoSourceView,
   UpgradeStatus,
 } from '../../../src/api/types.js';
 import {
@@ -26,7 +27,7 @@ import type {
 } from '../../../src/store/types.js';
 import { formatCost, formatMinutes, formatTime, shortSha, type Tone } from './format.js';
 
-// Display helpers for the issues of a code host (GitHub or GitLab) and AI scouts. Labels are
+// Display helpers for the issues of a code host (GitHub, GitLab or Gitea) and AI scouts. Labels are
 // getters, so they are picked in the language in use when read, not when this module is imported.
 
 /** A badge whose label is picked in the language in use when read. */
@@ -118,24 +119,63 @@ export function gapsHeading(gaps: readonly ScoutGap[] | null): string | null {
 }
 
 /**
- * The code host issues are on, as GET /api/github and GET /api/gitlab give it: GitHub, or GitLab
- * on `host` (gitlab.com or a self-hosted one; gitlab.com when not given).
+ * The code host issues are on, as GET /api/github, GET /api/gitlab and GET /api/gitea give it:
+ * GitHub; GitLab on `host` (gitlab.com or a self-hosted one; gitlab.com when not given); or a
+ * Gitea (Forgejo, Codeberg) at `host`, its address as config.yaml's `gitea.url` has it
+ * (https://codeberg.org, with the path it is served under if any).
  */
 export type IssueHost = Pick<GitHubStatus, 'platform' | 'host'>;
 
 /** GitHub as an `IssueHost`. */
 export const GITHUB: IssueHost = { platform: 'github', host: null };
 
-/** The code host as people know it. */
-export function platformName(platform: HostPlatform): 'GitHub' | 'GitLab' {
-  return platform === 'gitlab' ? 'GitLab' : 'GitHub';
+/**
+ * The code host of a repo whose requirements are issues there (`RepoSourceView`): GitHub, GitLab
+ * on its host, or the Gitea at its address.
+ */
+export function sourceHost(
+  source: Extract<RepoSourceView, { source: 'github' | 'gitlab' | 'gitea' }>,
+): IssueHost {
+  switch (source.source) {
+    case 'gitlab':
+      return { platform: 'gitlab', host: source.host };
+    case 'gitea':
+      return { platform: 'gitea', host: source.url };
+    default:
+      return GITHUB;
+  }
 }
 
-/** 「GitHub」, or 「GitLab（gitlab.example.com）」 with the GitLab's host. */
+/** The code host as people know it. */
+export function platformName(platform: HostPlatform): 'GitHub' | 'GitLab' | 'Gitea' {
+  switch (platform) {
+    case 'gitlab':
+      return 'GitLab';
+    case 'gitea':
+      return 'Gitea';
+    default:
+      return 'GitHub';
+  }
+}
+
+/**
+ * 「GitHub」, 「GitLab（gitlab.example.com）」 with the GitLab's host, or 「Gitea（codeberg.org）」
+ * with the Gitea's address, its scheme left out; 「Gitea」 without one.
+ */
 export function hostLabel(at: IssueHost): string {
-  if (at.platform !== 'gitlab') return platformName(at.platform);
-  const host = gitlabHost(at);
-  return t({ zh: `GitLab（${host}）`, en: `GitLab (${host})` });
+  const name = platformName(at.platform);
+  let where: string | null;
+  switch (at.platform) {
+    case 'gitlab':
+      where = gitlabHost(at);
+      break;
+    case 'gitea':
+      where = at.host ? at.host.replace(/^https?:\/\//, '') : null;
+      break;
+    default:
+      where = null;
+  }
+  return where ? t({ zh: `${name}（${where}）`, en: `${name} (${where})` }) : name;
 }
 
 function gitlabHost(at: IssueHost): string {
@@ -143,36 +183,60 @@ function gitlabHost(at: IssueHost): string {
 }
 
 /**
+ * The Gitea's address the links start from. A Gitea host always has one where links are made (a
+ * repo of `gitea.repos` comes with its section); without one they stay relative.
+ */
+function giteaUrl(at: IssueHost): string {
+  return at.host ?? '';
+}
+
+/**
  * Open issues of the repo ("owner/name", or a GitLab project's path) on its host, optionally with
- * one label.
+ * one label. Gitea's links filter labels by their id only, so a Gitea repo's link leaves the label
+ * out and opens its list of open issues, the list's default.
  */
 export function issuesUrl(at: IssueHost, repo: string, label?: string): string {
   if (at.platform === 'gitlab') {
     const filter = label ? `&label_name[]=${encodeURIComponent(label)}` : '';
     return `https://${gitlabHost(at)}/${repo}/-/issues?state=opened${filter}`;
   }
+  if (at.platform === 'gitea') return `${giteaUrl(at)}/${repo}/issues`;
   const q = ['is:issue', 'is:open', ...(label ? [`label:"${label}"`] : [])].join(' ');
   return `https://github.com/${repo}/issues?q=${encodeURIComponent(q)}`;
 }
 
 /**
+ * Whether a link to the repo's issues can show those of one label (`issuesUrl`): GitHub's and
+ * GitLab's can; Gitea's filter labels by id only, so its link shows every open issue.
+ */
+export function linksFilterLabels(platform: HostPlatform): boolean {
+  return platform !== 'gitea';
+}
+
+/**
  * A new issue on the repo's host with the label already filled in. GitLab takes no label by name
  * in the link, so the description starts with the quick action that adds it, which GitLab runs
- * and removes when the issue is created.
+ * and removes when the issue is created. Gitea takes none at all: you pick the label on its form.
  */
 export function newIssueUrl(at: IssueHost, repo: string, label: string): string {
   if (at.platform === 'gitlab') {
     const labelAction = encodeURIComponent(`/label ~"${label}"`);
     return `https://${gitlabHost(at)}/${repo}/-/issues/new?issue[description]=${labelAction}`;
   }
+  if (at.platform === 'gitea') return `${giteaUrl(at)}/${repo}/issues/new`;
   return `https://github.com/${repo}/issues/new?labels=${encodeURIComponent(label)}`;
 }
 
 /** One issue of the repo on its host, by number. */
 export function issueUrl(at: IssueHost, repo: string, number: number): string {
-  return at.platform === 'gitlab'
-    ? `https://${gitlabHost(at)}/${repo}/-/issues/${number}`
-    : `https://github.com/${repo}/issues/${number}`;
+  switch (at.platform) {
+    case 'gitlab':
+      return `https://${gitlabHost(at)}/${repo}/-/issues/${number}`;
+    case 'gitea':
+      return `${giteaUrl(at)}/${repo}/issues/${number}`;
+    default:
+      return `https://github.com/${repo}/issues/${number}`;
+  }
 }
 
 /** "#12" for a Run created from an issue. */
@@ -304,15 +368,24 @@ export function budgetText(budget: GitHubRepoStatus['budget']): string {
 }
 
 /**
- * How the repo's Runs reach its code host (`deliver` and `push`): 「推送：合并后自动推送」,
+ * How the repo's Runs reach its code host (`platform`; `deliver` and `push`): 「推送：合并后自动推送」,
  * 「PR：……」 on GitHub (deliver: pr) or 「MR：……」 on GitLab (deliver: mr). deliver: pr or mr
- * without push: true disables the repo, which its configuration problems say too.
+ * without push: true disables the repo, which its configuration problems say too; so does
+ * deliver: pr on Gitea, whose pull requests are not supported yet. Without `platform`, a repo of
+ * deliver: mr is GitLab's and any other GitHub's.
  */
-export function deliveryText(repo: Pick<GitHubRepoStatus, 'deliver' | 'push'>): string {
+export function deliveryText(
+  repo: Pick<GitHubRepoStatus, 'deliver' | 'push'>,
+  platform: HostPlatform = repo.deliver === 'mr' ? 'gitlab' : 'github',
+): string {
   if (repoDeliversByPr(repo)) {
-    const { host, short, long, longCapital, deliver } = changeRequestTerms(
-      repo.deliver === 'mr' ? 'gitlab' : 'github',
-    );
+    const { host, short, long, longCapital, deliver } = changeRequestTerms(platform);
+    if (platform === 'gitea') {
+      return t({
+        zh: `${short}：${host} 上的 ${short} 还不支持，deliver: ${deliver} 让这个仓库现在停用，改成 deliver: push`,
+        en: `${longCapital}: ${host}'s ${long}s are not supported yet, so deliver: ${deliver} disables the repo now; change it to deliver: push`,
+      });
+    }
     return repo.push
       ? t({
           zh: `${short}：推送 Run 的分支、开合并到目标分支的 ${short}，在 ${host} 上合并后 Run 完成；目标分支不由 Master 推送`,
@@ -648,7 +721,7 @@ export function gitlabExample(): string {
   # account: my-account      # 可选：glab 在这个 host 上应登录的账号，不写 = 当前登录的账号
   poll_minutes: 5            # 多久检查一次 issue
   repos:
-    my-repo:                 # 看板上登记的仓库名，不能和 github.repos、backlog.repos 里的重名
+    my-repo:                 # 看板上登记的仓库名，不能和 github.repos、gitea.repos、backlog.repos 里的重名
       issues_repo: my-group/my-repo  # 项目在 GitLab 上的路径（必填），有子组就写全：group/subgroup/name
       template: self-dev     # 从 issue 建 Run 用的模板
       scout:
@@ -668,7 +741,7 @@ export function gitlabExample(): string {
   # account: my-account      # optional: the account glab must be logged in as on this host; omitted = whichever it is
   poll_minutes: 5            # how often to check the issues
   repos:
-    my-repo:                 # the repo name registered on the dashboard; not one of github.repos or backlog.repos
+    my-repo:                 # the repo name registered on the dashboard; not one of github.repos, gitea.repos or backlog.repos
       issues_repo: my-group/my-repo  # the project's path on GitLab (required), subgroups included: group/subgroup/name
       template: self-dev     # template of the Runs created from issues
       scout:
@@ -686,13 +759,151 @@ export function gitlabExample(): string {
   });
 }
 
+/**
+ * The `gitea` section of config.yaml, as an example to copy. A Gitea repo delivers by push and
+ * has no CI followed (`deliver: pr` and `watch_ci: true` are not supported there yet), so the
+ * example leaves both out.
+ */
+export function giteaExample(): string {
+  return t({
+    zh: `gitea:
+  url: https://codeberg.org  # Gitea 或 Forgejo 的地址（http/https，不带用户名密码）；装在子路径下的写全，如 https://example.com/gitea
+  token_env: GITEA_TOKEN     # Master 从这个环境变量读 API 令牌（要能读写 issue、推送仓库），Agent 和检查命令拿不到它
+  # account: my-account      # 可选：令牌应属于的账号，不写 = 令牌属于哪个账号就用哪个
+  poll_minutes: 5            # 多久检查一次 issue
+  repos:
+    my-repo:                 # 看板上登记的仓库名，不能和 github.repos、gitlab.repos、backlog.repos 里的重名
+      issues_repo: my-org/my-repo  # 仓库在 Gitea 上的 owner/name（必填）
+      template: self-dev     # 从 issue 建 Run 用的模板
+      scout:
+        agent: claude-reviewer
+        auto: true           # 没有在进行中的 Run 时自动侦察（只等人的 Run 不挡）；false = 只手动触发
+      auto_accept:
+        max_risk: none       # 自动采纳到哪个风险等级：none / low / mid / high
+        max_size: L          # 自动采纳到哪个大小：S / M / L
+      auto_merge: false      # 从 issue 来的 Run 合并前不再等你审批
+      push: false            # 合并后自动推送到 Gitea
+      # daily_budget_usd: 20 # 每天自动花费的上限，不写 = 不限
+      max_run_attempts: 3    # 一个 issue 最多跑几次 Run（含第一次），失败后自动重做`,
+    en: `gitea:
+  url: https://codeberg.org  # the Gitea's or Forgejo's address (http/https, no user name or password); with the path it is served under, e.g. https://example.com/gitea
+  token_env: GITEA_TOKEN     # the environment variable the Master reads the API token from (to read and write issues and push); agents and check commands never get it
+  # account: my-account      # optional: the account the token must belong to; omitted = whichever it belongs to
+  poll_minutes: 5            # how often to check the issues
+  repos:
+    my-repo:                 # the repo name registered on the dashboard; not one of github.repos, gitlab.repos or backlog.repos
+      issues_repo: my-org/my-repo  # the repo's owner/name on Gitea (required)
+      template: self-dev     # template of the Runs created from issues
+      scout:
+        agent: claude-reviewer
+        auto: true           # scout by itself when no Run is in progress (Runs waiting only for you do not hold it back); false = by hand only
+      auto_accept:
+        max_risk: none       # highest risk accepted automatically: none / low / mid / high
+        max_size: L          # largest size accepted automatically: S / M / L
+      auto_merge: false      # Runs from issues merge without waiting for your approval
+      push: false            # push to Gitea after merging
+      # daily_budget_usd: 20 # daily limit of automatic spend; omitted = no limit
+      max_run_attempts: 3    # Runs an issue gets at most, the first included; failed ones are redone`,
+  });
+}
+
+/** The section of config.yaml of a code host, as an example to copy. */
+export function hostExample(platform: HostPlatform): string {
+  switch (platform) {
+    case 'gitlab':
+      return gitlabExample();
+    case 'gitea':
+      return giteaExample();
+    default:
+      return githubExample();
+  }
+}
+
+/**
+ * Whom the Master acts as on a code host, and how it reaches it, for the line of a section's
+ * check: 「gh 账号 me」 / 「glab 账号 me」 when config.yaml names the account; for Gitea, which no
+ * CLI reaches, the account if named and the variable its API token is read from (`tokenEnv`,
+ * GITEA_TOKEN when not known): 「Gitea 账号 me · API 令牌：环境变量 GITEA_TOKEN」. null when there
+ * is nothing to say.
+ */
+export function hostAccessText(
+  status: Pick<GitHubStatus, 'platform' | 'account' | 'tokenEnv'>,
+): string | null {
+  const { account } = status;
+  if (status.platform !== 'gitea') {
+    if (!account) return null;
+    const cli = status.platform === 'gitlab' ? 'glab' : 'gh';
+    return t({ zh: `${cli} 账号 ${account}`, en: `${cli} account ${account}` });
+  }
+  const token = t({
+    zh: `API 令牌：环境变量 ${status.tokenEnv ?? 'GITEA_TOKEN'}`,
+    en: `API token: environment variable ${status.tokenEnv ?? 'GITEA_TOKEN'}`,
+  });
+  if (!account) return token;
+  return t({ zh: `Gitea 账号 ${account} · ${token}`, en: `Gitea account ${account} · ${token}` });
+}
+
+/**
+ * What the Master needs on this machine to reach a code host, after 「需要先」 / "first": gh or glab
+ * installed and logged in; for Gitea, whose API the Master calls itself, the API token in the
+ * environment variable `tokenEnv` names (`gitea.token_env`; GITEA_TOKEN when not known).
+ */
+export function hostSetupText(platform: HostPlatform, tokenEnv?: string | null): string {
+  switch (platform) {
+    case 'gitlab':
+      return t({ zh: '安装并登录 glab', en: 'install glab and log in' });
+    case 'gitea': {
+      const name = tokenEnv ?? 'GITEA_TOKEN';
+      return t({
+        zh: `把 API 令牌放进 Master 的环境变量 ${name}（config.yaml 的 gitea.token_env）`,
+        en: `put the API token in the Master's environment variable ${name} (gitea.token_env in config.yaml)`,
+      });
+    }
+    default:
+      return t({ zh: '安装并登录 gh', en: 'install gh and log in' });
+  }
+}
+
+/**
+ * What the Issues page says of the code hosts not set up (`missing`, in their order) while some
+ * source of requirements is: that projects there can keep their requirements in issues (`none`:
+ * no code host is set up at all, so the repos use the local backlog), how (a section of
+ * config.yaml, the repo listed under its `repos`, one source per repo), and what each needs on
+ * this machine first (`hostSetupText`).
+ */
+export function otherSourcesText(missing: readonly HostPlatform[], none: boolean): string {
+  const names = choiceList(missing.map(platformName));
+  const sections = choiceList(missing.map((p) => p));
+  const repos = choiceList(missing.map((p) => `${p}.repos`));
+  const zhFirst = missing.map((p) => `${platformName(p)} 要先${hostSetupText(p)}`).join('；');
+  const enFirst = missing.map((p) => `for ${platformName(p)}, ${hostSetupText(p)}`).join('; ');
+  if (none) {
+    return t({
+      zh: `没有接入代码托管平台（${names}）：下面「本地提案」里的仓库，需求来自 Master 自己保存的本地提案池。想让仓库改用平台上的 issue 管理需求，在 config.yaml 里加上平台的配置（${sections}，见下面的示例），把仓库从 backlog.repos 移到它的 repos（${repos}）：一个仓库只能用一种需求来源。接入前：${zhFirst}。`,
+      en: `No code host (${names}) is connected: the requirements of the repos under Local backlog below come from the local backlog the Master keeps. To have a repo use issues on one instead, add its section to config.yaml (${sections}; see the examples below) and move the repo from backlog.repos to its repos (${repos}): a repo has one source of requirements only. First, ${enFirst}.`,
+    });
+  }
+  return t({
+    zh: `托管在 ${names} 上的项目也能这样用 issue 管理需求：在 config.yaml 里加上平台的配置（${sections}，见下面的示例），把仓库登记到它的 repos（${repos}）；一个仓库只能用一种需求来源。接入前：${zhFirst}。`,
+    en: `Projects hosted on ${names} can keep their backlog in issues too: add the platform's section to config.yaml (${sections}; see the examples below) and list the repo under its repos (${repos}); a repo has one source of requirements only. First, ${enFirst}.`,
+  });
+}
+
+/** A choice among `items`: 「GitHub、GitLab 或 Gitea」 / "GitHub, GitLab or Gitea". */
+function choiceList(items: readonly string[]): string {
+  const last = items[items.length - 1];
+  if (last === undefined || items.length === 1) return last ?? '';
+  const head = items.slice(0, -1);
+  return t({ zh: `${head.join('、')} 或 ${last}`, en: `${head.join(', ')} or ${last}` });
+}
+
 /** The `backlog` section of config.yaml, as an example to copy. */
 export function backlogExample(): string {
   return t({
     zh: `backlog:
   poll_minutes: 5            # 多久检查一次本地提案池
   repos:
-    my-local-repo:           # 看板上登记的仓库名，不能和 github.repos、gitlab.repos 里的重名
+    my-local-repo:           # 看板上登记的仓库名，不能和 github.repos、gitlab.repos、gitea.repos 里的重名
       template: self-dev     # 采纳的提案建 Run 用的模板
       scout:                 # 不写 = 不侦察，这个仓库就没有提案
         agent: claude-reviewer
@@ -706,7 +917,7 @@ export function backlogExample(): string {
     en: `backlog:
   poll_minutes: 5            # how often to go over the local backlog
   repos:
-    my-local-repo:           # the repo name registered on the dashboard; not one of github.repos or gitlab.repos
+    my-local-repo:           # the repo name registered on the dashboard; not one of github.repos, gitlab.repos or gitea.repos
       template: self-dev     # template of the Runs created from accepted proposals
       scout:                 # omitted = no scout, so the repo gets no proposals
         agent: claude-reviewer

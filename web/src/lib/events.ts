@@ -41,8 +41,8 @@ import { type CheckLink, checkLinks } from './target-ci.js';
 import { targetPhaseLabel } from './target-health.js';
 
 // The Events page: events the Master records outside any Run (restarts, pruned logs, a restored
-// database, upgrades, configuration reloads, errors of GitHub, GitLab and the local backlog's git
-// remotes, failed notifications, scouts, wrong access tokens...).
+// database, upgrades, configuration reloads, errors of GitHub, GitLab, Gitea and the local
+// backlog's git remotes, failed notifications, scouts, wrong access tokens...).
 
 /** An event's type and data; its time too where a text says how long something lasted. */
 type GlobalEvent = Pick<EventRow, 'type' | 'data'> & Partial<Pick<EventRow, 'ts'>>;
@@ -102,8 +102,8 @@ function commits(from: unknown, to: unknown): string | null {
 
 /**
  * The code host or git remote a `github.*` event is about, as a sentence names it (`eventHost`):
- * GitHub; GitLab, whose bridge records `platform: 'gitlab'`; the git remote of a repo of the local
- * backlog (`platform: 'git'`), 「远端仓库 origin」 / "the remote origin".
+ * GitHub; GitLab and Gitea, whose bridges record `platform: 'gitlab'` / `'gitea'`; the git remote
+ * of a repo of the local backlog (`platform: 'git'`), 「远端仓库 origin」 / "the remote origin".
  */
 function hostOf(event: GlobalEvent): string {
   return hostName(eventHost(event.data));

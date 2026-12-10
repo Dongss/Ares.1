@@ -262,6 +262,45 @@ describe('editRepoSource', () => {
     expect(editRepoSource(CONFIG, 'tool', { platform: 'none' })).toBe(CONFIG);
   });
 
+  it('removes a repo of gitea.repos when another source is chosen, keeping the rest', () => {
+    const text = [
+      '# Codeberg',
+      'gitea:',
+      '  url: https://codeberg.org   # the address',
+      '  token_env: MY_GITEA_PAT',
+      '  repos:',
+      '    # on Codeberg',
+      '    app: { issues_repo: org/app, template: a }',
+      '    other: { issues_repo: org/other, template: b }   # stays',
+      '',
+    ].join('\n');
+    const out = edit(text, 'app', { platform: 'backlog', template: 'a' });
+    expect(raw(out)).toEqual({
+      gitea: {
+        url: 'https://codeberg.org',
+        token_env: 'MY_GITEA_PAT',
+        repos: { other: { issues_repo: 'org/other', template: 'b' } },
+      },
+      backlog: { repos: { app: { template: 'a' } } },
+    });
+    // The comments of the section and of the other entries stay.
+    for (const comment of ['# Codeberg', '# the address', '# stays']) {
+      expect(out).toContain(comment);
+    }
+    expect(out).not.toContain('org/app');
+
+    // To a code host as well, and for none: out of gitea.repos, which stays when emptied.
+    const github = edit(text, 'app', { platform: 'github', template: 'a' });
+    expect(Object.keys(raw(github).gitea?.repos ?? {})).toEqual(['other']);
+    expect(raw(github).github).toEqual({ repos: { app: { template: 'a' } } });
+    const none = edit(edit(text, 'app', { platform: 'none' }), 'other', { platform: 'none' });
+    expect(raw(none)).toEqual({
+      gitea: { url: 'https://codeberg.org', token_env: 'MY_GITEA_PAT', repos: {} },
+    });
+    // A repo of no gitea entry leaves the section as it is.
+    expect(editRepoSource(text, 'tool', { platform: 'none' })).toBe(text);
+  });
+
   it('keeps the comments: at the top, in the sections and on the other entries', () => {
     const out = edit(CONFIG, 'app', { platform: 'backlog', template: 'self-dev' });
     for (const comment of [
@@ -635,6 +674,23 @@ github:
 
     save('site', { platform: 'none' });
     expect(watcher.current.master.backlog?.repos).toEqual({});
+  });
+
+  it('moves a repo of gitea.repos to another source, leaving no name in two', () => {
+    const giteaConfig = `${SAVED}gitea:
+  url: https://codeberg.org
+  repos:
+    site: { issues_repo: org/site, template: dev }   # by hand
+`;
+    const { paths, watcher, save } = home(giteaConfig);
+    expect(watcher.current.master.gitea?.repos.site?.issues_repo).toBe('org/site');
+    save('site', { platform: 'backlog', template: 'dev' });
+    expect(watcher.current.master.gitea?.repos).toEqual({});
+    expect(watcher.current.master.backlog?.repos.site?.template).toBe('dev');
+    expect(Object.keys(watcher.current.errors).filter((key) => key.endsWith('.site'))).toEqual([]);
+    const text = readFileSync(paths.configFile, 'utf8');
+    expect(text).not.toContain('org/site');
+    expect(text).toContain('url: https://codeberg.org');
   });
 
   it('makes config.yaml when there is none, and keeps the permissions of one there', () => {

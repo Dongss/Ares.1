@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, api } from './api.js';
+import { ApiError, api, knownRepoSource, withKnownSources } from './api.js';
 import { loginNeeded, loginSucceeded } from './session.js';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -51,6 +51,72 @@ describe('setting where a repo gets its requirements', () => {
     answer(409, { error: '配置现在加载不了' });
     const err = await thrown(api.setRepoSource('r', { platform: 'none' }));
     expect(err).toMatchObject({ message: '配置现在加载不了', status: 409, problems: [] });
+  });
+});
+
+describe('where each repo gets its requirements, as the configuration tells it', () => {
+  const settings = { template: 'dev', push: false };
+  const gitea = {
+    source: 'gitea',
+    url: 'https://codeberg.org',
+    issuesRepo: 'org/app',
+    settings: { ...settings, deliver: 'push', watch_ci: false },
+  };
+
+  it('keeps every source it can show, Gitea with its address among them', async () => {
+    const repoSources = {
+      hub: { source: 'github', issuesRepo: null, settings },
+      lab: { source: 'gitlab', host: 'gitlab.com', issuesRepo: 'g/lab', settings },
+      tea: gitea,
+      local: { source: 'backlog', settings },
+    };
+    const sent = answer(200, { language: 'zh', repoSources });
+    expect(await api.config()).toEqual({ language: 'zh', repoSources });
+    expect(sent[0]?.url).toBe('/api/config');
+  });
+
+  it("leaves out those it cannot show, as repos of no source, from GET and PUT's answers", async () => {
+    const repoSources = {
+      tea: gitea,
+      // A Gitea without an address it could link to, or with one of another scheme.
+      noUrl: { ...gitea, url: undefined },
+      ftp: { ...gitea, url: 'ftp://codeberg.org' },
+      noRepo: { ...gitea, issuesRepo: '' },
+      noHost: { source: 'gitlab', issuesRepo: 'g/lab', settings },
+      // A source of a Master newer than the dashboard.
+      later: { source: 'forge', settings },
+      bare: { source: 'backlog' },
+      junk: 'gitea',
+    };
+    answer(200, { language: 'zh', repoSources });
+    expect((await api.config()).repoSources).toEqual({ tea: gitea });
+    answer(200, { language: 'zh', repoSources });
+    const saved = await api.setRepoSource('r', { platform: 'none' });
+    expect(saved.repoSources).toEqual({ tea: gitea });
+    expect(knownRepoSource(gitea)).toBe(true);
+    expect(knownRepoSource({ ...gitea, url: 'http://10.0.0.5:3000' })).toBe(true);
+    expect(knownRepoSource(null)).toBe(false);
+  });
+
+  it('keeps a repo named like an object property a key of its own', () => {
+    const view = withKnownSources({ repoSources: JSON.parse('{"__proto__": {}, "tea": {}}') });
+    expect(Object.keys(view.repoSources ?? {})).toEqual([]);
+    const kept = withKnownSources({
+      repoSources: JSON.parse(`{"__proto__": ${JSON.stringify(gitea)}}`),
+    });
+    expect(Object.hasOwn(kept.repoSources ?? {}, '__proto__')).toBe(true);
+  });
+});
+
+describe('Gitea issues', () => {
+  it('reads and polls them at their own paths', async () => {
+    const sent = answer(200, { platform: 'gitea', enabled: true, repos: [] });
+    expect(await api.gitea()).toMatchObject({ platform: 'gitea' });
+    await api.giteaPoll();
+    expect(sent.map((s) => [s.init.method ?? 'GET', s.url])).toEqual([
+      ['GET', '/api/gitea'],
+      ['POST', '/api/gitea/poll'],
+    ]);
   });
 });
 

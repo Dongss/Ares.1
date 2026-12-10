@@ -139,16 +139,19 @@ export function isGuideSection(id: string): id is GuideSection {
   return GUIDE_SECTIONS.some((s) => s.id === id);
 }
 
-/** What the guide is about: one repo of the `github` or the `gitlab` section, as configured now. */
+/**
+ * What the guide is about: one repo of the `github`, the `gitlab` or the `gitea` section, as
+ * configured now.
+ */
 export interface GuideInput {
   /**
-   * The repo whose issues the Master works on, on GitHub or GitLab (`host`); null when neither is
-   * set up (or has no repo).
+   * The repo whose issues the Master works on, on GitHub, GitLab or Gitea (`host`); null when
+   * none of them is set up (or has a repo).
    */
   github: GitHubRepoStatus | null;
   /** The code host the repo's issues are on; GitHub when there is no repo. */
   host: IssueHost;
-  /** `poll_minutes` of the repo's code host (`github.poll_minutes` / `gitlab.poll_minutes`). */
+  /** `poll_minutes` of the repo's code host (`github.poll_minutes`, `gitlab.…`, `gitea.…`). */
   pollMinutes: number;
   /** `concurrency.per_repo`: how many Runs of a repo execute at the same time. */
   perRepo: number;
@@ -177,8 +180,9 @@ export interface GuideRepo {
 }
 
 /**
- * The repos the guide can be about, from GET /api/github and GET /api/gitlab in that order: each
- * code host's repos in config.yaml's order, none of a host whose section config.yaml lacks.
+ * The repos the guide can be about, from GET /api/github, GET /api/gitlab and GET /api/gitea in
+ * the order given: each code host's repos in config.yaml's order, none of a host whose section
+ * config.yaml lacks.
  */
 export function guideRepos(hosts: readonly GitHubStatus[]): GuideRepo[] {
   return hosts.flatMap((h) =>
@@ -254,7 +258,8 @@ export interface CycleStage {
  * merge requests, on GitLab: `platform`), `target` the target branch in words: the Master pushes
  * the Run's branch and opens the pull request, a human (or the code host) merges it, and changes
  * asked for on it, failed checks or a conflict send the Run back for more work. Without push: true
- * the repo is disabled, which the step says.
+ * the repo is disabled, which the step says; so is a Gitea repo of deliver: pr, Gitea's pull
+ * requests not being supported yet.
  */
 export function prDeliveryStep(
   github: Pick<GitHubRepoStatus, 'push'>,
@@ -267,6 +272,17 @@ export function prDeliveryStep(
   const name = gitlab
     ? t({ zh: '推送并开 MR', en: 'Push and open an MR' })
     : t({ zh: '推送并开 PR', en: 'Push and open a PR' });
+  if (platform === 'gitea') {
+    return {
+      id,
+      name,
+      actors: ['human'],
+      text: t({
+        zh: `${host} 上的 ${short} 还不支持：deliver: ${deliver} 让这个仓库停用，改成 deliver: push`,
+        en: `${host}'s ${long}s are not supported yet: deliver: ${deliver} disables the repo; change it to deliver: push`,
+      }),
+    };
+  }
   if (!github.push) {
     return {
       id,
@@ -300,6 +316,14 @@ export function prDeliveryStep(
   };
 }
 
+/**
+ * Whether the code host closes an issue without a reason, so that the ares1:not-planned label
+ * tells "not planned" from "done" there: GitLab and Gitea; GitHub keeps the reason itself.
+ */
+export function closesWithoutReason(platform: HostPlatform): boolean {
+  return platform !== 'github';
+}
+
 /** Whether the merge of a Run from an issue waits for an approval. */
 export function mergeNeedsApproval(input: Pick<GuideInput, 'github' | 'flow'>): boolean {
   if (input.flow) return input.flow.stages.some((s) => s.kind === 'merge' && s.gate);
@@ -312,10 +336,11 @@ function canUpgradeItself(upgrade: GuideInput['upgrade']): boolean {
 
 /**
  * How you close the issues you will not do on the code host, lowercase: GitHub keeps the reason,
- * while GitLab closes without one, so the ares1:not-planned label tells it apart from done.
+ * while GitLab and Gitea close without one, so the ares1:not-planned label tells it apart from
+ * done.
  */
 function closeOthers(host: IssueHost): string {
-  return host.platform === 'gitlab'
+  return closesWithoutReason(host.platform)
     ? t({
         zh: '不做的加上 ares1:not-planned 标签后关闭，并写一句理由',
         en: 'close the others with the ares1:not-planned label and a one-line reason',
@@ -344,8 +369,8 @@ export function acceptStep(
       name,
       actors: ['human'],
       text: t({
-        zh: '由你来做：接入 GitHub 或 GitLab 后，给要做的 issue 加 ares1:ready',
-        en: 'Up to you: once GitHub or GitLab is set up, label the issues to do with ares1:ready',
+        zh: '由你来做：接入 GitHub、GitLab 或 Gitea 后，给要做的 issue 加 ares1:ready',
+        en: 'Up to you: once GitHub, GitLab or Gitea is set up, label the issues to do with ares1:ready',
       }),
     };
   }
@@ -472,8 +497,8 @@ export function cycleSteps(input: GuideInput, rule?: AutoAcceptRule): CycleStep[
         scoutName,
         ['human'],
         t({
-          zh: '还没有接入 GitHub 或 GitLab，没有 AI 侦察：做什么由你决定',
-          en: 'Neither GitHub nor GitLab is set up yet, so there is no AI scout: you decide what to do',
+          zh: '还没有接入 GitHub、GitLab 或 Gitea，没有 AI 侦察：做什么由你决定',
+          en: 'No code host (GitHub, GitLab or Gitea) is set up yet, so there is no AI scout: you decide what to do',
         }),
       )
     : !scout
@@ -506,8 +531,8 @@ export function cycleSteps(input: GuideInput, rule?: AutoAcceptRule): CycleStep[
         proposeName,
         ['human'],
         t({
-          zh: '还没有接入 GitHub 或 GitLab，提不了 issue：先在 config.yaml 里配置 github 或 gitlab（两者都不接的仓库用本地提案池：侦察把提案写进去，你也可以在「需求」页点「写需求」写自己要做的事，马上开工或先存着）',
-          en: 'Neither GitHub nor GitLab is set up yet, so no issue can be filed: configure github or gitlab in config.yaml first (repos with neither use the local backlog: the scout writes proposals into it, and you can write what you want done with "Write a requirement" on the Issues page, to start at once or keep for later)',
+          zh: '还没有接入 GitHub、GitLab 或 Gitea，提不了 issue：先在 config.yaml 里配置 github、gitlab 或 gitea（都不接的仓库用本地提案池：侦察把提案写进去，你也可以在「需求」页点「写需求」写自己要做的事，马上开工或先存着）',
+          en: 'No code host (GitHub, GitLab or Gitea) is set up yet, so no issue can be filed: configure github, gitlab or gitea in config.yaml first (repos on none of them use the local backlog: the scout writes proposals into it, and you can write what you want done with "Write a requirement" on the Issues page, to start at once or keep for later)',
         }),
       )
     : !scout
@@ -540,8 +565,8 @@ export function cycleSteps(input: GuideInput, rule?: AutoAcceptRule): CycleStep[
         'Run',
         runActors,
         t({
-          zh: '还没有接入 GitHub 或 GitLab，从 issue 建不了 Run；两者都不接的仓库从本地提案池建 Run，见「需求」页',
-          en: 'Neither GitHub nor GitLab is set up yet, so no Run comes from issues; repos with neither get Runs from the local backlog, see the Issues page',
+          zh: '还没有接入 GitHub、GitLab 或 Gitea，从 issue 建不了 Run；都不接的仓库从本地提案池建 Run，见「需求」页',
+          en: 'No code host (GitHub, GitLab or Gitea) is set up yet, so no Run comes from issues; repos on none of them get Runs from the local backlog, see the Issues page',
         }),
       )
     : step(
@@ -924,8 +949,8 @@ export function scoutGuide(
     return {
       conditions: [],
       now: t({
-        zh: '还没有接入 GitHub 或 GitLab，不会自己找活。',
-        en: 'Neither GitHub nor GitLab is set up yet, so it does not find work by itself.',
+        zh: '还没有接入 GitHub、GitLab 或 Gitea，不会自己找活。',
+        en: 'No code host (GitHub, GitLab or Gitea) is set up yet, so it does not find work by itself.',
       }),
       waiting: true,
     };
@@ -1019,14 +1044,14 @@ export function scoutGuide(
 /**
  * How the scout's iterations go, in short, for the guide's section on the scout: what one is,
  * accepting it as a whole, the dependencies, being done or blocked, and what the scout does while
- * one is under way. The same rules on GitHub, on GitLab and in the local backlog.
+ * one is under way. The same rules on GitHub, GitLab, Gitea and in the local backlog.
  */
 export function iterationGuide(): string[] {
   const max = MAX_ITERATION_CHILDREN;
   return [
     t({
-      zh: `仓库没有进行中的迭代时，侦察的主要产出是一个迭代：从差距分析里选最重要的一个缺口，一次规划好目标、完成标准、不做的事和按依赖排好的子项（最多 ${max} 个，最后一个是整理评审建议的「收尾」）。接了 GitHub 或 GitLab 的仓库建成一个带 ares1:iteration 的 issue 和每步一个子 issue，本地提案池里是一个迭代和每步一条提案`,
-      en: `When the repo has no iteration under way, the scout's main output is an iteration: it takes the most important gap from its gap analysis and plans, in one go, the goal, completion criteria, what is left out, and steps ordered by their dependencies (at most ${max}, the last one the closing step that goes through review suggestions). On GitHub or GitLab it becomes an issue labeled ares1:iteration and one sub-issue per step; in the local backlog, an iteration with one proposal per step`,
+      zh: `仓库没有进行中的迭代时，侦察的主要产出是一个迭代：从差距分析里选最重要的一个缺口，一次规划好目标、完成标准、不做的事和按依赖排好的子项（最多 ${max} 个，最后一个是整理评审建议的「收尾」）。接了 GitHub、GitLab 或 Gitea 的仓库建成一个带 ares1:iteration 的 issue 和每步一个子 issue，本地提案池里是一个迭代和每步一条提案`,
+      en: `When the repo has no iteration under way, the scout's main output is an iteration: it takes the most important gap from its gap analysis and plans, in one go, the goal, completion criteria, what is left out, and steps ordered by their dependencies (at most ${max}, the last one the closing step that goes through review suggestions). On GitHub, GitLab or Gitea it becomes an issue labeled ares1:iteration and one sub-issue per step; in the local backlog, an iteration with one proposal per step`,
     }),
     t({
       zh: `想推进的大目标可以直接交给侦察：在「需求」页「让 AI 找活」旁边写一句方向（比如「支持导出报表」，最多 ${SCOUT_GOAL_MAX} 字），侦察就围绕它规划迭代，不再自己挑缺口；方向和 README 的目标冲突或做不到时不规划，在差距分析里说明原因。只有手动侦察能带方向；仓库有进行中的迭代时不能带，先等它完成或终止它`,
@@ -1078,13 +1103,13 @@ function noticeHandling(kind: NoticeKind): string {
       });
     case 'proposals':
       return t({
-        zh: '去 GitHub 或 GitLab（通知里写着是哪个）看 ares1:proposal 的 issue：要做就加 ares1:ready，不做就关闭为 not planned 并写一句理由（GitLab 关闭时不带原因，要同时加上 ares1:not-planned 标签）',
-        en: 'Look at the ares1:proposal issues on GitHub or GitLab (the notification says which): to do one, add ares1:ready; otherwise close it as not planned with a one-line reason (GitLab closes without a reason, so add the ares1:not-planned label as you close it)',
+        zh: '去 GitHub、GitLab 或 Gitea（通知里写着是哪个）看 ares1:proposal 的 issue：要做就加 ares1:ready，不做就关闭为 not planned 并写一句理由（GitLab 和 Gitea 关闭时不带原因，要同时加上 ares1:not-planned 标签）',
+        en: 'Look at the ares1:proposal issues on GitHub, GitLab or Gitea (the notification says which): to do one, add ares1:ready; otherwise close it as not planned with a one-line reason (GitLab and Gitea close without a reason, so add the ares1:not-planned label as you close it)',
       });
     case 'iteration':
       return t({
-        zh: '去 GitHub 或 GitLab 看迭代 issue 和那个子 issue 为什么失败或被关掉：等下次侦察换个做法补一个子 issue 替换它，替换后迭代自动接着做；也可以修好原因后重新打开它、加上 ares1:ready 重做；不想做了就关掉迭代 issue，还没完成的子 issue 会一起终止并关成不做',
-        en: 'On GitHub or GitLab, look at the iteration issue and why the sub-issue failed or was closed: the next scout adds a sub-issue that replaces it with another approach, and the iteration goes on once it is replaced; or fix the cause, reopen the sub-issue and add ares1:ready to redo it; to drop the rest, close the iteration issue, and the sub-issues not yet done are stopped and closed as not planned with it',
+        zh: '去 GitHub、GitLab 或 Gitea 看迭代 issue 和那个子 issue 为什么失败或被关掉：等下次侦察换个做法补一个子 issue 替换它，替换后迭代自动接着做；也可以修好原因后重新打开它、加上 ares1:ready 重做；不想做了就关掉迭代 issue，还没完成的子 issue 会一起终止并关成不做',
+        en: 'On GitHub, GitLab or Gitea, look at the iteration issue and why the sub-issue failed or was closed: the next scout adds a sub-issue that replaces it with another approach, and the iteration goes on once it is replaced; or fix the cause, reopen the sub-issue and add ares1:ready to redo it; to drop the rest, close the iteration issue, and the sub-issues not yet done are stopped and closed as not planned with it',
       });
     case 'scout':
       return t({
@@ -1105,13 +1130,13 @@ function noticeHandling(kind: NoticeKind): string {
       });
     case 'github':
       return t({
-        zh: '看「需求」页 GitHub 或 GitLab 一节的错误信息，多半是 gh 或 glab 没登录、账号没有权限（比如推送受保护的分支）、网络不通或推送不能快进；修好后下次检查会自动重试',
-        en: 'See the error in the GitHub or GitLab section of the Issues page; usually gh or glab is not logged in, the account lacks a permission (such as pushing to a protected branch), the network is down or a push cannot fast-forward. Once fixed, the next check retries by itself',
+        zh: '看「需求」页 GitHub、GitLab 或 Gitea 一节的错误信息，多半是 gh 或 glab 没登录、Gitea 的 API 令牌没放进 gitea.token_env 指定的环境变量或已失效、账号没有权限（比如推送受保护的分支）、网络不通或推送不能快进；修好后下次检查会自动重试',
+        en: "See the error in the GitHub, GitLab or Gitea section of the Issues page; usually gh or glab is not logged in, Gitea's API token is missing from the environment variable gitea.token_env names or no longer valid, the account lacks a permission (such as pushing to a protected branch), the network is down or a push cannot fast-forward. Once fixed, the next check retries by itself",
       });
     case 'pull':
       return t({
-        zh: '分叉后自动合并有冲突或检查没通过时，在仓库里把 GitHub 或 GitLab 上的目标分支合并进本地目标分支（比如 git fetch 后 git merge origin/<分支>），下次检查 Master 会推送上去，已完成 Run 的 issue 随之关闭。检查要用的程序找不到时装好它，下次检查会自动再合并。有未提交的改动时提交或丢弃它们，下次检查会自动拉取',
-        en: "When the Master's merge of the diverged branches conflicts or fails the checks, merge the target branch on GitHub or GitLab into the local one in the repo (e.g. git fetch, then git merge origin/<branch>); the next check pushes it and the issues of completed Runs close. When a program the checks start is missing, install it; the next check merges by itself. For uncommitted changes, commit or discard them; the next check pulls by itself",
+        zh: '分叉后自动合并有冲突或检查没通过时，在仓库里把 GitHub、GitLab 或 Gitea 上的目标分支合并进本地目标分支（比如 git fetch 后 git merge origin/<分支>），下次检查 Master 会推送上去，已完成 Run 的 issue 随之关闭。检查要用的程序找不到时装好它，下次检查会自动再合并。有未提交的改动时提交或丢弃它们，下次检查会自动拉取',
+        en: "When the Master's merge of the diverged branches conflicts or fails the checks, merge the target branch on GitHub, GitLab or Gitea into the local one in the repo (e.g. git fetch, then git merge origin/<branch>); the next check pushes it and the issues of completed Runs close. When a program the checks start is missing, install it; the next check merges by itself. For uncommitted changes, commit or discard them; the next check pulls by itself",
       });
     case 'target':
       return t({
@@ -1273,8 +1298,8 @@ export function labelHelp(autoAccept: GitHubRepoStatus['autoAccept'] | null): [s
     [
       'ares1:proposal',
       t({
-        zh: 'AI 提出的需求。采纳就加 ares1:ready；不做就关闭为 not planned（GitLab 上关闭时加上 ares1:not-planned），留一句理由，AI 下次会避开',
-        en: 'A requirement proposed by the AI. To accept it, add ares1:ready; otherwise close it as not planned (on GitLab, closing it with ares1:not-planned) with a one-line reason, and the AI avoids it next time',
+        zh: 'AI 提出的需求。采纳就加 ares1:ready；不做就关闭为 not planned（GitLab 和 Gitea 上关闭时加上 ares1:not-planned），留一句理由，AI 下次会避开',
+        en: 'A requirement proposed by the AI. To accept it, add ares1:ready; otherwise close it as not planned (on GitLab and Gitea, closing it with ares1:not-planned) with a one-line reason, and the AI avoids it next time',
       }),
     ],
     [
@@ -1315,8 +1340,8 @@ export function labelHelp(autoAccept: GitHubRepoStatus['autoAccept'] | null): [s
     [
       'ares1:not-planned',
       t({
-        zh: '关成不做。GitLab 关闭 issue 时不带原因，靠这个标签区分「不做」和「完成」：Master 关成不做时会加上它；你不做的提案关闭时也要加上，只关闭不加的会被当成已经完成。GitHub 自己记着关闭的原因，用不到它',
-        en: 'Closed as not planned. GitLab closes an issue without a reason, so this label tells "not planned" from "done": the Master adds it when it closes an issue as not planned, and so should you when you close a proposal you will not do, or it counts as done. GitHub keeps the reason itself and has no use for it',
+        zh: '关成不做。GitLab 和 Gitea 关闭 issue 时不带原因，靠这个标签区分「不做」和「完成」：Master 关成不做时会加上它；你不做的提案关闭时也要加上，只关闭不加的会被当成已经完成。GitHub 自己记着关闭的原因，用不到它',
+        en: 'Closed as not planned. GitLab and Gitea close an issue without a reason, so this label tells "not planned" from "done": the Master adds it when it closes an issue as not planned, and so should you when you close a proposal you will not do, or it counts as done. GitHub keeps the reason itself and has no use for it',
       }),
     ],
     ['ares1:auto', auto],

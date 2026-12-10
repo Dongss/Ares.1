@@ -3,7 +3,7 @@ import { ITERATION_OPEN_STATUSES, iterationKind } from '../../../src/config/flow
 import { join, t } from '../../../src/i18n.js';
 import type { IterationChildStatus, IterationStatus } from '../../../src/store/types.js';
 import { formatDuration, formatRunCost, goalTitle, type Tone } from './format.js';
-import { badge, RISK } from './issues.js';
+import { badge, platformName, RISK } from './issues.js';
 import { attemptText } from './proposals.js';
 
 // Iterations on the dashboard (the Iterations page and the card on Home): where each stands, its
@@ -370,12 +370,12 @@ export function canRejectIteration(
 /** The code host an iteration's issues are on, as people know it; null for the local backlog. */
 export function hostName(source: IterationView['source']): string | null {
   if (source === 'local') return null;
-  return source === 'gitlab' ? 'GitLab' : 'GitHub';
+  return platformName(source);
 }
 
 /**
- * Where an iteration on a code host (GitHub or GitLab) is decided; null for the local backlog and
- * once it is over.
+ * Where an iteration on a code host (GitHub, GitLab or Gitea) is decided; null for the local
+ * backlog and once it is over.
  */
 export function githubHint(it: Pick<IterationView, 'source' | 'status'>): string | null {
   const host = hostName(it.source);

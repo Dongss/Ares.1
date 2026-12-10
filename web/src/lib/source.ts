@@ -3,6 +3,7 @@ import type {
   RepoGitRemote,
   RepoSourceFieldsInput,
   RepoSourceInput,
+  RepoSourceView,
 } from '../../../src/api/types.js';
 import {
   changeRequestTerms,
@@ -16,6 +17,7 @@ import {
 } from '../../../src/config/flow.js';
 import { join, t } from '../../../src/i18n.js';
 import { repoSourceOf } from './config.js';
+import { hostLabel, sourceHost } from './issues.js';
 
 // The form of the Repos page that sets where a repo's requirements come from: what it offers to
 // choose from, what it starts from, the request it sends (PUT /api/repos/:id/source), and the
@@ -53,15 +55,83 @@ export function sourcePlatformHint(platform: SourcePlatform): string {
       });
     case 'backlog':
       return t({
-        zh: '需求是 Master 自己保存的提案（侦察提的、人写的），不用 GitHub 或 GitLab，写进 config.yaml 的 backlog.repos；开启 push 还可以把目标分支推送到 git 远端，并从它拉取',
-        en: 'Requirements are proposals the Master keeps itself (from the scout or written by people), with neither GitHub nor GitLab; written under backlog.repos in config.yaml. With push, the target branch is also pushed to and pulled from a git remote',
+        zh: '需求是 Master 自己保存的提案（侦察提的、人写的），不用 GitHub、GitLab 或 Gitea，写进 config.yaml 的 backlog.repos；开启 push 还可以把目标分支推送到 git 远端，并从它拉取',
+        en: 'Requirements are proposals the Master keeps itself (from the scout or written by people), with no GitHub, GitLab or Gitea; written under backlog.repos in config.yaml. With push, the target branch is also pushed to and pulled from a git remote',
       });
     case 'none':
       return t({
-        zh: '从 github.repos、gitlab.repos 和 backlog.repos 里都删掉，这个仓库不会再有 Run 和侦察',
-        en: 'Removed from github.repos, gitlab.repos and backlog.repos: the repo gets no Runs and no scouts',
+        zh: '从 github.repos、gitlab.repos、gitea.repos 和 backlog.repos 里都删掉，这个仓库不会再有 Run 和侦察',
+        en: 'Removed from github.repos, gitlab.repos, gitea.repos and backlog.repos: the repo gets no Runs and no scouts',
       });
   }
+}
+
+/**
+ * A source the form only shows, its entry being set in config.yaml by hand: a repo of
+ * `gitea.repos`, which the form offers no choice for. Saving the form would move the repo out of
+ * gitea.repos, so it is shown read-only instead.
+ */
+export type ReadOnlySource = Extract<RepoSourceView, { source: 'gitea' }>;
+
+/** The repo's source when the form only shows it (`ReadOnlySource`); null when it can edit it. */
+export function readOnlySource(
+  view: Pick<ConfigView, 'repoSources'>,
+  repo: string,
+): ReadOnlySource | null {
+  const current = repoSourceOf(view, repo);
+  return current?.source === 'gitea' ? current : null;
+}
+
+/** What the read-only form says of a repo of `gitea.repos`: where to change it, and how. */
+export function readOnlySourceNote(source: ReadOnlySource): string {
+  const where = hostLabel(sourceHost(source));
+  return t({
+    zh: `这个仓库的需求来自 ${where}，条目在 config.yaml 的 gitea.repos 里，看板上不能改：改设置、换来源都直接编辑 config.yaml（换来源时把它从 gitea.repos 里移走），保存后自动生效。`,
+    en: `This repo's requirements come from ${where}, and its entry is under gitea.repos in config.yaml, which the dashboard does not edit: to change its settings or its source, edit config.yaml (moving it out of gitea.repos for another source); it takes effect once saved.`,
+  });
+}
+
+/**
+ * The settings of a read-only source's entry, as rows of the form's labels and their values in
+ * words: the issues' repo, the template, the scout, auto-accept, auto-merge, the Runs an issue
+ * gets, the daily budget and how its work is delivered.
+ */
+export function readOnlySourceRows(source: ReadOnlySource): { label: string; value: string }[] {
+  const s = source.settings;
+  const yes = t({ zh: '是', en: 'yes' });
+  const no = t({ zh: '否', en: 'no' });
+  const scout = s.scout
+    ? s.scout.fallback_agents.length > 0
+      ? t({
+          zh: `${s.scout.agent}（后备 ${join(s.scout.fallback_agents)}）${s.scout.auto ? '，自动侦察' : ''}`,
+          en: `${s.scout.agent} (then ${join(s.scout.fallback_agents)})${s.scout.auto ? ', automatic' : ''}`,
+        })
+      : t({
+          zh: `${s.scout.agent}${s.scout.auto ? '，自动侦察' : ''}`,
+          en: `${s.scout.agent}${s.scout.auto ? ', automatic' : ''}`,
+        })
+    : t({ zh: '不侦察', en: 'no scouting' });
+  const perDay = s.auto_accept.max_per_day;
+  const accept = t({
+    zh: `max_risk ${s.auto_accept.max_risk} · max_size ${s.auto_accept.max_size}${perDay === null ? '' : ` · 每天最多 ${perDay} 条`}`,
+    en: `max_risk ${s.auto_accept.max_risk} · max_size ${s.auto_accept.max_size}${perDay === null ? '' : ` · at most ${perDay} a day`}`,
+  });
+  return [
+    { label: 'issues_repo', value: source.issuesRepo },
+    { label: 'template', value: s.template },
+    { label: 'scout', value: scout },
+    { label: 'auto_accept', value: accept },
+    { label: 'auto_merge', value: s.auto_merge ? yes : no },
+    { label: 'max_run_attempts', value: String(s.max_run_attempts) },
+    {
+      label: 'daily_budget_usd',
+      value:
+        s.daily_budget_usd === null ? t({ zh: '不限', en: 'no limit' }) : `$${s.daily_budget_usd}`,
+    },
+    { label: 'push', value: s.push ? yes : no },
+    { label: 'deliver', value: s.deliver },
+    { label: 'watch_ci', value: s.watch_ci ? yes : no },
+  ];
 }
 
 /** A template the form offers, and where the repo's Runs would get it from. */
@@ -276,7 +346,8 @@ export interface SourceForm {
 /**
  * What the form starts from: the repo's entry in the source its requirements come from now
  * (`RepoSourceView.settings`), else the schema's defaults (`REPO_SOURCE_DEFAULTS`), with no
- * platform, no scout and the first template offered.
+ * platform, no scout and the first template offered. A repo of `gitea.repos`, which the form
+ * only shows (`readOnlySource`), starts from its settings with no platform chosen.
  */
 export function sourceFormInit(
   view: Pick<ConfigView, 'repoSources' | 'templates' | 'repoTemplates'>,
@@ -287,7 +358,7 @@ export function sourceFormInit(
   const host = current && current.source !== 'backlog' ? current : null;
   const d = REPO_SOURCE_DEFAULTS;
   return {
-    platform: current?.source ?? 'none',
+    platform: current && current.source !== 'gitea' ? current.source : 'none',
     issuesRepo: host?.issuesRepo ?? '',
     template: s?.template ?? sourceTemplateOptions(view, repo)[0]?.id ?? '',
     scoutAgent: s?.scout?.agent ?? '',

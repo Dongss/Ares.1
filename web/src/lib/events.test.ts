@@ -785,6 +785,31 @@ describe('globalEventText', () => {
     }
   });
 
+  it("names Gitea in the events of Gitea's bridge (platform: gitea), never GitHub", () => {
+    const gitea = { platform: 'gitea' };
+    const samples: [string, Record<string, unknown>][] = [
+      ['github.error', { ...gitea, message: 'HTTP 401' }],
+      ['github.pushed', { ...gitea, repo: 'demo', branch: 'main', head: 'abcdef1234567890' }],
+      ['github.pulled', { ...gitea, repo: 'demo', branch: 'main', from: 'aaaa1111', to: 'bbbb' }],
+      ['github.pull_blocked', { ...gitea, repo: 'demo', branch: 'main', worktree: '/w/demo' }],
+    ];
+    expect(text('github.error', samples[0]?.[1])).toBe('访问 Gitea 出错：HTTP 401');
+    for (const [type, data] of samples) {
+      const zh = text(type, data);
+      expect(zh, type).toContain('Gitea');
+      expect(zh, type).not.toContain('GitHub');
+      const { platform: _, ...github } = data;
+      expect(globalEventTone(ev(type, data)), type).toBe(globalEventTone(ev(type, github)));
+    }
+    setLang('en');
+    expect(text('github.pushed', samples[1]?.[1])).toBe('Pushed main of demo to Gitea (abcdef12)');
+    for (const [type, data] of samples) {
+      const en = text(type, data);
+      expect(en, type).toContain('Gitea');
+      expect(en, type).not.toMatch(/[一-鿿]|GitHub/);
+    }
+  });
+
   it('names the git remote in the events of a local backlog repo (platform: git)', () => {
     const git = { platform: 'git', remoteName: 'origin', repo: 'demo', branch: 'main' };
     const pair = { ...git, local: 'aaaaaaaa1111', remote: 'cccc33334444' };

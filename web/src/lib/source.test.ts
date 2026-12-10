@@ -14,6 +14,9 @@ import {
   MAX_RISKS,
   maxRiskLabel,
   noScoutAgentNote,
+  readOnlySource,
+  readOnlySourceNote,
+  readOnlySourceRows,
   remoteOptionLabel,
   SOURCE_PLATFORMS,
   type SourceForm,
@@ -303,6 +306,99 @@ describe('what the source form starts from', () => {
       },
     });
     expect(sourceFormInit(older, 'app').watchCi).toBe(false);
+  });
+});
+
+describe('a repo of gitea.repos, which the source form only shows', () => {
+  const gitea = view({
+    repoSources: {
+      app: {
+        source: 'gitea',
+        url: 'https://codeberg.org',
+        issuesRepo: 'org/app',
+        settings: { ...settings, push: true, deliver: 'push', watch_ci: false },
+      },
+      lab: {
+        source: 'gitlab',
+        host: 'gitlab.com',
+        issuesRepo: 'grp/lab',
+        settings: { ...settings, push: false, deliver: 'push', watch_ci: false },
+      },
+    },
+  });
+
+  it('is read-only, while the other sources are not', () => {
+    expect(readOnlySource(gitea, 'app')).toEqual(gitea.repoSources.app);
+    expect(readOnlySource(gitea, 'lab')).toBeNull();
+    expect(readOnlySource(gitea, 'nowhere')).toBeNull();
+    // Choosing none for another repo takes it out of gitea.repos as well.
+    expect(sourcePlatformHint('none')).toBe(
+      '从 github.repos、gitlab.repos、gitea.repos 和 backlog.repos 里都删掉，这个仓库不会再有 Run 和侦察',
+    );
+    // Should the form start all the same, it has no platform of its own for Gitea.
+    expect(sourceFormInit(gitea, 'app')).toMatchObject({
+      platform: 'none',
+      issuesRepo: 'org/app',
+      template: 'e2e',
+      push: true,
+    });
+  });
+
+  it('says where it is changed, and shows its settings as config.yaml has them', () => {
+    const source = readOnlySource(gitea, 'app');
+    if (!source) throw new Error('read-only');
+    expect(readOnlySourceNote(source)).toBe(
+      '这个仓库的需求来自 Gitea（codeberg.org），条目在 config.yaml 的 gitea.repos 里，看板上不能改：改设置、换来源都直接编辑 config.yaml（换来源时把它从 gitea.repos 里移走），保存后自动生效。',
+    );
+    expect(readOnlySourceRows(source)).toEqual([
+      { label: 'issues_repo', value: 'org/app' },
+      { label: 'template', value: 'e2e' },
+      { label: 'scout', value: 'codexer（后备 coder）' },
+      { label: 'auto_accept', value: 'max_risk low · max_size M · 每天最多 4 条' },
+      { label: 'auto_merge', value: '是' },
+      { label: 'max_run_attempts', value: '1' },
+      { label: 'daily_budget_usd', value: '$12.5' },
+      { label: 'push', value: '是' },
+      { label: 'deliver', value: 'push' },
+      { label: 'watch_ci', value: '否' },
+    ]);
+    const quiet = {
+      ...source,
+      settings: {
+        ...source.settings,
+        scout: {
+          ...settings.scout,
+          fallback_agents: [],
+          auto: true,
+        } as RepoSourceSettings['scout'],
+        auto_accept: { max_risk: 'none', max_size: 'L', max_per_day: null },
+        daily_budget_usd: null,
+      },
+    } satisfies typeof source;
+    const values = Object.fromEntries(readOnlySourceRows(quiet).map((r) => [r.label, r.value]));
+    expect(values).toMatchObject({
+      scout: 'codexer，自动侦察',
+      auto_accept: 'max_risk none · max_size L',
+      daily_budget_usd: '不限',
+    });
+    expect(
+      readOnlySourceRows({ ...source, settings: { ...source.settings, scout: null } })[2],
+    ).toEqual({ label: 'scout', value: '不侦察' });
+  });
+
+  it('in English', () => {
+    setLang('en');
+    const source = readOnlySource(gitea, 'app');
+    if (!source) throw new Error('read-only');
+    const note = readOnlySourceNote(source);
+    expect(note).toBe(
+      "This repo's requirements come from Gitea (codeberg.org), and its entry is under gitea.repos in config.yaml, which the dashboard does not edit: to change its settings or its source, edit config.yaml (moving it out of gitea.repos for another source); it takes effect once saved.",
+    );
+    const rows = readOnlySourceRows(source);
+    expect(rows.find((r) => r.label === 'auto_accept')?.value).toBe(
+      'max_risk low · max_size M · at most 4 a day',
+    );
+    for (const text of [note, ...rows.map((r) => r.value)]) expect(text).not.toMatch(/[一-鿿]/);
   });
 });
 

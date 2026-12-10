@@ -49,6 +49,7 @@ import {
   deliveryText,
   GITHUB,
   issuesUrl,
+  linksFilterLabels,
   newIssueUrl,
   platformName,
 } from '../lib/issues.js';
@@ -76,10 +77,11 @@ export function GuidePage(props: {
 }) {
   const github = useResource(() => api.github(), 'github');
   const gitlab = useResource(() => api.gitlab(), 'gitlab');
+  const gitea = useResource(() => api.gitea(), 'gitea');
   const upgrade = useResource(() => api.upgrade(), 'upgrade');
   const health = useResource(() => api.health(), 'health');
   const config = (type: string) => type.startsWith('config.');
-  // GitLab's bridge records its events under the same types, with platform: 'gitlab'.
+  // GitLab's and Gitea's bridges record their events under the same types, with their platform.
   const hostEvent = (e: { type: string }) =>
     config(e.type) ||
     e.type.startsWith('scout.') ||
@@ -90,6 +92,7 @@ export function GuidePage(props: {
     e.type === 'master.working';
   useReloadOn(github.reload, hostEvent);
   useReloadOn(gitlab.reload, hostEvent);
+  useReloadOn(gitea.reload, hostEvent);
   useReloadOn(
     upgrade.reload,
     (e) =>
@@ -101,7 +104,9 @@ export function GuidePage(props: {
   useReloadOn(health.reload, (e) => config(e.type) || e.type === 'master.working');
   const [picked, setPicked] = useState<string>();
 
-  const loaded = Boolean(github.data && gitlab.data && upgrade.data && health.data && props.config);
+  const loaded = Boolean(
+    github.data && gitlab.data && gitea.data && upgrade.data && health.data && props.config,
+  );
   const { section } = props;
   useEffect(() => {
     if (loaded && section && isGuideSection(section)) {
@@ -109,8 +114,21 @@ export function GuidePage(props: {
     }
   }, [loaded, section]);
 
-  const error = github.error ?? gitlab.error ?? upgrade.error ?? health.error ?? props.configError;
-  if (!github.data || !gitlab.data || !upgrade.data || !health.data || !props.config) {
+  const error =
+    github.error ??
+    gitlab.error ??
+    gitea.error ??
+    upgrade.error ??
+    health.error ??
+    props.configError;
+  if (
+    !github.data ||
+    !gitlab.data ||
+    !gitea.data ||
+    !upgrade.data ||
+    !health.data ||
+    !props.config
+  ) {
     return error ? (
       <ErrorBox>{error}</ErrorBox>
     ) : (
@@ -118,11 +136,11 @@ export function GuidePage(props: {
     );
   }
 
-  const choices = guideRepos([github.data, gitlab.data]);
+  const choices = guideRepos([github.data, gitlab.data, gitea.data]);
   const chosen = choices.find((c) => c.key === picked) ?? choices[0] ?? null;
   const repoStatus = chosen?.status ?? null;
   const repo = repoStatus ? props.repos?.find((r) => r.name === repoStatus.name) : undefined;
-  // Both platforms have repos: say which one each is on.
+  // More than one platform has repos: say which one each is on.
   const bothPlatforms = new Set(choices.map((c) => c.host.platform)).size > 1;
   const input: GuideInput = {
     github: repoStatus,
@@ -144,7 +162,7 @@ export function GuidePage(props: {
         input={input}
         working={working}
         version={health.data.version}
-        hostEnabled={github.data.enabled || gitlab.data.enabled}
+        hostEnabled={github.data.enabled || gitlab.data.enabled || gitea.data.enabled}
       />
     ),
     onboard: <OnboardSection />,
@@ -232,7 +250,7 @@ function Intro(props: {
   input: GuideInput;
   working: boolean;
   version: string | null;
-  /** config.yaml has a `github` or a `gitlab` section. */
+  /** config.yaml has a `github`, a `gitlab` or a `gitea` section. */
   hostEnabled: boolean;
 }) {
   const { auto, you } = autonomy(props.input);
@@ -260,7 +278,7 @@ function Intro(props: {
         {t({
           zh: (
             <>
-              需求以 GitHub 或 GitLab 上的 issue 的形式提出：可以是你写的，也可以是 AI
+              需求以 GitHub、GitLab 或 Gitea 上的 issue 的形式提出：可以是你写的，也可以是 AI
               读代码、文档和 Run 记录后提的。Master 把 issue 变成 Run
               一步步做完、合并，再把自己升级到新版本，然后去找下一件事。下面按
               <strong>当前配置</strong>说明哪些步骤它自己做、哪些由你来做；改了{' '}
@@ -269,12 +287,12 @@ function Intro(props: {
           ),
           en: (
             <>
-              Requirements come as issues on GitHub or GitLab: written by you, or proposed by the AI
-              after reading the code, the docs and past Runs. The Master turns an issue into a Run,
-              works it through step by step and merges it, upgrades itself to the new version, then
-              looks for the next thing. Below, by the <strong>current configuration</strong>, is
-              which steps it does by itself and which are up to you; this page follows changes to{' '}
-              <code>config.yaml</code>.
+              Requirements come as issues on GitHub, GitLab or Gitea: written by you, or proposed by
+              the AI after reading the code, the docs and past Runs. The Master turns an issue into
+              a Run, works it through step by step and merges it, upgrades itself to the new
+              version, then looks for the next thing. Below, by the{' '}
+              <strong>current configuration</strong>, is which steps it does by itself and which are
+              up to you; this page follows changes to <code>config.yaml</code>.
             </>
           ),
         })}
@@ -284,24 +302,26 @@ function Intro(props: {
           {t({
             zh: (
               <>
-                还没有接入 GitHub 或 GitLab：这一页讲的循环靠 issue 转起来，在{' '}
-                <code>config.yaml</code> 里加上 <code>github</code>（用 gh）或 <code>gitlab</code>
-                （用 glab，gitlab.com 或自建的都行）配置后自动生效，示例见
-                <a href={href.issues}>「需求」页</a>。两者都不接的仓库可以用本地提案池（
+                还没有接入 GitHub、GitLab 或 Gitea：这一页讲的循环靠 issue 转起来，在{' '}
+                <code>config.yaml</code> 里加上 <code>github</code>（用 gh）、<code>gitlab</code>
+                （用 glab，gitlab.com 或自建的都行）或 <code>gitea</code>（Gitea 或
+                Forgejo，用环境变量里的 API 令牌）配置后自动生效，示例见
+                <a href={href.issues}>「需求」页</a>。都不接的仓库可以用本地提案池（
                 <code>config.yaml</code> 的 <code>backlog</code>），同样能自己侦察、采纳、建
                 Run，你也可以在「需求」页点「写需求」把自己要做的事写进去。
               </>
             ),
             en: (
               <>
-                Neither GitHub nor GitLab is set up yet: the loop on this page runs on issues. Add a{' '}
-                <code>github</code> section (through gh) or a <code>gitlab</code> section (through
-                glab, gitlab.com or a self-hosted one) to <code>config.yaml</code> and it takes
-                effect by itself; see the <a href={href.issues}>Issues page</a> for examples. Repos
-                with neither can use the local backlog (<code>backlog</code> in{' '}
-                <code>config.yaml</code>), which scouts, accepts and creates Runs by itself too; you
-                can also write what you want done into it with "Write a requirement" on the Issues
-                page.
+                No code host (GitHub, GitLab or Gitea) is set up yet: the loop on this page runs on
+                issues. Add a <code>github</code> section (through gh), a <code>gitlab</code>{' '}
+                section (through glab, gitlab.com or a self-hosted one) or a <code>gitea</code>{' '}
+                section (Gitea or Forgejo, through an API token in an environment variable) to{' '}
+                <code>config.yaml</code> and it takes effect by itself; see the{' '}
+                <a href={href.issues}>Issues page</a> for examples. Repos with none of them can use
+                the local backlog (<code>backlog</code> in <code>config.yaml</code>), which scouts,
+                accepts and creates Runs by itself too; you can also write what you want done into
+                it with "Write a requirement" on the Issues page.
               </>
             ),
           })}
@@ -386,7 +406,7 @@ function OnboardSection() {
         {t({
           zh: (
             <>
-              走完之后向导告诉你怎么开始：需求来自 GitHub 或 GitLab 的，给 issue 打上{' '}
+              走完之后向导告诉你怎么开始：需求来自 GitHub、GitLab 或 Gitea 的，给 issue 打上{' '}
               <code>ares1:ready</code> 标签；用本地提案池的，在<a href={href.issues}>「需求」页</a>
               的仓库卡片上点「写需求」。选了侦察 Agent 的，也可以在「需求」页点「让 AI
               找活」手动侦察，让 AI 读代码提需求。
@@ -394,9 +414,9 @@ function OnboardSection() {
           ),
           en: (
             <>
-              At the end the wizard says how to start: with requirements from GitHub or GitLab,
-              label an issue <code>ares1:ready</code>; with the local backlog, choose "Write a
-              requirement" on the repo's card on the <a href={href.issues}>Issues page</a>. With a
+              At the end the wizard says how to start: with requirements from GitHub, GitLab or
+              Gitea, label an issue <code>ares1:ready</code>; with the local backlog, choose "Write
+              a requirement" on the repo's card on the <a href={href.issues}>Issues page</a>. With a
               scout agent chosen, "Let the AI find work" on the Issues page also has the AI read the
               code and propose requirements.
             </>
@@ -587,17 +607,65 @@ function YouSection(props: { input: GuideInput; home: string; working: boolean }
   const issuesRepo = input.github?.issuesRepo ?? null;
   const upgrade = input.upgrade;
   const hostName = platformName(input.host.platform);
-  const onGitLab = input.host.platform === 'gitlab';
+  const platform = input.host.platform;
   const newIssue = issuesRepo && (
     <a href={newIssueUrl(input.host, issuesRepo, 'ares1:ready')} target="_blank" rel="noreferrer">
       {t({ zh: '新建 issue', en: 'new issue' })}
     </a>
   );
-  const proposals = issuesRepo && (
+  // Gitea's issue list cannot be opened filtered by a label, so there is no link to the proposals.
+  const proposals = issuesRepo && linksFilterLabels(platform) && (
     <a href={issuesUrl(input.host, issuesRepo, 'ares1:proposal')} target="_blank" rel="noreferrer">
       {t({ zh: '待审提案', en: 'proposals to triage' })}
     </a>
   );
+  const rejectHow = {
+    github: t({
+      zh: (
+        <>
+          在 GitHub 上关闭为 <strong>not planned</strong>，并留一句理由。
+        </>
+      ),
+      en: (
+        <>
+          close it on GitHub as <strong>not planned</strong> with a one-line reason.
+        </>
+      ),
+    }),
+    gitlab: t({
+      zh: (
+        <>
+          GitLab 关闭 issue 时不带原因，所以关闭的同时要加上 <code>ares1:not-planned</code>{' '}
+          标签，并留一句理由（比如评论第一行写理由，下面两行写{' '}
+          <code>/label ~"ares1:not-planned"</code> 和 <code>/close</code>
+          ）；只关闭不加标签会被当成已经做完。
+        </>
+      ),
+      en: (
+        <>
+          GitLab closes an issue without a reason, so close it with the{' '}
+          <code>ares1:not-planned</code> label and a one-line reason (say, a comment with the reason
+          on its first line, then <code>/label ~"ares1:not-planned"</code> and <code>/close</code>{' '}
+          on lines of their own); closed without the label, it counts as done.
+        </>
+      ),
+    }),
+    gitea: t({
+      zh: (
+        <>
+          Gitea 关闭 issue 时不带原因，所以关闭前先给它加上 <code>ares1:not-planned</code>{' '}
+          标签，并评论一句理由；只关闭不加标签会被当成已经做完。
+        </>
+      ),
+      en: (
+        <>
+          Gitea closes an issue without a reason, so add the <code>ares1:not-planned</code> label
+          before closing it and comment a one-line reason; closed without the label, it counts as
+          done.
+        </>
+      ),
+    }),
+  }[platform];
   const target = input.targetBranch && <code>{input.targetBranch}</code>;
   return (
     <div className="guide-items">
@@ -640,8 +708,8 @@ function YouSection(props: { input: GuideInput; home: string; working: boolean }
         <h3>{t({ zh: '工作开关', en: 'The work switch' })}</h3>
         <p>
           {t({
-            zh: `顶栏的「工作中 / 已停工」（现在：${props.working ? '工作中' : '已停工'}）。停工时排队的 Run 不开始，不从 issue 接活、不自动采纳、不自动侦察，也不自动升级；正在执行的 Run 会做完，想立刻停下就在 Run 详情页暂停它；issue 被你关闭的 Run 照样终止。开工后马上继续排队的 Run，并立即检查一次 GitHub 和 GitLab。状态存在数据库里，重启后保持。`,
-            en: `"Working / Stopped" in the top bar (now: ${props.working ? 'working' : 'stopped'}). While stopped, queued Runs do not start, no issues are taken, nothing is accepted or scouted automatically and there are no automatic upgrades; running Runs finish (pause one on its page to stop it at once), and Runs whose issue you close are still cancelled. Once working again, queued Runs continue right away and GitHub and GitLab are checked at once. The state is kept in the database across restarts.`,
+            zh: `顶栏的「工作中 / 已停工」（现在：${props.working ? '工作中' : '已停工'}）。停工时排队的 Run 不开始，不从 issue 接活、不自动采纳、不自动侦察，也不自动升级；正在执行的 Run 会做完，想立刻停下就在 Run 详情页暂停它；issue 被你关闭的 Run 照样终止。开工后马上继续排队的 Run，并立即检查一次 GitHub、GitLab 和 Gitea。状态存在数据库里，重启后保持。`,
+            en: `"Working / Stopped" in the top bar (now: ${props.working ? 'working' : 'stopped'}). While stopped, queued Runs do not start, no issues are taken, nothing is accepted or scouted automatically and there are no automatic upgrades; running Runs finish (pause one on its page to stop it at once), and Runs whose issue you close are still cancelled. Once working again, queued Runs continue right away and GitHub, GitLab and Gitea are checked at once. The state is kept in the database across restarts.`,
           })}
         </p>
       </div>
@@ -676,11 +744,11 @@ function YouSection(props: { input: GuideInput; home: string; working: boolean }
                 {newIssue && <>（{newIssue}）</>}，
                 {input.github
                   ? `Master 每 ${input.pollMinutes} 分钟查一次`
-                  : '接入 GitHub 或 GitLab 后 Master 会定时查看'}
+                  : '接入 GitHub、GitLab 或 Gitea 后 Master 会定时查看'}
                 ，工作中时就建 Run。写清楚为什么、要做什么和验收标准，Agent
                 就照着做。开工后、合并之前想改需求，直接改 issue 的标题或正文，Master
-                下次检查时终止旧 Run，按新内容重来。看板不提供手动建 Run：接了 GitHub 或 GitLab
-                的仓库，需求只从那里的 issue 来；用本地提案池的仓库在
+                下次检查时终止旧 Run，按新内容重来。看板不提供手动建 Run：接了 GitHub、GitLab 或
+                Gitea 的仓库，需求只从那里的 issue 来；用本地提案池的仓库在
                 <a href={href.issues}>「需求」页</a>
                 点「写需求」，马上开工或先存着；等你决定的提案可以先点「修改」改好再采纳。
               </>
@@ -691,13 +759,13 @@ function YouSection(props: { input: GuideInput; home: string; working: boolean }
                 {newIssue && <> ({newIssue})</>}.{' '}
                 {input.github
                   ? `The Master checks every ${input.pollMinutes} minutes`
-                  : 'Once GitHub or GitLab is set up, the Master checks regularly'}{' '}
+                  : 'Once GitHub, GitLab or Gitea is set up, the Master checks regularly'}{' '}
                 and creates a Run while working. Say why, what to do and how to tell it is done, and
                 the agents follow it. To change the requirement after work started, before it
                 merges, just edit the issue's title or body: at its next check the Master cancels
                 the old Run and starts over on the new text. The dashboard does not create Runs by
-                hand: for a repo on GitHub or GitLab, requirements only come from its issues there;
-                for a repo using the local backlog, click "Write a requirement" on the{' '}
+                hand: for a repo on GitHub, GitLab or Gitea, requirements only come from its issues
+                there; for a repo using the local backlog, click "Write a requirement" on the{' '}
                 <a href={href.issues}>Issues page</a> to start it at once or keep it for later; a
                 proposal waiting for you can be edited first, then accepted.
               </>
@@ -712,20 +780,7 @@ function YouSection(props: { input: GuideInput; home: string; working: boolean }
             zh: (
               <>
                 不想做的 <code>ares1:proposal</code>
-                {proposals && <>（{proposals}）</>}：
-                {onGitLab ? (
-                  <>
-                    GitLab 关闭 issue 时不带原因，所以关闭的同时要加上{' '}
-                    <code>ares1:not-planned</code>{' '}
-                    标签，并留一句理由（比如评论第一行写理由，下面两行写{' '}
-                    <code>/label ~"ares1:not-planned"</code> 和 <code>/close</code>
-                    ）；只关闭不加标签会被当成已经做完。
-                  </>
-                ) : (
-                  <>
-                    在 GitHub 上关闭为 <strong>not planned</strong>，并留一句理由。
-                  </>
-                )}
+                {proposals && <>（{proposals}）</>}：{rejectHow}
                 侦察下次会把它当作反例，不再提类似的。已经开工的（例如自动采纳的）也会在 Master
                 下次检查时一并终止，Master 不再在这个 issue 上留言或改标签。
               </>
@@ -733,24 +788,10 @@ function YouSection(props: { input: GuideInput; home: string; working: boolean }
             en: (
               <>
                 For an <code>ares1:proposal</code> you do not want
-                {proposals && <> ({proposals})</>}:{' '}
-                {onGitLab ? (
-                  <>
-                    GitLab closes an issue without a reason, so close it with the{' '}
-                    <code>ares1:not-planned</code> label and a one-line reason (say, a comment with
-                    the reason on its first line, then <code>/label ~"ares1:not-planned"</code> and{' '}
-                    <code>/close</code> on lines of their own); closed without the label, it counts
-                    as done.
-                  </>
-                ) : (
-                  <>
-                    close it on GitHub as <strong>not planned</strong> with a one-line reason.
-                  </>
-                )}{' '}
-                The next scout takes it as a counterexample and does not propose anything like it
-                again. If work has already started (e.g. it was auto-accepted), the Run is cancelled
-                at the Master's next check, and the Master no longer comments on or relabels the
-                issue.
+                {proposals && <> ({proposals})</>}: {rejectHow} The next scout takes it as a
+                counterexample and does not propose anything like it again. If work has already
+                started (e.g. it was auto-accepted), the Run is cancelled at the Master's next
+                check, and the Master no longer comments on or relabels the issue.
               </>
             ),
           })}
@@ -1152,7 +1193,7 @@ function GuardsSection({ input, working }: { input: GuideInput; working: boolean
 /**
  * Delivering through pull requests, for repos whose target branch is protected: deliver: pr on
  * GitHub, deliver: mr (merge requests) on GitLab, the code host of the repo the guide is about
- * (`platform`).
+ * (`platform`); on Gitea, not supported yet.
  */
 function PullRequestFaq({
   github,
@@ -1161,6 +1202,7 @@ function PullRequestFaq({
   github: GitHubRepoStatus | null;
   platform: HostPlatform;
 }) {
+  if (platform === 'gitea') return <GiteaPullRequestFaq github={github} />;
   const { host, short, long, deliver } = changeRequestTerms(platform);
   const gitlab = platform === 'gitlab';
   const section = gitlab ? 'gitlab' : 'github';
@@ -1175,7 +1217,7 @@ function PullRequestFaq({
       {github && (
         <p className="guide-now">
           {t({ zh: '现在：', en: 'Now: ' })}
-          {deliveryText(github)}
+          {deliveryText(github, platform)}
         </p>
       )}
       <p>
@@ -1237,6 +1279,48 @@ function PullRequestFaq({
           })}
         </li>
       </ul>
+    </div>
+  );
+}
+
+/** Gitea's pull requests are not supported yet: a repo there with deliver: pr is disabled. */
+function GiteaPullRequestFaq({ github }: { github: GitHubRepoStatus | null }) {
+  return (
+    <div>
+      <h3>
+        {t({
+          zh: '目标分支受保护、只能走 PR 怎么办？',
+          en: 'What if the target branch is protected and only takes pull requests?',
+        })}
+      </h3>
+      {github && (
+        <p className="guide-now">
+          {t({ zh: '现在：', en: 'Now: ' })}
+          {deliveryText(github, 'gitea')}
+        </p>
+      )}
+      <p>
+        {t({
+          zh: (
+            <>
+              Gitea 上的 PR 还不支持：<code>gitea.repos</code> 里写了 <code>deliver: pr</code>{' '}
+              的仓库会停用。要让 Master 交付到 Gitea，就让它能推送目标分支：去掉{' '}
+              <code>deliver</code> 或写 <code>deliver: push</code>，配上 <code>push: true</code>
+              ，并允许令牌对应的账号推送这个分支；不开 <code>push</code>{' '}
+              时合并只留在本地的目标分支，由你推送。
+            </>
+          ),
+          en: (
+            <>
+              Gitea's pull requests are not supported yet: a repo with <code>deliver: pr</code>{' '}
+              under <code>gitea.repos</code> is disabled. For the Master to deliver to Gitea, let it
+              push the target branch: drop <code>deliver</code> or set <code>deliver: push</code>,
+              add <code>push: true</code>, and allow the token's account to push that branch;
+              without <code>push</code>, merges stay in the local target branch and you push them.
+            </>
+          ),
+        })}
+      </p>
     </div>
   );
 }

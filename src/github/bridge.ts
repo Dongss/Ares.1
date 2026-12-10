@@ -446,6 +446,14 @@ class BridgePlatform {
     return this.section()?.repos[name];
   }
 
+  /**
+   * The environment variable the Master reads the platform's API token from: Gitea's
+   * `token_env`; null for GitHub and GitLab, whose CLIs keep their logins, and without a section.
+   */
+  tokenEnv(): string | null {
+    return this.platform === 'gitea' ? (this.config().master.gitea?.token_env ?? null) : null;
+  }
+
   /** How often the bridge looks at the platform (`poll_minutes`). */
   pollMinutes(): number {
     return this.section()?.poll_minutes ?? DEFAULT_POLL_MINUTES;
@@ -3753,6 +3761,7 @@ export class IssueBridge {
       host: this.platform.statusHost(),
       enabled: section !== undefined,
       account: section?.account ?? null,
+      tokenEnv: this.platform.tokenEnv(),
       pollMinutes: this.platform.pollMinutes(),
       lastPollAt: this.lastPollAt,
       lastError: this.lastError,

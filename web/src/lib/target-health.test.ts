@@ -146,6 +146,12 @@ describe('targetRepairLine', () => {
     });
   });
 
+  it("links a Gitea repo's issue where Gitea has it, never on github.com", () => {
+    const url = 'https://codeberg.org/org/demo/issues/4';
+    const line = targetRepairLine({ ...ISSUE_REPAIR, source: 'gitea', issue: { number: 4, url } });
+    expect(line).toMatchObject({ name: '修复目标分支的需求 #4', href: url, external: true });
+  });
+
   it('asks a human to accept a local proposal waiting, linked to it on the Issues page', () => {
     expect(targetRepairLine(PROPOSAL_REPAIR)).toEqual({
       waiting: true,

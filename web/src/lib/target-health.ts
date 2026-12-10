@@ -80,7 +80,7 @@ export interface TargetRepairLine {
   name: string;
   /** The issue on its code host, or the proposal on the Issues page. */
   href: string;
-  /** `href` leads off the dashboard: the issue on GitHub or GitLab. */
+  /** `href` leads off the dashboard: the issue on its code host (GitHub, GitLab or Gitea). */
   external: boolean;
   /** What became of it, after the name: waits for you, accepted (with its Run). */
   status: string;

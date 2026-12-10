@@ -1571,6 +1571,24 @@ describe('the code host a Run goes with', () => {
     );
     expect(text).not.toMatch(/[一-鿿]/);
   });
+
+  it('is Gitea for a Run of a Gitea issue or repo, and words it so', () => {
+    const giteaIssue: RunIssue = { ...issue(), repo: 'org/demo', platform: 'gitea' };
+    const gitea = {
+      source: 'gitea',
+      url: 'https://codeberg.org',
+      issuesRepo: 'org/demo',
+    } as const;
+    expect(runPlatform({ issue: giteaIssue }, null)).toBe('gitea');
+    expect(runPlatform({ issue: null }, gitea)).toBe('gitea');
+    // The issue decides, whatever the repo's source says now.
+    expect(runPlatform({ issue: issue() }, gitea)).toBe('github');
+    expect(issueReplyHint('gitea')).toBe(
+      '可以直接在 issue 上回复（只认仓库成员和 Master 所用账号的回复），Master 下次检查 Gitea 时会带着回复重新评估；也可以在这里回复。',
+    );
+    setLang('en');
+    expect(issueReplyHint('gitea')).toContain('the next time it checks Gitea');
+  });
 });
 
 describe('the agent a stage with agent_candidates picked', () => {
@@ -2232,6 +2250,25 @@ describe('waiting for a pull request', () => {
     ]) {
       expect(eventText({ type: 'github.pr_review_ignored', data: bad })).toBeNull();
     }
+  });
+
+  it("words a Gitea pull request's events in Gitea's terms, by the platform they carry", () => {
+    const onGitea = { ...pr, platform: 'gitea' };
+    const ignored = { ...onGitea, head: HEAD, reviewer: 'mallory', association: 'read' };
+    expect(eventText({ type: 'github.pr_review_ignored', data: ignored })).toBe(
+      'PR #12 上 @mallory（read）要求修改，但对仓库没有写权限：评审已忽略，不触发返工，内容也不交给 Agent',
+    );
+    expect(
+      eventText({ type: 'github.pr_merged', data: { ...onGitea, mergeCommit: HEAD } }),
+    ).toContain('Gitea');
+    for (const type of ['github.pr_opened', 'github.pr_merged', 'github.pr_closed']) {
+      const text = eventText({ type, data: { ...onGitea, base: 'main', mergeCommit: HEAD } });
+      expect(text ?? '').not.toContain('GitHub');
+    }
+    setLang('en');
+    expect(eventText({ type: 'github.pr_review_ignored', data: ignored })).toBe(
+      'The review by @mallory (read) asking for changes on PR #12 was ignored, as they are without write access to the repo: it triggers no rework, and its text goes to no agent',
+    );
   });
 
   it('finds the latest rework among the events, and words it for the pull request panel', () => {

@@ -160,6 +160,12 @@ const gitlab: RepoSourceView = {
   issuesRepo: 'team/demo',
   settings: { ...settings, scout, push: false, deliver: 'push', watch_ci: false },
 };
+const gitea: RepoSourceView = {
+  source: 'gitea',
+  url: 'https://codeberg.org',
+  issuesRepo: 'org/demo',
+  settings: { ...settings, scout, push: true, deliver: 'push', watch_ci: false },
+};
 const backlogSettings = { ...settings, push: false, remote: 'origin' };
 const backlog: RepoSourceView = { source: 'backlog', settings: { ...backlogSettings, scout } };
 
@@ -809,6 +815,12 @@ describe('the source step', () => {
     expect(sourceStepNote(gitlab)).toContain('GitLab（gitlab.example.com）');
     expect(sourceStepNote(backlog)).toContain('本地提案池');
   });
+
+  it('says a Gitea entry is only shown, to be changed in config.yaml', () => {
+    expect(sourceStepNote(gitea)).toBe(
+      'config.yaml 里已经有这个仓库的条目（需求来源：Gitea（codeberg.org）），这里只显示不修改，要改就直接编辑 config.yaml；这一步可以直接跳过。',
+    );
+  });
 });
 
 describe('the last page', () => {
@@ -846,6 +858,24 @@ describe('the last page', () => {
     expect(last?.text).toContain('让 AI 找活');
     expect(last?.text).toContain('自动侦察');
     expect(last?.link).toEqual({ href: '#/issues', label: '去「需求」页', external: false });
+  });
+
+  it('has Gitea repos label an issue on their Gitea, linked under its address', () => {
+    expect(onboardDoneLead('demo', gitea)).toBe(
+      'demo 接入好了，需求来源：Gitea（codeberg.org）。接下来：',
+    );
+    const steps = onboardNextSteps('demo', gitea);
+    expect(steps[0]?.text).toContain('在 Gitea（codeberg.org） 上给要做的 issue 打上 ares1:ready');
+    expect(steps[0]?.link).toEqual({
+      href: 'https://codeberg.org/org/demo/issues/new',
+      label: '在 Gitea（codeberg.org） 上新建 issue',
+      external: true,
+    });
+    expect(steps[1]?.link?.href).toBe('https://codeberg.org/org/demo/issues');
+    for (const step of steps) {
+      expect(step.text).not.toContain('GitHub');
+      expect(step.link?.href ?? '').not.toContain('github.com');
+    }
   });
 
   it('has local backlog repos write a requirement, or scout by hand', () => {
@@ -949,7 +979,7 @@ describe('in English', () => {
       texts.push(failure?.reason ?? '', failure?.advice ?? '');
     }
     texts.push(trialKindLabel('setup'), trialKindLabel('verify'), trialKindLabel('serve'));
-    for (const source of [github, githubInferred, gitlab, backlog, null]) {
+    for (const source of [github, githubInferred, gitlab, gitea, backlog, null]) {
       texts.push(sourceStepNote(source), onboardDoneLead('demo', source));
       for (const step of onboardNextSteps('demo', source)) {
         texts.push(step.text, step.link?.label ?? '');

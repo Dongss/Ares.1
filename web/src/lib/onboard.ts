@@ -13,7 +13,7 @@ import {
   containerLabel,
 } from './container.js';
 import { parseLines } from './format.js';
-import { GITHUB, hostLabel, type IssueHost, issuesUrl, newIssueUrl } from './issues.js';
+import { hostLabel, issuesUrl, newIssueUrl, sourceHost } from './issues.js';
 import { dockerName, lacksVerify, type TrialRow, trialRows } from './repos.js';
 import { href } from './router.js';
 
@@ -655,16 +655,17 @@ export function sourceStepNote(current: RepoSourceView | null): string {
       en: "Choose and save, or skip for now and use Set by the repo card's requirements later. A repo without a source of requirements gets no Runs.",
     });
   }
+  if (current.source === 'gitea') {
+    // Its entry is set in config.yaml by hand; the step only shows it.
+    return t({
+      zh: `config.yaml 里已经有这个仓库的条目（需求来源：${sourceName(current)}），这里只显示不修改，要改就直接编辑 config.yaml；这一步可以直接跳过。`,
+      en: `config.yaml has an entry for this repo already, its requirements coming from ${sourceName(current)}; it is only shown here, so edit config.yaml to change it. This step can be skipped.`,
+    });
+  }
   return t({
     zh: `config.yaml 里已经有这个仓库的条目（需求来源：${sourceName(current)}），表单按它填好了；不用改的话可以直接跳过。`,
     en: `config.yaml has an entry for this repo already, its requirements coming from ${sourceName(current)}; the form starts from it, and this step can be skipped if it needs no change.`,
   });
-}
-
-type HostSourceView = Extract<RepoSourceView, { source: 'github' | 'gitlab' }>;
-
-function sourceHost(source: HostSourceView): IssueHost {
-  return source.source === 'gitlab' ? { platform: 'gitlab', host: source.host } : GITHUB;
 }
 
 /** Where the requirements come from, as said in a sentence. */
@@ -711,8 +712,8 @@ function issuesPageLink(): OnboardLink {
 }
 
 /**
- * What to do once the wizard is through, by where the repo's requirements come from: on GitHub or
- * GitLab, label an issue ares1:ready; on the local backlog, write one on the Issues page; with a
+ * What to do once the wizard is through, by where the repo's requirements come from: on GitHub,
+ * GitLab or Gitea, label an issue ares1:ready; on the local backlog, write one on the Issues page; with a
  * scout, have it find work on the Issues page. None without a source.
  */
 export function onboardNextSteps(repo: string, source: RepoSourceView | null): OnboardNextStep[] {

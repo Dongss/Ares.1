@@ -33,6 +33,7 @@ import type {
   RepoInput,
   RepoPatchInput,
   RepoSourceInput,
+  RepoSourceView,
   RepoTrial,
   RepoTrialInput,
   RepoView,
@@ -88,6 +89,44 @@ export class ApiError extends Error {
     this.loginReason = details.loginReason ?? null;
     this.uses = details.uses ?? null;
   }
+}
+
+/**
+ * Whether a source of `ConfigView.repoSources` is one the dashboard can show: of a source it
+ * knows, with the fields it names and links it by (a GitLab's host, a Gitea's http or https
+ * address, the issues' repo) and its settings.
+ */
+export function knownRepoSource(source: unknown): source is RepoSourceView {
+  if (!source || typeof source !== 'object') return false;
+  const s = source as Record<string, unknown>;
+  if (!s.settings || typeof s.settings !== 'object') return false;
+  const str = (v: unknown): v is string => typeof v === 'string' && v !== '';
+  switch (s.source) {
+    case 'github':
+      return s.issuesRepo === null || str(s.issuesRepo);
+    case 'gitlab':
+      return str(s.host) && str(s.issuesRepo);
+    case 'gitea':
+      return str(s.url) && /^https?:\/\//.test(s.url) && str(s.issuesRepo);
+    case 'backlog':
+      return true;
+    default:
+      return false;
+  }
+}
+
+/**
+ * The configuration with the sources of `repoSources` the dashboard cannot show left out
+ * (`knownRepoSource`), so that their repos show as of no source rather than break a page; a
+ * view without `repoSources` stays as it is.
+ */
+export function withKnownSources<V extends Partial<Pick<ConfigView, 'repoSources'>>>(view: V): V {
+  const sources: unknown = view.repoSources;
+  if (!sources || typeof sources !== 'object') return view;
+  // Built as entries, so that any repo name stays a key of its own.
+  const kept = Object.entries(sources).filter(([, source]) => knownRepoSource(source));
+  const repoSources: Record<string, RepoSourceView> = Object.fromEntries(kept);
+  return { ...view, repoSources };
 }
 
 /** The `uses` of a 409's answer (`AgentInUse`), its templates and scouts as listed; else null. */
@@ -241,7 +280,7 @@ export const api = {
   setWorking: (on: boolean) => request<HealthView>('PUT', '/api/working', { on }),
   /** Sends a test notification through each channel the Master notifies by. */
   notifyTest: () => request<NotifyTestResult>('POST', '/api/notify/test'),
-  config: () => request<ConfigView>('GET', '/api/config'),
+  config: async () => withKnownSources(await request<ConfigView>('GET', '/api/config')),
   /** Looks again whether each CLI is on this machine; answers once the check has ended. */
   refreshClis: () => request<CliInfo[]>('POST', '/api/clis/refresh'),
   agents: () => request<AgentSummary[]>('GET', '/api/agents'),
@@ -296,8 +335,8 @@ export const api = {
    * and put in use at once. Answers the configuration as reloaded; a 400's ApiError carries the
    * problems one by one.
    */
-  setRepoSource: (repoId: string, input: RepoSourceInput) =>
-    request<ConfigView>('PUT', `/api/repos/${id(repoId)}/source`, input),
+  setRepoSource: async (repoId: string, input: RepoSourceInput) =>
+    withKnownSources(await request<ConfigView>('PUT', `/api/repos/${id(repoId)}/source`, input)),
   /** Setup and verify commands suggested by the files committed on the repo's target branch. */
   detectRepo: (repoId: string) => request<RepoDetection>('GET', `/api/repos/${id(repoId)}/detect`),
   /** The git remotes of the repo's clone, their URLs without user names or passwords. */
@@ -351,6 +390,8 @@ export const api = {
   githubPoll: () => request<GitHubStatus>('POST', '/api/github/poll'),
   gitlab: () => request<GitHubStatus>('GET', '/api/gitlab'),
   gitlabPoll: () => request<GitHubStatus>('POST', '/api/gitlab/poll'),
+  gitea: () => request<GitHubStatus>('GET', '/api/gitea'),
+  giteaPoll: () => request<GitHubStatus>('POST', '/api/gitea/poll'),
   upgrade: () => request<UpgradeStatus>('GET', '/api/upgrade'),
   upgradeCheck: () => request<UpgradeStatus>('POST', '/api/upgrade/check'),
   scouts: () => request<Scout[]>('GET', '/api/scouts'),
@@ -361,8 +402,8 @@ export const api = {
    */
   availability: () => request<AvailabilityView>('GET', '/api/availability'),
   /**
-   * A scout by hand, whichever source the repo's requirements come from (GitHub, GitLab or the
-   * backlog); `goal`: a direction it plans its iteration around, refused while the repo has an
+   * A scout by hand, whichever source the repo's requirements come from (GitHub, GitLab, Gitea or
+   * the backlog); `goal`: a direction it plans its iteration around, refused while the repo has an
    * iteration under way.
    */
   startScout: (repo: string, goal?: string) =>

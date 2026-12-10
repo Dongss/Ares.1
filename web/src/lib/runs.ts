@@ -286,18 +286,26 @@ export function prWaitHint(platform: HostPlatform = 'github'): string {
 /**
  * Who the Master trusts to ask for changes on a pull request (`isTrusted`, by what the code host
  * says of them): a GitHub repo's owner, members and collaborators; a GitLab project's members
- * from Developer up, also by its groups.
+ * from Developer up, also by its groups; a Gitea repo's owner and those with write access to it.
  */
 function trustedReviewers(platform: HostPlatform): string {
-  return platform === 'gitlab'
-    ? t({
+  switch (platform) {
+    case 'gitlab':
+      return t({
         zh: '项目里 Developer 及以上的成员，包括从群组继承的',
         en: 'a member of the project from Developer up, also through its groups',
-      })
-    : t({
+      });
+    case 'gitea':
+      return t({
+        zh: '仓库所有者和对仓库有写权限的人',
+        en: "the repo's owner or someone with write access to it",
+      });
+    default:
+      return t({
         zh: '仓库所有者、成员和协作者',
         en: "the repo's owner, a member or a collaborator",
       });
+  }
 }
 
 /**
@@ -322,10 +330,12 @@ export function prWaitText(
         zh: `检查已通过。Master 下次检查 ${host} 时推送 Run 的分支，开一个合并到 ${target} 的 ${short}（已经有开着的就接着用）；推送或开 ${short} 失败时，在「需求」页能看到原因，之后每次检查都会再试。`,
         en: `The checks passed. At its next ${host} check the Master pushes the Run's branch and opens a ${long} into ${target} (or keeps using one already open); if the push or the ${long} fails, the Issues page shows why, and every later check tries again.`,
       });
-  // GitLab merges by a merge commit, a squash or a fast-forward, as the project is set up.
-  const how = gitlab
-    ? t({ zh: '（合并方式不限）', en: ' (by whichever merge method)' })
-    : t({ zh: '（merge、squash 或 rebase 都行）', en: ' (by a merge, a squash or a rebase)' });
+  // GitLab merges by a merge commit, a squash or a fast-forward, as the project is set up; Gitea
+  // offers several ways too, each repo choosing which.
+  const how =
+    platform === 'github'
+      ? t({ zh: '（merge、squash 或 rebase 都行）', en: ' (by a merge, a squash or a rebase)' })
+      : t({ zh: '（合并方式不限）', en: ' (by whichever merge method)' });
   const merged = run.issue
     ? t({
         zh: `在 ${host} 上合并它${how}后，Master 下次检查 ${host} 时把本地的 ${target} 快进到合并后的提交，Run 完成，issue 关闭。`,
@@ -1285,11 +1295,11 @@ function prCloseReasonText(reason: PrCloseReason): string {
 }
 
 /**
- * The code host of an event about a Run's pull request (`github.pr_*`): GitLab's carry it in their
- * data (`platform: 'gitlab'`), GitHub's go without.
+ * The code host of an event about a Run's pull request (`github.pr_*`): GitLab's and Gitea's carry
+ * it in their data (`platform: 'gitlab'` / `'gitea'`), GitHub's go without.
  */
 function pullRequestEventPlatform(data: Record<string, unknown>): HostPlatform {
-  return data.platform === 'gitlab' ? 'gitlab' : 'github';
+  return data.platform === 'gitlab' || data.platform === 'gitea' ? data.platform : 'github';
 }
 
 /**
@@ -1397,14 +1407,17 @@ function pullRequestEventText(
       if (reviewer !== null && typeof reviewer !== 'string') return null;
       if (typeof association !== 'string') return null;
       const who = reviewer ? `@${reviewer}` : t({ zh: '已删除的账号', en: 'a deleted account' });
-      // Who counts: a GitHub repo's members; a GitLab project's from Developer up.
+      // Who counts: a GitHub repo's members; a GitLab project's from Developer up; those with
+      // write access to a Gitea repo.
       const member =
         on === 'gitlab'
           ? t({
               zh: '不是项目里 Developer 及以上的成员',
               en: 'not a member of the project from Developer up',
             })
-          : t({ zh: '不是仓库成员', en: 'not a member of the repo' });
+          : on === 'gitea'
+            ? t({ zh: '对仓库没有写权限', en: 'without write access to the repo' })
+            : t({ zh: '不是仓库成员', en: 'not a member of the repo' });
       return t({
         zh: `${pr} 上 ${who}（${association}）要求修改，但${member}：评审已忽略，不触发返工，内容也不交给 Agent`,
         en: `The review by ${who} (${association}) asking for changes on ${pr} was ignored, as they are ${member}: it triggers no rework, and its text goes to no agent`,

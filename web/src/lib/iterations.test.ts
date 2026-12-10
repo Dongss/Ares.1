@@ -261,6 +261,23 @@ describe('decisions', () => {
     expect(hostName('local')).toBeNull();
   });
 
+  it('tells an iteration on Gitea to be decided on Gitea, never GitHub', () => {
+    const gitea = iteration({ source: 'gitea', status: 'pending' });
+    expect(hostName('gitea')).toBe('Gitea');
+    expect(iterationActions(gitea)).toEqual({ decide: false, cancel: false });
+    expect(githubHint(gitea)).toContain('这个迭代在 Gitea 上');
+    expect(pendingHint(gitea)).toContain('在 Gitea 上给迭代 issue 加上 ares1:ready');
+    for (const text of [githubHint(gitea), pendingHint(gitea)]) {
+      expect(text).not.toContain('GitHub');
+    }
+    setLang('en');
+    const english = [githubHint(gitea), pendingHint(gitea)];
+    expect(english[0]).toContain('This iteration is on Gitea');
+    for (const text of english) {
+      expect(text).not.toMatch(/[一-鿿]|GitHub/);
+    }
+  });
+
   it('tells it in English for an iteration on GitLab, with no Chinese left', () => {
     setLang('en');
     const gitlab = iteration({ source: 'gitlab', status: 'pending' });
