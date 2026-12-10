@@ -1161,15 +1161,17 @@ describe('fetching from and pushing to a git remote', () => {
       const ssh = hangingSsh();
       try {
         const started = Date.now();
+        // Room enough for git to start the fake ssh before its time is up, even on a machine
+        // busy with the rest of the tests: stopped before, there would be no ssh to see reaped.
         const fetching = fetchRemoteBranch(clone, 'origin', 'main', {
-          timeoutMs: 1000,
+          timeoutMs: 2500,
           graceMs: 200,
         }).catch((e: unknown) => e);
         await ssh.started();
         const err = await fetching;
-        expect(Date.now() - started).toBeGreaterThanOrEqual(950);
+        expect(Date.now() - started).toBeGreaterThanOrEqual(2450);
         expect(err).toBeInstanceOf(GitError);
-        expect((err as GitError).message).toBe('从远端 origin 拉取 main 失败：超时（1 秒）');
+        expect((err as GitError).message).toBe('从远端 origin 拉取 main 失败：超时（2.5 秒）');
         expect((err as GitError).exitCode).toBeNull();
         await ssh.expectGone();
       } finally {
@@ -1180,13 +1182,13 @@ describe('fetching from and pushing to a git remote', () => {
       const again = hangingSsh();
       try {
         const pushing = pushRemoteBranch(clone, 'origin', 'main', {
-          timeoutMs: 1500,
+          timeoutMs: 3000,
           graceMs: 200,
         }).catch((e: unknown) => e);
         await again.started();
         const err = await pushing;
         expect((err as GitError).message).toBe(
-          'Pushing main to the remote origin failed: timed out after 1.5 seconds',
+          'Pushing main to the remote origin failed: timed out after 3 seconds',
         );
         expect((err as GitError).message).not.toMatch(/[一-鿿]/);
         await again.expectGone();
