@@ -242,10 +242,13 @@ test/
     and from how much it is fine again (`DISK_CHECK_MS` / `DISK_LOW_FREE_BYTES` /
     `DISK_OK_FREE_BYTES`), whether a disk is low now and since when, by its latest
     `master.disk_low` or `master.disk_ok` (`diskHealth` / `diskEventData`), and which of the two a
-    look records (`diskHealthChange`), which disks are low now (`lowDisks`), whether a queued Run
+    look records (`diskHealthChange`), which disks are low now (`lowDisks`), which key each disk a
+    look finds goes by while low and which disks low a look ends, no longer looked at by their key
+    (`diskKeys` / `retiredLowDisks`), whether a queued Run
     waits for room on them rather than start and what it waits on, which its `run.waiting_disk`
     records (`waitsForDisk` / `diskWaitOf` / `diskWaitData`), which errors and outputs say a
-    disk is full (`outOfDiskSpace`), and how many times in a row a Run may go back to the queue
+    disk is full (`outOfDiskSpace`), which steps' word for it counts only with a disk low
+    (`fullDiskNeedsLowDisk`), and how many times in a row a Run may go back to the queue
     for one and how they are counted (`MAX_ENOSPC_REQUEUES` / `enospcRequeuesInARow`),
     how long a CLI's `--version` may take when the Master checks for it (`CLI_VERSION_TIMEOUT_MS`),
     how long a trial run of an agent may take (`AGENT_TRIAL_TIMEOUT_MS`),

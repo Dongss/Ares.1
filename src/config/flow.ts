@@ -2516,8 +2516,9 @@ export const DISK_OK_EVENT = 'master.disk_ok';
 export interface DiskEventData {
   /**
    * Which disk: the first of its paths the Master checks (the data directory first, then its
-   * worktrees/ and tmp/, then the repos' paths in order), kept across checks and restarts, where
-   * the device number may change.
+   * worktrees/ and tmp/, then the repos' paths in order) when it was found low, kept across checks
+   * and restarts, where the device number may change, and while it is low, whatever its first path
+   * is since (`diskKeys`).
    */
   key: string;
   /** The path whose room was measured: the first of `paths`. */
@@ -2550,6 +2551,13 @@ export interface DiskEventData {
    * it, and else that the cleanup has begun.
    */
   freedBytes?: number;
+  /**
+   * Of a `master.disk_ok` that does not say the disk has room again, but ends a disk low that the
+   * Master no longer looks at by that key (`retiredLowDisks`): the repos on it were removed, or
+   * its paths are on a disk that goes by another key. Its sizes are those its `master.disk_low`
+   * recorded, the last known. Nobody is notified of it: the room on the disk is not known.
+   */
+  retired?: boolean;
 }
 
 /** A size or a count read from an event's data: a finite number from 0 up, else undefined. */
@@ -2558,8 +2566,8 @@ const nonNegative = (n: unknown): number | undefined =>
 
 /**
  * `data` of `master.disk_low` or `master.disk_ok` when every field it must have has its type, else
- * null. An optional field (`lowSince`, `waitingRuns`, `freedBytes`) of another type is left out,
- * as if it were not there.
+ * null. An optional field (`lowSince`, `waitingRuns`, `freedBytes`, `retired`) of another type is
+ * left out, as if it were not there.
  */
 export function diskEventData(data: Record<string, unknown>): DiskEventData | null {
   const { key, path, paths, freeBytes, totalBytes, lowBytes, okBytes } = data;
@@ -2585,6 +2593,7 @@ export function diskEventData(data: Record<string, unknown>): DiskEventData | nu
   }
   const freed = nonNegative(freedBytes);
   if (freed !== undefined) out.freedBytes = freed;
+  if (data.retired === true) out.retired = true;
   return out;
 }
 
@@ -2662,6 +2671,63 @@ export function lowDisks(
   return [...latest.values()]
     .sort((a, b) => a.id - b.id)
     .flatMap((disk) => (disk.low ? [disk.low] : []));
+}
+
+/** The paths a disk low now was recorded with: its key and every path on it then. */
+const recordedPaths = (disk: Pick<DiskEventData, 'key' | 'paths'>): string[] => [
+  disk.key,
+  ...disk.paths,
+];
+
+/**
+ * The key each disk a look found goes by (`DiskEventData.key`), in the order of `disks` (each
+ * one's paths, in the order the look went through them): the key of a disk low now (`low`, from
+ * `lowDisks`) that is the same disk, else its first path. So a disk stays low under the key it was
+ * recorded low by, and is recorded fine again under it, though its first path changed since: a
+ * repo registered on it whose name comes first, or that path not looked at this time. A disk low
+ * now is the one that holds its key; failing that, one holding another of its `paths` (those its
+ * `master.disk_low` recorded, to which the Master adds those the latest look found on it) that
+ * goes by no key of a disk low yet. A disk that holds the keys of
+ * two disks low now (recorded twice before a key was kept) goes by the one found low first; the
+ * other is left to `retiredLowDisks`. No two disks go by the same key.
+ */
+export function diskKeys(disks: readonly (readonly string[])[], low: readonly LowDisk[]): string[] {
+  const keys: (string | undefined)[] = disks.map(() => undefined);
+  // `low` comes the one found low first first.
+  for (const disk of low) {
+    const at = disks.findIndex((paths) => paths.includes(disk.key));
+    if (at >= 0 && keys[at] === undefined) keys[at] = disk.key;
+  }
+  for (const disk of low) {
+    // Taken above, or its key is on a disk that goes by another.
+    if (disks.some((paths) => paths.includes(disk.key))) continue;
+    const recorded = recordedPaths(disk);
+    const at = disks.findIndex(
+      (paths, i) => keys[i] === undefined && paths.some((p) => recorded.includes(p)),
+    );
+    if (at >= 0) keys[at] = disk.key;
+  }
+  return disks.map((paths, i) => keys[i] ?? paths[0] ?? '');
+}
+
+/**
+ * The disks low now (`low`, from `lowDisks`) that a look ends without finding room on them: none
+ * of the disks it found goes by their key (`keys`, from `diskKeys`), and it could look at every
+ * path their `master.disk_low` recorded that it checks (`failed`: the paths it could not look at).
+ * Either the Master checks none of those paths any more (the repos on the disk were removed), or
+ * they are on a disk that goes by another key. No look would ever record such a disk fine again,
+ * and while it stayed low every queued Run and automatic scout would wait for it for good
+ * (`waitsForDisk`). The look records a `master.disk_ok` that says so (`retired`) for each. One
+ * with a path the look could not look at stays low: the room on it is not known.
+ */
+export function retiredLowDisks(
+  low: readonly LowDisk[],
+  keys: readonly string[],
+  failed: ReadonlySet<string>,
+): LowDisk[] {
+  return low.filter(
+    (disk) => !keys.includes(disk.key) && !recordedPaths(disk).some((p) => failed.has(p)),
+  );
 }
 
 /**
@@ -2771,7 +2837,8 @@ const DISK_FULL_PATTERNS: readonly RegExp[] = [
  * Whether an error or a command's output says a disk is full: one of the few wordings of it
  * (`DISK_FULL_PATTERNS`), whatever the case. The engine asks it of a Master internal error, the
  * output of a failed setup or verify command, and git's error when a merge fails other than by a
- * conflict, and sends the Run back to the queue for room instead of failing it or reworking it.
+ * conflict, and sends the Run back to the queue for room instead of failing it or reworking it;
+ * a verify command's only when a disk is found low too (`fullDiskNeedsLowDisk`).
  * Kept strict on purpose: taken for a full disk, a Run that truly fails goes back to the queue
  * again and again, doing nothing, until `MAX_ENOSPC_REQUEUES` stops it, so it only knows what
  * says the disk is full. A disk quota exceeded (EDQUOT), "quota", "space" alone or numbers do
@@ -2798,10 +2865,26 @@ function isEnospcStep(step: unknown): step is EnospcStep {
 }
 
 /**
+ * Whether a step's failure for a full disk (`outOfDiskSpace`) counts only when a look at the disks
+ * right then finds one low (`lowDisks`): the verify commands' (`check`). Their output is the
+ * project's own, and may say a disk is full without one being so: a test's name or its assertion,
+ * as this repo's own tests of `outOfDiskSpace` give when they fail. Taken for a full disk, such a
+ * failure would send the Run back to the queue and check again for nothing, up to
+ * `MAX_ENOSPC_REQUEUES` times, before the agent is told. With no disk low, it is the failure it
+ * looks like. Setup commands, git while merging and the Master's own errors count without: their
+ * output is not the project's tests, and a temporary file may have filled the disk a moment.
+ */
+export function fullDiskNeedsLowDisk(step: EnospcStep): boolean {
+  return step === 'check';
+}
+
+/**
  * The event a Run records when a step of it failed for a full disk (`outOfDiskSpace`) but a look
  * at the disks right then found none low (a temporary file filled it a moment, say): it goes back
  * to the queue and starts again at once, nothing used up. When one is found low, it records
- * `run.waiting_disk` with `reason` and `step` instead, and waits for room.
+ * `run.waiting_disk` with `reason` and `step` instead, and waits for room. Never for a verify
+ * command (`fullDiskNeedsLowDisk`): with no disk low, its failure is the failure it looks like.
+ * Events of step `check` recorded before that are read all the same.
  */
 export const ENOSPC_REQUEUE_EVENT = 'run.requeued_enospc';
 

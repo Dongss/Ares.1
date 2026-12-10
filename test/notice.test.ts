@@ -155,6 +155,13 @@ describe('a disk low on room', () => {
     });
   });
 
+  it('is not told when the Master only stopped looking at the disk', () => {
+    // The repos on it removed: nothing says it has room, and a human did it.
+    expect(noticeFor(ok({ freeBytes: 1.5 * GiB, retired: true }), undefined)).toBeNull();
+    // Of another type: read as a disk with room again.
+    expect(noticeFor(ok({ retired: 'yes' }), undefined)?.title).toBe('磁盘空间恢复了：/h/.ares1');
+  });
+
   it('leads to Home, which lists the low disks at its top', () => {
     for (const event of [low(), ok()]) {
       const notice = noticeFor(event, undefined);

@@ -7,10 +7,14 @@
 // once it has DISK_OK_FREE_BYTES again, so a disk hovering around the low mark is not recorded at
 // every look; `master.disk_ok` carries since when it was low (`lowSince`). Each of the two notifies
 // a human once (src/notify/notice.ts). Whether a disk is low is read from those events
-// (`diskHealth`), so a restarted Master neither records it again nor forgets it. Right after
-// recording a disk low it tells `onLow`, with which the Master cleans up at once. A path that is
-// missing or cannot be looked at is left out of that look, written down once until it can be
-// again: it fails nothing. The latest look is kept in memory for GET /api/health (`disks`).
+// (`diskHealth`), so a restarted Master neither records it again nor forgets it. A disk is known
+// by its first path, but a disk low keeps the key it was recorded low by while it is low, whatever
+// path comes first since (`diskKeys`); a disk low that no disk of a look goes by any more (the
+// repos on it removed) is ended with a `master.disk_ok` that says so (`retiredLowDisks`), so that
+// it does not hold the queue for good. Right after recording a disk low it tells `onLow`, with
+// which the Master cleans up at once. A path that is missing or cannot be looked at is left out of
+// that look, written down once until it can be again: it fails nothing. The latest look is kept in
+// memory for GET /api/health (`disks`).
 
 import { stat, statfs } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -25,6 +29,10 @@ import {
   type DiskHealth,
   diskHealth,
   diskHealthChange,
+  diskKeys,
+  type LowDisk,
+  lowDisks,
+  retiredLowDisks,
 } from '../config/flow.js';
 import type { HomePaths } from '../config/load.js';
 import { t } from '../i18n.js';
@@ -98,7 +106,8 @@ const realTimer: DiskWatchTimer = {
 /**
  * The paths a look goes through, in order, each once: the data directory, its worktrees/ and
  * tmp/, then the repos' paths (`repoPaths`, in the order of the repos' names). A disk is known by
- * the first of them on it, so the data directory's is always known by the data directory.
+ * the first of them on it (or by the key it was recorded low by, while it is: `diskKeys`), so the
+ * data directory's is always known by the data directory.
  */
 export function diskPaths(
   paths: Pick<HomePaths, 'home' | 'worktreesDir' | 'tmpDir'>,
@@ -188,6 +197,7 @@ export class DiskWatch {
   private async look(): Promise<void> {
     if (this.stopped) return;
     const repoPaths = this.opts.store.listRepos().map((repo) => repo.path);
+    const failed = new Set<string>();
     const looked = await Promise.all(
       diskPaths(this.opts.paths, repoPaths).map(async (path) => {
         try {
@@ -195,23 +205,38 @@ export class DiskWatch {
           this.failing.delete(path);
           return { path, space };
         } catch (err) {
+          failed.add(path);
           this.cannotLook(path, err);
           return null;
         }
       }),
     );
     if (this.stopped) return;
-    const disks: Disk[] = [];
+    const found: Omit<Disk, 'key'>[] = [];
     for (const one of looked) {
       if (!one) continue;
-      const disk = disks.find((d) => d.space.dev === one.space.dev);
+      const disk = found.find((d) => d.space.dev === one.space.dev);
       if (disk) disk.paths.push(one.path);
-      else disks.push({ key: one.path, paths: [one.path], space: one.space });
+      else found.push({ paths: [one.path], space: one.space });
     }
     const events = [
       ...this.opts.store.listGlobalEventsOfType(DISK_LOW_EVENT),
       ...this.opts.store.listGlobalEventsOfType(DISK_OK_EVENT),
     ];
+    // A disk low keeps the key it was recorded low by; one no disk goes by any more is ended. It
+    // is also known by the paths the latest look found on it, registered since it was recorded.
+    const seen = new Map(this.latest.map((disk) => [disk.key, disk.paths]));
+    const low = lowDisks(events).map((disk) => ({
+      ...disk,
+      paths: [...new Set([...disk.paths, ...(seen.get(disk.key) ?? [])])],
+    }));
+    const keys = diskKeys(
+      found.map((disk) => disk.paths),
+      low,
+    );
+    // One key for each disk found, each of which has a path.
+    const disks: Disk[] = found.map((disk, i) => ({ ...disk, key: keys[i] ?? '' }));
+    for (const disk of retiredLowDisks(low, keys, failed)) this.retire(disk);
     this.latest = disks.map((disk) => {
       const health = this.record(disk, diskHealth(events, disk.key));
       return {
@@ -234,7 +259,7 @@ export class DiskWatch {
     if (type === null) return health;
     const data: DiskEventData = {
       key: disk.key,
-      path: disk.key,
+      path: disk.paths[0] ?? disk.key,
       paths: disk.paths,
       freeBytes: disk.space.freeBytes,
       totalBytes: disk.space.totalBytes,
@@ -260,6 +285,35 @@ export class DiskWatch {
     return { low: true, since: event.ts };
   }
 
+  /**
+   * Ends a disk low that no disk of this look goes by any more (`retiredLowDisks`) with a
+   * `master.disk_ok` that says so (`retired`), its sizes as its `master.disk_low` recorded them.
+   * Never throws: an event not recorded is only written down, and the next look tries again.
+   */
+  private retire(disk: LowDisk): void {
+    const data: DiskEventData = {
+      key: disk.key,
+      path: disk.path,
+      paths: disk.paths,
+      freeBytes: disk.freeBytes,
+      totalBytes: disk.totalBytes,
+      lowBytes: disk.lowBytes,
+      okBytes: disk.okBytes,
+      lowSince: disk.since,
+      retired: true,
+    };
+    try {
+      this.opts.store.event(null, DISK_OK_EVENT, { ...data });
+    } catch (err) {
+      this.warn(
+        t({
+          zh: `[磁盘] 记录不再查看 ${disk.key} 所在磁盘失败：${errorMessage(err)}`,
+          en: `[disks] Could not record that the disk of ${disk.key} is no longer looked at: ${errorMessage(err)}`,
+        }),
+      );
+    }
+  }
+
   /** Tells `onLow` of a disk just recorded low; what it throws is only written down. */
   private tellLow(disk: Disk): void {
     if (!this.opts.onLow) return;
@@ -269,7 +323,7 @@ export class DiskWatch {
         paths: [...disk.paths],
         freeBytes: disk.space.freeBytes,
         totalBytes: disk.space.totalBytes,
-        look: () => this.probe(disk.key),
+        look: () => this.probe(disk.paths[0] ?? disk.key),
       });
     } catch (err) {
       this.warn(

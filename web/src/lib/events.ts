@@ -259,6 +259,12 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
     case DISK_OK_EVENT: {
       const disk = diskEventData(d);
       if (!disk) return t({ zh: '磁盘空间恢复了', en: 'A disk has room enough again' });
+      if (disk.retired) {
+        return t({
+          zh: `${disk.key} 所在的磁盘不再算偏低：Master 不再按这个路径查看它（上面的仓库移除了，或者它的路径算在了另一个磁盘里），不知道它现在还剩多少空间；Run 不再等它`,
+          en: `The disk of ${disk.key} no longer counts as low: the Master no longer looks at it by that path (the repos on it were removed, or its paths count with another disk) and does not know the room on it; Runs no longer wait for it`,
+        });
+      }
       return t({
         zh: `${disk.path} 所在的磁盘空间恢复了：剩 ${formatBytes(disk.freeBytes)}（共 ${formatBytes(disk.totalBytes)}），回到 ${formatBytes(disk.okBytes)} 以上`,
         en: `The disk of ${disk.path} has room enough again: ${formatBytes(disk.freeBytes)} left of ${formatBytes(disk.totalBytes)}, ${formatBytes(disk.okBytes)} or more`,
@@ -1496,8 +1502,10 @@ export function globalEventTone(event: GlobalEvent): Tone {
     case DISK_LOW_EVENT:
       return 'attention';
     case 'repo.target_fixed':
-    case DISK_OK_EVENT:
       return 'success';
+    // One the Master no longer looks at (`retired`) says nothing of the room on it.
+    case DISK_OK_EVENT:
+      return event.data.retired === true ? 'neutral' : 'success';
     case TARGET_CI_EVENT:
       // Red CI on the target branch is worth a look; passed, it is good news, as after a fix.
       return event.data.state === 'failed'

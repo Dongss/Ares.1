@@ -20,6 +20,7 @@ import {
 import type {
   AgentEventRecord,
   LiveAgentEvent,
+  QueueWaits,
   RateLimitedWait,
   RunWorkspaceState,
 } from '../api/types.js';
@@ -46,6 +47,7 @@ import {
   type EnospcRequeueEventData,
   type EnospcStep,
   enospcRequeuesInARow,
+  fullDiskNeedsLowDisk,
   humanAskedToTry,
   knownQuotaWait,
   LEFTOVER_WORKSPACE_EVENTS,
@@ -660,10 +662,11 @@ function environmentBlock(
 
 /**
  * What `Engine.requeueOnFullDisk` did with a Run whose step failed for a full disk: sent it back
- * to the queue (or found it paused or cancelled meanwhile, which took it over), or not, the Run
- * having gone back for one `inARow` times in a row already (`MAX_ENOSPC_REQUEUES`).
+ * to the queue (or found it paused or cancelled meanwhile, which took it over), or not: the Run
+ * having gone back for one `inARow` times in a row already (`MAX_ENOSPC_REQUEUES`), or, `inARow`
+ * null, the failure not counting as one, no disk found low (`fullDiskNeedsLowDisk`).
  */
-type FullDiskRequeue = { requeued: true } | { requeued: false; inARow: number };
+type FullDiskRequeue = { requeued: true } | { requeued: false; inARow: number | null };
 
 /**
  * The end of the error of a Run that failed for a full disk once more than it may go back to the
@@ -1480,49 +1483,82 @@ export class Engine {
   }
 
   /**
+   * What holds the Run in the queue now, as `kick` goes by it, each worked out once: its agent's
+   * quota or API (`rateLimited`), which `kick` looks at first; room on the disks
+   * (`waitingForDisk`); its target branch to be fixed (`waitingForTarget`); a Run it overlaps
+   * (`waitingForConflict`); room under `concurrency.max_runs` (`waitingForMaxRuns`). A Run that
+   * waits for room on the disks or for its target branch is passed by for that first: it is not
+   * said to wait for the last two, which would not start it. Nothing holds a Run that is not
+   * queued. `low`: the disks low now (`lowDisksNow`), read here when left out and needed; pass it
+   * when asking this of many Runs, so that the disks' events are read once.
+   */
+  queueWaits(run: Run, low?: readonly LowDisk[]): QueueWaits {
+    if (run.status !== 'queued') {
+      return {
+        rateLimited: null,
+        waitingForDisk: null,
+        waitingForTarget: null,
+        waitingForConflict: null,
+        waitingForMaxRuns: false,
+      };
+    }
+    const rateLimited = this.rateLimited(run);
+    let disk: DiskWaitEventData | null = null;
+    if (rateLimited === null) {
+      const lowNow = low ?? this.lowDisksNow();
+      disk = waitsForDisk(run, lowNow) ? diskWaitOf(lowNow) : null;
+    }
+    const target = disk === null ? this.targetWaiting(run) : null;
+    const held = disk !== null || target !== null;
+    return {
+      rateLimited,
+      waitingForDisk: disk,
+      waitingForTarget: target,
+      waitingForConflict: held ? null : this.conflictWith(run, this.slotOf(run)),
+      waitingForMaxRuns:
+        !held &&
+        waitsForMaxRuns(
+          run,
+          rateLimited !== null,
+          this.active.size,
+          this.cfg.master.concurrency.max_runs,
+        ),
+    };
+  }
+
+  /**
    * Whether the queued Run waits for room under `concurrency.max_runs` (`waitsForMaxRuns`): that
-   * many Runs execute across every repo, and it is not waiting for its agent's quota or API.
+   * many Runs execute across every repo, and it is not waiting for its agent's quota or API, for
+   * room on the disks or for its target branch (`queueWaits`).
    */
   waitingForMaxRuns(run: Run): boolean {
-    // It waits for room on the disks or for its target branch first: room would not start it.
-    if (this.waitingForDisk(run) || this.targetWaiting(run)) return false;
-    return waitsForMaxRuns(
-      run,
-      this.rateLimited(run) !== null,
-      this.active.size,
-      this.cfg.master.concurrency.max_runs,
-    );
+    return this.queueWaits(run).waitingForMaxRuns;
   }
 
   /**
    * A queued Run held back by a Run of its repo it overlaps (`conflictWith`): the Run it waits for
-   * and the paths both expect to change. null when it does not wait for one (any more). The rule
-   * is `kick`'s: it goes on once the other has merged or ended (then also waiting for room in its
-   * execution slot and in the total, like any queued Run).
+   * and the paths both expect to change. null when it does not wait for one (any more), or waits
+   * for room on the disks or for its target branch first (`queueWaits`). The rule is `kick`'s: it
+   * goes on once the other has merged or ended (then also waiting for room in its execution slot
+   * and in the total, like any queued Run).
    */
   waitingForConflict(run: Run): ConflictBlock | null {
-    // One waiting for room on the disks or for its target branch is passed by for that first
-    // (`kick`).
-    if (run.status !== 'queued' || this.waitingForDisk(run) || this.targetWaiting(run)) {
-      return null;
-    }
-    return this.conflictWith(run, this.slotOf(run));
+    return this.queueWaits(run).waitingForConflict;
   }
 
   /**
    * A queued Run that `kick` passes by for room on the disks (`waitsForDisk`): the disk found low
    * first of those low now, the room it had left then and since when, with how many disks are
    * low. null when it does not wait for it: no disk is low, or it is not queued; nor while it
-   * waits for its agent's quota or API (`rateLimited`), which `kick` looks at first.
+   * waits for its agent's quota or API (`rateLimited`), which `kick` looks at first
+   * (`queueWaits`).
    */
   waitingForDisk(run: Run): DiskWaitEventData | null {
-    if (run.status !== 'queued' || this.rateLimited(run) !== null) return null;
-    const low = this.lowDisksNow();
-    return waitsForDisk(run, low) ? diskWaitOf(low) : null;
+    return this.queueWaits(run).waitingForDisk;
   }
 
   /** The disks low now (`lowDisks`), from their events in the store. */
-  private lowDisksNow(): LowDisk[] {
+  lowDisksNow(): LowDisk[] {
     return lowDisks(DISK_HEALTH_EVENTS.flatMap((type) => this.store.listGlobalEventsOfType(type)));
   }
 
@@ -1550,10 +1586,10 @@ export class Engine {
    * and since when. null when it does not wait for it (any more): the branch is not broken, a
    * human let the Run through (`targetWaitLifted`), or it is not queued; nor while it waits for
    * its agent's quota or API (`rateLimited`), or for room on the disks (`waitingForDisk`), which
-   * `kick` looks at first.
+   * `kick` looks at first (`queueWaits`).
    */
   waitingForTarget(run: Run): TargetWaitEventData | null {
-    return this.waitingForDisk(run) ? null : this.targetWaiting(run);
+    return this.queueWaits(run).waitingForTarget;
   }
 
   /**
@@ -3169,7 +3205,10 @@ export class Engine {
    * status. Not once it went back for a full disk `MAX_ENOSPC_REQUEUES` times in a row
    * (`enospcRequeuesInARow`): a failure taken for a full disk by mistake must not keep it going
    * round, so nothing is undone, and the caller goes on as for any failure, its error ending with
-   * `enospcLimitNote`. A Run paused or cancelled meanwhile is left to that.
+   * `enospcLimitNote`. Nor, for a verify command (`fullDiskNeedsLowDisk`), when the look, made
+   * before anything is undone, finds no disk low: its output only said a disk was full (a test's
+   * name, say), so nothing is undone either, and the caller goes on as for any failure, without
+   * that note. A Run paused or cancelled meanwhile is left to that.
    */
   private async requeueOnFullDisk(
     run: Run,
@@ -3179,12 +3218,20 @@ export class Engine {
   ): Promise<FullDiskRequeue> {
     const inARow = enospcRequeuesInARow(this.store.listEvents(run.id));
     if (inARow >= MAX_ENOSPC_REQUEUES) return { requeued: false, inARow };
+    const needsLow = fullDiskNeedsLowDisk(step);
+    if (needsLow) {
+      await this.deps.checkDisks?.();
+      this.checkAbort(signal);
+      if (this.lowDisksNow().length === 0) return { requeued: false, inARow: null };
+    }
     if (opts.undo) {
       await opts.undo();
       this.checkAbort(signal);
     }
-    await this.deps.checkDisks?.();
-    this.checkAbort(signal);
+    if (!needsLow) {
+      await this.deps.checkDisks?.();
+      this.checkAbort(signal);
+    }
     this.store.tx(() => {
       if (this.store.getRun(run.id).status !== 'running') return;
       const wait = diskWaitOf(this.lowDisksNow());
@@ -4379,9 +4426,10 @@ export class Engine {
    * node gone from under the Master, blocks the Run instead of sending the task back: the agent's
    * work stays in the worktree and the task stays `verifying`, so that once the Run goes on only
    * these checks run again (`resumeVerify`). So it is when the command's output says a disk is
-   * full (`outOfDiskSpace`), except that the Run goes back to the queue instead
-   * (`requeueOnFullDisk`), to wait for room when a disk is low; unless it went back for that
-   * `MAX_ENOSPC_REQUEUES` times in a row, when it goes on as below, the feedback saying so. One
+   * full (`outOfDiskSpace`) and a look finds a disk low (`fullDiskNeedsLowDisk`), except that the
+   * Run goes back to the queue instead (`requeueOnFullDisk`), to wait for room; unless it went
+   * back for that `MAX_ENOSPC_REQUEUES` times in a row, when it goes on as below, the feedback
+   * saying so. With no disk low, the output only said a disk was full: it goes on as below. One
    * that fails otherwise is rechecked first on the
    * target commit the work is based on (`recheckBaseline`, `targetBaseline`): when the target
    * branch fails it by itself, the Run waits for the fix before this task
@@ -4431,10 +4479,10 @@ export class Engine {
     if (failed) {
       const missing = environmentBlock(failed, env);
       if (missing) return this.blockOnEnvironment(run, failed.command, missing, 'verify', sr.id);
-      // A full disk is no fault of the work either: back to the queue as it is, the attempt's
-      // outcome open and the task `verifying` with the agent's work in the worktree, so that
-      // going on only runs these checks again (`resumeVerify`). At the limit, as any failure, the
-      // agent told why.
+      // A full disk is no fault of the work either, when a disk is found low: back to the queue as
+      // it is, the attempt's outcome open and the task `verifying` with the agent's work in the
+      // worktree, so that going on only runs these checks again (`resumeVerify`). At the limit, as
+      // any failure, the agent told why; with no disk low, as any failure.
       let fullDiskInARow: number | null = null;
       if (outOfDiskSpace(failed.outputTail)) {
         const requeue = await this.requeueOnFullDisk(run, 'check', signal);
@@ -6060,10 +6108,11 @@ export class Engine {
    * left in the worktree is discarded, commits they made included (`discardStageWork`), so that
    * an agent going on from here does not commit it with its work and the merge does not take it
    * in. Interrupted (a pause, a restart), the stage runs its commands again. So it does when the
-   * failed command's output says a disk is full (`outOfDiskSpace`): no fault of the work, the
-   * Run goes back to the queue instead of failing the stage (`requeueOnFullDisk`), the stage
-   * still executing, unless it went back for that `MAX_ENOSPC_REQUEUES` times in a row, when the
-   * stage fails as above, the feedback saying so.
+   * failed command's output says a disk is full (`outOfDiskSpace`) and a look finds a disk low
+   * (`fullDiskNeedsLowDisk`): no fault of the work, the Run goes back to the queue instead of
+   * failing the stage (`requeueOnFullDisk`), the stage still executing, unless it went back for
+   * that `MAX_ENOSPC_REQUEUES` times in a row, when the stage fails as above, the feedback saying
+   * so. With no disk low, the stage fails as above.
    *
    * With `serve: true`, the commands run against the repo's service (`withStageService`): once it
    * answers, each command gets its `PORT` and `ARES1_SERVICE_URL`, and however the commands end
@@ -6138,11 +6187,13 @@ export class Engine {
       this.recordStageChecks(run, sr, results);
       return this.blockOnEnvironment(run, failed.command, missing, 'verify', sr.id);
     }
-    // Nor is a full disk: back to the queue, to run the commands again once there is room. At the
-    // limit, as any failure.
+    // Nor is a full disk, with a disk found low: back to the queue, to run the commands again once
+    // there is room. At the limit, or with no disk low, as any failure.
     let fullDiskInARow: number | null = null;
+    let checksRecorded = false;
     if (failed && outOfDiskSpace(failed.outputTail)) {
       this.recordStageChecks(run, sr, results);
+      checksRecorded = true;
       const requeue = await this.requeueOnFullDisk(run, 'check', signal);
       if (requeue.requeued) return;
       this.checkAbort(signal);
@@ -6150,7 +6201,7 @@ export class Engine {
     }
     const limit = fullDiskInARow === null ? '' : `\n${enospcLimitNote(fullDiskInARow)}`;
     this.store.tx(() => {
-      if (fullDiskInARow === null) this.recordStageChecks(run, sr, results);
+      if (!checksRecorded) this.recordStageChecks(run, sr, results);
       if (failed) {
         const command = repo.serve?.command ?? '';
         const feedback = `${
@@ -6339,11 +6390,12 @@ export class Engine {
    * Run changed them (a broken one goes back to an agent stage to fix, so that it never reaches
    * the target branch), re-run checks if the target moved, then fast-forward the target branch.
    * A conflict goes back to an agent stage to resolve, or ends the Run when no agent stage can
-   * (`mergeConflict`). A sync or a check that failed for a full disk (`outOfDiskSpace`) sends the
-   * Run back to the queue instead (`requeueOnFullDisk`), a merge just made given up, to do the
-   * stage again once there is room. Holds the repo's merge lock throughout (`withMergeLock`), the
-   * checks included: the Runs of a repo executing side by side merge one at a time, and each
-   * brings in what the ones before it merged.
+   * (`mergeConflict`). A sync or a check that failed for a full disk (`outOfDiskSpace`; a check
+   * only with a disk found low, `fullDiskNeedsLowDisk`) sends the Run back to the queue instead
+   * (`requeueOnFullDisk`), a merge just made given up, to do the stage again once there is room.
+   * Holds the repo's merge lock throughout (`withMergeLock`), the checks included: the Runs of a
+   * repo executing side by side merge one at a time, and each brings in what the ones before it
+   * merged.
    */
   private executeMerge(
     run: Run,
@@ -6439,11 +6491,14 @@ export class Engine {
         this.recordStageChecks(run, sr, results);
         return this.blockOnEnvironment(run, failed.command, missing, 'verify', sr.id);
       }
-      // Nor is a full disk: back to the queue, the merge just made given up likewise, to merge
-      // and check again once there is room. At the limit, as any failure.
+      // Nor is a full disk, with a disk found low: back to the queue, the merge just made given up
+      // likewise, to merge and check again once there is room. At the limit, or with no disk low,
+      // as any failure, the merge kept.
       let fullDiskInARow: number | null = null;
+      let checksRecorded = false;
       if (failed && outOfDiskSpace(failed.outputTail)) {
         this.recordStageChecks(run, sr, results);
+        checksRecorded = true;
         const requeue = await this.requeueOnFullDisk(run, 'check', signal, { undo: giveUpSync });
         if (requeue.requeued) return;
         this.checkAbort(signal);
@@ -6451,7 +6506,7 @@ export class Engine {
       }
       const limit = fullDiskInARow === null ? '' : `\n${enospcLimitNote(fullDiskInARow)}`;
       this.store.tx(() => {
-        if (fullDiskInARow === null) this.recordStageChecks(run, sr, results);
+        if (!checksRecorded) this.recordStageChecks(run, sr, results);
         // Checked (passed or not): later work builds on this commit.
         this.store.updateRun(run.id, { headCommit: head2 });
         if (failed) {

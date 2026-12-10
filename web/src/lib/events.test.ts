@@ -572,6 +572,21 @@ describe('globalEventText', () => {
     expect(text('master.disk_ok', {})).toBe('A disk has room enough again');
   });
 
+  it('says a disk low that the Master no longer looks at counts as low no more', () => {
+    const retired = { ...DISK_LOW, key: '/mnt/other', path: '/mnt/other', retired: true };
+    expect(text('master.disk_ok', retired)).toBe(
+      '/mnt/other 所在的磁盘不再算偏低：Master 不再按这个路径查看它（上面的仓库移除了，或者它的路径算在了另一个磁盘里），不知道它现在还剩多少空间；Run 不再等它',
+    );
+    // Not good news: nothing says there is room on it.
+    expect(globalEventTone(ev('master.disk_ok', retired))).toBe('neutral');
+    setLang('en');
+    const english = text('master.disk_ok', retired);
+    expect(english).toBe(
+      'The disk of /mnt/other no longer counts as low: the Master no longer looks at it by that path (the repos on it were removed, or its paths count with another disk) and does not know the room on it; Runs no longer wait for it',
+    );
+    expect(english).not.toMatch(/[一-鿿]/);
+  });
+
   it('names the Run, no longer there, whose service a previous Master left running', () => {
     const data = { runId: 'run-gone', stageRunId: 'stage-1', pgid: 4321, command: 'npm start' };
     expect(text('service.leftover_killed', data)).toBe(

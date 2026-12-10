@@ -23,7 +23,7 @@ import {
   scoutRawLogOver,
 } from '../config/flow.js';
 import { t } from '../i18n.js';
-import type { Store } from '../store/store.js';
+import { NotFoundError, type Store } from '../store/store.js';
 import { errorMessage } from '../util.js';
 
 /** How often the Master looks for raw logs past retention, after once at start. */
@@ -70,6 +70,13 @@ export function rawLogFiles(logPath: string): string[] {
 
 const nothingPruned = (): PrunedRawLogs => ({ runs: 0, scouts: 0, files: 0, bytes: 0 });
 
+/** What a round for a low disk deleted so far, and the room left at its latest look. */
+interface LowRoundProgress {
+  pruned: PrunedRawLogs;
+  /** null before the first look, or when the latest could not be made. */
+  freeBytes: number | null;
+}
+
 /** Removes the raw logs past retention, at start and then about daily, until stopped. */
 export class RawLogPruner {
   private timer: NodeJS.Timeout | undefined;
@@ -108,7 +115,10 @@ export class RawLogPruner {
     this.timer.unref();
   }
 
-  /** No more rounds; one for a low disk in progress records and deletes nothing more. */
+  /**
+   * No more rounds; one for a low disk in progress deletes nothing more, and records what it
+   * deleted until then.
+   */
   stop(): void {
     this.stopped = true;
     clearInterval(this.timer);
@@ -139,8 +149,9 @@ export class RawLogPruner {
    *
    * Rounds for low disks run one at a time, the first once the pruner has started; one asked for a
    * disk while its round is queued or in progress joins that round. Resolves with what the round
-   * deleted, null when the pruner was stopped meanwhile or the round failed (written down). Never
-   * rejects.
+   * deleted, null when the pruner was stopped meanwhile or the round failed (written down); what it
+   * deleted until then is recorded all the same. A Run or scout gone from the store meanwhile is
+   * skipped. Never rejects.
    */
   roundNow(disk: LowDisk): Promise<LogsPrunedData | null> {
     const queued = this.lowRounds.get(disk.key);
@@ -169,35 +180,61 @@ export class RawLogPruner {
     void this.housekeeping();
   }
 
+  /**
+   * The round of `roundNow`. What it deleted is recorded however it ends, so that the events tell
+   * of every file deleted: done, stopped partway (it deletes nothing more then) or failed partway
+   * (rethrown once recorded). Resolves null when stopped.
+   */
   private async lowRound(disk: LowDisk): Promise<LogsPrunedData | null> {
     if (this.stopped) return null;
-    const pruned = nothingPruned();
-    this.pruneExpired(pruned);
-    await this.housekeeping();
-    if (this.stopped) return null;
-    let freeBytes = await this.look(disk);
-    if (this.stopped) return null;
-    if (disk.holdsLogs && freeBytes !== null && freeBytes < DISK_OK_FREE_BYTES) {
-      const owners = rawLogsToFreeSpace(
-        this.store.listRuns(),
-        this.store.listScouts({ limit: null }),
-      );
-      for (const owner of owners) {
-        if (!this.removeOwner(owner, pruned)) continue;
-        freeBytes = await this.look(disk);
-        if (this.stopped) return null;
-        if (freeBytes === null || freeBytes >= DISK_OK_FREE_BYTES) break;
-      }
+    const done: LowRoundProgress = { pruned: nothingPruned(), freeBytes: null };
+    let failure: { err: unknown } | null = null;
+    try {
+      await this.freeRoom(disk, done);
+    } catch (err) {
+      failure = { err };
     }
-    if (this.stopped) return null;
     const data: LogsPrunedData = {
       reason: 'disk_low',
-      ...pruned,
+      ...done.pruned,
       key: disk.key,
-      ...(freeBytes === null ? {} : { freeBytes }),
+      ...(done.freeBytes === null ? {} : { freeBytes: done.freeBytes }),
     };
-    if (pruned.files > 0) this.record(data);
-    return data;
+    if (data.files > 0) {
+      try {
+        this.record(data);
+      } catch (err) {
+        // Once stopped, the store may be closed already: what was deleted goes unrecorded then.
+        if (!this.stopped) failure ??= { err };
+      }
+    }
+    if (failure) throw failure.err;
+    return this.stopped ? null : data;
+  }
+
+  /**
+   * What `lowRound` deletes, counted in `done` as it goes, with the room left at its latest look:
+   * the raw logs past retention, the housekeeping, then, with the raw logs on the disk and room
+   * still short, those of the Runs and scouts that are over, oldest first, until room enough.
+   * Stops at once, deleting nothing more, when the pruner is stopped.
+   */
+  private async freeRoom(disk: LowDisk, done: LowRoundProgress): Promise<void> {
+    this.pruneExpired(done.pruned);
+    await this.housekeeping();
+    if (this.stopped) return;
+    done.freeBytes = await this.look(disk);
+    if (this.stopped) return;
+    if (!disk.holdsLogs || done.freeBytes === null || done.freeBytes >= DISK_OK_FREE_BYTES) return;
+    const owners = rawLogsToFreeSpace(
+      this.store.listRuns(),
+      this.store.listScouts({ limit: null }),
+    );
+    for (const owner of owners) {
+      if (!this.removeOwner(owner, done.pruned)) continue;
+      done.freeBytes = await this.look(disk);
+      if (this.stopped) return;
+      if (done.freeBytes === null || done.freeBytes >= DISK_OK_FREE_BYTES) return;
+    }
   }
 
   /** The rest of the housekeeping (`onRound`), settled; it reports its own failures. */
@@ -237,15 +274,22 @@ export class RawLogPruner {
 
   /**
    * Deletes the raw logs of a Run or scout that is over before retention, read again from the
-   * store so that one started again meanwhile is left alone. True when it deleted any file.
+   * store so that one started again meanwhile is left alone, and one gone meanwhile skipped: the
+   * round waits for the disk after each, and removing a repo deletes its scouts. True when it
+   * deleted any file.
    */
   private removeOwner(owner: RawLogOwner, pruned: PrunedRawLogs): boolean {
-    if (owner.kind === 'run') {
-      const run = this.store.getRun(owner.id);
-      return runRawLogsOver(run) && this.removeRun(run.id, pruned);
+    try {
+      if (owner.kind === 'run') {
+        const run = this.store.getRun(owner.id);
+        return runRawLogsOver(run) && this.removeRun(run.id, pruned);
+      }
+      const scout = this.store.getScout(owner.id);
+      return scoutRawLogOver(scout) && this.removeScout(scout.logPath, pruned);
+    } catch (err) {
+      if (err instanceof NotFoundError) return false;
+      throw err;
     }
-    const scout = this.store.getScout(owner.id);
-    return scoutRawLogOver(scout) && this.removeScout(scout.logPath, pruned);
   }
 
   /** Deletes the raw logs of a Run's executions; true when it deleted any file. */

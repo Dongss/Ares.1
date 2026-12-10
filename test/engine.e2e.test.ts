@@ -21,6 +21,7 @@ import type { RunDetail, RunSummary } from '../src/api/types.js';
 import { defaultSelfDevYaml } from '../src/config/defaults.js';
 import {
   backoffMs,
+  DISK_HEALTH_EVENTS,
   DISK_LOW_EVENT,
   DISK_LOW_FREE_BYTES,
   DISK_OK_EVENT,
@@ -6480,6 +6481,49 @@ describe('engine: a disk low on room', () => {
     await t.master.diskWatch.check();
   };
 
+  it('reads the disks once for a list of queued Runs, and goes by the disks it is given', async () => {
+    const { t, disks } = await withDisks();
+    await look(t, disks, GiB);
+    const runs = [1, 2, 3].map((n) =>
+      t.master.engine.createRun({
+        repo: 'demo',
+        template: 'dev',
+        goal: `添加 feature-${n}.txt`,
+        overrides: NO_GATE,
+      }),
+    );
+    await delay(30);
+    const reads = vi.spyOn(t.master.store, 'listGlobalEventsOfType');
+    const list = (await (await t.master.app.request('/api/runs')).json()) as RunSummary[];
+    expect(list.map((r) => r.waitingForDisk?.key)).toEqual(runs.map(() => t.home));
+    // One read of each of the two events for the whole list, not one per Run and wait.
+    const diskReads = reads.mock.calls.filter(([type]) =>
+      (DISK_HEALTH_EVENTS as readonly string[]).includes(type),
+    );
+    expect(diskReads).toHaveLength(DISK_HEALTH_EVENTS.length);
+    reads.mockRestore();
+
+    const [first] = runs;
+    if (!first) throw new Error('no Run');
+    const queued = t.master.store.getRun(first.id);
+    expect(t.master.engine.queueWaits(queued)).toEqual({
+      rateLimited: null,
+      waitingForDisk: expect.objectContaining({ key: t.home, disks: 1 }),
+      waitingForTarget: null,
+      waitingForConflict: null,
+      waitingForMaxRuns: false,
+    });
+    expect(t.master.engine.queueWaits(queued, []).waitingForDisk).toBeNull();
+    // Nothing holds a Run that is not queued.
+    expect(t.master.engine.queueWaits({ ...queued, status: 'paused' })).toEqual({
+      rateLimited: null,
+      waitingForDisk: null,
+      waitingForTarget: null,
+      waitingForConflict: null,
+      waitingForMaxRuns: false,
+    });
+  });
+
   it('keeps a Run queued while a disk is low, records the wait once, starts it once there is room', async () => {
     const { t, disks } = await withDisks();
     // The fake agents answer at once, so their executions could all end within the millisecond
@@ -6842,13 +6886,25 @@ describe('engine: out of disk space', () => {
   it('reworks as before, telling the agent, once the checks found the disk full more times in a row than it may go back', async () => {
     // Full only once the agent's work is there: the base commit's checks have nothing to say.
     const verify = "if [ -e feature.txt ]; then echo 'No space left on device' >&2; exit 1; fi";
-    h = await harness({ verifyCommands: [verify] });
+    const disks = fakeDiskProbe();
+    h = await harness({ verifyCommands: [verify], master: { diskProbe: disks.probe } });
     const t = h;
+    const { diskWatch } = t.master;
+    // Low whenever a check finds the disk full; room again once the Run waits for it.
+    disks.room(GiB);
     const run = t.run('添加 feature.txt', NO_GATE);
+    for (let n = 1; n <= MAX_ENOSPC_REQUEUES; n++) {
+      await waitFor(() => events(t, run, DISK_WAIT_EVENT).length === n, `wait for room ${n}`);
+      await t.waitStatus(run.id, 'queued');
+      disks.room(10 * GiB);
+      await diskWatch.check();
+      disks.room(GiB);
+    }
     const failed = await t.waitStatus(run.id, 'failed');
-    expect(events(t, run, ENOSPC_REQUEUE_EVENT).map((e) => e.data)).toEqual(
-      Array(MAX_ENOSPC_REQUEUES).fill({ reason: 'enospc', step: 'check' }),
+    expect(events(t, run, DISK_WAIT_EVENT).map((e) => e.data)).toEqual(
+      Array(MAX_ENOSPC_REQUEUES).fill(expect.objectContaining({ reason: 'enospc', step: 'check' })),
     );
+    expect(events(t, run, ENOSPC_REQUEUE_EVENT)).toEqual([]);
     // Went back three times without an agent, then reworked up to max_retries (2), each
     // rework's feedback saying why it no longer went back.
     const reworks = events(t, run, 'task.rework');
@@ -6860,12 +6916,72 @@ describe('engine: out of disk space', () => {
     expect(failed.error).toMatch(/已连续 3 次因磁盘写满回到队列，这次不再回队列。$/);
   });
 
-  it('sends a Run whose merge git found the disk full back to the queue, then syncs again', async () => {
+  it('reworks at once when a check only says a disk is full, no disk being low', async () => {
+    // A failing test named after a full disk, as this repo's own tests of outOfDiskSpace give:
+    // it fails on the agent's first work, and passes on the base commit and on its rework.
+    const verify =
+      "if [ -e feature.txt ] && ! grep -q fixed feature.txt; then echo 'FAIL test/disk.test.ts > knows No space left on device' >&2; exit 1; fi";
     const disks = fakeDiskProbe();
-    h = await harness({ master: { diskProbe: disks.probe } });
+    h = await harness({ verifyCommands: [verify], master: { diskProbe: disks.probe } });
+    const t = h;
+    let calls = 0;
+    t.scripts.coder = (ctx) => {
+      calls++;
+      writeFile(join(ctx.input.workdir, 'feature.txt'), calls === 1 ? 'ok\n' : 'fixed\n');
+      return done();
+    };
+    await t.master.diskWatch.check();
+    const looks = disks.calls.length;
+    const run = t.run('添加 feature.txt', NO_GATE);
+    await t.waitStatus(run.id, 'completed');
+    // Looked at the disks, found none low: the failure it looks like, at once.
+    expect(disks.calls.length).toBeGreaterThan(looks);
+    expect(t.master.store.listGlobalEventsOfType(DISK_LOW_EVENT)).toEqual([]);
+    expect(events(t, run, DISK_WAIT_EVENT)).toEqual([]);
+    expect(events(t, run, ENOSPC_REQUEUE_EVENT)).toEqual([]);
+    const reworks = events(t, run, 'task.rework');
+    expect(reworks).toHaveLength(1);
+    expect(reworks[0]?.data.feedback).toContain('No space left on device');
+    expect(reworks[0]?.data.feedback).not.toContain('因磁盘写满回到队列');
+    expect(coderCalls(t)).toHaveLength(2);
+    expect(everFailed(t, run)).toBe(false);
+  });
+
+  it('rolls a command stage back at once when its command only says a disk is full, its checks recorded once', async () => {
+    const mark = join(tmpDir('ares1-enospc-'), 'failed');
+    const e2e = `if [ ! -e ${mark} ]; then touch ${mark}; echo 'No space left on device' >&2; exit 1; fi`;
+    const disks = fakeDiskProbe();
+    h = await harness({
+      workflow: withCommandStage(`    verify:\n      commands: [${JSON.stringify(e2e)}]\n`),
+      master: { diskProbe: disks.probe },
+    });
+    const t = h;
+    const run = t.run('添加 feature.txt', NO_GATE);
+    await t.waitStatus(run.id, 'completed');
+    expect(events(t, run, DISK_WAIT_EVENT)).toEqual([]);
+    expect(events(t, run, ENOSPC_REQUEUE_EVENT)).toEqual([]);
+    expect(events(t, run, 'stage.rollback')).toHaveLength(1);
+    const [first] = t.master.store.listStageRuns(run.id).filter((sr) => sr.stageId === 'e2e');
+    const checks = t.master.store.listChecks(run.id).filter((c) => c.stageRunId === first?.id);
+    expect(checks.map((c) => c.passed)).toEqual([false]);
+    expect(everFailed(t, run)).toBe(false);
+  });
+
+  it('sends a Run whose merge git found the disk full back to the queue, then syncs again', async () => {
+    const gh = new FakeGitHub();
+    const disks = fakeDiskProbe();
+    h = await harness({
+      config: 'github:\n  repos:\n    demo:\n      template: dev\n',
+      github: gh,
+      master: { diskProbe: disks.probe },
+    });
     const t = h;
     const { store, diskWatch } = t.master;
-    const run = t.run('添加 feature.txt');
+    gh.add({ title: '添加 feature.txt', body: '写 feature.txt', labels: [LABELS.ready] });
+    await t.master.issues.poll();
+    const [run] = store.listRuns();
+    if (!run) throw new Error('no Run for #1');
+    expect(run.issue).toMatchObject({ number: 1, attempt: 1 });
     const waiting = await t.waitStatus(run.id, 'waiting_approval');
     const worktree = waiting.worktreePath as string;
     const runHead = git(worktree, 'rev-parse', 'HEAD');
@@ -6909,13 +7025,16 @@ describe('engine: out of disk space', () => {
     git(t.repoDir, 'config', '--unset', 'core.hooksPath');
     disks.room(10 * GiB);
     await diskWatch.check();
-    await t.waitStatus(run.id, 'completed');
+    const done = await t.waitStatus(run.id, 'completed');
     expect(git(t.repoDir, 'show', 'main:feature.txt')).toBe('ok');
     expect(git(t.repoDir, 'show', 'main:other.txt')).toBe('other');
     expect(events(t, run, 'merge.synced')).toHaveLength(1);
     expect(coderCalls(t)).toHaveLength(1);
     expect(everFailed(t, run)).toBe(false);
+    // Still its issue's first attempt, with no redo and no other Run made for the issue.
     expect(store.listRuns()).toHaveLength(1);
+    expect(done.issue).toMatchObject({ number: 1, attempt: 1 });
+    expect(done.issue?.redo).toBeUndefined();
   });
 
   it('sends a Run whose merge stage checks found the disk full back to the queue, the sync given up, then merges again', async () => {
@@ -6971,15 +7090,27 @@ describe('engine: out of disk space', () => {
   it('runs a command stage again, without rolling back, when its command found the disk full', async () => {
     const mark = join(tmpDir('ares1-enospc-'), 'failed');
     const e2e = `if [ ! -e ${mark} ]; then touch ${mark}; echo 'No space left on device' >&2; exit 1; fi`;
+    const disks = fakeDiskProbe();
     h = await harness({
       workflow: withCommandStage(`    verify:\n      commands: [${JSON.stringify(e2e)}]\n`),
+      master: { diskProbe: disks.probe },
     });
     const t = h;
+    disks.room(GiB);
     const run = t.run('添加 feature.txt', NO_GATE);
+    await waitFor(() => events(t, run, DISK_WAIT_EVENT).length > 0, 'the Run to wait for room');
+    await t.waitStatus(run.id, 'queued');
+    disks.room(10 * GiB);
+    await t.master.diskWatch.check();
     await t.waitStatus(run.id, 'completed');
-    expect(events(t, run, ENOSPC_REQUEUE_EVENT).map((e) => e.data)).toEqual([
-      { reason: 'enospc', step: 'check' },
+    expect(events(t, run, DISK_WAIT_EVENT).map((e) => e.data)).toEqual([
+      expect.objectContaining({ reason: 'enospc', step: 'check' }),
     ]);
+    expect(events(t, run, ENOSPC_REQUEUE_EVENT)).toEqual([]);
+    // Recorded once, before it went back to the queue; then passed on the second run.
+    const [e2eRound] = t.master.store.listStageRuns(run.id).filter((sr) => sr.stageId === 'e2e');
+    const checks = t.master.store.listChecks(run.id).filter((c) => c.stageRunId === e2eRound?.id);
+    expect(checks.map((c) => c.passed)).toEqual([false, true]);
     const rounds = t.master.store.listStageRuns(run.id).map((sr) => [sr.stageId, sr.status]);
     expect(rounds).toEqual([
       ['implement', 'passed'],

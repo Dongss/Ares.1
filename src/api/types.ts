@@ -595,6 +595,16 @@ export interface StageServiceView {
 }
 
 /**
+ * What holds a queued Run in the queue, as GET /api/runs and GET /api/runs/:id give it (each null
+ * or false when it does not): its agent, `concurrency.max_runs`, a Run it overlaps, its target
+ * branch, room on the disks.
+ */
+export type QueueWaits = Pick<
+  RunDetail,
+  'rateLimited' | 'waitingForMaxRuns' | 'waitingForConflict' | 'waitingForTarget' | 'waitingForDisk'
+>;
+
+/**
  * A queued Run waiting in place for its agent, using up no attempt: what for, which agent, when
  * the Run goes on, since when it has been waiting and the CLI's latest error.
  */

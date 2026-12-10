@@ -611,6 +611,98 @@ describe('cleaning up right away for a low disk', () => {
     expect(await again).toMatchObject({ files: 0 });
   });
 
+  it('skips a scout removed with its repo meanwhile, and goes on', async () => {
+    const { s, run, scout, prunedEvents } = setup();
+    // A repo of its own with no Run, which may be removed, its scouts with it.
+    const other = s.createRepo({
+      name: 'other',
+      path: '/tmp/other',
+      targetBranch: 'main',
+      verifyCommands: [],
+      setupCommands: [],
+      mergeMode: 'direct',
+    });
+    const oldest = run('completed', daysAgo(20));
+    const removed = scout('completed', daysAgo(10));
+    s.updateScout(removed.id, { repoId: other.id });
+    const newer = run('failed', daysAgo(5));
+    const pruner = new RawLogPruner(s, () => NOW);
+    pruner.start({ timer: false });
+    // The room never comes back; the repo goes while the round looks at the disk.
+    const { disk } = lowDisk(() => [], {
+      base: GiB,
+      onLook: (n) => {
+        if (n === 2) s.deleteRepo(other.id);
+      },
+    });
+
+    const data = await pruner.roundNow(disk);
+    for (const f of [...oldest.raw, ...newer.raw]) expect(existsSync(f), f).toBe(false);
+    // Gone from the store: its raw log is no longer the round's to delete.
+    for (const f of removed.raw) expect(existsSync(f), f).toBe(true);
+    expect(data).toMatchObject({ runs: 2, scouts: 0, files: 8 });
+    expect(prunedEvents().map((e) => e.data)).toEqual([data]);
+  });
+
+  it('records what it deleted when it fails partway', async () => {
+    const { s, run, prunedEvents } = setup();
+    const oldest = run('completed', daysAgo(20));
+    const newer = run('failed', daysAgo(5));
+    const bytes = sizes(oldest.raw);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const pruner = new RawLogPruner(s, () => NOW);
+    pruner.start({ timer: false });
+    const { disk } = lowDisk(() => [], {
+      base: GiB,
+      onLook: (n) => {
+        // The store fails while the round deletes the next Run's.
+        if (n === 2) {
+          vi.spyOn(s, 'getRun').mockImplementation(() => {
+            throw new Error('database is locked');
+          });
+        }
+      },
+    });
+
+    expect(await pruner.roundNow(disk)).toBeNull();
+    expect(String(warn.mock.calls[0]?.[0])).toContain('database is locked');
+    for (const f of oldest.raw) expect(existsSync(f), f).toBe(false);
+    for (const f of newer.raw) expect(existsSync(f), f).toBe(true);
+    expect(prunedEvents().map((e) => e.data)).toEqual([
+      {
+        reason: 'disk_low',
+        runs: 1,
+        scouts: 0,
+        files: 4,
+        bytes,
+        key: '/h/.ares1',
+        freeBytes: GiB,
+      },
+    ]);
+  });
+
+  it('records what it deleted when stopped partway, and deletes nothing more', async () => {
+    const { s, run, prunedEvents } = setup();
+    const oldest = run('completed', daysAgo(20));
+    const newer = run('failed', daysAgo(5));
+    const pruner = new RawLogPruner(s, () => NOW);
+    pruner.start({ timer: false });
+    const { disk, looks } = lowDisk(() => [], {
+      base: GiB,
+      onLook: (n) => {
+        if (n === 2) pruner.stop();
+      },
+    });
+
+    expect(await pruner.roundNow(disk)).toBeNull();
+    expect(looks).toEqual([GiB, GiB]);
+    for (const f of oldest.raw) expect(existsSync(f), f).toBe(false);
+    for (const f of newer.raw) expect(existsSync(f), f).toBe(true);
+    expect(prunedEvents().map((e) => e.data)).toEqual([
+      expect.objectContaining({ reason: 'disk_low', runs: 1, files: 4, freeBytes: GiB }),
+    ]);
+  });
+
   it('does nothing once stopped', async () => {
     const { s, run, prunedEvents } = setup();
     const recent = run('completed', daysAgo(2));

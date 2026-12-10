@@ -12,15 +12,18 @@ import {
   diskEventData,
   diskHealth,
   diskHealthChange,
+  diskKeys,
   diskWaitData,
   diskWaitOf,
   ENOSPC_REQUEUE_EVENT,
   ENOSPC_STEPS,
   enospcRequeueData,
   enospcRequeuesInARow,
+  fullDiskNeedsLowDisk,
   lowDisks,
   MAX_ENOSPC_REQUEUES,
   outOfDiskSpace,
+  retiredLowDisks,
   waitsForDisk,
 } from '../src/config/flow.js';
 import { homePaths } from '../src/config/load.js';
@@ -149,11 +152,16 @@ describe('diskHealth and diskHealthChange', () => {
       freedBytes: 0,
     });
     for (const bad of [
-      { lowSince: 'yesterday', waitingRuns: 1.5, freedBytes: -1 },
-      { lowSince: 7, waitingRuns: '2', freedBytes: Number.NaN },
+      { lowSince: 'yesterday', waitingRuns: 1.5, freedBytes: -1, retired: 'yes' },
+      { lowSince: 7, waitingRuns: '2', freedBytes: Number.NaN, retired: 1 },
     ]) {
       expect(diskEventData({ ...data('/a'), ...bad })).toEqual(data('/a'));
     }
+    expect(diskEventData({ ...data('/a'), retired: true })).toEqual({
+      ...data('/a'),
+      retired: true,
+    });
+    expect(diskEventData({ ...data('/a'), retired: false })).toEqual(data('/a'));
   });
 
   it('records low once below the low mark, and fine again only at the ok mark', () => {
@@ -274,6 +282,66 @@ describe('lowDisks, waitsForDisk and the wait a queued Run records', () => {
     });
     // The fields it must have still decide.
     expect(diskWaitData({ ...wait, key: '', reason: 'enospc', step: 'setup' })).toBeNull();
+  });
+
+  it('keeps the key a disk was recorded low by, whatever its first path is now', () => {
+    // Recorded low as /repos/b, with /repos/c on it too.
+    const b = { ...data('/repos/b'), paths: ['/repos/b', '/repos/c'] };
+    const low = lowDisks([ev(1, DISK_LOW_EVENT, b)]);
+    const home = ['/h', '/h/worktrees', '/h/tmp'];
+    // None low: each disk by its first path.
+    expect(diskKeys([home, ['/repos/a', '/repos/b']], [])).toEqual(['/h', '/repos/a']);
+    // A repo whose name comes first registered on it: still /repos/b.
+    expect(diskKeys([home, ['/repos/a', '/repos/b', '/repos/c']], low)).toEqual(['/h', '/repos/b']);
+    // /repos/b not looked at this time: by the other path it was recorded with.
+    expect(diskKeys([home, ['/repos/c']], low)).toEqual(['/h', '/repos/b']);
+    // None of its paths on any disk: every disk by its first path.
+    expect(diskKeys([home, ['/repos/d']], low)).toEqual(['/h', '/repos/d']);
+    expect(diskKeys([], low)).toEqual([]);
+  });
+
+  it('gives no two disks one key, a disk holding two keys the one found low first', () => {
+    // Recorded twice for one disk: /x/b, then /x/a once a repo named a came first.
+    const low = lowDisks([
+      ev(1, DISK_LOW_EVENT, { ...data('/x/b'), paths: ['/x/b'] }),
+      ev(2, DISK_LOW_EVENT, { ...data('/x/a'), paths: ['/x/a', '/x/b'] }),
+    ]);
+    expect(diskKeys([['/x/a', '/x/b']], low)).toEqual(['/x/b']);
+    // /x/b not looked at: the disk goes by /x/a, which it holds.
+    expect(diskKeys([['/x/a']], low)).toEqual(['/x/a']);
+    // Two disks, each holding a path /y/a was recorded with: only the first gets its key.
+    const spread = lowDisks([
+      ev(1, DISK_LOW_EVENT, { ...data('/y/a'), paths: ['/y/a', '/y/b', '/y/c'] }),
+    ]);
+    expect(diskKeys([['/y/b'], ['/y/c']], spread)).toEqual(['/y/a', '/y/c']);
+  });
+
+  it('ends a disk low that no disk goes by any more, unless a path of it could not be looked at', () => {
+    const low = lowDisks([
+      ev(1, DISK_LOW_EVENT, { ...data('/x/b'), paths: ['/x/b'] }),
+      ev(2, DISK_LOW_EVENT, { ...data('/x/a'), paths: ['/x/a', '/x/b'] }),
+      ev(3, DISK_LOW_EVENT, { ...data('/gone'), paths: ['/gone'] }),
+      ev(4, DISK_LOW_EVENT, { ...data('/h'), paths: ['/h', '/h/tmp'] }),
+    ]);
+    const none = new Set<string>();
+    const disks = [
+      ['/h', '/h/tmp'],
+      ['/x/a', '/x/b'],
+    ];
+    const keys = diskKeys(disks, low);
+    expect(keys).toEqual(['/h', '/x/b']);
+    // /x/a is the same disk as /x/b; /gone is checked no more.
+    expect(retiredLowDisks(low, keys, none).map((d) => d.key)).toEqual(['/x/a', '/gone']);
+    // A path it was recorded with could not be looked at: its room is not known.
+    expect(retiredLowDisks(low, keys, new Set(['/gone'])).map((d) => d.key)).toEqual(['/x/a']);
+    // The data directory not looked at this time: its disk still goes by /h, by /h/tmp.
+    const tmpOnly = diskKeys([['/h/tmp'], ['/x/a', '/x/b']], low);
+    expect(tmpOnly).toEqual(['/h', '/x/b']);
+    expect(retiredLowDisks(low, tmpOnly, new Set(['/h'])).map((d) => d.key)).toEqual([
+      '/x/a',
+      '/gone',
+    ]);
+    expect(retiredLowDisks([], keys, none)).toEqual([]);
   });
 
   it("words the automatic scout's wait, in either language", () => {
@@ -413,6 +481,10 @@ describe('the requeues of a Run for a full disk', () => {
   it('allows a few in a row', () => {
     expect(Number.isInteger(MAX_ENOSPC_REQUEUES)).toBe(true);
     expect(MAX_ENOSPC_REQUEUES).toBeGreaterThanOrEqual(1);
+  });
+
+  it("takes a verify command's word for a full disk only with a disk low", () => {
+    expect(ENOSPC_STEPS.filter(fullDiskNeedsLowDisk)).toEqual(['check']);
   });
 });
 
@@ -616,10 +688,11 @@ describe('DiskWatch', () => {
       ['/mnt/gone', true],
     ]);
     expect(diskEvents(store)).toEqual([{ type: DISK_LOW_EVENT, free: 0 }]);
-    // Gone again: written down again.
+    // Gone again: written down again, and still low, the room on it not known.
     disks.remove('/mnt/gone');
     await watch.check();
     expect(warnings).toHaveLength(2);
+    expect(diskEvents(store)).toEqual([{ type: DISK_LOW_EVENT, free: 0 }]);
 
     setLang('en');
     disks.remove(HOME);
@@ -628,6 +701,102 @@ describe('DiskWatch', () => {
     expect(warnings[2]).not.toMatch(/[一-鿿]/);
     // The data directory gone: the disk is known by the next path on it.
     expect(watch.disks().map((d) => d.key)).toEqual([`${HOME}/worktrees`]);
+  });
+
+  it('keeps the key a disk was recorded low by while it is low, whatever path comes first', async () => {
+    const { store, disks, watch, warnings } = setup();
+    addRepo(store, 'b', '/mnt/data/b');
+    disks.mount('/mnt/data', 2);
+    disks.room(GiB, 2, 50 * GiB);
+    await watch.check();
+    const [lowEvent] = store.listGlobalEventsOfType(DISK_LOW_EVENT);
+    expect(lowEvent?.data).toMatchObject({ key: '/mnt/data/b', paths: ['/mnt/data/b'] });
+
+    // A repo whose name comes first registered on it, then the first path not looked at once:
+    // the same disk, low since then, recorded low no second time.
+    addRepo(store, 'a', '/mnt/data/a');
+    await watch.check();
+    expect(watch.disks()[1]).toMatchObject({
+      key: '/mnt/data/b',
+      paths: ['/mnt/data/a', '/mnt/data/b'],
+      low: true,
+      lowSince: lowEvent?.ts,
+    });
+    disks.remove('/mnt/data/b');
+    await watch.check();
+    expect(watch.disks()[1]).toMatchObject({
+      key: '/mnt/data/b',
+      paths: ['/mnt/data/a'],
+      low: true,
+      lowSince: lowEvent?.ts,
+    });
+    disks.restore('/mnt/data/b');
+    expect(diskEvents(store)).toEqual([{ type: DISK_LOW_EVENT, free: GiB }]);
+
+    // Room again: fine again under that key, measured on the first path; then known by it again.
+    disks.room(10 * GiB, 2);
+    await watch.check();
+    const [okEvent] = store.listGlobalEventsOfType(DISK_OK_EVENT);
+    expect(okEvent?.data).toEqual({
+      key: '/mnt/data/b',
+      path: '/mnt/data/a',
+      paths: ['/mnt/data/a', '/mnt/data/b'],
+      freeBytes: 10 * GiB,
+      totalBytes: 50 * GiB,
+      lowBytes: DISK_LOW_FREE_BYTES,
+      okBytes: DISK_OK_FREE_BYTES,
+      lowSince: lowEvent?.ts,
+    });
+    expect(lowDisks(store.listGlobalEvents())).toEqual([]);
+    await watch.check();
+    expect(watch.disks()[1]).toMatchObject({ key: '/mnt/data/a', low: false });
+    expect(warnings).toHaveLength(1);
+  });
+
+  it('ends a disk low that it no longer looks at, the repos on it removed, telling nobody', async () => {
+    const told: string[] = [];
+    const { store, disks, watch } = setup(newStore(), (disk) => told.push(disk.key));
+    const repo = addRepo(store, 'other', '/mnt/data/other');
+    disks.mount('/mnt/data', 2);
+    disks.room(GiB, 2, 50 * GiB);
+    await watch.check();
+    const [lowEvent] = store.listGlobalEventsOfType(DISK_LOW_EVENT);
+    expect(told).toEqual(['/mnt/data/other']);
+    expect(lowDisks(store.listGlobalEvents()).map((d) => d.key)).toEqual(['/mnt/data/other']);
+
+    store.deleteRepo(repo.id);
+    await watch.check();
+    expect(diskEvents(store)).toEqual([
+      { type: DISK_LOW_EVENT, free: GiB },
+      { type: DISK_OK_EVENT, free: GiB },
+    ]);
+    // Its sizes the last known, since when it was low, and that it was not found with room.
+    expect(store.listGlobalEventsOfType(DISK_OK_EVENT)[0]?.data).toEqual({
+      ...lowEvent?.data,
+      lowSince: lowEvent?.ts,
+      retired: true,
+    });
+    expect(lowDisks(store.listGlobalEvents())).toEqual([]);
+    expect(watch.disks().map((d) => d.key)).toEqual([HOME]);
+    // Recorded once; registered there again, it is looked at afresh.
+    await watch.check();
+    expect(diskEvents(store)).toHaveLength(2);
+    addRepo(store, 'again', '/mnt/data/other');
+    await watch.check();
+    expect(diskEvents(store).map((e) => e.type)).toEqual([
+      DISK_LOW_EVENT,
+      DISK_OK_EVENT,
+      DISK_LOW_EVENT,
+    ]);
+    const lowAgain = store
+      .listGlobalEventsOfType(DISK_LOW_EVENT)
+      .find((e) => e.id !== lowEvent?.id);
+    expect(watch.disks()[1]).toMatchObject({
+      key: '/mnt/data/other',
+      low: true,
+      lowSince: lowAgain?.ts,
+    });
+    expect(told).toEqual(['/mnt/data/other', '/mnt/data/other']);
   });
 
   it('neither records a low disk again nor forgets it after a restart', async () => {
@@ -884,6 +1053,29 @@ describe('the Master', () => {
     expect(existsSync(ended.logPath)).toBe(false);
     expect(existsSync(attemptEventsPath(ended.logPath))).toBe(true);
     expect(existsSync(executing.logPath)).toBe(true);
+  });
+
+  it('lets the queue go on once the repo on a low disk is removed', async () => {
+    const disks = fakeDiskProbe();
+    h = await harness({ master: { diskProbe: disks.probe } });
+    const t = h;
+    const { store, engine, diskWatch } = t.master;
+    const other = addRepo(store, 'other', '/mnt/other');
+    disks.mount('/mnt/other', 2);
+    disks.room(GiB, 2);
+    await diskWatch.check();
+    const run = t.run('添加 feature.txt', { stages: { merge: { gate: false } } });
+    expect(engine.waitingForDisk(store.getRun(run.id))).toMatchObject({ key: '/mnt/other' });
+    expect(store.getRun(run.id).status).toBe('queued');
+
+    // Nothing of the Master's is on that disk any more: no look would find room on it.
+    store.deleteRepo(other.id);
+    await diskWatch.check();
+    expect(store.listGlobalEventsOfType(DISK_OK_EVENT)[0]?.data).toMatchObject({
+      key: '/mnt/other',
+      retired: true,
+    });
+    await t.waitStatus(run.id, 'completed');
   });
 });
 

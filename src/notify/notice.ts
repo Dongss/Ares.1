@@ -1624,7 +1624,10 @@ export function noticeFor(event: EventRow, goal: string | undefined): Notice | n
       // it low after: told once.
       return diskLowNotice(event);
     case DISK_OK_EVENT:
-      // Recorded only for a disk recorded low, once it has room enough again.
+      // Recorded only for a disk recorded low, once it has room enough again; or once the Master
+      // no longer looks at it by that key (`retired`), which says nothing of the room on it, and
+      // mostly follows a human removing the repos on it.
+      if (event.data.retired === true) return null;
       return diskOkNotice(event);
     case 'upgrade.failed':
       // The same environment problem failing the same target again: told the first time.

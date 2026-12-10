@@ -20,6 +20,7 @@ import {
 } from '../config/edit-agents.js';
 import {
   containerImageProblem,
+  type LowDisk,
   PROPOSAL_SIZES,
   RAW_LOG_KEEP_DAYS,
   REPO_SERVE_DEFAULTS,
@@ -1686,9 +1687,10 @@ export function createApi(deps: ApiDeps): Hono {
     const status = c.req.query('status') as RunStatus | undefined;
     const repo = c.req.query('repo');
     const repoId = repo ? store.getRepo(repo).id : undefined;
-    return c.json(
-      store.listRuns({ status, repoId }).map((run) => summarizeRun(store, engine, run)),
-    );
+    const runs = store.listRuns({ status, repoId });
+    // The disks' events read once for every queued Run, not once per Run and wait.
+    const low = runs.some((run) => run.status === 'queued') ? engine.lowDisksNow() : [];
+    return c.json(runs.map((run) => summarizeRun(store, engine, run, low)));
   });
 
   app.get('/api/runs/:id', async (c) => {
@@ -1717,11 +1719,7 @@ export function createApi(deps: ApiDeps): Hono {
       ),
       times: storedRunTimes(store, run),
       ...(await engine.inspectWorkspace(run)),
-      rateLimited: engine.rateLimited(run),
-      waitingForMaxRuns: engine.waitingForMaxRuns(run),
-      waitingForConflict: engine.waitingForConflict(run),
-      waitingForTarget: engine.waitingForTarget(run),
-      waitingForDisk: engine.waitingForDisk(run),
+      ...engine.queueWaits(run),
       redoAt: redoAt === null ? null : new Date(redoAt).toISOString(),
     } satisfies RunDetail);
   });
@@ -2189,7 +2187,16 @@ function hostSettings<R extends GitHubRepoConfig | GitLabRepoConfig>(
   };
 }
 
-function summarizeRun(store: Store, engine: Engine, run: ReturnType<Store['getRun']>): RunSummary {
+/**
+ * A Run as GET /api/runs lists it. `low`: the disks low now (`Engine.lowDisksNow`), read once for
+ * a list; read here when left out.
+ */
+function summarizeRun(
+  store: Store,
+  engine: Engine,
+  run: ReturnType<Store['getRun']>,
+  low?: readonly LowDisk[],
+): RunSummary {
   const { template, ...rest } = run;
   let currentStage: { id: string; name: string; round: number } | null = null;
   if (run.currentStageRunId) {
@@ -2202,10 +2209,6 @@ function summarizeRun(store: Store, engine: Engine, run: ReturnType<Store['getRu
     templateName: template.name ?? template.id,
     currentStage,
     costUnknown: store.listRunAttempts(run.id).some(isCostUnknown),
-    rateLimited: engine.rateLimited(run),
-    waitingForMaxRuns: engine.waitingForMaxRuns(run),
-    waitingForConflict: engine.waitingForConflict(run),
-    waitingForTarget: engine.waitingForTarget(run),
-    waitingForDisk: engine.waitingForDisk(run),
+    ...engine.queueWaits(run, low),
   };
 }
