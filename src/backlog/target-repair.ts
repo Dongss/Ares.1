@@ -1,8 +1,8 @@
 // The requirement the Master opens to fix a repo's target branch broken by itself, whatever the
-// source of requirements: its title, kind and text, the same for an issue on GitHub or GitLab
-// (`targetRepairBody` in src/github/issues.ts adds the footer with the hidden marker the Master
-// tells it by) and for a proposal in the local backlog (told by its `targetRepair` field). It
-// asks for the failing command, or the failed CI checks on the code host (with the end of their
+// source of requirements: its title, kind and text, the same for an issue on GitHub, GitLab or
+// Gitea (`targetRepairBody` in src/github/issues.ts adds the footer with the hidden marker the
+// Master tells it by) and for a proposal in the local backlog (told by its `targetRepair` field).
+// It asks for the failing command, or the failed CI checks on the code host (with the end of their
 // logs, which the agent fixing them could not read itself), to pass again on the target branch,
 // and for nothing more. Pure:
 // the sources (src/github/bridge.ts, src/backlog/local.ts) decide when one is due
@@ -31,8 +31,8 @@ export const TARGET_REPAIR_KIND = {
 
 /**
  * The longest command the title names in full, in characters; a longer one is cut there, so the
- * title stays within what GitHub and GitLab take (255 characters or so). The text names it in
- * full.
+ * title stays within what GitHub, GitLab and Gitea take (255 characters or so). The text names it
+ * in full.
  */
 export const TARGET_REPAIR_TITLE_COMMAND_MAX = 100;
 

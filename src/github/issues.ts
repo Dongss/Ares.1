@@ -120,8 +120,8 @@ export function labelDefs(): LabelDef[] {
       name: LABELS.notPlanned,
       color: 'cfd3d7',
       description: t({
-        zh: '关闭为不做：GitLab 关闭 issue 时不记原因，用这个标签表示',
-        en: 'Closed as not planned (on GitLab, which keeps no reason for closing an issue)',
+        zh: '关闭为不做：GitLab 和 Gitea 关闭 issue 时不记原因，用这个标签表示',
+        en: 'Closed as not planned (on GitLab and Gitea, which keep no reason for closing an issue)',
       }),
     },
   ];
@@ -428,7 +428,9 @@ export interface CommandReplyContext {
   stageName?: string;
   /** How many trusted commands after it were left alone: one is carried out at a time. */
   skipped: number;
-  /** The code host the issue is on, whose words the texts use: GitHub if omitted, or GitLab. */
+  /**
+   * The code host the issue is on, whose words the texts use: GitHub if omitted, GitLab or Gitea.
+   */
   platform?: HostPlatform;
   dashboardUrl: string;
   runId: string;
@@ -1384,7 +1386,10 @@ export interface IssueUpdateContext {
   pollMinutes?: number;
   /** The target branch was pushed to the code host before closing. */
   pushed?: boolean;
-  /** The code host the issue is on, whose words the comments use: GitHub if omitted, or GitLab. */
+  /**
+   * The code host the issue is on, whose words the comments use: GitHub if omitted, GitLab or
+   * Gitea.
+   */
   platform?: HostPlatform;
   /**
    * For a completed Run whose work was merged on the code host through its pull request
@@ -1918,7 +1923,7 @@ export interface DiscussionCommentContext {
   runId: string;
   /** How often the Master looks at the code host, to say when a reply is picked up. */
   pollMinutes: number;
-  /** The code host the issue is on, as people know it: GitHub (if omitted) or GitLab. */
+  /** The code host the issue is on, as people know it: GitHub (if omitted), GitLab or Gitea. */
   host?: string;
   /**
    * How long the assess stage of the entry waits for a reply (`replyTimeoutHours`), to say what

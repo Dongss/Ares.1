@@ -1,4 +1,5 @@
 import {
+  changeRequestTerms,
   DISK_LOW_EVENT,
   DISK_OK_EVENT,
   diskEventData,
@@ -1274,7 +1275,8 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
         zh: `${branchOf(event)}在提交 ${sha} 上本身就坏了（${failing}）`,
         en: `${capitalize(branchOf(event))} is broken by itself on commit ${sha} (${failing})`,
       });
-      const host = filed.source === 'gitlab' ? 'GitLab' : 'GitHub';
+      // The code host of an issue; only an issue's text names it, never a local proposal's.
+      const host = changeRequestTerms(filed.source === 'backlog' ? undefined : filed.source).host;
       const where = filed.issue
         ? t({
             zh: `，Master 在 ${host} 上开了修复它的 issue #${filed.issue.number}`,

@@ -419,4 +419,68 @@ describe('the code host of an event', () => {
       expect(text).not.toMatch(/[一-鿿]/);
     }
   });
+
+  it("names Gitea where a Gitea repo's proposals and requirement to fix its target branch wait", () => {
+    const ev = (type: string, data: Record<string, unknown>): EventRow => ({
+      id: 10,
+      runId: null,
+      ts: '2026-12-01T00:00:00.000Z',
+      type,
+      data: { repo: 'demo', ...data },
+    });
+    // As the Gitea bridge records them: the scout's with platform, the requirement's with source.
+    const completed = ev('scout.completed', {
+      scoutId: 'scout_1',
+      created: 3,
+      auto: 1,
+      pending: 2,
+      platform: 'gitea',
+    });
+    const filed = ev('repo.target_repair_filed', {
+      brokenAt: '2026-12-01T00:00:00.000Z',
+      commit: 'abc12345def67890',
+      phase: 'verify',
+      command: 'npm test',
+      source: 'gitea',
+      issue: { number: 4, url: 'https://gitea.example.com/org/demo/issues/4' },
+      auto: false,
+    });
+    const blocked = ev('iteration.blocked', {
+      iterationId: 'it-1',
+      issue: 1,
+      platform: 'gitea',
+      position: 1,
+      child: 2,
+      reason: 'failed',
+    });
+    expect(noticeFor(completed, undefined)).toMatchObject({
+      kind: 'proposals',
+      body: '这些提案不能自动采纳（太大或超出自动采纳的风险），去 Gitea 上采纳或关闭',
+      about: 'issues',
+    });
+    expect(noticeFor(filed, undefined)?.body).toContain(
+      'Master 在 Gitea 上开了修复它的 issue #4（https://gitea.example.com/org/demo/issues/4）',
+    );
+    expect(noticeFor(blocked, undefined)).toMatchObject({ kind: 'iteration', about: 'issues' });
+    for (const [e, path] of [
+      [completed, '#/issues'],
+      [filed, '#/issues'],
+      [blocked, '#/iterations/it-1'],
+    ] as const) {
+      const notice = noticeFor(e, undefined);
+      expect(notice && noticePath(e, notice)).toBe(path);
+      expect(`${notice?.title}\n${notice?.body}`).not.toMatch(/GitHub|GitLab/);
+    }
+    setLang('en');
+    expect(noticeFor(completed, undefined)?.body).toBe(
+      'These proposals cannot be accepted automatically (too large or above the auto-accept risk); accept or close them on Gitea',
+    );
+    expect(noticeFor(filed, undefined)?.body).toContain(
+      'the Master opened issue #4 on Gitea to fix it (https://gitea.example.com/org/demo/issues/4)',
+    );
+    for (const e of [completed, filed, blocked]) {
+      const notice = noticeFor(e, undefined);
+      expect(`${notice?.title}\n${notice?.body}`).not.toMatch(/GitHub|GitLab|[一-鿿]/);
+    }
+  });
 });

@@ -224,8 +224,8 @@ export interface FiledIteration {
 }
 
 /**
- * Where a repo's requirements come from, as the scout sees it: issues on GitHub or GitLab, or the
- * local backlog. `C` is the repo's settings there.
+ * Where a repo's requirements come from, as the scout sees it: issues on GitHub, GitLab or Gitea,
+ * or the local backlog. `C` is the repo's settings there.
  */
 export interface ProposalSource<C extends ProposalSourceConfig> {
   /**

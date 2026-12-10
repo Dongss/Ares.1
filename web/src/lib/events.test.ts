@@ -1449,12 +1449,16 @@ describe('globalEventText', () => {
     };
     const issue = { ...base, source: 'github', issue: { number: 7, url: 'u' }, auto: false };
     const gitlab = { ...base, source: 'gitlab', issue: { number: 3, url: 'u' }, auto: true };
+    const gitea = { ...base, source: 'gitea', issue: { number: 4, url: 'u' }, auto: false };
     const proposal = { ...base, source: 'backlog', proposalId: 'proposal-1', auto: true };
     expect(text('repo.target_repair_filed', issue)).toBe(
       'demo 的目标分支在提交 abcdef12 上本身就坏了（检查命令 `npm test` 失败），Master 在 GitHub 上开了修复它的 issue #7：没有自动采纳（仓库没开自动采纳，或当天的自动花费用完了），等人采纳，已通知你',
     );
     expect(text('repo.target_repair_filed', gitlab)).toBe(
       'demo 的目标分支在提交 abcdef12 上本身就坏了（检查命令 `npm test` 失败），Master 在 GitLab 上开了修复它的 issue #3：仓库开了自动采纳，直接采纳，不占当天的自动采纳额度',
+    );
+    expect(text('repo.target_repair_filed', gitea)).toBe(
+      'demo 的目标分支在提交 abcdef12 上本身就坏了（检查命令 `npm test` 失败），Master 在 Gitea 上开了修复它的 issue #4：没有自动采纳（仓库没开自动采纳，或当天的自动花费用完了），等人采纳，已通知你',
     );
     expect(text('repo.target_repair_filed', { ...proposal, phase: 'setup' })).toBe(
       'demo 的目标分支在提交 abcdef12 上本身就坏了（准备命令 `npm test` 失败），Master 在本地提案池里建了修复它的提案：仓库开了自动采纳，直接采纳，不占当天的自动采纳额度',
@@ -1477,12 +1481,14 @@ describe('globalEventText', () => {
     const english = [
       text('repo.target_repair_filed', issue),
       text('repo.target_repair_filed', gitlab),
+      text('repo.target_repair_filed', gitea),
       text('repo.target_repair_filed', proposal),
       text('repo.target_repair_filed', { repo: 'demo' }),
     ];
     expect(english).toEqual([
       "The target branch of demo is broken by itself on commit abcdef12 (the verify command `npm test` fails), so the Master opened issue #7 on GitHub to fix it; not accepted automatically (the repo's auto-accept is off, or today's automatic spending was used up), it waits for a human, and you were told",
       "The target branch of demo is broken by itself on commit abcdef12 (the verify command `npm test` fails), so the Master opened issue #3 on GitLab to fix it: accepted at once under the repo's auto-accept, not counted toward today's auto-accept limit",
+      "The target branch of demo is broken by itself on commit abcdef12 (the verify command `npm test` fails), so the Master opened issue #4 on Gitea to fix it; not accepted automatically (the repo's auto-accept is off, or today's automatic spending was used up), it waits for a human, and you were told",
       "The target branch of demo is broken by itself on commit abcdef12 (the verify command `npm test` fails), so the Master filed a local proposal to fix it: accepted at once under the repo's auto-accept, not counted toward today's auto-accept limit",
       'Filed a requirement to fix the target branch of demo',
     ]);

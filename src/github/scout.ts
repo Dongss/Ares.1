@@ -2257,7 +2257,7 @@ interface ScoutPromptInput {
   max: number;
   runs: string;
   /**
-   * The requirements there are: `issueDigest` on GitHub or GitLab, `localProposalDigest`
+   * The requirements there are: `issueDigest` on GitHub, GitLab or Gitea, `localProposalDigest`
    * otherwise.
    */
   issues: string;
@@ -2449,8 +2449,8 @@ function stepSizeText(splits: boolean): string {
 }
 
 // The parts of the prompt that depend on where the repo's requirements are (`ScoutSource`): on
-// GitHub or GitLab, proposals become issues and the requirements there are are issues, open or
-// closed; in the local backlog, proposals stay in the Master, waiting for a human, accepted or
+// GitHub, GitLab or Gitea, proposals become issues and the requirements there are are issues, open
+// or closed; in the local backlog, proposals stay in the Master, waiting for a human, accepted or
 // rejected.
 
 /** What becomes of a proposal. */
@@ -2565,8 +2565,8 @@ function failedRequirementsText(source: ScoutSource): string {
  * What the local proposals marked as a human's mean, on a line of its own after the leads: those
  * a human wrote or edited say what the human wants, so the scout neither proposes them again in
  * other words nor, while planning an iteration, looks past the gaps around them; a direction given
- * by hand (`directed`) still decides the iteration. Issues on GitHub or GitLab carry no such mark:
- * empty for them.
+ * by hand (`directed`) still decides the iteration. Issues on GitHub, GitLab or Gitea carry no such
+ * mark: empty for them.
  */
 function humanProposalsText(source: ScoutSource, planning: boolean, directed: boolean): string {
   if (source !== 'local') return '';

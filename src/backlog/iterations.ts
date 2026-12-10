@@ -1,8 +1,8 @@
-// Iterations, wherever their children come from (GitHub or GitLab issues, or proposals of the
-// local backlog): where each child stands as its Runs go, when the iteration is blocked and when it
-// goes on, a human turning it down, a scout's change to its plan, what it cost and how long it
-// took, the summary once every child is done, and the review suggestions its closing step goes
-// through. Reads and writes the store only: the sources (src/github/bridge.ts,
+// Iterations, wherever their children come from (GitHub, GitLab or Gitea issues, or proposals of
+// the local backlog): where each child stands as its Runs go, when the iteration is blocked and
+// when it goes on, a human turning it down, a scout's change to its plan, what it cost and how
+// long it took, the summary once every child is done, and the review suggestions its closing step
+// goes through. Reads and writes the store only: the sources (src/github/bridge.ts,
 // src/backlog/local.ts) find out where each child's requirement is and publish the texts this
 // gives them. No agent is asked: the summary is put together from the Runs' records.
 
@@ -33,7 +33,7 @@ import {
 import { nowIso } from '../util.js';
 
 /**
- * The Runs that worked on a child, oldest first: on a code host (GitHub or GitLab) every Run
+ * The Runs that worked on a child, oldest first: on a code host (GitHub, GitLab, Gitea) every Run
  * created from its issue (failed attempts, redos and Runs started over included); in the local
  * backlog, the Runs its proposal became: each failed attempt (`failures`) and the latest.
  */

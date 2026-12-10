@@ -15,6 +15,7 @@ import { FakeAdapter, type FakeContext, type FakeOutcome } from '../src/adapters
 import { socketAddress } from '../src/api/server.js';
 import { giteaAuthor } from '../src/gitea/client.js';
 import { githubAuthor } from '../src/github/client.js';
+import { LABELS } from '../src/github/issues.js';
 import { gitlabAuthor } from '../src/gitlab/client.js';
 import {
   type ChangeRequest,
@@ -1548,9 +1549,11 @@ export class FakeGitLab extends FakeGitHub {
 /**
  * Gitea in memory: the issues of one repo, "org/demo" on https://gitea.example.com unless told,
  * linked as Gitea does (<url>/<owner>/<name>/issues/<n>), their authors judged as the Gitea client
- * does, by their permission on the repo (`giteaAuthor`: write and up trusted). Otherwise
- * FakeGitHub's: the calls, the repos they named, the pushes and fetches. The Gitea client has no
- * pull requests yet, so nothing the Master does opens one here.
+ * does, by their permission on the repo (`giteaAuthor`: write and up trusted). Gitea closes an
+ * issue without a reason, so one the Master closes as not planned carries LABELS.notPlanned, as
+ * the client leaves it (and one closed as completed loses it). Otherwise FakeGitHub's: the calls,
+ * the repos they named, the pushes and fetches. The Gitea client has no pull requests yet, so
+ * nothing the Master does opens one here.
  */
 export class FakeGitea extends FakeGitHub {
   constructor(project = 'org/demo', url = 'https://gitea.example.com') {
@@ -1561,6 +1564,25 @@ export class FakeGitea extends FakeGitHub {
       authored: (a) => giteaAuthor(a.login, a.permission ?? null),
       owner: GITEA_OWNER,
     });
+  }
+
+  override async close(
+    repo: string,
+    number: number,
+    reason: 'completed' | 'not_planned',
+  ): Promise<void> {
+    await super.close(repo, number, reason);
+    const issue = this.get(number);
+    const others = issue.labels.filter((l) => l !== LABELS.notPlanned);
+    issue.labels = reason === 'not_planned' ? [...others, LABELS.notPlanned] : others;
+  }
+
+  /** A human closes the issue as not planned on Gitea: closes it and adds LABELS.notPlanned. */
+  closeAsNotPlanned(number: number): void {
+    const issue = this.get(number);
+    issue.state = 'closed';
+    issue.stateReason = 'not_planned';
+    if (!issue.labels.includes(LABELS.notPlanned)) issue.labels.push(LABELS.notPlanned);
   }
 }
 
