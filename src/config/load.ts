@@ -391,16 +391,17 @@ export function loadConfig(
       continue;
     }
     const problems = checkSource(name, repo);
-    // The Gitea client cannot open pull requests nor read CI yet: a repo asking for either would
-    // have its Runs wait at the merge for good, or count on a CI nobody reads.
-    if (repo.deliver === 'pr') {
+    // As with GitHub's pull requests: the Run's branch goes to Gitea, and the target branch is
+    // pulled back once the pull request is merged, which only repos with push do.
+    if (repo.deliver === 'pr' && !repo.push) {
       problems.push(
         t({
-          zh: 'Gitea 上的 PR 还不支持：deliver 现在只能是 push。改回 deliver: push 之前，这个仓库的 Gitea 设置不生效',
-          en: "Gitea's pull requests are not supported yet: deliver can only be push for now. The repo's Gitea settings are not in effect until it is changed back to deliver: push",
+          zh: 'deliver: pr 要求 push: true：开 PR 要先把 Run 的分支推送到 Gitea，PR 合并后还要从 Gitea 拉取目标分支',
+          en: "deliver: pr needs push: true: a pull request needs the Run's branch pushed to Gitea, and the target branch pulled from Gitea once it is merged",
         }),
       );
     }
+    // The Gitea client cannot read CI yet: a repo asking for it would count on a CI nobody reads.
     if (repo.watch_ci) {
       problems.push(
         t({

@@ -326,8 +326,8 @@ test/
     which names that `token_env` may have (`giteaTokenEnvProblem`), whether a
     repo delivers through pull
     requests (`deliversByPr` / `repoDeliversByPr`: GitHub repos with `deliver: pr`, GitLab repos
-    with `deliver: mr`, their merge requests, Gitea repos with `deliver: pr`, which loading
-    refuses for now) and what the texts call them (`changeRequestTerms`: PR #N on GitHub and
+    with `deliver: mr`, their merge requests, Gitea repos with `deliver: pr`) and what the texts
+    call them (`changeRequestTerms`: PR #N on GitHub and
     Gitea, MR !N on GitLab), which code host a Run goes with (`runPlatform`: its
     issue's, else its repo's source), the limit on Runs executing across repos
     and which queued Runs wait for it (`roomUnderMaxRuns` / `waitsForMaxRuns`), the paths a Run

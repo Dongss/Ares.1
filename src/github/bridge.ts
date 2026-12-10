@@ -637,8 +637,8 @@ export interface BridgeDeps {
  * (`github.repos`), GitLab's (`gitlab.repos`) or Gitea's (`gitea.repos`), one platform per bridge
  * (`BridgePlatform`), each polling on its own. The issue protocol is the same on all of them
  * (labels, hidden markers, iterations, src/github/issues.ts), and so are pull requests: a GitHub
- * repo's with deliver: pr, a GitLab repo's merge requests with deliver: mr (`repoDeliversByPr`);
- * Gitea's are not supported yet, so its repos deliver by pushing the target branch.
+ * or Gitea repo's with deliver: pr, a GitLab repo's merge requests with deliver: mr
+ * (`repoDeliversByPr`).
  * - intake: an open issue labeled ares1:ready becomes a Run;
  * - sync: the Run's progress shows on the issue (labels, comments, closed when merged);
  * - stop: a human closing the issue terminates its unfinished Run, and the issue is left alone;

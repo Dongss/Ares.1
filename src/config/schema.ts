@@ -223,8 +223,11 @@ export const GiteaRepoSchema = z.strictObject({
   /** Push the target branch to the Gitea repo after each merge. */
   push: z.boolean().default(REPO_SOURCE_DEFAULTS.push),
   /**
-   * How a Run's work reaches Gitea: push, as on GitHub. Gitea's pull requests (pr) are not
-   * supported yet, so loading refuses `deliver: pr` and the entry is disabled until it is changed.
+   * How a Run's work reaches Gitea, as on GitHub. push: the merge stage fast-forwards the local
+   * target branch and the target branch is pushed (with push: true). pr: for target branches that
+   * only take pull requests: the merge stage pushes the Run's branch and opens a pull request to
+   * the target branch instead, and the Run completes once it is merged on Gitea; the target branch
+   * itself is never pushed. pr needs push: true.
    */
   deliver: z.enum(['push', 'pr']).default(REPO_SOURCE_DEFAULTS.deliver),
   /**

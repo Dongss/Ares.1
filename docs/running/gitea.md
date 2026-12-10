@@ -26,7 +26,7 @@
    ```
 
    看板「仓库」页只显示 Gitea 仓库的设置，不能改，改设置、换来源都直接编辑 `config.yaml`（见下面的「一个仓库只能有一种需求来源」）。
-5. 给要做的 issue 加上 `ares1:ready` 标签。Master 每 `gitea.poll_minutes` 分钟检查一次，把它建成 Run，进展回写到 issue 上，完成后关闭 issue，`push: true` 时把目标分支推送到 Gitea。Master 第一次访问仓库时在仓库里建好 `ares1:*` 标签（见「接入 GitHub」里的表格，另加下面说的 `ares1:not-planned`），已经有的同名标签颜色和说明不对时改过来。
+5. 给要做的 issue 加上 `ares1:ready` 标签。Master 每 `gitea.poll_minutes` 分钟检查一次，把它建成 Run，进展回写到 issue 上，完成后关闭 issue，`push: true` 时把目标分支推送到 Gitea（`deliver: pr` 时不推送目标分支，而是开 PR，见下面的 [「通过 PR 交付」](#通过-pr-交付deliver-pr)）。Master 第一次访问仓库时在仓库里建好 `ares1:*` 标签（见「接入 GitHub」里的表格，另加下面说的 `ares1:not-planned`），已经有的同名标签颜色和说明不对时改过来。
 
 改了保存后自动生效，不用重启；令牌本身在 Master 的环境里，换令牌要重启 Master（见「把令牌交给 Master」）。不写 `gitea` 就不接 Gitea。[`docs/examples/config.yaml`](../examples/config.yaml) 里有一个 Gitea 仓库的完整示例（`my-gitea-app`）。
 
@@ -39,11 +39,11 @@
 - `repos`：键是看板「仓库」页登记的仓库名，必须和那里的一模一样；写在这里但没登记的仓库什么都不做。每个仓库：
   - `issues_repo`：必填，仓库在 Gitea 上的 `owner/name`，也就是仓库链接 `<url>/` 后面那一段（`owner` 是用户名或组织名）。Master 不从本地仓库的 remote 推断。少了它或格式不对时 `config.yaml` 校验不通过。
   - `template`、`scout`、`auto_accept`、`auto_merge`、`daily_budget_usd`、`max_run_attempts`：含义、默认值和校验都和 `github.repos` 里的同名字段一样（几种来源用同一份格式定义）；模板也一样先在数据目录的 `workflows/` 里找，再在仓库自带的 `.ares1/workflows/` 里找。
-  - `push`：默认 `false`。`true` 时合并后把目标分支推送到 Gitea，每轮检查时先从 Gitea 拉取目标分支，规则和 [「拉取 GitHub 上的新提交」](github.md#拉取-github-上的新提交) 一样（包括分叉时自动合并、交给 Run 合并）。`false` 时只合并到本地目标分支，也不拉取，issue 照样关闭并注明。
-  - `deliver`：只能是 `push`（默认），合并阶段把 Run 合并进本地目标分支，`push: true` 时之后推送目标分支。Gitea 上的 PR 还不支持：写 `pr` 时这个仓库停用（见下面「和 GitHub 不一样的地方」里的「还不支持 PR 和 CI」）。
+  - `push`：默认 `false`。`true` 时合并后把目标分支推送到 Gitea（`deliver: pr` 时改为推送 Run 分支、开 PR），每轮检查时先从 Gitea 拉取目标分支，规则和 [「拉取 GitHub 上的新提交」](github.md#拉取-github-上的新提交) 一样（包括分叉时自动合并、交给 Run 合并）。`false` 时只合并到本地目标分支，也不拉取，issue 照样关闭并注明。
+  - `deliver`：Run 的代码怎么交到 Gitea 上，和 GitHub 的 `deliver` 一样写 `push` 或 `pr`。`push`（默认）：合并阶段把 Run 合并进本地目标分支，`push: true` 时之后推送目标分支。`pr`：给目标分支受保护、只收 PR 的仓库用，不动本地目标分支，推送 Run 分支、开 PR，PR 在 Gitea 上合并后 Run 才完成，见下面的 [「通过 PR 交付」](#通过-pr-交付deliver-pr)；要求 `push: true`。GitLab 的 `mr` 在这里不认，写了 `config.yaml` 校验不通过。
   - `watch_ci`：只能是 `false`（默认）。Gitea 上的 CI 还不支持：写 `true` 时这个仓库停用。
 
-`config.yaml` 校验不通过时，整个文件不生效：Master 运行中改坏的，继续用上一份有效的配置，事件列表里记一条 `config.reload_failed`，看板「配置」页写明原因；启动时就不通过的，Master 打印原因后退出。某个仓库配置有误（比如模板不存在、侦察用的 Agent 或后备 Agent 不存在、没启用或 CLI 不能只读运行，或者写了 `deliver: pr`、`watch_ci: true`）时只停用这个仓库，看板「配置」页在 `config.yaml#gitea.repos.<仓库名>` 下写明原因，别的仓库照常工作。
+`config.yaml` 校验不通过时，整个文件不生效：Master 运行中改坏的，继续用上一份有效的配置，事件列表里记一条 `config.reload_failed`，看板「配置」页写明原因；启动时就不通过的，Master 打印原因后退出。某个仓库配置有误（比如模板不存在、侦察用的 Agent 或后备 Agent 不存在、没启用或 CLI 不能只读运行，写了 `deliver: pr` 却没有 `push: true`，或者写了 `watch_ci: true`）时只停用这个仓库，看板「配置」页在 `config.yaml#gitea.repos.<仓库名>` 下写明原因，别的仓库照常工作。
 
 ### 一个仓库只能有一种需求来源
 
@@ -59,8 +59,8 @@ Gitea 1.20 起（Forgejo 和 Codeberg 也一样）生成令牌时按类别选权
 
 | 类别 | 选 | 用来 |
 | --- | --- | --- |
-| issue | 读写（`write:issue`） | 读 issue 和评论，建 issue（侦察提案、迭代、修复需求），改标签和正文，写评论，关闭 issue，建和改仓库的 `ares1:*` 标签（Gitea 把标签算在 issue 这一类里） |
-| repository | 读写（`write:repository`）；`push: false` 的仓库只读（`read:repository`）就够 | 查作者在仓库里的权限（判断受不受信任），`push: true` 时拉取和推送目标分支 |
+| issue | 读写（`write:issue`） | 读 issue 和评论，建 issue（侦察提案、迭代、修复需求），改标签和正文，写评论（包括 PR 上的评论），关闭 issue，建和改仓库的 `ares1:*` 标签（Gitea 把标签算在 issue 这一类里） |
+| repository | 读写（`write:repository`）；`push: false` 的仓库只读（`read:repository`）就够 | 查作者在仓库里的权限（判断受不受信任），`push: true` 时拉取和推送目标分支；`deliver: pr` 时推送 Run 分支，开 PR、读 PR 和它的评审、关 PR |
 | user | 只读（`read:user`） | 没写 `gitea.account` 时查令牌属于哪个账号；写了可以不选 |
 
 更早版本的 Gitea 权限范围不是这样分的，选上能读写仓库和 issue、能读账号信息的范围即可。生成页面上有「仅公开」（public only）一类的选项时，仓库是私有的就别勾。
@@ -71,6 +71,7 @@ Gitea 1.20 起（Forgejo 和 Codeberg 也一样）生成令牌时按类别选权
 
 - **是这个仓库的管理员**（admin）：仓库所有者，或者以管理员身份加入的协作者；组织的仓库是组织的所有者，或者在对这个仓库有管理员权限的团队里。Gitea 只让仓库管理员查别人在仓库里的权限，Master 判断 issue 和评论的作者受不受信任靠的就是它（见下面的「受信任的作者」）；只有写权限的账号一读到别人写的 issue 或评论，这一轮就报错（HTTP 403）。
 - **能推送目标分支**（`push: true`）：管理员本来就能推送；目标分支设了保护规则、只允许名单里的人推送时，要把这个账号加进「推送白名单」。Master 不强制推送目标分支。
+- **能推送 Run 分支、开 PR 和评论**（`deliver: pr`）：Master 不推送目标分支，目标分支可以只允许通过 PR 合并；它推送 `ares1/` 开头的 Run 分支（强制推送）、开 PR、在 PR 上评论和关闭 PR，管理员都能做。Run 分支要强制推送，所以别让分支保护规则管到 `ares1/` 开头的分支。
 
 推送被拒、令牌无效或没有权限时，处理见下面的「出错时」。
 
@@ -102,11 +103,31 @@ Gitea 没有 GitHub 的 `authorAssociation`，Master 按作者对这个仓库的
 
 Agent（编码、评审、验收、需求评估、侦察）和准备命令、检查命令、服务启动命令的环境里没有 `GITEA_TOKEN`、`FORGEJO_TOKEN`，也没有 `gitea.token_env` 指定的变量，容器里和 `ares1-run` 里也没有；仓库登记的环境变量不能用这些名字（看板的表单拦下 `GITEA_TOKEN`、`FORGEJO_TOKEN`，`token_env` 指定的别的名字由 Master 保存时拒绝）。Agent 用不着 Gitea 的凭据：读 issue、发评论、推送都是 Master 自己做的。细节和剩下的边界见 [「Agent 拿不到 GitHub 和 GitLab 凭据」](github.md#agent-拿不到-github-和-gitlab-凭据)，仓库变量的保留名见 [「仓库的环境变量」](repo-env.md#仓库的环境变量)。
 
+### 通过 PR 交付（`deliver: pr`）
+
+目标分支受保护、只收 PR 的仓库，把 `gitea.repos.<仓库名>.deliver` 设成 `pr`。用的是和 GitHub 的 `deliver: pr` 同一份代码（见「接入 GitHub」里 `deliver: pr` 的说明），Run 的状态（`pr_open`）、事件、Run 数据里的 `pr` 和去重、重启后接着跟踪这些规则都一样。下面写 Gitea 上具体怎么做：
+
+- **配置**：`pr` 要求 `push: true`（推送 Run 分支、PR 合并后拉取目标分支都靠它），不满足时这个仓库停用，看板「配置」页在 `config.yaml#gitea.repos.<仓库名>` 下写明「deliver: pr 要求 push: true」；这期间它的 Run 检查通过后也不在本地合并，停在合并阶段等配置改好。`GET /api/gitea` 里每个仓库的 `deliver` 是这个设置。令牌和账号要的权限见上面的「令牌和权限」：能推送 Run 分支、开 PR、在 PR 上评论和关闭 PR。
+- **开 PR**：合并阶段照常先把目标分支的新提交合进 Run 分支、跑检查，但不动本地目标分支：记 `merge.pr_pending`，Run 进入「等 PR 合并」（状态是 `blocked`，`blocked.kind` 为 `pr_open`，不占执行名额，不发通知，不能在看板上重试）。随后 Master 把 Run 分支强制推送到 `issues_repo` 这个仓库（只推 `ares1/` 开头的 Run 分支，和推送目标分支一样走 `url` 的地址加令牌），再开一个从 Run 分支合并到目标分支的 PR；Master 不推送目标分支。这个分支上已经有开着、合并到目标分支的 PR 时直接用它，不开第二个；只认分支在这个仓库里的 PR，fork 里同名分支开的不算。PR 的标题是目标的第一行，正文是 Run 摘要；从 issue 来的 Run 在正文末尾写 `Closes #N`（issue 在别的仓库时写 `Closes owner/name#N`）。开好后记 `github.pr_opened`，issue 上发一条带 PR 链接的评论（「已开 PR #N」），标签换成 `ares1:needs-you`。推送或开 PR 失败时记 `github.error`（数据带 `platform: 'gitea'`），Run 保持原样，下一轮再试。Gitea 上 PR 和 issue 共用一套编号，所以 PR 的 `#N` 不会和 issue 的重复。
+- **等着**：PR 等人评审、等人点合并时，Run 一直等，不算卡住。
+- **合并后**：PR 在 Gitea 上合并了（合并提交、变基、squash、快进都算），Master 先把本地目标分支快进到 Gitea 上的提交（记 `github.pulled`），再记 `github.pr_merged` 和 `merge.done`，合并阶段通过，Run 完成，工作目录和分支随之删除；issue 上评论「PR #N 已合并到 `<目标分支>`」。issue 多半已经被 PR 正文里的 `Closes #N` 关掉，还开着时 Master 自己按完成关闭它（不加 `ares1:not-planned`）。本地目标分支暂时快进不了时（检出的地方有未提交的改动等），Run 接着等，下一轮再试。
+- **没合并就被关掉**：Run 结束为失败，记 `github.pr_closed`，按「Run 失败了」通知；从 issue 来的按「Run 失败后自动重做」处理，重做的 Run 用自己的分支开新的 PR，被关掉的 PR 保持关闭。
+- **返工**：PR 还开着时，Master 每轮检查（Run 状态变化后的同步也会）向 Gitea 查一遍 PR，只看 PR 当前的 head 提交，而且它要是 Run 推送上去的那个。下面两种情况任何一种出现，Run 就带着反馈回到合并阶段 `on_fail` 指向的阶段（默认是编码），和别的回退一样计入 `max_loops`，用完后按 `on_exhausted` 处理；两种都有时只返工一次，反馈里都写上；同一个 head 上的同一类问题只返工一次：
+  - 要求修改：Gitea 不给 PR 的评审结论，Master 自己算：每个评审人只看他最新一条表明态度的评审，批准（APPROVED）或要求修改（REQUEST_CHANGES）；只写评论的（COMMENT）、还没提交的（PENDING）、被驳回（dismissed）的不算态度，请人评审还没评的不算评审。受信任的评审人（见上面的「受信任的作者」：仓库所有者、对仓库有写或管理员权限的人、Master 自己用的账号）最新的态度是要求修改，而且这条评审是在当前 head 上提交的，就返工。反馈里有这些评审的正文，以及受信任的人在当前 head 上写的行内评论（`文件:行` 和内容）。评审人之后批准了，或者他的评审被驳回了，就不再触发。
+  - 和目标分支冲突：Gitea 说 PR 不能合并（`mergeable` 为 `false`）时算冲突。有冲突、回到的又是 Agent 阶段时，那一轮先合并目标分支、解决冲突。
+  - 不受信任的人（只有读权限的人、不是协作者的人等）要求修改不触发返工，他们写的评审正文和行内评论都不进提示词，只记一条 `github.pr_review_ignored`，`association` 是他对仓库的权限名（比如 `READ`，没有权限时是 `NONE`）；同一个 head 上同一个人只记一次。
+  - 返工时合并阶段这一轮记为没通过（加一条 `merge` 检查，写明「PR #N 需要返工」和原因），记 `github.pr_rework`，issue 上评论「PR #N 需要返工：原因」，说明改好后推送到同一个 PR；Run 回到队列后，issue 的标签由 `ares1:needs-you` 换回 `ares1:running`。返工不发通知，回退用完后停下来等人或失败时照常通知。
+- **PR 上的 CI 暂时不读**：Gitea 的 CI 还不支持（见下面「和 GitHub 不一样的地方」），PR 上的 CI（Gitea Actions，或者别的 CI 报上来的提交状态）失败不会触发返工，`github.pr_rework` 的 `checks` 总是空的。想让 CI 挡住合并，就在 Gitea 的分支保护里要求状态检查通过：CI 没过时 PR 在 Gitea 上合并不了，Run 接着等；要 Run 修，就由受信任的人在 PR 上提交一条要求修改的评审，写明哪里没过。
+- **冲突判断的限制**：Gitea 还在检查 PR 有没有冲突（或者检查出错）时，`mergeable` 也是 `false`，和真有冲突分不开。所以 PR 刚开或者目标分支刚动过、Gitea 还没检查完时，Master 可能把它当成冲突返工一次：Run 回去合并目标分支，没有冲突要解决，再推送上来，多用一次 `max_loops`；同一个 head 上冲突只返工一次。标题以 `WIP:` 或 `[WIP]` 开头（不分大小写）的 PR 是 Gitea 的「进行中」，Gitea 也报不能合并，Master 当作不知道，不按冲突返工。
+- **推送到同一个 PR**：返工期间 Run 的 `pr` 不变。Run 改完、再次走到合并阶段并等 PR 合并时，Master 把 Run 分支强制推送上去，同一个 PR 随之更新，不开第二个；记 `github.pr_updated`，issue 上评论「返工后的提交已推送到 PR #N」。人直接推到 Gitea 上 Run 分支的提交会被覆盖，要改请在 PR 上要求修改、让 Run 返工。返工期间 PR 被关掉或合并了的，Run 再次等 PR 合并时不推送，按 PR 的状态失败或完成。
+- **Run 没做完就结束时**：记着 PR 的 Run 失败、被终止（在看板上终止，issue 被关掉，或 issue 的标题、正文改了而重新开始）或被需求评估放弃后，Master 在下一轮检查 Gitea 时（Run 状态变化后的同步也会）查这个 PR：还开着的，先在 PR 上留一条评论说明原因（Run 失败了、被终止了、issue 被关掉或改了，从 issue 来的 Run 失败时还说明重做时新的 Run 会开新的 PR；带 Master 评论的隐藏标记，用户主目录的路径换成 `~`），再把它关掉，记 `github.pr_closed_by_master`；已经合并或关掉的不动，记 `github.pr_found_closed`。这一步在每轮为新 Run 开 PR 之前，所以同一时刻一个 issue 只有一个开着的 PR。关 PR 或查 PR 失败时记 `github.error`，下一轮再试。不另发通知。
+- **事件**：和 GitHub 的 PR 一样（`merge.pr_pending`、`github.pr_opened`、`github.pr_merged`、`github.pr_closed`、`github.pr_rework`、`github.pr_updated`、`github.pr_review_ignored`、`github.pr_closed_by_master`、`github.pr_found_closed`），`github.pr_*` 的数据里多一个 `platform: 'gitea'`，`number` 是 PR 在仓库里的编号，`url` 是 PR 的链接（`<url>/<owner>/<name>/pulls/<编号>`）。事件页、Run 详情页、issue 上的评论都写 PR 和 `#N`，平台写 Gitea。
+
 ### 和 GitHub 不一样的地方
 
 - **没有命令行工具**：GitHub 靠 gh、GitLab 靠 glab 的登录，Gitea 靠 REST API 和环境变量里的令牌，本机不用装别的程序。推送和拉取走 `https://`（或 `url` 写的 `http://`）地址加令牌，不用 SSH 密钥，也不看本机仓库的 `origin` 指向哪里。
 - **关成「不做」靠标签**：Gitea 关闭 issue 时不带原因，和 GitLab 一样用 `ares1:not-planned` 标签区分。Master 自己把 issue 关成不做时（多次失败后放弃、迭代被关掉时随之不做的子 issue、不再需要的修复需求等）先加上这个标签再关闭，以完成关闭时去掉它；读 issue 时有这个标签的算关成不做，没有的一律算完成。所以你不做某个提案时，先在 issue 右侧给它加上 `ares1:not-planned` 标签，写一条评论说明理由，再关闭。只关闭不加标签的提案，侦察会当成已经做完的需求；迭代的子 issue 只关闭不加标签，会被当作完成，依赖它的子 issue 随之开工。迭代 issue 本身被关掉，不管有没有这个标签，都算人关掉了迭代。
-- **还不支持 PR 和 CI**：Gitea 仓库只能直接推送目标分支交付（`deliver: push`），也不读目标分支在 Gitea 上的 CI。写了 `deliver: pr` 或 `watch_ci: true` 的仓库停用，看板「配置」页在 `config.yaml#gitea.repos.<仓库名>` 下写明「Gitea 上的 PR 还不支持」「Gitea 上的 CI 还不支持」，改回去之前这个仓库没有 Run 和侦察。所以目标分支在 Gitea 上的 CI 失败不会记成目标分支坏了，「目标分支本身坏了」只靠本机在基线提交上复核失败的命令（见 [「目标分支本身坏了时」](runs.md#目标分支本身坏了时)）。
+- **还不支持 CI**：Master 不读 Gitea 上的 CI，目标分支上的不读，PR 上的也不读。写了 `watch_ci: true` 的仓库停用，看板「配置」页在 `config.yaml#gitea.repos.<仓库名>` 下写明「Gitea 上的 CI 还不支持」，改回去之前这个仓库没有 Run 和侦察。所以目标分支在 Gitea 上的 CI 失败不会记成目标分支坏了，「目标分支本身坏了」只靠本机在基线提交上复核失败的命令（见 [「目标分支本身坏了时」](runs.md#目标分支本身坏了时)）；`deliver: pr` 的 PR 也只因为评审要求修改和冲突返工，CI 失败不会触发（见上面的 [「通过 PR 交付」](#通过-pr-交付deliver-pr)）。
 - **链接和编号**：issue 的编号是它在仓库里的编号（链接里的那个），链接是 `<url>/<owner>/<name>/issues/<编号>`；评论、迭代计划里的 `#N` 照样指向同一个仓库里的 issue。看板上「新建 issue」打开 Gitea 的新建页面，不能预先填好标签，要你自己选上 `ares1:ready`；Gitea 的 issue 列表的链接只能按标签的 id 筛选，所以仓库卡片上没有「待审提案」链接，只有「全部 issue」，`ares1:proposal` 的要在 Gitea 上点标签筛出来。
 - **事件和通知**：事件类型和 GitHub 的一样（`github.error`、`github.pushed`、`github.pulled`、`github.diverged` 等，以及 `scout.completed`、`issue.auto_accepted`、`iteration.*`），Gitea 仓库的事件数据里多一个 `platform: 'gitea'`。事件页、Run 详情页和通知都说 Gitea，比如「Gitea 访问失败」「没能拉取 Gitea 上的新提交」，「有提案等你决定」让你去 Gitea 上采纳或关闭；通知的种类不变。Gitea 访问失败和 GitHub、GitLab 的分开去重：各有各的「一串连续失败」（见 [「通知」](notify.md#通知)）。
 - **侦察**：提示词里列的是 Gitea 上已有的 issue（被关成不做的按 `ares1:not-planned` 标签找），说的也是 Gitea issue；建出的提案 issue、迭代 issue 和 GitHub 上的格式相同。
@@ -133,4 +154,4 @@ Agent（编码、评审、验收、需求评估、侦察）和准备命令、检
 - `GET /api/config` 的 `repoSources` 里，Gitea 仓库是 `{ source: 'gitea', url, issuesRepo, settings }`，`url` 是 `gitea.url`，`settings` 的字段和 GitHub、GitLab 的一样（`push`、`deliver`、`watch_ci` 等）；同一个仓库名出现在多个来源时取第一个（github → gitlab → gitea → backlog）。
 - `PUT /api/repos/:id/source` 的 `platform` 不能是 `gitea`；给 Gitea 仓库换来源时 Master 把它从 `gitea.repos` 里删掉（见上面的「一个仓库只能有一种需求来源」）。
 - `POST /api/scouts`：手动侦察，`gitea.repos` 里的仓库在 Gitea 上建 issue（见 [「本地提案池的 API」](local-backlog.md#本地提案池的-api)）。
-- 从 Gitea issue 建的 Run，`issue` 里多一个 `platform: 'gitea'`，`repo` 是 `owner/name`。Gitea 的迭代 `source` 是 `gitea`（GitHub 的是 `github`，GitLab 的是 `gitlab`，本地提案池的是 `local`）。
+- 从 Gitea issue 建的 Run，`issue` 里多一个 `platform: 'gitea'`，`repo` 是 `owner/name`；`deliver: pr` 的 Run，`pr` 是它的 PR（`{ number, url }`，`number` 是 PR 在仓库里的编号）。Gitea 的迭代 `source` 是 `gitea`（GitHub 的是 `github`，GitLab 的是 `gitlab`，本地提案池的是 `local`）。

@@ -1161,11 +1161,10 @@ export function repoDeliversByPr(repo: {
  * Gitea, or merge requests, `deliver: mr` on GitLab (`repoDeliversByPr`). The merge stage then
  * leaves the local target branch alone and the Run waits for its pull request on the code host
  * (`pr_open`). Goes by what config.yaml says, also when push is off, which disables the repo for
- * its code host (and so does `deliver: pr` on Gitea, whose pull requests are not supported yet):
- * its Runs then wait at the merge until the configuration is fixed, rather than merge locally what
- * was meant to go through a pull request. Goes by the settings of the source the repo's
- * requirements come from (`requirementSource`): a name GitHub shares with GitLab is GitHub's, and
- * a repo of the local backlog has no code host to open one on.
+ * its code host: its Runs then wait at the merge until the configuration is fixed, rather than
+ * merge locally what was meant to go through a pull request. Goes by the settings of the source
+ * the repo's requirements come from (`requirementSource`): a name GitHub shares with GitLab is
+ * GitHub's, and a repo of the local backlog has no code host to open one on.
  */
 export function deliversByPr(master: RequirementSources, repoName: string): boolean {
   const source = requirementSource(master, repoName);
