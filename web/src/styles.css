@@ -1552,8 +1552,12 @@ textarea:focus {
   border-radius: 4px;
   background: var(--code-bg);
 }
-/* The names of a repo's environment variables on its card, each 「set」; never their values. */
-.env-vars {
+/*
+ * The names of a repo's environment variables on its card, each 「set」, never their values; and
+ * the names of its related repos.
+ */
+.env-vars,
+.related-repos {
   list-style: none;
   margin: 0 0 4px;
   padding: 0;
@@ -1561,7 +1565,14 @@ textarea:focus {
   flex-wrap: wrap;
   gap: 4px 14px;
 }
+/* Its related repos sit on the line of the button that changes them. */
+.related-repos {
+  display: inline-flex;
+  vertical-align: baseline;
+}
 .env-vars code,
+.related-repos code,
+.related-choices code,
 .env-row-name code,
 .env-suggestions code {
   padding: 1px 6px;
@@ -1671,10 +1682,11 @@ textarea:focus {
 }
 /*
  * The forms in a repo's card that set where its requirements come from, its runtime environment,
- * and that add a secret file or replace one's content.
+ * its related repos, and that add a secret file or replace one's content.
  */
 .source-form,
 .container-form,
+.related-form,
 .secret-file-form {
   margin: 12px 0;
   padding: 12px 14px;
@@ -1684,8 +1696,19 @@ textarea:focus {
 }
 .source-form h3,
 .container-form h3,
+.related-form h3,
 .secret-file-form h3 {
   margin: 0 0 10px;
+}
+/* A box to tick for each other registered repo, wrapping on narrow screens. */
+.related-choices {
+  border: none;
+  margin: 0 0 10px;
+  padding: 0;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 0;
 }
 .source-form .field,
 .container-form .field,

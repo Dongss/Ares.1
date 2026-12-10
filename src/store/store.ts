@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { copyFileSync, existsSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
-import { REPO_SERVE_DEFAULTS } from '../config/flow.js';
+import { RELATED_REMOVED_EVENT, REPO_SERVE_DEFAULTS } from '../config/flow.js';
 import { t } from '../i18n.js';
 import { errorMessage, newId, nowIso } from '../util.js';
 import { MIGRATIONS } from './migrations.js';
@@ -725,7 +725,7 @@ export class Store {
       for (const repo of this.listRepos()) {
         if (repo.id === id || !repo.related.includes(id)) continue;
         this.patch('repos', repo.id, { related: repo.related.filter((r) => r !== id) });
-        this.event(null, 'repo.related_removed', {
+        this.event(null, RELATED_REMOVED_EVENT, {
           repo: repo.name,
           repoId: repo.id,
           removed: id,

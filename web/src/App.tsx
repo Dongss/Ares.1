@@ -98,7 +98,8 @@ function Dashboard(props: {
     (e) => e.type === 'config.reloaded' || e.type === 'config.reload_failed',
   );
   // The Home and Repos pages say which repos' target branches are broken by themselves, and the
-  // Home page what became of the requirement to fix each.
+  // Home page what became of the requirement to fix each; the Repos page each repo's related
+  // repos, which lose a repo removed from another browser too.
   useReloadOn(repos.reload, repoViewOutdatedBy);
   useReloadOn(session.reload, () => false);
 

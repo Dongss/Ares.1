@@ -351,6 +351,10 @@ const SAMPLES: [string, Record<string, unknown>][] = [
     { repo: 'demo', commit: 'abcdef1234567890', state: 'none', failed: [], platform: 'gitlab' },
   ],
   [
+    'repo.related_removed',
+    { repo: 'web', repoId: 'repo-web', removed: 'repo-api', removedName: 'api' },
+  ],
+  [
     'repo.target_repair_filed',
     {
       repo: 'demo',
@@ -1295,6 +1299,35 @@ describe('globalEventText', () => {
       `The target branch of demo is fixed: the command that failed on it by itself passes on its new commit 12345678; it had been broken since ${from}, for 1h 21m`,
     );
     expect(globalEventLink(ev('repo.target_fixed', fixed))?.label).toBe('See the repos');
+  });
+
+  it('says a removed repo was taken out of the related repos of a repo that had it', () => {
+    const data = { repo: 'web', repoId: 'repo-web', removed: 'repo-api', removedName: 'api' };
+    expect(text('repo.related_removed', data)).toBe(
+      '仓库 api 已移除，已从 web 的相关仓库中去掉；web 的 Agent 不再拿到它的快照',
+    );
+    // Without its name, the removed repo goes by its id; without either, in general words.
+    expect(text('repo.related_removed', { ...data, removedName: '' })).toBe(
+      '仓库 repo-api 已移除，已从 web 的相关仓库中去掉；web 的 Agent 不再拿到它的快照',
+    );
+    expect(text('repo.related_removed', { repo: 'web' })).toBe(
+      '一个仓库已移除，已从 web 的相关仓库中去掉；web 的 Agent 不再拿到它的快照',
+    );
+    // Nothing went wrong; the Repos page shows the related repos left.
+    expect(globalEventTone(ev('repo.related_removed', data))).toBe('neutral');
+    expect(globalEventLink(ev('repo.related_removed', data))).toEqual({
+      href: '#/repos',
+      label: '查看仓库',
+    });
+    expect(globalEventDetail(ev('repo.related_removed', data))).toBe('');
+    setLang('en');
+    expect(text('repo.related_removed', data)).toBe(
+      'Repo api was removed and taken out of the related repos of web; the agents of web no longer get a snapshot of it',
+    );
+    expect(text('repo.related_removed', {})).toBe(
+      'A repo was removed and taken out of the related repos of a repo; the agents of a repo no longer get a snapshot of it',
+    );
+    expect(globalEventLink(ev('repo.related_removed', data))?.label).toBe('See the repos');
   });
 
   it('says a target branch broke by its CI on the code host, and its CI passing fixed it', () => {

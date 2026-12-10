@@ -235,6 +235,14 @@ export function containerImageProblem(image: string): string | null {
 }
 
 /**
+ * The event that records a removed repo taken out of another repo's related repos
+ * (`Repo.related`): a global event (no Run), one for each repo that had it, its data
+ * `{ repo, repoId, removed, removedName }` (the repo that had it by name and id, the removed one
+ * by id and name). The dashboard says it on the Events page and reloads the repos on it.
+ */
+export const RELATED_REMOVED_EVENT = 'repo.related_removed';
+
+/**
  * The largest content one of a repo's secret files may have, in bytes of UTF-8: the API refuses
  * more, and the dashboard's form says so before sending it.
  */

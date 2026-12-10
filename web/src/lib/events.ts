@@ -3,6 +3,7 @@ import {
   DISK_LOW_EVENT,
   DISK_OK_EVENT,
   diskEventData,
+  RELATED_REMOVED_EVENT,
   TARGET_CI_EVENT,
   TARGET_REPAIR_CLOSED_EVENT,
   TARGET_REPAIR_FILED_EVENT,
@@ -1247,6 +1248,17 @@ export function globalEventText(event: GlobalEvent, now = new Date()): string | 
         en: `${capitalize(branchOf(event))} is fixed: the command that failed on it by itself passes${on}${lasted}`,
       });
     }
+    case RELATED_REMOVED_EVENT: {
+      // One for each repo that had the removed repo among its related repos.
+      const removed = str(d.removedName) ?? str(d.removed);
+      const head = removed
+        ? t({ zh: `仓库 ${removed} 已移除`, en: `Repo ${removed} was removed` })
+        : t({ zh: '一个仓库已移除', en: 'A repo was removed' });
+      return t({
+        zh: `${head}，已从 ${repoOf(event)} 的相关仓库中去掉；${repoOf(event)} 的 Agent 不再拿到它的快照`,
+        en: `${head} and taken out of the related repos of ${repoOf(event)}; the agents of ${repoOf(event)} no longer get a snapshot of it`,
+      });
+    }
     case TARGET_CI_EVENT:
       return targetCiText(event);
     case TARGET_REPAIR_FILED_EVENT: {
@@ -1583,8 +1595,9 @@ export interface EventLink {
  * and the local proposals on the Issues page (a failed one with every reason, one waiting to be
  * redone with when); a divergence handed to a Run, and an accepted, redone or restarted local
  * proposal, on that Run's page; an agent's outage on the Agents page, with its latest error, and
- * its trial, where it can be tried again; a repo's target branch broken or fixed, or its CI on
- * the code host changed, on the Repos page, which says how it stands now; the requirement to fix
+ * its trial, where it can be tried again; a repo's target branch broken or fixed, its CI on the
+ * code host changed, or a removed repo taken out of its related repos, on the Repos page, which
+ * says how it stands now; the requirement to fix
  * it filed or closed on the
  * Issues page, at the proposal for a local one.
  */
@@ -1620,7 +1633,8 @@ export function globalEventLink(event: GlobalEvent): EventLink | null {
   if (
     event.type === 'repo.target_broken' ||
     event.type === 'repo.target_fixed' ||
-    event.type === TARGET_CI_EVENT
+    event.type === TARGET_CI_EVENT ||
+    event.type === RELATED_REMOVED_EVENT
   ) {
     return { href: href.repos, label: t({ zh: '查看仓库', en: 'See the repos' }) };
   }

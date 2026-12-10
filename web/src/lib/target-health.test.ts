@@ -119,6 +119,10 @@ describe('repoViewOutdatedBy', () => {
     expect(repoViewOutdatedBy(e('proposal.rejected', { proposalId: 'p' }))).toBe(true);
     // The CI of its target branch on its code host changed.
     expect(repoViewOutdatedBy(e('repo.target_ci', { repo: 'demo', state: 'failed' }))).toBe(true);
+    // A repo removed, maybe in another browser, and taken out of its related repos.
+    expect(
+      repoViewOutdatedBy(e('repo.related_removed', { repo: 'web', removed: 'repo-api' })),
+    ).toBe(true);
   });
 
   it('leaves them alone on other events', () => {

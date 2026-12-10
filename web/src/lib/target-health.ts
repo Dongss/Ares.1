@@ -10,6 +10,7 @@ import { t, zhAfter } from '../../../src/i18n.js';
 import { targetCiHost, targetCiName } from '../../../src/notify/notice.js';
 import type { EventRow, HostPlatform, TargetBrokenPhase } from '../../../src/store/types.js';
 import { formatSpan, formatTime, shortSha } from './format.js';
+import { relatedOutdatedBy } from './related.js';
 import { href } from './router.js';
 import { type ChecksText, checksPlain, checksText } from './target-ci.js';
 
@@ -62,12 +63,12 @@ export function targetHealthOutdatedBy(type: string): boolean {
  * Whether a live event changes what a repo is (`RepoView`): its target branch's health, the
  * requirement to fix it filed or closed (`TARGET_REPAIR_STATE_EVENTS`), a Run created to fix it
  * (`run.created` with `fixesTarget`: accepted, by a human or not), a local proposal rejected
- * (the requirement to fix it no longer waits), or its target branch's CI changed
- * (`repo.target_ci`).
+ * (the requirement to fix it no longer waits), its target branch's CI changed
+ * (`repo.target_ci`), or a removed repo taken out of its related repos (`relatedOutdatedBy`).
  */
 export function repoViewOutdatedBy(e: Pick<EventRow, 'type' | 'data'>): boolean {
   if ((TARGET_REPAIR_STATE_EVENTS as readonly string[]).includes(e.type)) return true;
-  if (e.type === TARGET_CI_EVENT) return true;
+  if (e.type === TARGET_CI_EVENT || relatedOutdatedBy(e)) return true;
   if (e.type === 'run.created') return e.data.fixesTarget === true;
   return e.type === 'proposal.rejected';
 }

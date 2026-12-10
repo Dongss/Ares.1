@@ -48,6 +48,20 @@ import {
 } from '../lib/container.js';
 import { useAction, useReloadOn, useResource, useTick } from '../lib/hooks.js';
 import {
+  relatedChoices,
+  relatedEditLabel,
+  relatedFormChanged,
+  relatedFormInit,
+  relatedFormTitle,
+  relatedHint,
+  relatedNoChoices,
+  relatedNone,
+  relatedPatch,
+  relatedRepos,
+  relatedSaveLabel,
+  relatedToggled,
+} from '../lib/related.js';
+import {
   adoptServeSuggestion,
   adoptSuggestionLabel,
   cardEnvNamesMissing,
@@ -2064,6 +2078,113 @@ function SecretFileEditor(props: {
       <div className="form-actions">
         <button type="submit" className="btn-primary" disabled={action.busy || invalid}>
           {action.busy ? t({ zh: '保存中…', en: 'Saving…' }) : t({ zh: '保存', en: 'Save' })}
+        </button>
+        <button type="button" onClick={props.onCancel} disabled={action.busy}>
+          {t({ zh: '取消', en: 'Cancel' })}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+/**
+ * A repo's related repos on its card: their names, in the order saved (an id no registered repo
+ * has any more is not shown), what they are for, and the form that picks them among the other
+ * registered repos (`repos`: every registered repo, this one included). `onChanged`: after
+ * saving, with the repo as the Master answers, to reload the repos.
+ */
+export function RelatedRepos(props: {
+  repo: RepoView;
+  repos: readonly RepoView[];
+  onChanged: (repo: RepoView) => void;
+}) {
+  const { repo, repos } = props;
+  const [editing, setEditing] = useState(false);
+  const shown = relatedRepos(repo, repos);
+  return (
+    <>
+      {shown.length === 0 ? (
+        <span className="muted">{relatedNone()}</span>
+      ) : (
+        <ul className="related-repos">
+          {shown.map((r) => (
+            <li key={r.id}>
+              <code>{r.name}</code>
+            </li>
+          ))}
+        </ul>
+      )}
+      {!editing && (
+        <>
+          {' '}
+          <button type="button" className="link" onClick={() => setEditing(true)}>
+            {relatedEditLabel(shown)}
+          </button>
+        </>
+      )}
+      <div className="hint">{relatedHint()}</div>
+      {editing && (
+        <RelatedEditor
+          repo={repo}
+          repos={repos}
+          onSaved={(saved) => {
+            setEditing(false);
+            props.onChanged(saved);
+          }}
+          onCancel={() => setEditing(false)}
+        />
+      )}
+    </>
+  );
+}
+
+/**
+ * The card's form that picks the repo's related repos: a box to tick for each other registered
+ * repo, saved as a whole (PATCH /api/repos/:id), the Master's answer under the boxes when it
+ * refuses, or cancelled.
+ */
+function RelatedEditor(props: {
+  repo: RepoView;
+  repos: readonly RepoView[];
+  onSaved: (repo: RepoView) => void;
+  onCancel: () => void;
+}) {
+  const { repo, repos } = props;
+  const choices = relatedChoices(repo, repos);
+  const [selected, setSelected] = useState<string[]>(() => relatedFormInit(repo, repos));
+  const action = useAction();
+  const changed = relatedFormChanged(selected, repo, repos);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    const saved = await action.run(() => api.updateRepo(repo.id, relatedPatch(selected, choices)));
+    if (saved) props.onSaved(saved);
+  };
+  return (
+    <form className="related-form" onSubmit={submit}>
+      <h3>{relatedFormTitle()}</h3>
+      {choices.length === 0 ? (
+        <p className="muted">{relatedNoChoices()}</p>
+      ) : (
+        <fieldset className="related-choices" disabled={action.busy}>
+          {choices.map((choice) => (
+            <label key={choice.id} className="choice">
+              <input
+                type="checkbox"
+                checked={selected.includes(choice.id)}
+                onChange={(e) => {
+                  const on = e.target.checked;
+                  setSelected((s) => relatedToggled(s, choice.id, on));
+                }}
+              />
+              <code>{choice.name}</code>
+            </label>
+          ))}
+        </fieldset>
+      )}
+      <ErrorBox>{action.error}</ErrorBox>
+      <div className="form-actions">
+        <button type="submit" className="btn-primary" disabled={action.busy || !changed}>
+          {relatedSaveLabel(action.busy)}
         </button>
         <button type="button" onClick={props.onCancel} disabled={action.busy}>
           {t({ zh: '取消', en: 'Cancel' })}

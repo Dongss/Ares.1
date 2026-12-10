@@ -12,6 +12,7 @@ import {
   detectHint,
   EnvVars,
   RegisterForm,
+  RelatedRepos,
   SecretFiles,
   ServeFields,
   ServeView,
@@ -42,6 +43,7 @@ import { containerLabel } from '../lib/container.js';
 import { parseLines, shortSha } from '../lib/format.js';
 import { useAction, useTick } from '../lib/hooks.js';
 import { onboardEntryHint } from '../lib/onboard.js';
+import { relatedLabel } from '../lib/related.js';
 import {
   detectedBox,
   detectLabel,
@@ -99,7 +101,7 @@ export function ReposPage(props: {
         <Empty>{t({ zh: '还没有登记仓库。', en: 'No repos registered yet.' })}</Empty>
       ) : (
         repos.map((repo) => (
-          <RepoCard key={repo.id} repo={repo} config={config} onChanged={onChanged} />
+          <RepoCard key={repo.id} repo={repo} repos={repos} config={config} onChanged={onChanged} />
         ))
       )}
       {!onboarding && (
@@ -114,12 +116,14 @@ export function ReposPage(props: {
   );
 }
 
+/** `repos`: every registered repo, this one included, for its related repos. */
 function RepoCard(props: {
   repo: RepoView;
+  repos: RepoView[];
   config: ConfigView | undefined;
   onChanged: () => void;
 }) {
-  const { repo, config, onChanged } = props;
+  const { repo, repos, config, onChanged } = props;
   const [editing, setEditing] = useState(false);
   const [settingSource, setSettingSource] = useState(false);
   const action = useAction();
@@ -222,6 +226,12 @@ function RepoCard(props: {
           <dt>{t({ zh: '私密文件', en: 'Secret files' })}</dt>
           <dd>
             <SecretFiles repo={repo} onChanged={onChanged} />
+          </dd>
+        </div>
+        <div className="wide">
+          <dt>{relatedLabel()}</dt>
+          <dd>
+            <RelatedRepos repo={repo} repos={repos} onChanged={onChanged} />
           </dd>
         </div>
         {config && (
