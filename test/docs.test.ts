@@ -169,6 +169,27 @@ describe('documents', () => {
     }
   });
 
+  it('docs/running.md gives each topic one short line, so that Runs in parallel leave it alone', () => {
+    // New behavior goes in its topic file. A line that lists details grows with every Run that
+    // changes the topic, and Runs in parallel then conflict on it when they merge.
+    const lines = proseLines(readFileSync(join(root, 'docs/running.md'), 'utf8'));
+    const start = lines.indexOf('## 主题');
+    expect(start).toBeGreaterThan(-1);
+    const end = lines.findIndex((line, i) => i > start && line.startsWith('## '));
+    const entries = lines.slice(start + 1, end < 0 ? undefined : end).filter((line) => line.trim());
+    const topics = readdirSync(join(root, 'docs/running')).filter((name) => name.endsWith('.md'));
+    expect(entries).toHaveLength(topics.length);
+    const MAX_SUMMARY = 80;
+    for (const line of entries) {
+      const m = /^- \[[^\]]+\]\(running\/[\w-]+\.md\)：(.+)$/.exec(line);
+      expect(m, line).not.toBeNull();
+      const summary = m?.[1] ?? '';
+      // No identifiers, event names or parenthesized expansions: only what the topic covers.
+      expect(summary, line).not.toMatch(/[`（(]/);
+      expect([...summary].length, line).toBeLessThanOrEqual(MAX_SUMMARY);
+    }
+  });
+
   it('every document the source, scripts and documents name by path exists, with the section named', () => {
     const problems: string[] = [];
     let sections = 0;
