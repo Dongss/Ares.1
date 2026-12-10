@@ -10,7 +10,8 @@
 - [探测和试运行命令、设置需求来源、仓库自带的流程模板](running/repo-setup.md)：按项目文件探测准备命令和检查命令，试运行，在看板上设置仓库的需求来源，提交在仓库里的流程模板。
 - [需求来源：GitHub](running/github.md)：接入 GitHub，侦察和迭代，拉取 GitHub 上的新提交，目标分支在 GitHub 上的 CI（`repo.target_ci`），在 issue 上处理 Run，失败后自动重做，只信任仓库成员，Agent 拿不到凭据。
 - [需求来源：GitLab](running/gitlab.md)：登记 GitLab 仓库，gitlab 段的字段，权限，通过 MR 交付，和 GitHub 不一样的地方，目标分支在 GitLab 上的 CI。
-- [需求来源：本地提案池](running/local-backlog.md)：不用 GitHub 时的本地提案池：配置，推送到 git 远端，侦察怎么调度，人写需求，自动采纳，自动重做，迭代和 API。
+- [需求来源：Gitea 和 Forgejo](running/gitea.md)：登记 Gitea、Forgejo 和 Codeberg 上的仓库，gitea 段的字段，令牌要哪些权限、怎样交给 Master（启动环境、保活脚本），Agent 拿不到令牌，受信任的作者，和 GitHub 不一样的地方（没有 CLI、关成不做靠标签、还不支持 PR 和 CI）。
+- [需求来源：本地提案池](running/local-backlog.md)：不用 GitHub、GitLab 和 Gitea 时的本地提案池：配置，推送到 git 远端，侦察怎么调度，人写需求，自动采纳，自动重做，迭代和 API。
 - [Agent：CLI、按难度选、出错和拆分任务](running/agents.md)：Agent 用的 CLI（本机装没装这些 CLI，没有能用的 Agent 时首页和说明页的提示，试跑 Agent，Codex CLI，在看板上和用 API 新增、修改、停用、删除 Agent），按难度选 Agent，Agent 出错时怎么办，额度用完时换另一家 Agent，拆分任务。
 - [评审、命令和验收阶段](running/stages.md)：评审阶段不改代码，命令阶段和起服务，验收阶段的写法、结果和默认模板的验收。
 - [Run：回退用完、并行、合并冲突和等人](running/runs.md)：返工或回退用完时，同时执行几个 Run，合并冲突，Run 什么时候停下来等人，目标分支本身坏了时（在基线提交上复核失败的命令，`repo.target_broken`、`repo.target_fixed` 事件，看板上的提示），目标分支坏着时 Run 停下来等它修好（不失败、不消耗返工和重做次数，修好后自动接着做，`run.waiting_target` 事件，用时里的「等目标分支修好」），磁盘空间偏低时排队的 Run 不开工、自动侦察不启动（空间恢复后自动接着做，`run.waiting_disk` 事件，用时里的「等磁盘空间」）。

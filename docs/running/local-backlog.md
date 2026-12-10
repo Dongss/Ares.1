@@ -4,7 +4,7 @@
 
 ## 不用 GitHub 时
 
-不是每个仓库都有 issue 可用：只在本机的仓库、没有 GitHub 或 GitLab 账号的环境，以及托管在内网其他服务上的项目，都没有 GitHub 或 GitLab 的 issue。（托管在 GitLab 上的仓库可以直接接 GitLab，见上面的「接入 GitLab」。）这些仓库写在 `config.yaml` 的 `backlog.repos` 里，需求来自 Master 自己保存的本地提案池：AI 侦察的提案存在 Master 的数据库里，在自动采纳范围内的直接建成 Run，其余的等人在看板上采纳，或者填上理由拒绝。人也可以把自己要做的事写进提案池，马上开工或者先存着（见下面的「人写需求」）。整个过程不调用 GitHub 和 GitLab，也不需要装 gh 或 glab，仓库照样能自己侦察、自己采纳、自己建 Run，一直转下去。Run 都来自提案，例外只有一种：`push: true` 的仓库和 git 远端分叉、Master 自己合并不了时，它自动建一个不关联提案的 Run 来合并（见「推送到 git 远端」的「分叉」）。
+不是每个仓库都有 issue 可用：只在本机的仓库、没有 GitHub、GitLab 或 Gitea 账号的环境，以及托管在内网其他服务上的项目，都没有这些平台的 issue。（托管在 GitLab 上的仓库可以直接接 GitLab，见 [「接入 GitLab」](gitlab.md#接入-gitlab)；托管在 Gitea、Forgejo 或 Codeberg 上的可以直接接 Gitea，见 [「接入 Gitea」](gitea.md#接入-gitea)。）这些仓库写在 `config.yaml` 的 `backlog.repos` 里，需求来自 Master 自己保存的本地提案池：AI 侦察的提案存在 Master 的数据库里，在自动采纳范围内的直接建成 Run，其余的等人在看板上采纳，或者填上理由拒绝。人也可以把自己要做的事写进提案池，马上开工或者先存着（见下面的「人写需求」）。整个过程不调用 GitHub、GitLab 和 Gitea，也不需要装 gh 或 glab，仓库照样能自己侦察、自己采纳、自己建 Run，一直转下去。Run 都来自提案，例外只有一种：`push: true` 的仓库和 git 远端分叉、Master 自己合并不了时，它自动建一个不关联提案的 Run 来合并（见「推送到 git 远端」的「分叉」）。
 
 ### 配置
 
@@ -31,17 +31,17 @@ backlog:
 ```
 
 - `repos` 的键是看板「仓库」页登记的仓库名，必须和那里的一模一样。写在这里但没登记的仓库什么都不做，看板上写明「没有在看板上登记」。也可以在看板「仓库」页设置，Master 替你写进 `config.yaml`，效果相同（见「在看板上设置仓库的需求来源」）。
-- `template`、`scout`、`auto_accept`、`auto_merge`、`daily_budget_usd`、`max_run_attempts` 的含义、默认值和校验都和 `github.repos`、`gitlab.repos` 里的同名字段一样（三种来源用同一份格式定义），模板也一样先在数据目录的 `workflows/` 里找，再在仓库自带的 `.ares1/workflows/` 里找（见「仓库自带的流程模板」）。`max_run_attempts` 在这里管的是一条提案最多跑几次 Run，见下面的「本地提案失败后自动重做」。`push` 本地提案池也有，`remote` 只有本地提案池有，含义见下面的「推送到 git 远端」；`issues_repo`、`deliver` 仍然只有 GitHub 和 GitLab 有，写在这里和写错的键一样，`config.yaml` 校验不通过。
-- 一个仓库只能选一种需求来源：同一个仓库名同时写在 `github.repos` 或 `gitlab.repos` 和 `backlog.repos` 里是配置错误，看板「配置」页在 `config.yaml#backlog.repos.<仓库名>` 下写明原因。这时 `backlog.repos` 里的设置不生效，GitHub 或 GitLab 一侧照常工作，手动侦察也按那一侧侦察（见「接入 GitLab」的「一个仓库只能有一种需求来源」）。
+- `template`、`scout`、`auto_accept`、`auto_merge`、`daily_budget_usd`、`max_run_attempts` 的含义、默认值和校验都和 `github.repos`、`gitlab.repos`、`gitea.repos` 里的同名字段一样（几种来源用同一份格式定义），模板也一样先在数据目录的 `workflows/` 里找，再在仓库自带的 `.ares1/workflows/` 里找（见「仓库自带的流程模板」）。`max_run_attempts` 在这里管的是一条提案最多跑几次 Run，见下面的「本地提案失败后自动重做」。`push` 本地提案池也有，`remote` 只有本地提案池有，含义见下面的「推送到 git 远端」；`issues_repo`、`deliver` 仍然只有 GitHub、GitLab 和 Gitea 有，写在这里和写错的键一样，`config.yaml` 校验不通过。
+- 一个仓库只能选一种需求来源：同一个仓库名同时写在 `github.repos`、`gitlab.repos` 或 `gitea.repos` 和 `backlog.repos` 里是配置错误，看板「配置」页在 `config.yaml#backlog.repos.<仓库名>` 下写明原因。这时 `backlog.repos` 里的设置不生效，GitHub、GitLab 或 Gitea 一侧照常工作，手动侦察也按那一侧侦察（见 [「一个仓库只能有一种需求来源」](gitea.md#一个仓库只能有一种需求来源)）。
 - 某个仓库配置有误（比如模板不存在、侦察用的 Agent 或后备 Agent 不存在、没启用或 CLI 不能只读运行、`push: true` 而本机仓库没有 `remote` 这个远端）时只停用这个仓库，看板「配置」页同样在 `config.yaml#backlog.repos.<仓库名>` 下写明原因，别的仓库照常工作。
-- 和 `github`、`gitlab` 一样，改了保存后自动生效，不用重启。不写 `backlog` 就不用本地提案池。
+- 和 `github`、`gitlab`、`gitea` 一样，改了保存后自动生效，不用重启。不写 `backlog` 就不用本地提案池。
 - 默认只合进本地的目标分支，Master 不推送也不拉取。写 `push: true` 后，Master 每轮先从 `remote` 指向的 git 远端（默认 `origin`，比如内网的 git 服务器）拉取目标分支并快进，最后把目标分支推送上去，见下面的「推送到 git 远端」。托管在 GitLab 上的仓库也可以改接 GitLab（`gitlab.repos`），这样目标分支只收 MR 时还能开 MR 交付（`deliver: mr`）。
 
 [`docs/examples/config.yaml`](../examples/config.yaml) 里也有一个用本地提案池的仓库（`my-intranet-tool`）。
 
 ### 推送到 git 远端
 
-托管在 GitHub、GitLab 以外的项目（内网的 Gitea、Gerrit、自建的 git 服务器，另一台机器上的裸仓库等）也要把代码推上去，同事也会往上推。本地提案池的仓库写了 `push: true` 后，Master 用本机的 git 直接和本机仓库的一个 git 远端打交道：每轮先拉取并快进目标分支，这一轮建的 Run 以远端的最新代码为基础；一轮最后把目标分支推送上去，合并了的 Run 就到了远端。拉取、快进和推送的判断，以及两边分叉时 Master 先自己合并、合并不了交给 Run，都和接了 GitHub 的仓库是同一套代码（见「拉取 GitHub 上的新提交」「分叉时自动合并」「交给 Run 合并」），不一样的地方见下面的「分叉」。
+托管在 GitHub、GitLab、Gitea 以外的项目（内网的 Gerrit、自建的 git 服务器，另一台机器上的裸仓库等），以及不用平台 issue 管需求的仓库，也要把代码推上去，同事也会往上推。本地提案池的仓库写了 `push: true` 后，Master 用本机的 git 直接和本机仓库的一个 git 远端打交道：每轮先拉取并快进目标分支，这一轮建的 Run 以远端的最新代码为基础；一轮最后把目标分支推送上去，合并了的 Run 就到了远端。拉取、快进和推送的判断，以及两边分叉时 Master 先自己合并、合并不了交给 Run，都和接了 GitHub 的仓库是同一套代码（见「拉取 GitHub 上的新提交」「分叉时自动合并」「交给 Run 合并」），不一样的地方见下面的「分叉」。
 
 #### 配置
 
@@ -63,11 +63,11 @@ backlog:
 
 `push: true` 而本机仓库没有 `remote` 这个远端时，只停用这个仓库（不侦察、不采纳、不建 Run，也不拉取、不推送），看板「配置」页在 `config.yaml#backlog.repos.<仓库名>` 下写明原因，列出本机仓库现有的远端；别的仓库照常工作。在看板上设置需求来源时表单就提示、不能保存；绕过表单直接调用 API 的，保存被拦下，返回 400，`config.yaml` 不变（见「在看板上设置仓库的需求来源」的「API」）。
 
-用 `git remote add <远端名> <地址>` 加上这个远端（或者把 `remote` 改成已有的远端名）后，下一轮检查开始时就恢复：Master 在启动时、每轮检查（GitHub、GitLab 和本地提案池的都算）开始时、目标分支动了之后，以及在看板「仓库」页增加、修改或删除仓库之后，和重新读仓库自带的模板一起重新读各仓库的远端；`push: true` 的仓库的远端变了时配置重新加载，事件列表里记一条 `config.reloaded`。远端读不出来（目录没了、git 出错）的仓库这时不检查，由别的问题（比如目标分支读不出来）报出来。
+用 `git remote add <远端名> <地址>` 加上这个远端（或者把 `remote` 改成已有的远端名）后，下一轮检查开始时就恢复：Master 在启动时、每轮检查（GitHub、GitLab、Gitea 和本地提案池的都算）开始时、目标分支动了之后，以及在看板「仓库」页增加、修改或删除仓库之后，和重新读仓库自带的模板一起重新读各仓库的远端；`push: true` 的仓库的远端变了时配置重新加载，事件列表里记一条 `config.reloaded`。远端读不出来（目录没了、git 出错）的仓库这时不检查，由别的问题（比如目标分支读不出来）报出来。
 
 #### 凭据
 
-拉取和推送是 Master 自己运行的 git，用的是运行 Master 的用户在本机的 git 凭据：SSH 密钥和 ssh-agent，git 的凭据助手（credential helper）。它不经过 Agent 的环境（见「Agent 拿不到 GitHub 和 GitLab 凭据」），也不用 gh 或 glab。
+拉取和推送是 Master 自己运行的 git，用的是运行 Master 的用户在本机的 git 凭据：SSH 密钥和 ssh-agent，git 的凭据助手（credential helper）。它不经过 Agent 的环境（见「Agent 拿不到 GitHub 和 GitLab 凭据」），也不用 gh、glab 或 Gitea 的令牌。
 
 Master 没人照看，不能停下来等人输密码，所以这些 git 命令设了 `GIT_TERMINAL_PROMPT=0`（不在终端上问用户名和密码）和 `GCM_INTERACTIVE=never`（Git Credential Manager 不弹窗），ssh 加上 `-o BatchMode=yes`（`GIT_SSH_COMMAND` 或仓库的 `core.sshCommand` 里原有的选项保留）：要输入密码或密钥口令时直接失败，不会挂住。这两个都没设、只设了 `GIT_SSH` 时，git 照原样运行 `GIT_SSH` 指的程序，不加 BatchMode：它可能不是 OpenSSH（比如 plink 或自己写的包装脚本），不认识 `-o`。这时就没有 BatchMode 的保护，程序要问密码时会一直等到 120 秒超时；需要的话改用 OpenSSH，或者用 `GIT_SSH_COMMAND` 代替 `GIT_SSH`。每条命令最多 120 秒，超时后连同它启动的 ssh 等子进程一起结束。失败时记 `github.error`（见下面的「事件和通知」），下一轮再试；报错里去掉了地址中的用户名和密码。
 
@@ -165,7 +165,7 @@ API 是 `GET /api/backlog` 里每个仓库的 `push`、`remote` 和 `remoteSync`
 - 被拒绝的，连同拒绝的理由，作为不要再提的反例。不管多早被拒绝都列出（最多 300 条），侦察不会换个说法再提同一件事。整个被拒绝的迭代只算一条：迭代的标题（标「侦察提的」，迭代只有侦察会规划）、它各步的标题和拒绝的理由；
 - 多次失败后放弃的（「多次失败后放弃（不是人拒绝的）」，最多 50 条）：失败了几次、是不是自动采纳的，属于已经结束的迭代的写明那个迭代已完成或已被人终止，以及每次尝试的 Run、失败在哪个阶段和原因。侦察知道它们不是人拒绝的，可以根据失败原因换个思路重新提案，但不要原样再提；还在等自动重做的提案也不要再提。
 
-人写的和人改过的需求说明了人真正想要什么，所以提示词的「线索」一节末尾（只有本地提案池的仓库有这一句，GitHub、GitLab 的 issue 不分来源）告诉侦察：标着「人写的」或「被人改过」的提案代表人的方向，不要换个说法重复提；规划迭代时，优先考虑和它们相关、还没有提案在做的缺口（人在看板上给了方向时，迭代仍以那句方向为准，见上面的「给侦察一句方向」）。有进行中的迭代、这次只提问题时，这几节照样列出、照样标来源，「线索」里只说不要重复提，不提规划迭代。
+人写的和人改过的需求说明了人真正想要什么，所以提示词的「线索」一节末尾（只有本地提案池的仓库有这一句，GitHub、GitLab、Gitea 的 issue 不分来源）告诉侦察：标着「人写的」或「被人改过」的提案代表人的方向，不要换个说法重复提；规划迭代时，优先考虑和它们相关、还没有提案在做的缺口（人在看板上给了方向时，迭代仍以那句方向为准，见上面的「给侦察一句方向」）。有进行中的迭代、这次只提问题时，这几节照样列出、照样标来源，「线索」里只说不要重复提，不提规划迭代。
 
 进行中的迭代的子项不在这三节里，由提示词里「进行中的迭代」一节列出。待处理和已采纳的提案在「要做什么」里写了后续步骤时，后续步骤也一起列出：Run 已完成的提案的后续步骤是规划迭代的素材，还没做完的要等它合并后才能做。侦察照旧以只读方式运行，拿不到 GitHub 和 GitLab 凭据（见「Agent 拿不到 GitHub 和 GitLab 凭据」）。
 
@@ -195,7 +195,7 @@ API 是 `GET /api/backlog` 里每个仓库的 `push`、`remote` 和 `remoteSync`
 ```
 
 - `repo`（仓库名）、`title`（标题）、`what`（要做什么）必填，去掉首尾空白后不能为空；标题里的换行并成空格，最多 200 字，其余文字最多 20000 字。`why`、`evidence`、`acceptance` 可以不写，`evidence` 和 `acceptance` 是字符串列表（最多 50 条，空的条目去掉）。`category`（`bug`、`feature`、`improvement`、`docs`、`test`、`refactor`）默认 `feature`，`size`（`S`、`M`、`L`）默认 `M`，`risk`（`low`、`mid`、`high`）默认 `mid`，和侦察给提案标的含义一样。
-- 只有需求来自本地提案池的仓库能这样写：仓库要在 `backlog.repos` 里、配置没有问题、已在看板「仓库」页登记。仓库在 `github.repos` 或 `gitlab.repos` 里时（同时写在 `backlog.repos` 里也一样，见上面的「配置」）返回 409，说明它的需求要写成 GitHub 或 GitLab 的 issue、加 `ares1:ready` 开工；三处都没有或者没登记时返回 404；配置有误时返回 409。
+- 只有需求来自本地提案池的仓库能这样写：仓库要在 `backlog.repos` 里、配置没有问题、已在看板「仓库」页登记。仓库在 `github.repos`、`gitlab.repos` 或 `gitea.repos` 里时（同时写在 `backlog.repos` 里也一样，见上面的「配置」）返回 409，说明它的需求要写成 GitHub、GitLab 或 Gitea 的 issue、加 `ares1:ready` 开工；几处都没有或者没登记时返回 404；配置有误时返回 409。
 - 写进去的是提案池里的一条提案：`author` 为 `human`，`scoutId` 为空。和侦察的提案一样，它会出现在之后侦察的提示词里（在「等人决定」或「已采纳」里），标着「人写的」：侦察把它当作人的方向，不会再提同样的事，规划迭代时优先考虑和它相关的缺口（见上面的「侦察怎么调度」）。
 - **马上开工**（`start` 为 `true`，默认）：写入后马上采纳，和你在看板上点「采纳」一样：用它建 Run（目标是标题，后面是「为什么」「证据」「要做什么」「验收标准」，没写的几节省掉），不受 `max_per_day` 和预算限制，也不计入当天的自动采纳条数；第一个 Run 的花费不算自动花费。Run 失败后照样按 `max_run_attempts` 自动重做，用完次数标成「已失败」，可以重新开始（见下面的「本地提案失败后自动重做」）。建 Run 失败时（比如模板这时不存在了）需求照样留在提案池里，状态为「待处理」，接口返回 409，错误里写明提案的 id 和原因，改好后在看板上点「采纳」就行。
 - **先存着**（`start` 为 `false`）：留在「待处理」，等你自己在看板上点「采纳」（或者调用 `POST /api/proposals/:id/accept`）再开工，也可以写理由拒绝。这是你的草稿，由你决定什么时候做：就算风险和大小都在自动采纳范围内，Master 也不会自动采纳它；它也不计入挡住自动侦察的 `scout.max_proposals`（那条上限管的是侦察的提案堆积）。
@@ -216,7 +216,7 @@ API 是 `GET /api/backlog` 里每个仓库的 `push`、`remote` 和 `remoteSync`
 
 ### 在看板上写需求
 
-看板「需求」页「本地提案」一节里，`backlog.repos` 里每个仓库的卡片上，「让 AI 找活」下面有「写需求」按钮；没配侦察的仓库也有。接了 GitHub 或 GitLab 的仓库没有这个按钮，它们的需求写成 issue；已经从 `backlog.repos` 拿掉的仓库也没有。
+看板「需求」页「本地提案」一节里，`backlog.repos` 里每个仓库的卡片上，「让 AI 找活」下面有「写需求」按钮；没配侦察的仓库也有。接了 GitHub、GitLab 或 Gitea 的仓库没有这个按钮，它们的需求写成 issue；已经从 `backlog.repos` 拿掉的仓库也没有。
 
 - 点「写需求」展开表单：标题（最多 200 字）、要做什么（多行）、为什么（可选）、证据（可选，每行一条）、验收标准（可选，每行一条），以及类别、大小、风险三个下拉框，默认是新功能、M、风险中；下面写着选中的大小是什么意思。修改提案用的也是这张表单（见上面的「修改等人决定的提案」）。
 - 证据和验收标准按行拆成列表：每行去掉首尾空白，空行去掉，行首的列表记号（`- [ ] `、`- `、`* `、`1. `、`1、` 等）也去掉，所以从 issue 或文档里复制来的清单可以直接贴进来。各最多 50 条。两个框下面随着输入写着按这个规则数出的条数和上限（「已有 3 条，最多 50 条」，空着时只写「最多 50 条」）；超过 50 条、或者有哪条超过 20000 字时这行字变红，写明超了多少，贴进一大段文字时马上就能看到，不用等按钮变灰。
@@ -263,7 +263,7 @@ API 是 `GET /api/backlog` 里每个仓库的 `push`、`remote` 和 `remoteSync`
 
 ### 目标分支坏了时的修复提案
 
-目标分支本身坏了（记下 `repo.target_broken`，见 [「目标分支本身坏了时」](runs.md#目标分支本身坏了时)）后，这个仓库的 Run 都停下来等它修好。和 GitHub、GitLab 仓库的修复 issue 一样（见 [「目标分支坏了时的修复需求」](github.md#目标分支坏了时的修复需求)），Master 自己在提案池里建一条修复目标分支的提案，交给 Agent 去修：
+目标分支本身坏了（记下 `repo.target_broken`，见 [「目标分支本身坏了时」](runs.md#目标分支本身坏了时)）后，这个仓库的 Run 都停下来等它修好。和 GitHub、GitLab、Gitea 仓库的修复 issue 一样（见 [「目标分支坏了时的修复需求」](github.md#目标分支坏了时的修复需求)），Master 自己在提案池里建一条修复目标分支的提案，交给 Agent 去修：
 
 - **什么时候建**：工作开关打开时，记下 `repo.target_broken` 后马上建，不等下一轮检查；之后每轮检查也看一遍（在自动采纳之前），没建成的下一轮再建。带 `repeated: true` 的（同一次坏又有别的命令失败）不另建。工作开关关着时不建，打开后马上检查一轮补建。仓库配置有误或没在看板上登记时不建。
 - **只建一条**：同一次坏（从这次坏最早那条 `repo.target_broken` 起，到 `repo.target_fixed` 为止）只建一条：建提案、记 `proposal.created` 和 `repo.target_repair_filed` 在同一个事务里完成，之后按这条事件判重，所以 Master 重启后不会重复建，人拒绝了、Run 用完次数失败了也不再建；修好后又坏了，再建一条。仓库还有一条修复提案没结束时（待处理；已采纳而最近的 Run 还在排队或进行中，或者失败了还要重做），不管它是哪次坏建的，都不再建，所以同一个仓库同时最多一条。
@@ -321,12 +321,12 @@ API 是 `GET /api/backlog` 里每个仓库的 `push`、`remote` 和 `remoteSync`
 - `GET /api/backlog`：本地提案池的状态。`enabled` 表示 `config.yaml` 有 `backlog` 一节，`pollMinutes` 是 `backlog.poll_minutes`，`lastPollAt` 是上一轮检查的时间（还没检查过时为 `null`），`lastError` 是上一轮没做成的事（下一轮全部做成后清空）。`repos` 按 `backlog.repos` 的顺序列出每个仓库，字段和 `GET /api/github`、`GET /api/gitlab` 里每个仓库共有的部分相同：`name`、`template`、`problems`（Master 为什么不能处理这个仓库，比如配置有误、没在看板上登记）、`scout`（`agent`、`fallbackAgents`、`fallback`（最近一次侦察用的后备 Agent `{ agent, from }`，没用时为 `null`，见「接入 GitHub」里侦察的后备 Agent）、`auto`、`intervalMinutes`、`maxProposals`、`running`、`lastAt`，`waiting`：上一轮检查时自动侦察为什么没开始，以及 `openIteration`：仓库进行中的迭代 `{ id, title }`，没有时为 `null`，有时手动侦察不能带方向，见「给侦察一句方向」；没配侦察时为 `null`）、`autoAccept`（`maxRisk`、`maxSize`、`maxPerDay`、当天已自动采纳的 `usedToday`）、`autoMerge`、`budget`（`dailyUsd`、`spentToday`、`reached`）、`maxRunAttempts`（`max_run_attempts`），另外 `pendingProposals` 是等人或等自动采纳的提案数：等采纳的迭代算一条，它的子项不算。`GET /api/github` 和 `GET /api/gitlab` 里每个仓库也有 `maxRunAttempts`。和 git 远端的同步（见「推送到 git 远端」一节的「在看板上看同步状态」）：`push`、`remote`（远端名，没开 `push` 时也有）和 `remoteSync`，没开 `push` 时为 `null`，开了时是 `{ lastPull, lastPush, diverged, error }`，各项没有时为 `null`：`lastPull` 是上次连上远端的拉取 `{ at, commit }`（`commit` 是那时远端目标分支所在的提交，远端还没有这个分支时为 `null`），`lastPush` 是上次推送 `{ at, commit }`，`diverged` 是还没合并的分叉 `{ local, remote, since, mergedBy, runId }`：两边的提交、最早看到这一对的时间，`mergedBy` 是现在谁来合并（`master`：Master 自己合并；`run`：交给了 Run，`runId` 是它的 id，别的时候 `runId` 为 `null`；`human`：要人手动合并），`error` 是最近一次失败 `{ op, message, at }`（`op` 为 `pull` 或 `push`，`message` 用 Master 的语言，有一轮连上远端又没有失败后为 `null`）。这些只在 Master 的内存里，重启后各项为 `null`，下一轮检查后补上。
 - `POST /api/backlog/poll`：马上检查一轮（跟踪迭代、为依赖完成的子项建 Run，记下失败的 Run、重做到时间的提案，自动采纳范围内的待处理提案和迭代，能开始的自动侦察），不等下一轮；返回检查后的状态，格式同上。
 - `GET /api/proposals`：本地提案，新的在前。参数 `repo`（仓库名或 id）只列这个仓库的，`status`（`pending`、`accepted`、`rejected`、`failed`、`obsolete`）只列这个状态的，`limit`（1–500 的整数）最多返回几条，不写时全部返回。每一项除了提案本身的字段（`id`、`repoId`、`scoutId`、`author`（`scout` 侦察提的，`human` 人写的，`master` Master 为修复目标分支建的）、`targetRepair`（修复提案修的那次坏 `{ brokenAt, commit, phase, command }`，别的提案为 `null`）、`title`、`category`、`size`、`risk`、`why`、`evidence`、`what`、`acceptance`、`status`、`rejectReason`、`auto`、`runId`（最近一次建出的 Run）、`attempt`（`runId` 是第几次尝试，从 1 起）、`failures`（失败过的每次尝试，旧的在前：`runId`、`attempt`、`stage`、`error`）、`redo`（最近一次 Run 失败后怎么办：`pending` 等着重做，`exhausted` 次数用完了，其余时候为 `null`）、`iterationId`（所属的迭代，不属于迭代时为 `null`）、`dependsOn`（依赖的同一迭代里的提案 id）、`createdAt`、`decidedAt`、`editedAt`（人最近一次修改它的时间，没改过时为 `null`）），还有仓库名 `repo`、最近一次建出的 Run 的状态 `runStatus`（还没采纳时为 `null`）、预计什么时候重做 `redoAt`（ISO 时间，不在等重做时为 `null`）、一共能跑几次 `maxAttempts`（这个仓库的 `max_run_attempts`，已经跑过的次数 `attempt` 比它多时取 `attempt`；仓库已经不在 `backlog.repos` 里时为 `null`）和能不能重新开始 `restartable`（「已失败」、所属迭代还要它时为 `true`，见「重新开始」）。参数不合法时返回 400，仓库不存在时返回 404。
-- `POST /api/proposals`：人写一条需求进本地提案池，请求体见上面的「人写需求」。成功时返回 201 和 `{ proposal, run? }`：写进去的提案（格式同上，`author` 为 `human`），马上开工时还有建出的 Run（格式同 `GET /api/runs` 的各项），先存着时没有 `run`。请求体不合法（标题或要做什么为空、超长、枚举值不对、有不认识的字段）时返回 400；仓库三处都没有或没在看板上登记时返回 404；仓库的需求来自 GitHub 或 GitLab、配置有误时返回 409；要马上开工但建不了 Run 时也返回 409，提案留在「待处理」，错误里写明它的 id。
+- `POST /api/proposals`：人写一条需求进本地提案池，请求体见上面的「人写需求」。成功时返回 201 和 `{ proposal, run? }`：写进去的提案（格式同上，`author` 为 `human`），马上开工时还有建出的 Run（格式同 `GET /api/runs` 的各项），先存着时没有 `run`。请求体不合法（标题或要做什么为空、超长、枚举值不对、有不认识的字段）时返回 400；仓库几处都没有或没在看板上登记时返回 404；仓库的需求来自 GitHub、GitLab 或 Gitea、配置有误时返回 409；要马上开工但建不了 Run 时也返回 409，提案留在「待处理」，错误里写明它的 id。
 - `PATCH /api/proposals/:id`：修改一条待处理、不属于迭代的提案，请求体是要改的几项（`title`、`what`、`why`、`evidence`、`acceptance`、`category`、`size`、`risk`，至少一项），规则见上面的「修改等人决定的提案」。返回修改后的提案（格式同上，带 `editedAt`）；侦察提的提案改到自动采纳范围内、马上被自动采纳时，返回的就是已采纳的提案。请求体不合法时返回 400；提案不存在时返回 404；已经采纳、拒绝过或多次失败后放弃了、属于迭代，或者仓库已经不在 `backlog.repos` 里、配置有误时返回 409。
 - `POST /api/proposals/:id/accept`：采纳一条待处理的提案，用提案正文作为目标建 Run（模板和 `auto_merge` 按这个仓库在 `backlog.repos` 里的设置），返回 `{ proposal, run }`：采纳后的提案（格式同上）和建出的 Run（格式同 `GET /api/runs` 的各项）。提案不存在时返回 404；已经采纳、拒绝过或多次失败后放弃了、属于迭代（随迭代整体采纳），或者仓库已经不在 `backlog.repos` 里、配置有误时返回 409。
 - `POST /api/proposals/:id/reject`：拒绝一条待处理的提案，请求体是 `{ "reason": "…" }`，理由必填，去掉首尾空白后为空时返回 400。理由会和提案一起出现在这个仓库之后的侦察提示词里，作为不要再提的反例。返回拒绝后的提案；不存在时返回 404，已经采纳或拒绝过、属于迭代（随迭代整体拒绝）时返回 409。
 - `POST /api/proposals/:id/restart`：重新开始一条「已失败」的提案（包括迭代里还没被替换的子项），次数从头算，马上建 Run（见「本地提案失败后自动重做」的「重新开始」）。返回 `{ proposal, run }`，格式同 `accept`。提案不存在时返回 404；不是「已失败」、所属迭代已结束、这一步已被替换或不做了，或者仓库已经不在 `backlog.repos` 里、配置有误时返回 409。
-- `POST /api/scouts`：手动侦察，请求体是 `{ "repo": "<仓库名>", "goal": "<方向>" }`，`goal` 可选（见「接入 GitHub」的「给侦察一句方向」）：去掉首尾空白后不能为空、最多 500 个字，空白或超长时返回 400，不想给方向就不传（传 `null` 也是 400）；仓库有进行中的迭代时带 `goal` 返回 409，不带的照常侦察。仓库在 `backlog.repos` 里时交给本地提案池，提案写进本地提案池；在 `github.repos` 或 `gitlab.repos` 里时在那个平台上建 issue。同一个仓库写在不止一处属于配置错误，这时按 `github.repos`、`gitlab.repos`、`backlog.repos` 的顺序只有第一处生效，按它侦察。三处都没有时返回 404。成功时返回 201 和侦察记录（格式同 `GET /api/scouts` 的各项）。
+- `POST /api/scouts`：手动侦察，请求体是 `{ "repo": "<仓库名>", "goal": "<方向>" }`，`goal` 可选（见「接入 GitHub」的「给侦察一句方向」）：去掉首尾空白后不能为空、最多 500 个字，空白或超长时返回 400，不想给方向就不传（传 `null` 也是 400）；仓库有进行中的迭代时带 `goal` 返回 409，不带的照常侦察。仓库在 `backlog.repos` 里时交给本地提案池，提案写进本地提案池；在 `github.repos`、`gitlab.repos` 或 `gitea.repos` 里时在那个平台上建 issue。同一个仓库写在不止一处属于配置错误，这时按 `github.repos`、`gitlab.repos`、`gitea.repos`、`backlog.repos` 的顺序只有第一处生效，按它侦察。几处都没有时返回 404。成功时返回 201 和侦察记录（格式同 `GET /api/scouts` 的各项）。
 - `GET /api/scouts`：侦察记录，新的在前，最多 30 条；参数 `repo`（仓库名或 id）只列这个仓库的。每条有触发方式 `trigger`（`manual` 手动、`auto` 自动）、`goal`（手动侦察时人给的方向，去掉了首尾空白；没给方向的、自动侦察和有这一项之前的侦察为 `null`）、状态、Agent、提案、差距分析 `gaps`、费用、错误和起止时间。
 
 ### 迭代的看板和 API

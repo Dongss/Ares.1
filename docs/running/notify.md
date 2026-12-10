@@ -4,7 +4,7 @@
 
 ## 通知
 
-只在需要你做点什么时通知：Run 卡住或失败、等审批、提案等人决定、迭代受阻、侦察连续失败、Agent 连不上 API 超过 30 分钟（以及它恢复时）、Agent 额度用尽超过 30 分钟又有工作在等它（以及额度恢复时）、推送或升级失败、目标分支没能拉取 GitHub、GitLab 或 git 远端上的新提交、目标分支本身坏了（以及修好时）、为它建的修复需求没被直接采纳而在等你采纳、Master 写东西的磁盘空间不足（以及恢复时）、同一个来源地址连续 5 次输错看板的访问令牌；Run 完成、侦察完成、迭代完成、拉取成功都不通知。通过 PR 交付（GitHub 的 `deliver: pr`）或 MR 交付（GitLab 的 `deliver: mr`）时，等 PR 或 MR 合并不通知（GitHub、GitLab 会通知评审者），PR 或 MR 上要求修改、CI 或流水线没过、冲突时 Run 回去返工也不通知（issue 上有评论），返工用完 `max_loops` 后按 `on_exhausted` 停下来或失败时照常通知，PR 或 MR 没合并就被关掉按「Run 失败了」通知；Run 没做完就结束后 Master 关掉还开着的 PR 或 MR 也不另发通知。
+只在需要你做点什么时通知：Run 卡住或失败、等审批、提案等人决定、迭代受阻、侦察连续失败、Agent 连不上 API 超过 30 分钟（以及它恢复时）、Agent 额度用尽超过 30 分钟又有工作在等它（以及额度恢复时）、推送或升级失败、目标分支没能拉取 GitHub、GitLab、Gitea 或 git 远端上的新提交、目标分支本身坏了（以及修好时）、为它建的修复需求没被直接采纳而在等你采纳、Master 写东西的磁盘空间不足（以及恢复时）、同一个来源地址连续 5 次输错看板的访问令牌；Run 完成、侦察完成、迭代完成、拉取成功都不通知。通过 PR 交付（GitHub 的 `deliver: pr`）或 MR 交付（GitLab 的 `deliver: mr`）时，等 PR 或 MR 合并不通知（GitHub、GitLab 会通知评审者），PR 或 MR 上要求修改、CI 或流水线没过、冲突时 Run 回去返工也不通知（issue 上有评论），返工用完 `max_loops` 后按 `on_exhausted` 停下来或失败时照常通知，PR 或 MR 没合并就被关掉按「Run 失败了」通知；Run 没做完就结束后 Master 关掉还开着的 PR 或 MR 也不另发通知。
 
 侦察失败（Agent 出错或超时、输出不符合约定、建临时工作目录失败等）时，事件列表里记一条 `scout.failed`（看板「事件」页能看到，标成红色），数据里有 `scoutId`、`repo`、`message`（错误信息）和 `streak`：这个仓库从最近一次侦察往回数连续失败的次数（包括这一次；自动和手动触发的都算）。额度用尽或被限流的、连不上 API 的（它们记的是 `scout.rate_limited`、`scout.unreachable`，不记 `scout.failed`）、被 Master 停止打断的、还在进行的侦察既不计数，也不打断计数，所以几个小时的网络故障不会让侦察报「连续失败」；正常结束的侦察（哪怕没找到需求）让计数从头开始。`streak` 正好到 3 时通知一次「侦察连续失败：<仓库名>」，正文是错误信息的第一行，点开是「需求」页；之后接着失败不再通知，直到有侦察正常结束、又连续失败 3 次。被 Master 停止打断的侦察也记 `scout.failed`，但不带 `streak`，不通知。
 
@@ -16,7 +16,7 @@ Agent 额度用尽或被限流时，Run 和侦察都原地等到预计恢复的�
 
 访问 GitHub 失败（读写 issue、推送目标分支、侦察时搜索 issue 等）时，事件列表里记一条 `github.error`（数据是 `{ message }`，错误信息），并通知「GitHub 访问失败」，正文是错误信息的第一行，点开是「需求」页。一轮轮询要对每个登记的仓库做好几步，每一步都可能失败，所以按「一串连续失败」去重：从第一次失败起，到有一轮轮询对 GitHub 的访问全部成功为止，同一个错误只记一条、只通知一次，哪怕几种错误轮流出现（比如两个仓库一个返回 404、一个返回 502）也是每种各一条，不会每轮都通知。有一轮访问全部成功后重新开始，之后同样的错误再出现会再记、再通知。错误信息里可能带每次都变的内容（比如请求 id），所以一串失败最多记 20 种不同的错误，超过后这串失败不再记新的 `github.error`。看板「需求」页上的「GitHub 调用失败」不去重，始终显示最近一次失败的时间和信息，有一轮访问全部成功后消失。
 
-GitLab 仓库也一样：访问 GitLab 失败记的也是 `github.error`，数据里多一个 `platform: 'gitlab'`，通知的标题写「GitLab 访问失败」；GitLab 和 GitHub 各算各的「一串连续失败」，一边恢复不影响另一边的去重。下面说的拉取 GitHub 上的新提交，对 `push: true` 的 GitLab 仓库也一样，标题写「没能拉取 GitLab 上的新提交」。
+GitLab 仓库也一样：访问 GitLab 失败记的也是 `github.error`，数据里多一个 `platform: 'gitlab'`，通知的标题写「GitLab 访问失败」；GitLab 和 GitHub 各算各的「一串连续失败」，一边恢复不影响另一边的去重。下面说的拉取 GitHub 上的新提交，对 `push: true` 的 GitLab 仓库也一样，标题写「没能拉取 GitLab 上的新提交」。Gitea 仓库同样如此：数据里多一个 `platform: 'gitea'`，标题写「Gitea 访问失败」「没能拉取 Gitea 上的新提交」，Gitea 也有自己的「一串连续失败」（见 [「出错时」](gitea.md#出错时)）。
 
 本地提案池里 `push: true` 的仓库（见「不用 GitHub 时」的「推送到 git 远端」）拉取或推送它的 git 远端失败时，记的也是 `github.error`，数据里多 `platform: 'git'`、远端名 `remoteName` 和仓库名 `repo`，通知的标题写「远端仓库访问失败：<仓库名>」，正文是错误信息的第一行。它不按上面的「一串连续失败」和错误信息去重，而是按仓库算：每次失败都记，同一个仓库连续失败时从第二次起带 `repeated: true`，不通知；有一轮连上了远端、又没有失败之后重新开始。目标分支因为检出的工作目录有未提交的改动没能快进（`github.pull_blocked`），或者和远端分叉了、Master 自己合并不了（`github.diverged`：交给合并 Run 时说已交给哪个 Run，没有 Run 时要你手动合并后推送，见「推送到 git 远端」的「分叉」）时，通知「没能拉取远端仓库上的新提交：<仓库名>」，同一种原因只通知一次，分叉的通知次数和 GitHub 仓库的一样（见「分叉时自动合并」）。
 
@@ -31,7 +31,7 @@ Run 的准备命令或检查命令失败后，Master 在 Run 出发的基线提�
 - 「目标分支又好了」写成「GitHub 上的 CI 在新提交 <短提交号> 上通过了」，平台取自 `repo.target_fixed` 的 `platform`。
 - 「修复目标分支的需求等你采纳」的标题不变，正文第一句同样写明「<仓库名> 的目标分支在 GitHub 上的 CI 没通过：<检查名>（提交 <短提交号>）。」，再列出检查的链接（取自 `repo.target_repair_filed` 的 `platform` 和 `checks`），然后是需求在哪、怎么采纳。
 
-Master 随后按仓库的需求来源为这次坏建一条修复需求：GitHub、GitLab 上是 issue，本地提案池里是提案（见 [GitHub](github.md#目标分支坏了时的修复需求)、[GitLab](gitlab.md#目标分支坏了时的修复需求) 和 [本地提案池](local-backlog.md#目标分支坏了时的修复提案) 的相应小节），记一条 `repo.target_repair_filed`。仓库开了自动采纳、当天的自动花费也没用完时，它建好就直接采纳（事件的 `auto` 为 `true`），修复 Run 马上去修，没有要人做的事，不通知。没有直接采纳的（`auto` 为 `false`：仓库没开自动采纳，或者当天的自动花费用完了）通知一次「修复目标分支的需求等你采纳：<仓库名>」，种类也是 `target`，正文写明仓库的目标分支在哪个提交上、哪条准备命令或检查命令失败，需求在哪：GitHub 或 GitLab 上的 issue 号和链接，要你给它加上 `ares1:ready` 标签采纳；本地提案池里的要你在看板「需求」页采纳；以及采纳后它的 Run 排在这个仓库其他 Run 前面、修好后等着的 Run 接着做。点开是「需求」页（`#/issues`），本地提案直接到「需求」页上的那条提案（`#/issues/proposals/<id>`，打开时滚到它并展开），配了 `dashboard_url` 时 webhook 的直达链接也一样。Master 重启后补记已经开着的修复 issue 时，没带 `ares1:auto` 的也按没直接采纳通知。之后自动采纳了它、或者人采纳了它都不另外通知。修复需求还没做完、目标分支就被别的方式修好时，Master 收掉它（记 `repo.target_repair_closed`），这时已经通知过「目标分支又好了」，不再另外通知；「事件」页能看到。
+Master 随后按仓库的需求来源为这次坏建一条修复需求：GitHub、GitLab、Gitea 上是 issue，本地提案池里是提案（见 [GitHub](github.md#目标分支坏了时的修复需求)、[GitLab](gitlab.md#目标分支坏了时的修复需求)、[Gitea](gitea.md#目标分支坏了时的修复需求) 和 [本地提案池](local-backlog.md#目标分支坏了时的修复提案) 的相应小节），记一条 `repo.target_repair_filed`。仓库开了自动采纳、当天的自动花费也没用完时，它建好就直接采纳（事件的 `auto` 为 `true`），修复 Run 马上去修，没有要人做的事，不通知。没有直接采纳的（`auto` 为 `false`：仓库没开自动采纳，或者当天的自动花费用完了）通知一次「修复目标分支的需求等你采纳：<仓库名>」，种类也是 `target`，正文写明仓库的目标分支在哪个提交上、哪条准备命令或检查命令失败，需求在哪：GitHub、GitLab 或 Gitea 上的 issue 号和链接，要你给它加上 `ares1:ready` 标签采纳；本地提案池里的要你在看板「需求」页采纳；以及采纳后它的 Run 排在这个仓库其他 Run 前面、修好后等着的 Run 接着做。点开是「需求」页（`#/issues`），本地提案直接到「需求」页上的那条提案（`#/issues/proposals/<id>`，打开时滚到它并展开），配了 `dashboard_url` 时 webhook 的直达链接也一样。Master 重启后补记已经开着的修复 issue 时，没带 `ares1:auto` 的也按没直接采纳通知。之后自动采纳了它、或者人采纳了它都不另外通知。修复需求还没做完、目标分支就被别的方式修好时，Master 收掉它（记 `repo.target_repair_closed`），这时已经通知过「目标分支又好了」，不再另外通知；「事件」页能看到。
 
 Master 定期查看它写东西的各个磁盘（数据目录、它下面的 `worktrees/` 和 `tmp/`、各个登记仓库所在的磁盘）还剩多少空间，剩余空间低于 2 GiB 时记一条全局事件 `master.disk_low`，回到 5 GiB 以上时记一条 `master.disk_ok`（怎么查、事件的数据见 [磁盘空间](install.md#磁盘空间)）。空间要靠人腾，所以两条都通知，种类都是 `disk`：
 
@@ -102,7 +102,7 @@ notify:
   dashboard_url: https://ares.example.com   # 只能是 http:// 或 https:// 开头；不能带用户名和密码
   ```
 
-  - 链接是 `dashboard_url` 后面接看板的页面：关于某个 Run 的（等审批、卡住、失败，交给合并 Run 的分叉）是 `#/runs/<id>`；迭代受阻是这个迭代的页面 `#/iterations/<id>`（事件里没有迭代 id 时是「需求」页）；提案等人决定（GitHub、GitLab 和本地提案池的都是）、侦察连续失败、访问 GitHub 或 git 远端失败等是「需求」页 `#/issues`；Agent 额度用尽、工作在等和额度已恢复是「Agent」页 `#/agents`；目标分支坏了和又好了是「仓库」页 `#/repos`；其余的（升级失败、Agent 连不上 API、磁盘空间不足和恢复、看板登录连续输错、测试通知）是首页 `#/`。规则和浏览器通知点开去的页面是同一套（`src/notify/notice.ts` 的 `noticePath`）。
+  - 链接是 `dashboard_url` 后面接看板的页面：关于某个 Run 的（等审批、卡住、失败，交给合并 Run 的分叉）是 `#/runs/<id>`；迭代受阻是这个迭代的页面 `#/iterations/<id>`（事件里没有迭代 id 时是「需求」页）；提案等人决定（GitHub、GitLab、Gitea 和本地提案池的都是）、侦察连续失败、访问 GitHub、GitLab、Gitea 或 git 远端失败等是「需求」页 `#/issues`；Agent 额度用尽、工作在等和额度已恢复是「Agent」页 `#/agents`；目标分支坏了和又好了是「仓库」页 `#/repos`；其余的（升级失败、Agent 连不上 API、磁盘空间不足和恢复、看板登录连续输错、测试通知）是首页 `#/`。规则和浏览器通知点开去的页面是同一套（`src/notify/notice.ts` 的 `noticePath`）。
   - 地址末尾的 `/` 有没有都一样：`https://ares.example.com` 和 `https://ares.example.com/` 都得到 `https://ares.example.com/#/runs/<id>`。反向代理把看板放在某个路径下时写上路径（`https://example.com/ares1` 得到 `https://example.com/ares1/#/…`）；从浏览器地址栏复制来的地址带着 `#/…` 也没关系，会换成通知要去的页面。
   - `format: json` 时多一个 `url` 字段，值就是这个链接，`text` 末尾也多一行「看板：<链接>」（英文为 `Dashboard: <链接>`），只显示 `text` 的服务（Slack）也看得到；`format: text` 时正文末尾多这一行。
   - 链接在标题和正文打码、换 `~` 之后才接上：`dashboard_url` 不是密钥，不打码，也不把里面的路径换成 `~`，所以仓库变量的值碰巧出现在地址里也不会把链接打坏。地址里不能有用户名和密码（配置校验时拒绝）：本机以外的请求由 Master 自己用访问令牌鉴权（见「人不在机器前：远程打开看板」），反向代理也可以再加一层。

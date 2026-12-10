@@ -61,14 +61,25 @@ describe('configuration examples (docs/examples)', () => {
     expect(onGitLab.length).toBeGreaterThan(0);
     expect(onGitLab.some(([, repo]) => repo.issues_repo.split('/').length > 2)).toBe(true);
     expect(onGitLab.some(([, repo]) => repo.scout && repo.push)).toBe(true);
-    // A repo without GitHub or GitLab is shown too, with a scout and auto-accept of its own.
+    // A repo on Gitea is shown too, pushed, its token read from the default variable, and with
+    // nothing the Gitea client does not support yet (pull requests, CI).
+    expect(cfg.master.gitea?.token_env).toBe('GITEA_TOKEN');
+    const onGitea = Object.entries(cfg.master.gitea?.repos ?? {});
+    expect(onGitea.length).toBeGreaterThan(0);
+    expect(onGitea.some(([, repo]) => repo.scout && repo.push)).toBe(true);
+    for (const [, repo] of onGitea) {
+      expect(repo.deliver).toBe('push');
+      expect(repo.watch_ci).toBe(false);
+    }
+    // A repo without GitHub, GitLab or Gitea is shown too, with a scout and auto-accept of its own.
     const local = Object.entries(cfg.master.backlog?.repos ?? {});
     expect(local.length).toBeGreaterThan(0);
     expect(local.some(([, repo]) => repo.scout && repo.auto_accept.max_risk !== 'none')).toBe(true);
     // A repo takes its requirements from one source only.
-    const names = [...repos, ...onGitLab, ...local].map(([n]) => n);
+    const all = [...repos, ...onGitLab, ...onGitea, ...local];
+    const names = all.map(([n]) => n);
     expect(new Set(names).size).toBe(names.length);
-    for (const [name, repo] of [...repos, ...onGitLab, ...local]) {
+    for (const [name, repo] of all) {
       expect(cfg.templates.has(repo.template), `${name}: template ${repo.template}`).toBe(true);
       if (!repo.scout) continue;
       const scout = cfg.agents.get(repo.scout.agent);

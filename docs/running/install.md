@@ -4,7 +4,7 @@
 
 ## 安装和启动
 
-需要 Node.js >= 24 和 git。要用的 Agent CLI（Claude Code 的 `claude`、`cursor-agent`、Codex CLI 的 `codex`、Gemini CLI 的 `gemini`、OpenCode 的 `opencode`）需要先装好并登录，各自的用法见下面的「Agent 用的 CLI」。Master 启动后，看板「Agent」页顶部的「本机的 CLI」一节显示它找没找到每个 CLI（见「本机装没装这些 CLI」）。
+需要 Node.js >= 24 和 git。要用的 Agent CLI（Claude Code 的 `claude`、`cursor-agent`、Codex CLI 的 `codex`、Gemini CLI 的 `gemini`、OpenCode 的 `opencode`）需要先装好并登录，各自的用法见下面的「Agent 用的 CLI」。Master 启动后，看板「Agent」页顶部的「本机的 CLI」一节显示它找没找到每个 CLI（见「本机装没装这些 CLI」）。接 GitHub、GitLab 要装好并登录 gh、glab；接 Gitea 不用装程序，但启动 Master 的环境里要有它的 API 令牌（见 [「把令牌交给 Master」](gitea.md#把令牌交给-master)）。
 
 ```bash
 npm install
@@ -30,7 +30,7 @@ node dist/cli.js      # 数据目录 ~/.ares1（或 $ARES1_HOME），端口 4870
 
 | 路径 | 内容 |
 |---|---|
-| `config.yaml` | 全局配置：语言、端口、监听地址（`listen`）、看板地址（`dashboard_url`，通知里的链接用）、同时执行几个 Run、GitHub、GitLab、本地提案池、通知、自动升级、防止机器睡眠（`keep_awake`） |
+| `config.yaml` | 全局配置：语言、端口、监听地址（`listen`）、看板地址（`dashboard_url`，通知里的链接用）、同时执行几个 Run、GitHub、GitLab、Gitea、本地提案池、通知、自动升级、防止机器睡眠（`keep_awake`） |
 | `agents.yaml` | Agent 定义（CLI + 模型 + 运行参数） |
 | `workflows/` | 流程模板（仓库也可以自带，见「仓库自带的流程模板」） |
 | `data/ares1.db` | 运行状态（SQLite），升级迁移前自动备份成 `ares1.db.bak-v<版本>-<时间>`，只保留最近 5 份，更早的在迁移成功后自动删掉；旧版本遇到比自己新的库时恢复备份，较新的库改名成 `ares1.db.newer-v<版本>-<时间>` 留着（见「稳定副本和自动升级」） |

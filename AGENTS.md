@@ -93,7 +93,7 @@ src/
     code-host.ts      the platform-neutral code host interface (CodeHost) and its types, and how
                       much of a check's log the clients give (`logTail`)
     factory.ts        the code host's client for the config, by platform: GhCli for GitHub, GlabCli
-                      for GitLab
+                      for GitLab, GiteaClient for Gitea (and Forgejo)
     keep-awake.ts     the lock against the machine sleeping while work is switched on (keep_awake):
                       caffeinate on macOS, systemd-inhibit on Linux
     sleep-watch.ts    tells when the machine slept from gaps between looks at the clock, and
@@ -108,14 +108,17 @@ src/
                       push, auto-scout; one instance per code host (GitHub's repos, GitLab's,
                       Gitea's)
     issues.ts         labels, issue texts, hidden comment markers, `/ares1` commands, Run status ↔
-                      issue (pure), on GitHub and GitLab alike
+                      issue (pure), on GitHub, GitLab and Gitea alike
     pr-rework.ts      whether an open pull request needs rework (reviews, CI, conflict; by the neutral
                       status) and has the rework pushed, and the feedback for the coding agent (pure)
-    redact.ts         text before it is published on GitHub or GitLab: the user's home directory → ~
+    redact.ts         text before it is published on a code host: the user's home directory → ~
     scout.ts          the AI scout's prompt, output format and Run summary
   gitlab/
     client.ts         GitLab through the glab CLI (`glab api`), implementing CodeHost: projects by
                       their group/subgroup/name path, issues and merge requests by iid
+  gitea/
+    client.ts         Gitea and Forgejo through their REST API with the token of `gitea.token_env`,
+                      implementing CodeHost: authors trusted by their permission on the repo
   notify/
     notice.ts         which events notify people (shared by every channel and the dashboard)
     system.ts         system notification channel: sending on each platform, recording failures
@@ -288,7 +291,7 @@ test/
     kept (`baselineRecheckWorktreeName` / `baselineRecheckKey` / `targetBrokenTail` /
     `TARGET_BROKEN_TAIL_MAX`), how the CI of a repo's target branch on its code host stands
     as a whole (`targetCiState`), which repos' the Master follows and on which code host
-    (`targetCiPlatform`), what the latest `repo.target_ci` says of it, which the API's
+    (`targetCiPlatform`; none on Gitea yet), what the latest `repo.target_ci` says of it, which the API's
     `RepoView.targetCi` shows (`targetCiOf`), and when a change of it is recorded
     (`targetCiChanged`), when that CI records the target branch broken (phase ci, a repo with
     `watch_ci`) or fixed (passing on a newer commit) (`targetCiHealthChange`), what the output
@@ -315,13 +318,17 @@ test/
     container image names a repo may register (`containerImageProblem` /
     `MAX_CONTAINER_IMAGE_LENGTH`), which names and values a repo's environment variables may
     have, the reserved names among them (`repoEnvNameProblem` / `repoEnvValueProblem` /
-    `isReservedEnvName`), and where its secret files may go (`repoFilePathProblem` /
-    `repoFilePathsClash`), which the API, the agents' environment and the dashboard's forms all
-    go by, whether a
+    `isReservedEnvName`; Gitea's token variables, `GITEA_TOKEN_VARS`, are reserved, and with the
+    `tokenVars` the one config.yaml names too), and where its secret files may go
+    (`repoFilePathProblem` / `repoFilePathsClash`), which the API, the agents' environment and the
+    dashboard's forms all go by, the token variables config.yaml has the Master read a code host's
+    token from, which never reach agents and commands (`hostTokenEnvNames`: Gitea's `token_env`),
+    which names that `token_env` may have (`giteaTokenEnvProblem`), whether a
     repo delivers through pull
     requests (`deliversByPr` / `repoDeliversByPr`: GitHub repos with `deliver: pr`, GitLab repos
-    with `deliver: mr`, their merge requests) and what the texts call them (`changeRequestTerms`:
-    PR #N on GitHub, MR !N on GitLab), which code host a Run goes with (`runPlatform`: its
+    with `deliver: mr`, their merge requests, Gitea repos with `deliver: pr`, which loading
+    refuses for now) and what the texts call them (`changeRequestTerms`: PR #N on GitHub and
+    Gitea, MR !N on GitLab), which code host a Run goes with (`runPlatform`: its
     issue's, else its repo's source), the limit on Runs executing across repos
     and which queued Runs wait for it (`roomUnderMaxRuns` / `waitsForMaxRuns`), the paths a Run
     expects to change and whether two Runs' paths overlap (`normalizeTouches` /
@@ -364,9 +371,9 @@ test/
     the curl config file `webhookCurlConfig` (`src/notify/webhook.ts`) writes
   - the display name and slogan: `brandName()` / `brandSlogan()` / `brandTitle()` in `src/brand.ts`. Never write them as literals elsewhere. The exception is the `<title>` of `web/index.html`, a static file that keeps the Chinese title; a test keeps the two in sync.
 - Every comment the Master posts on an issue goes through `markComment` (`src/github/issues.ts`), which adds the hidden marker that tells it apart from human replies.
-- Every text the Master publishes on GitHub or GitLab goes through `redactForGitHub` (`src/github/redact.ts`), which turns paths under the user's home directory into `~` so the system user name stays private: comments (in the bridge's `comment()`), the issues it creates and edits, pull requests, and the commit messages it makes (they may be pushed). The notifications it POSTs to a webhook (`src/notify/webhook.ts`) go through it too, and `scripts/webhook.sh` does the same in bash (`webhook_tilde`) for what the scripts send. Before publishing, it also masks the values the variables of the repo the text is about have now, and what its secret files hold (`repoSecretValues`) (`maskSecrets`, through `redactForGitHub`'s `secrets`): in the bridge, `publishable` with the Run, scout, iteration or repo the text is about; a webhook notification about no Run masks every registered repo's. Mask before cutting a text short, or part of a value is left. Store the original text: the dashboard and logs keep the full paths.
-- Anybody can write on a public repo. Text read from GitHub or GitLab (issues, comments, reviews) goes into an agent's prompt only when its author is trusted. Two places decide it together: the code host's client says whether the platform counts the author among the people who can change the repo (`trusted` on `HostAuthored`; the GitHub client, `githubAuthor` in `src/github/client.ts`, counts the repo's owner, members and collaborators; the GitLab client, `gitlabAuthor` in `src/gitlab/client.ts`, counts members of the project from Developer up, inherited from its groups too), and `isTrusted` (`src/github/issues.ts`) adds only the account the Master acts as on that platform (`github.account` / `gitlab.account`, else the account gh or glab is logged in as). A Run from an issue by anyone else waits for a human to confirm its goal (`untrusted_issue`).
-- Agents and the commands run on their work (setup and verify commands) get no GitHub or GitLab credentials (neither gh's nor glab's login, nor a token in the environment), so they cannot read untrusted comments themselves or act as the accounts logged in on the machine. Start them only with `prepareAgentEnv` (`src/adapters/process.ts`), the one place that defines their environment; the Master's own gh, glab and git calls keep the credentials. A repo's environment variables (`src/config/repo-env.ts`) are merged in there too, reserved names (`isReservedEnvName`) skipped, and the isolation is applied after them, so that no repo variable can undo it. In the engine, a Run's commands and service (`runEnv`) and the agents of its agent, review and acceptance stages (`execute`'s `repoEnv`) get the variables; assessments, plans and the scout go without. A command or service given them gets their values as `secrets` too (`runCommand` / `startService`), masked (`maskSecrets`, `secretStream` in `src/github/redact.ts`) before its output is logged or returned to be stored. So is every agent of a Run, whatever its environment (the secret files are in the worktree it reads): its raw log (`StartInput.secrets`), its events and its result (`maskAgentResult`) are masked in `execute` before anything is kept or used. A repo's secret files (same module) are written into worktrees only with `writeRepoFiles` (`src/workspace/git.ts`), and a commit in a worktree that has them passes their paths to `commitAll` (the engine's `keptOutPaths`) so they never go in; in the engine, reset only through `resetWorkdir` / `restoreWorkdir`, which write them back. The agents of a repo that registered an image get `ares1-run` (`src/verify/run-script.ts`) first in PATH through `prepareAgentEnv`'s `binDir`, in the engine only in `execute` with `repoEnv`; the script and its env-file live outside the worktree and hold names, never a value: docker reads the values from the agent's environment.
+- Every text the Master publishes on GitHub, GitLab or Gitea goes through `redactForGitHub` (`src/github/redact.ts`), which turns paths under the user's home directory into `~` so the system user name stays private: comments (in the bridge's `comment()`), the issues it creates and edits, pull requests, and the commit messages it makes (they may be pushed). The notifications it POSTs to a webhook (`src/notify/webhook.ts`) go through it too, and `scripts/webhook.sh` does the same in bash (`webhook_tilde`) for what the scripts send. Before publishing, it also masks the values the variables of the repo the text is about have now, and what its secret files hold (`repoSecretValues`) (`maskSecrets`, through `redactForGitHub`'s `secrets`): in the bridge, `publishable` with the Run, scout, iteration or repo the text is about; a webhook notification about no Run masks every registered repo's. Mask before cutting a text short, or part of a value is left. Store the original text: the dashboard and logs keep the full paths.
+- Anybody can write on a public repo. Text read from GitHub, GitLab or Gitea (issues, comments, reviews) goes into an agent's prompt only when its author is trusted. Two places decide it together: the code host's client says whether the platform counts the author among the people who can change the repo (`trusted` on `HostAuthored`; the GitHub client, `githubAuthor` in `src/github/client.ts`, counts the repo's owner, members and collaborators; the GitLab client, `gitlabAuthor` in `src/gitlab/client.ts`, counts members of the project from Developer up, inherited from its groups too; the Gitea client, `giteaAuthor` in `src/gitea/client.ts`, counts the repo's owner and those whose permission on the repo is write, admin or owner, as `/repos/{owner}/{repo}/collaborators/{user}/permission` gives it), and `isTrusted` (`src/github/issues.ts`) adds only the account the Master acts as on that platform (`github.account` / `gitlab.account` / `gitea.account`, else the account gh or glab is logged in as, or Gitea's token belongs to). A Run from an issue by anyone else waits for a human to confirm its goal (`untrusted_issue`).
+- Agents and the commands run on their work (setup and verify commands) get no GitHub, GitLab or Gitea credentials (neither gh's nor glab's login, nor a token in the environment), so they cannot read untrusted comments themselves or act as the accounts logged in on the machine. Start them only with `prepareAgentEnv` (`src/adapters/process.ts`), the one place that defines their environment; the Master's own gh, glab, Gitea API and git calls keep the credentials. Gitea's token variables (the fixed `GITEA_TOKEN_VARS`, and the one config.yaml's `gitea.token_env` names: `hostTokenEnvNames`, passed as `dropEnv`) never reach that environment, and no repo variable may have their names (`isReservedEnvName` / `repoEnvNameProblem` with the `tokenVars`); the Gitea client puts its token in request headers only, and gives it to git through `GIT_CONFIG_*` variables (`giteaGitEnv`), never in an argument, a remote URL or an error message. A repo's environment variables (`src/config/repo-env.ts`) are merged in there too, reserved names (`isReservedEnvName`) skipped, and the isolation is applied after them, so that no repo variable can undo it. In the engine, a Run's commands and service (`runEnv`) and the agents of its agent, review and acceptance stages (`execute`'s `repoEnv`) get the variables; assessments, plans and the scout go without. A command or service given them gets their values as `secrets` too (`runCommand` / `startService`), masked (`maskSecrets`, `secretStream` in `src/github/redact.ts`) before its output is logged or returned to be stored. So is every agent of a Run, whatever its environment (the secret files are in the worktree it reads): its raw log (`StartInput.secrets`), its events and its result (`maskAgentResult`) are masked in `execute` before anything is kept or used. A repo's secret files (same module) are written into worktrees only with `writeRepoFiles` (`src/workspace/git.ts`), and a commit in a worktree that has them passes their paths to `commitAll` (the engine's `keptOutPaths`) so they never go in; in the engine, reset only through `resetWorkdir` / `restoreWorkdir`, which write them back. The agents of a repo that registered an image get `ares1-run` (`src/verify/run-script.ts`) first in PATH through `prepareAgentEnv`'s `binDir`, in the engine only in `execute` with `repoEnv`; the script and its env-file live outside the worktree and hold names, never a value: docker reads the values from the agent's environment.
 - No natively compiled dependencies (e.g. better-sqlite3): keep `npm install` simple.
 - Dashboard:
   - Import API data types from `src/api/types.ts` and `src/store/types.ts`; don't redefine them in `web/`. These two files hold type declarations only and must not import Node modules.

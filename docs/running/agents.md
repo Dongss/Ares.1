@@ -49,7 +49,7 @@ Master 自己检查本机有没有每个 CLI，不用等第一个 Run 出错才�
 
 - 在系统临时目录建一个空目录（`ares1-agent-trial-*`），CLI 在它里面的 `work` 空目录里运行，原始输出写在旁边；CLI 的 `TMPDIR` 是旁边的 `tmp` 目录，它写的临时文件也留在这里。无论成功、失败、超时还是被结束，跑完都把整个目录删掉（CLI 写在 `TMPDIR` 的临时文件也一起删掉），不在数据目录留任何文件。
 - 提示词按 Master 的语言写，只让它用 `{"ok": true}` 这个 JSON 回答，不读写文件、不执行命令。用这个 Agent 的 `model`、`effort` 和 `args`。
-- 环境和 Agent 平时的一样，由 Master 准备：没有 GitHub、GitLab 凭据（见「Agent 拿不到 GitHub 和 GitLab 凭据」）；试跑不属于任何仓库，所以也没有任何仓库的环境变量和私密文件，PATH 里没有 `ares1-run`。
+- 环境和 Agent 平时的一样，由 Master 准备：没有 GitHub、GitLab、Gitea 凭据（见「Agent 拿不到 GitHub 和 GitLab 凭据」）；试跑不属于任何仓库，所以也没有任何仓库的环境变量和私密文件，PATH 里没有 `ares1-run`。
 - CLI 能以只读方式运行的（claude-code、codex、opencode，见上面的表）以只读方式运行；不能的（cursor-agent、gemini）用 `permission: safe`，不管这个 Agent 自己配的 `permission`。
 - 最多 3 分钟，不看 Agent 的 `timeout_minutes`；到时还没答完就结束它，算作 `timeout`。
 - 「本机装没装这些 CLI」已经查出这个 CLI 没找到或不能执行时，不启动进程，直接返回 `not_installed`，不花钱。还没查完、或者查到了的，照常启动。

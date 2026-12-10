@@ -53,7 +53,7 @@
 
 ### 一个仓库只能有一种需求来源
 
-同一个仓库名只能写在 `github.repos`、`gitlab.repos`、`backlog.repos` 中的一处，否则两边都会侦察、采纳，同一个需求可能做两遍。Master 按 github → gitlab → backlog 的顺序检查：第一处照常工作，后出现的那一处报配置错误、整个不生效，看板「配置」页在它的键下（比如 `config.yaml#backlog.repos.<仓库名>`）写明仓库同时写在哪两处、哪一侧照常工作，想换来源就把它从前一处删掉。手动侦察、看板显示的需求来源也都按第一处。在看板「仓库」页换来源时，Master 会先把仓库从另外两处删掉再写入，不会出现这种情况（见「在看板上设置仓库的需求来源」）。
+同一个仓库名只能写在 `github.repos`、`gitlab.repos`、`gitea.repos`、`backlog.repos` 中的一处，否则几边都会侦察、采纳，同一个需求可能做两遍。Master 按 github → gitlab → gitea → backlog 的顺序检查：第一处照常工作，后出现的那一处报配置错误、整个不生效，看板「配置」页在它的键下（比如 `config.yaml#backlog.repos.<仓库名>`）写明仓库同时写在哪两处、哪一侧照常工作，想换来源就把它从前一处删掉。手动侦察、看板显示的需求来源也都按第一处。在看板「仓库」页换来源时，Master 会先把仓库从其他几处（包括 `gitea.repos`）删掉再写入，不会出现这种情况（见「在看板上设置仓库的需求来源」）。Gitea 的仓库看板上不能设置，见 [「一个仓库只能有一种需求来源」](gitea.md#一个仓库只能有一种需求来源)。
 
 ### 权限
 
@@ -114,16 +114,16 @@
 
 ### 看板
 
-- 「需求」页给 GitHub 和 GitLab 各一节，GitLab 那一节的标题带上 host，各有概况、「立即检查」按钮和仓库卡片；「待审提案」「全部 issue」链接到 GitLab 上的 issue 列表（`https://<host>/<项目路径>/-/issues`），「新建 issue」用描述里的快捷命令带上 `ares1:ready`。没配 `gitlab` 时给出配置示例。
-- 「仓库」页每个仓库写明需求来源：GitHub、GitLab 和它的 host、本地提案池，或者未配置（不会建 Run）。
+- 「需求」页给 GitHub、GitLab 和 Gitea 各一节，GitLab 那一节的标题带上 host，各有概况、「立即检查」按钮和仓库卡片；「待审提案」「全部 issue」链接到 GitLab 上的 issue 列表（`https://<host>/<项目路径>/-/issues`），「新建 issue」用描述里的快捷命令带上 `ares1:ready`。没配 `gitlab` 时给出配置示例。
+- 「仓库」页每个仓库写明需求来源：GitHub、GitLab 和它的 host、Gitea 和它的地址、本地提案池，或者未配置（不会建 Run）。
 - 「配置」页提到 `gitlab.repos`，并列出无效、已停用的配置项，比如 `gitlab.repos.<仓库名>`。
 - 迭代页按平台显示，GitLab 的迭代链到 GitLab 上的迭代 issue，在 GitLab 上采纳、关闭。
 - `deliver: mr` 的仓库：「需求」页仓库卡片的「交付方式」写 MR（没开 `push` 时写明这个仓库停用）；首页和 Run 详情页把等 MR 合并的 Run 标成「等 MR 合并」，写「MR !N」并链接到 MR，面板里写在 GitLab 上合并、要求修改、流水线没通过、冲突和关掉后会怎样；返工期间、事件列表里的各条 MR 事件也都写 MR。Run 是哪个平台的看它的 issue，没有 issue 的 Run（比如合并远端提交的 Run）看仓库的需求来源。
 
 ### GitLab 的 API
 
-- `GET /api/gitlab`：GitLab 一侧的状态，格式和 `GET /api/github` 相同：`platform` 是 `gitlab`，`host` 是 `gitlab.host`（GitHub 的 `platform` 是 `github`，`host` 为 `null`），`enabled` 表示 `config.yaml` 有 `gitlab` 一节，`account` 是 `gitlab.account`，`pollMinutes` 是 `gitlab.poll_minutes`，`lastPollAt`、`lastError` 是这一侧上一轮检查的时间和最近一次失败，`repos` 按 `gitlab.repos` 的顺序列出每个仓库（`issuesRepo` 是 `issues_repo`，`deliver` 是 `push` 或 `mr`，其余字段和 `GET /api/github` 的一样）。
+- `GET /api/gitlab`：GitLab 一侧的状态，格式和 `GET /api/github` 相同：`platform` 是 `gitlab`，`host` 是 `gitlab.host`（GitHub 的 `platform` 是 `github`，`host` 为 `null`），`enabled` 表示 `config.yaml` 有 `gitlab` 一节，`account` 是 `gitlab.account`，`tokenEnv` 为 `null`（只有 Gitea 有，是它的 `gitea.token_env`），`pollMinutes` 是 `gitlab.poll_minutes`，`lastPollAt`、`lastError` 是这一侧上一轮检查的时间和最近一次失败，`repos` 按 `gitlab.repos` 的顺序列出每个仓库（`issuesRepo` 是 `issues_repo`，`deliver` 是 `push` 或 `mr`，其余字段和 `GET /api/github` 的一样）。
 - `POST /api/gitlab/poll`：马上检查一轮 GitLab，不等下一轮；返回检查后的状态，格式同上。
-- `GET /api/config` 的 `repoSources` 按仓库名给出需求来源：`{ source: 'github', issuesRepo, settings }`（`issuesRepo` 没写时为 `null`）、`{ source: 'gitlab', host, issuesRepo, settings }` 或 `{ source: 'backlog', settings }`；同一个仓库名出现在多个来源时取第一个（github → gitlab → backlog），不在其中的仓库没有需求来源。`settings` 是这个仓库在生效来源里的条目，按加载后的值给出（没写的项已经补上默认值），字段名和 `config.yaml` 一样：`template`、`scout`（`{ agent, fallback_agents, auto, interval_minutes, max_proposals }`，`fallback_agents` 没写时为空数组，不侦察时为 `null`）、`auto_accept`（`{ max_risk, max_size, max_per_day }`，`max_per_day` 没写时为 `null`）、`auto_merge`、`max_run_attempts`、`daily_budget_usd`（没写时为 `null`）；github 和 gitlab 的还有 `push`、`deliver`、`watch_ci`，backlog 的还有 `push`、`remote`。看板「仓库」页的设置表单从它预填。条目有错误（比如模板不存在）时也照样给出，错误在 `errors` 里。
+- `GET /api/config` 的 `repoSources` 按仓库名给出需求来源：`{ source: 'github', issuesRepo, settings }`（`issuesRepo` 没写时为 `null`）、`{ source: 'gitlab', host, issuesRepo, settings }`、`{ source: 'gitea', url, issuesRepo, settings }`（见 [「Gitea 的 API」](gitea.md#gitea-的-api)）或 `{ source: 'backlog', settings }`；同一个仓库名出现在多个来源时取第一个（github → gitlab → gitea → backlog），不在其中的仓库没有需求来源。`settings` 是这个仓库在生效来源里的条目，按加载后的值给出（没写的项已经补上默认值），字段名和 `config.yaml` 一样：`template`、`scout`（`{ agent, fallback_agents, auto, interval_minutes, max_proposals }`，`fallback_agents` 没写时为空数组，不侦察时为 `null`）、`auto_accept`（`{ max_risk, max_size, max_per_day }`，`max_per_day` 没写时为 `null`）、`auto_merge`、`max_run_attempts`、`daily_budget_usd`（没写时为 `null`）；github、gitlab 和 gitea 的还有 `push`、`deliver`、`watch_ci`，backlog 的还有 `push`、`remote`。看板「仓库」页的设置表单从它预填。条目有错误（比如模板不存在）时也照样给出，错误在 `errors` 里。
 - `POST /api/scouts`：手动侦察，`gitlab.repos` 里的仓库在 GitLab 上建 issue（见「本地提案池的 API」）。
 - 从 GitLab issue 建的 Run，`issue` 里多一个 `platform: 'gitlab'`，`repo` 是项目路径；`deliver: mr` 的 Run，`pr` 是它的 MR（`{ number, url }`，`number` 是 MR 在项目里的编号，也就是 `!N` 里的 N）。GitLab 的迭代 `source` 是 `gitlab`（GitHub 的是 `github`，本地提案池的是 `local`）。
