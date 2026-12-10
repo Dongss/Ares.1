@@ -1387,15 +1387,14 @@ function proposalsOnHostText(host: string): string {
  * The notification for an event, or null when nobody has to act. Only things that wait for a
  * human: approvals, stuck or failed Runs, proposals the Master may not accept by itself, an
  * iteration blocked by a step that failed or was dropped, failures of the Master's own
- * automation (GitHub, GitLab or Gitea, a git remote of the local backlog, upgrades, a scout that keeps
- * failing), an agent that has not reached its API for long (and once more when it does again),
- * an agent out of quota for long with work waiting for it (and once more when it is back),
- * a target branch that cannot take the new commits on its code host or git remote by itself, a
- * target branch broken by itself (and once more when it is fixed), the requirement to fix it
- * when it waits for a human to accept it, a disk low on room, which only a human can free up
- * (and once more when it has room again), and a source address that keeps giving wrong access
- * tokens.
- * Finished Runs are not announced.
+ * automation (GitHub, GitLab or Gitea, a git remote of the local backlog, upgrades, a scout that
+ * keeps failing), an agent that has not reached its API for long (and once more when it does
+ * again), an agent out of quota for long with work waiting for it (and once more when it is
+ * back), a target branch that cannot take the new commits on its code host or git remote by
+ * itself, a target branch broken by itself (and once more when it is fixed), the requirement to
+ * fix it when it waits for a human to accept it, a disk low on room, which only a human can free
+ * up (and once more when it has room again), and a source address that keeps giving wrong access
+ * tokens. Finished Runs are not announced.
  */
 export function noticeFor(event: EventRow, goal: string | undefined): Notice | null {
   const runId = event.runId;

@@ -416,6 +416,16 @@ export function giteaTokenEnvProblem(name: string): string | null {
   return null;
 }
 
+/**
+ * Whether `repo` is a Gitea repo's "owner/name" (`issues_repo` under `gitea.repos`): two parts of
+ * the characters Gitea allows in names (letters, digits, `_`, `.` and `-`), neither of them `.`
+ * or `..`, which would lead the API's and git's URLs elsewhere. The schema's check, so that
+ * loading config.yaml tells of it, and the Gitea client's before it calls Gitea or git.
+ */
+export function isGiteaRepoPath(repo: string): boolean {
+  return /^[\w.-]+\/[\w.-]+$/.test(repo) && repo.split('/').every((p) => p !== '.' && p !== '..');
+}
+
 /** Characters below the space and DEL: a \0 or a line break has no place in a path. */
 // biome-ignore lint/suspicious/noControlCharactersInRegex: they are what it looks for.
 const CONTROL = /[\u0000-\u001f\u007f]/;

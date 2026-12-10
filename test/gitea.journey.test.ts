@@ -62,6 +62,9 @@ gitea:
       watch_ci: true
       auto_accept:
         max_risk: low
+      # With deliver: pr, auto_merge only drops the approval at the start of the merge stage: the
+      # Run pushes its branch and opens its pull request without waiting for one. Nothing merges
+      # by itself: the pull request is still reviewed and merged by a human on Gitea.
       auto_merge: true
 `;
 

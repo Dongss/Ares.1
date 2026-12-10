@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { z } from 'zod';
+import { isGiteaRepoPath } from '../config/flow.js';
 import { LABELS, labelDefs } from '../github/issues.js';
 import { SECRET_MASK } from '../github/redact.js';
 import {
@@ -55,6 +56,13 @@ const MAX_ISSUES = 100;
 
 /** The most comments on lines of a pull request's changes the client gives: the latest. */
 const MAX_REVIEW_COMMENTS = 100;
+
+/**
+ * The most issues whose comments `listIssues` reads at once. A round of the bridge may read up to
+ * MAX_ISSUES issues' comments, a request (or more) each: one by one they would take as many round
+ * trips in a row, all at once more requests than a small Gitea may want to answer together.
+ */
+const COMMENT_READS_AT_ONCE = 6;
 
 /**
  * How long the client keeps what it learned of a person's permission on a repo. Long enough that a
@@ -122,19 +130,11 @@ export function giteaGitEnv(env: NodeJS.ProcessEnv, url: string, token: string):
 }
 
 /**
- * Whether `repo` is a Gitea repo's "owner/name": of the characters Gitea allows in names, neither
- * part "." or "..", which would lead a URL elsewhere.
- */
-function isRepoPath(repo: string): boolean {
-  return /^[\w.-]+\/[\w.-]+$/.test(repo) && repo.split('/').every((p) => p !== '.' && p !== '..');
-}
-
-/**
- * `repo` split into its owner and name; a GiteaError for anything else, before Gitea or git is
- * called.
+ * `repo` split into its owner and name; a GiteaError for anything that is no "owner/name"
+ * (`isGiteaRepoPath`), before Gitea or git is called.
  */
 function repoParts(repo: string): { owner: string; name: string } {
-  if (!isRepoPath(repo)) {
+  if (!isGiteaRepoPath(repo)) {
     throw new GiteaError(
       t({
         zh: `Gitea 仓库应写作 owner/name：${repo}`,
@@ -150,6 +150,35 @@ function repoParts(repo: string): { owner: string; name: string } {
 function repoApi(repo: string): string {
   const { owner, name } = repoParts(repo);
   return `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
+}
+
+/**
+ * `fn` of each of `items`, at most `limit` of them under way at a time, the results in the order
+ * of `items`. The first failure is the whole one's: what is under way then is let finish, and
+ * nothing new starts.
+ */
+async function mapLimited<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results: R[] = [];
+  let next = 0;
+  let failed = false;
+  const worker = async (): Promise<void> => {
+    while (!failed && next < items.length) {
+      const i = next++;
+      try {
+        results[i] = await fn(items[i] as T);
+      } catch (err) {
+        failed = true;
+        throw err;
+      }
+    }
+  };
+  const workers = Math.max(1, Math.min(limit, items.length));
+  await Promise.all(Array.from({ length: workers }, worker));
+  return results;
 }
 
 /** A GiteaError for a force push of a branch `forcePushable` does not allow. */
@@ -200,7 +229,7 @@ function remoteRepoPath(remote: string, basePath: string): string | null {
     segments = segments.slice(base.length);
   }
   const repo = segments.join('/');
-  return isRepoPath(repo) ? repo : null;
+  return isGiteaRepoPath(repo) ? repo : null;
 }
 
 /** A remote URL without the user and password it may carry, to show in an error. */
@@ -301,7 +330,11 @@ export interface GiteaCommitAt {
 /**
  * The run and the job of Gitea Actions a status's link (`link`, made whole) leads to: a page of
  * the repo `at.repo` on the same Gitea, `<url>/<owner>/<name>/actions/runs/<run>/jobs/<job>`.
- * null for any other link, another CI service's included.
+ * null for any other link, another CI service's included. A known limit: an older Gitea writes the
+ * run's index and the job's place in it there rather than their ids, so the job `checkLogTail`
+ * reads by that number is seldom the check's, and the check gets no log. Looking the job up by its
+ * name among the run's jobs instead is left out on purpose: another endpoint that differs between
+ * versions, for a log the check's link leads to all the same.
  */
 function actionsJobOf(link: string | null, at: GiteaCommitAt): { run: string; job: string } | null {
   const url = link === null ? null : URL.parse(link);
@@ -466,6 +499,8 @@ const RawReview = z.object({
   commit_id: z.string().nullish(),
   submitted_at: z.string().nullish(),
   dismissed: z.boolean().nullish(),
+  /** How many comments on lines of the changes it has; absent where a Gitea does not say. */
+  comments_count: z.number().int().nullish(),
 });
 type RawReview = z.infer<typeof RawReview>;
 
@@ -849,9 +884,10 @@ export class GiteaClient implements CodeHost {
     raws: readonly RawIssue[],
     comments: boolean,
   ): Promise<HostIssue[]> {
-    // One at a time: there are at most 100 issues.
-    const found: RawComment[][] = [];
-    for (const raw of raws) found.push(comments ? await this.comments(repo, raw.number) : []);
+    // A few issues at a time (COMMENT_READS_AT_ONCE), each issue's pages in turn.
+    const found: RawComment[][] = comments
+      ? await mapLimited(raws, COMMENT_READS_AT_ONCE, (raw) => this.comments(repo, raw.number))
+      : raws.map(() => []);
     const authors = await this.authors(repo, [
       ...raws.map((r) => r.user),
       ...found.flat().map((c) => c.user),
@@ -1098,11 +1134,11 @@ export class GiteaClient implements CodeHost {
   }
 
   /**
-   * The pull request with its reviews, oldest first, and while it is open the comments of its
-   * reviews on lines of its changes and its checks: the commit statuses of its head commit
-   * (`commitChecks`), as Gitea shows them on the pull request. Reviews asked for and not given,
-   * and of states the client does not know, are left out. The verdict is the client's own
-   * (`giteaReviewVerdict`): Gitea gives none.
+   * The pull request with its reviews, oldest first, and while it is open the comments on lines of
+   * its changes of its reviews submitted and not dismissed, and its checks: the commit statuses of
+   * its head commit (`commitChecks`), as Gitea shows them on the pull request. Reviews asked for
+   * and not given, and of states the client does not know, are left out. The verdict is the
+   * client's own (`giteaReviewVerdict`): Gitea gives none.
    */
   async getChangeRequest(repo: string, number: number): Promise<ChangeRequestStatus> {
     const path = `${repoApi(repo)}/pulls/${number}`;
@@ -1115,11 +1151,15 @@ export class GiteaClient implements CodeHost {
         return state ? [{ raw: r, state }] : [];
       })
       .sort((a, b) => a.raw.id - b.raw.id);
-    // What was said on the lines matters only while the work may still change. A pending review
-    // is not submitted: nobody else sees what it says yet.
-    const submitted = kept.filter((r) => r.state !== 'pending').map((r) => r.raw.id);
+    // What was said on the lines matters only while the work may still change, and only in the
+    // reviews that stand: a pending review is not submitted (nobody else sees what it says yet),
+    // and a dismissed one was set aside by somebody who may, so what it asked of the work is no
+    // longer asked; its comments would otherwise reach the coding agent as feedback to rework by.
+    const standing = kept
+      .filter((r) => r.state !== 'pending' && r.state !== 'dismissed')
+      .map((r) => r.raw);
     const open = pr.state === 'open';
-    const comments = open ? await this.reviewComments(path, submitted) : [];
+    const comments = open ? await this.reviewComments(path, standing) : [];
     const checks = open ? await this.commitChecks(repo, raw.head.sha) : [];
     // Everybody the pull request involves, asked about together.
     const authors = await this.authors(repo, [
@@ -1151,17 +1191,22 @@ export class GiteaClient implements CodeHost {
   }
 
   /**
-   * The comments on lines of the pull request's changes (at `path`) of the reviews `reviewIds`:
-   * the latest (up to MAX_REVIEW_COMMENTS), oldest first. Gitea gives them review by review, each
-   * review's all at once.
+   * The comments on lines of the pull request's changes (at `path`) of the `reviews`: the latest
+   * (up to MAX_REVIEW_COMMENTS), oldest first. Gitea gives them review by review, each review's
+   * all at once, a request each: the reviews are read from the newest back until that many
+   * comments are found, and one that says it has none (`comments_count`) is not asked.
    */
   private async reviewComments(
     path: string,
-    reviewIds: readonly number[],
+    reviews: readonly RawReview[],
   ): Promise<RawReviewComment[]> {
     const all: RawReviewComment[] = [];
-    for (const id of reviewIds) {
-      all.push(...(await this.read(`${path}/reviews/${id}/comments`, z.array(RawReviewComment))));
+    const newestFirst = [...reviews].sort((a, b) => b.id - a.id);
+    for (const review of newestFirst) {
+      if (all.length >= MAX_REVIEW_COMMENTS) break;
+      if (review.comments_count === 0) continue;
+      const api = `${path}/reviews/${review.id}/comments`;
+      all.push(...(await this.read(api, z.array(RawReviewComment))));
     }
     return all.sort((a, b) => a.id - b.id).slice(-MAX_REVIEW_COMMENTS);
   }
@@ -1225,6 +1270,12 @@ export class GiteaClient implements CodeHost {
       const { text } = await this.request('GET', `${api}/logs`);
       return logTail(text.replace(LOG_TIMESTAMP, ''));
     } catch {
+      // Best effort, and quietly. Which of these endpoints a Gitea or a Forgejo has, and what the
+      // numbers in its links to jobs are, differ between versions, so a failure here is mostly a
+      // server that cannot give the log this way rather than a fault anybody could fix, and
+      // thrown it would be warned of on every Gitea of such a version. The requirement to fix the
+      // branch gives the check's link either way; the client keeps no log of its own to note the
+      // reason in.
       return null;
     }
   }

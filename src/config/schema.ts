@@ -7,6 +7,7 @@ import {
   AGENT_PERMISSIONS,
   giteaTokenEnvProblem,
   gitRemoteNameProblem,
+  isGiteaRepoPath,
   PROPOSAL_SIZES,
   REPO_SOURCE_DEFAULTS,
   RISKS,
@@ -214,10 +215,15 @@ export type GitLabConfig = z.infer<typeof GitLabSchema>;
  */
 export const GiteaRepoSchema = z.strictObject({
   /**
-   * "owner/name", as in the repo's link. Required: nothing resolves it from the repo's remotes.
+   * "owner/name", as in the repo's link (`isGiteaRepoPath`). Required: nothing resolves it from
+   * the repo's remotes.
    */
-  issues_repo: z.string().regex(/^[\w.-]+\/[\w.-]+$/, {
-    error: () => t({ zh: '格式应为 owner/name', en: 'should be owner/name' }),
+  issues_repo: z.string().refine(isGiteaRepoPath, {
+    error: () =>
+      t({
+        zh: '格式应为 owner/name，两段都不能是 . 或 ..',
+        en: 'should be owner/name, neither part . or ..',
+      }),
   }),
   ...ProposalSourceSchema.shape,
   /** Push the target branch to the Gitea repo after each merge. */

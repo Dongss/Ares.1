@@ -555,6 +555,67 @@ describe('GiteaClient issues', () => {
     expect(first.at(-1)?.body).toBe('Comment 120');
   });
 
+  it('listIssues reads the comments of a few issues at a time, keeping their order', async () => {
+    const numbers = Array.from({ length: 10 }, (_, i) => 10 - i);
+    const routes = (failing?: number): Route[] => [
+      {
+        path: `${API}/issues?state=open&type=issues&page=1&limit=20`,
+        total: numbers.length,
+        json: numbers.map((n) => rawIssue(n)),
+      },
+      ...numbers.map((n) =>
+        n === failing
+          ? { path: `${API}/issues/${n}/comments?page=1&limit=50`, status: 500, text: 'oops' }
+          : {
+              path: `${API}/issues/${n}/comments?page=1&limit=50`,
+              total: 1,
+              json: [rawComment(n * 10)],
+            },
+      ),
+    ];
+    // Answers take a while, so that reads overlap as they would over the network; the failing
+    // one's comes at once.
+    const slow = (failing?: number) => {
+      const gitea = fakeGitea(routes(failing));
+      const seen = { underWay: 0, most: 0 };
+      const fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
+        seen.underWay++;
+        seen.most = Math.max(seen.most, seen.underWay);
+        try {
+          if (!String(input).includes(`/issues/${failing}/`)) {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+          }
+          return await gitea.fetch(input, init);
+        } finally {
+          seen.underWay--;
+        }
+      }) as typeof fetch;
+      const cli = new GiteaClient({ url: BASE, tokenEnv: 'GITEA_TOKEN', fetch: fetchFn });
+      return { cli, seen, sent: gitea.sent };
+    };
+
+    const { cli, seen } = slow();
+    const issues = await cli.listIssues(REPO, { state: 'open', limit: 20, comments: true });
+    expect(issues.map((i) => [i.number, i.comments.map((c) => c.body)])).toEqual(
+      numbers.map((n) => [n, [`Comment ${n * 10}`]]),
+    );
+    // Not one by one, nor all ten at once.
+    expect(seen.most).toBeGreaterThan(1);
+    expect(seen.most).toBeLessThanOrEqual(6);
+
+    // One issue's comments that cannot be read fail the whole, as one by one they did, and no
+    // other issue's are asked for after that.
+    const failing = slow(10);
+    const err = await giteaError(
+      failing.cli.listIssues(REPO, { state: 'open', limit: 20, comments: true }),
+    );
+    expect(err.status).toBe(500);
+    // The reads under way then are let finish.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(failing.sent.length).toBeGreaterThan(2);
+    expect(failing.sent.length).toBeLessThan(1 + numbers.length);
+  });
+
   it('getIssue tells closed as not planned by ares1:not-planned, any other closed as completed', async () => {
     const { cli } = client([
       {
@@ -1012,10 +1073,10 @@ describe('GiteaClient pull requests', () => {
       ...pullRoutes(rawPull(7, { mergeable: false, head: prBranch('ares1/run-7', 'abc123') })),
       ...pullRoutes(
         rawPull(8, { state: 'closed', merged: true, mergeable: false, merge_commit_sha: 'm8' }),
-        [rawReview(1, 'acme', 'APPROVED')],
+        [rawReview(1, 'acme', 'APPROVED', { comments_count: 1 })],
       ),
       ...pullRoutes(rawPull(9, { state: 'closed', merge_commit_sha: 'x9' }), [
-        rawReview(2, 'acme', 'COMMENT'),
+        rawReview(2, 'acme', 'COMMENT', { comments_count: 1 }),
       ]),
     ]);
 
@@ -1112,18 +1173,22 @@ describe('GiteaClient pull requests', () => {
   });
 
   it('getChangeRequest maps the states of reviews, oldest first, leaving out reviews asked for', async () => {
+    // Each with a line comment, as Gitea says, so that which are asked for shows.
     const { cli, sent } = client([
-      ...pullRoutes(rawPull(7), [
-        rawReview(5, 'writer', 'APPROVED', { commit_id: 'head-7' }),
-        rawReview(2, 'acme', 'REQUEST_CHANGES', { commit_id: 'head-7', body: 'Please rename' }),
-        rawReview(3, 'reader', 'COMMENT', { commit_id: '', body: null }),
-        rawReview(4, 'admin-user', 'REQUEST_CHANGES', { dismissed: true }),
-        rawReview(6, 'writer', 'PENDING', { commit_id: 'head-7' }),
-        rawReview(7, null, 'REQUEST_REVIEW'),
-        rawReview(8, 'reader', 'REQUEST_REVIEW'),
-        rawReview(9, 'reader', 'SOMETHING_NEW'),
-      ]),
-      ...noReviewComments(2, 3, 4, 5),
+      ...pullRoutes(
+        rawPull(7),
+        [
+          rawReview(5, 'writer', 'APPROVED', { commit_id: 'head-7' }),
+          rawReview(2, 'acme', 'REQUEST_CHANGES', { commit_id: 'head-7', body: 'Please rename' }),
+          rawReview(3, 'reader', 'COMMENT', { commit_id: '', body: null }),
+          rawReview(4, 'admin-user', 'REQUEST_CHANGES', { dismissed: true }),
+          rawReview(6, 'writer', 'PENDING', { commit_id: 'head-7' }),
+          rawReview(7, null, 'REQUEST_REVIEW'),
+          rawReview(8, 'reader', 'REQUEST_REVIEW'),
+          rawReview(9, 'reader', 'SOMETHING_NEW'),
+        ].map((r) => ({ ...r, comments_count: 1 })),
+      ),
+      ...noReviewComments(2, 3, 5),
       permission('writer', 'write'),
       permission('reader', 'read'),
       permission('admin-user', 'admin'),
@@ -1179,21 +1244,24 @@ describe('GiteaClient pull requests', () => {
     ]);
     // The owner still asks for changes; the admin's request was dismissed.
     expect(pr.reviewVerdict).toBe('changes_requested');
-    // The line comments of the submitted reviews were read, not of the pending one.
+    // The line comments of the reviews that stand were read, the newest first: not of the pending
+    // one, nor of the dismissed one.
     expect(sent.filter((s) => s.path.endsWith('/comments')).map((s) => s.path)).toEqual([
-      `${API}/pulls/7/reviews/2/comments`,
-      `${API}/pulls/7/reviews/3/comments`,
-      `${API}/pulls/7/reviews/4/comments`,
       `${API}/pulls/7/reviews/5/comments`,
+      `${API}/pulls/7/reviews/3/comments`,
+      `${API}/pulls/7/reviews/2/comments`,
     ]);
   });
 
   it('getChangeRequest reads the line comments of each submitted review, oldest first', async () => {
     const { cli, sent } = client([
       ...pullRoutes(rawPull(7), [
-        rawReview(11, 'writer', 'COMMENT'),
-        rawReview(12, 'reader', 'REQUEST_CHANGES'),
-        rawReview(13, 'writer', 'PENDING'),
+        rawReview(11, 'writer', 'COMMENT', { comments_count: 2 }),
+        // A Gitea that does not say how many comments a review has: it is asked all the same.
+        rawReview(12, 'reader', 'REQUEST_CHANGES', { comments_count: undefined }),
+        rawReview(13, 'writer', 'PENDING', { comments_count: 1 }),
+        // One that has none is not asked.
+        rawReview(14, 'reader', 'APPROVED'),
       ]),
       {
         path: `${API}/pulls/7/reviews/11/comments`,
@@ -1245,22 +1313,24 @@ describe('GiteaClient pull requests', () => {
       },
     ]);
     expect(sent.some((s) => s.path.includes('/reviews/13/'))).toBe(false);
+    expect(sent.some((s) => s.path.includes('/reviews/14/'))).toBe(false);
   });
 
-  it('getChangeRequest gives the latest 100 line comments', async () => {
+  it('getChangeRequest gives the latest 100 line comments, reading no older review than it needs', async () => {
     const ids = (from: number, to: number) =>
       Array.from({ length: to - from + 1 }, (_, i) => from + i);
-    const { cli } = client([
+    const { cli, sent } = client([
       ...pullRoutes(rawPull(7), [
-        rawReview(1, 'writer', 'COMMENT'),
-        rawReview(2, 'writer', 'COMMENT'),
+        rawReview(1, 'writer', 'COMMENT', { comments_count: 3 }),
+        rawReview(2, 'writer', 'COMMENT', { comments_count: 60 }),
+        rawReview(3, 'writer', 'COMMENT', { comments_count: 45 }),
       ]),
       {
-        path: `${API}/pulls/7/reviews/1/comments`,
+        path: `${API}/pulls/7/reviews/2/comments`,
         json: ids(1, 60).map((id) => rawReviewComment(id, 'writer')),
       },
       {
-        path: `${API}/pulls/7/reviews/2/comments`,
+        path: `${API}/pulls/7/reviews/3/comments`,
         json: ids(61, 105)
           .reverse()
           .map((id) => rawReviewComment(id, 'writer')),
@@ -1270,20 +1340,54 @@ describe('GiteaClient pull requests', () => {
 
     const comments = (await cli.getChangeRequest(REPO, 7)).reviewComments;
     expect(comments.map((c) => c.line)).toEqual(ids(6, 105));
+    // The two newest reviews gave 100 comments already: the oldest was never asked.
+    expect(sent.filter((s) => s.path.endsWith('/comments')).map((s) => s.path)).toEqual([
+      `${API}/pulls/7/reviews/3/comments`,
+      `${API}/pulls/7/reviews/2/comments`,
+    ]);
+  });
+
+  it("getChangeRequest leaves a dismissed review's line comments out of what the rework goes by", async () => {
+    const { cli, sent } = client([
+      ...pullRoutes(rawPull(7), [
+        rawReview(1, 'admin-user', 'REQUEST_CHANGES', { dismissed: true, comments_count: 1 }),
+        rawReview(2, 'writer', 'REQUEST_CHANGES', { commit_id: 'head-7', comments_count: 1 }),
+      ]),
+      {
+        path: `${API}/pulls/7/reviews/1/comments`,
+        json: [rawReviewComment(41, 'admin-user', { body: 'Drop this file' })],
+      },
+      {
+        path: `${API}/pulls/7/reviews/2/comments`,
+        json: [rawReviewComment(42, 'writer', { body: 'Rename this' })],
+      },
+      permission('admin-user', 'admin'),
+      permission('writer', 'write'),
+    ]);
+
+    const pr = await cli.getChangeRequest(REPO, 7);
+    // The dismissed review is still listed, as dismissed, and counts for no stance.
+    expect(pr.reviews.map((r) => [r.author, r.state])).toEqual([
+      ['admin-user', 'dismissed'],
+      ['writer', 'changes_requested'],
+    ]);
+    expect(pr.reviewVerdict).toBe('changes_requested');
+    // Only what the standing review said on the lines is given, for the coding agent to go by.
+    expect(pr.reviewComments.map((c) => [c.author, c.body])).toEqual([['writer', 'Rename this']]);
+    expect(sent.some((s) => s.path.includes('/reviews/1/'))).toBe(false);
   });
 
   it('getChangeRequest trusts reviewers by their permission on the repo, asking once for each', async () => {
     const { cli, sent } = client([
       ...pullRoutes(rawPull(7), [
         rawReview(1, 'acme', 'APPROVED'),
-        rawReview(2, 'writer', 'COMMENT'),
+        rawReview(2, 'writer', 'COMMENT', { comments_count: 2 }),
         rawReview(3, 'admin-user', 'APPROVED'),
         rawReview(4, 'reader', 'REQUEST_CHANGES'),
         rawReview(5, 'nobody', 'REQUEST_CHANGES'),
         rawReview(6, 'gone', 'REQUEST_CHANGES'),
         rawReview(7, 'Ghost', 'REQUEST_CHANGES', { user: user('Ghost', -1) }),
       ]),
-      ...noReviewComments(1, 3, 4, 5, 6, 7),
       {
         path: `${API}/pulls/7/reviews/2/comments`,
         json: [rawReviewComment(30, 'writer'), rawReviewComment(31, 'nobody')],

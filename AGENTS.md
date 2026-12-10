@@ -323,7 +323,8 @@ test/
     (`repoFilePathProblem` / `repoFilePathsClash`), which the API, the agents' environment and the
     dashboard's forms all go by, the token variables config.yaml has the Master read a code host's
     token from, which never reach agents and commands (`hostTokenEnvNames`: Gitea's `token_env`),
-    which names that `token_env` may have (`giteaTokenEnvProblem`), whether a
+    which names that `token_env` may have (`giteaTokenEnvProblem`), which "owner/name" a Gitea
+    repo's `issues_repo` may be, for the schema and the Gitea client (`isGiteaRepoPath`), whether a
     repo delivers through pull
     requests (`deliversByPr` / `repoDeliversByPr`: GitHub repos with `deliver: pr`, GitLab repos
     with `deliver: mr`, their merge requests, Gitea repos with `deliver: pr`) and what the texts

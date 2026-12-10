@@ -47,6 +47,7 @@ import {
   humanAskedToTry,
   ITERATION_OPEN_STATUSES,
   isAutoAcceptable,
+  isGiteaRepoPath,
   issueRunOverrides,
   iterationKind,
   iterationProgress,
@@ -2126,19 +2127,42 @@ backlog:
       for (const path of ['acme/app', 'my-org/my.repo_1']) {
         expect(GiteaRepoSchema.parse({ issues_repo: path, template: 'x' }).issues_repo).toBe(path);
       }
-      for (const bad of ['app', '', '/app', 'acme/', 'acme/sub/app', 'https://codeberg.org/a/b']) {
-        const parsed = GiteaRepoSchema.safeParse({ issues_repo: bad, template: 'x' });
+      const bad = [
+        'app',
+        '',
+        '/app',
+        'acme/',
+        'acme/sub/app',
+        'https://codeberg.org/a/b',
+        // Of the characters names have, but leading the client's URLs elsewhere: refused when
+        // config.yaml loads, not only once the client is called.
+        '../x',
+        './name',
+        'acme/..',
+        'acme/.',
+      ];
+      for (const path of bad) {
+        const parsed = GiteaRepoSchema.safeParse({ issues_repo: path, template: 'x' });
         expect(
           parsed.error?.issues.map((i) => i.message),
-          bad,
-        ).toEqual(['格式应为 owner/name']);
+          path,
+        ).toEqual(['格式应为 owner/name，两段都不能是 . 或 ..']);
+        expect(isGiteaRepoPath(path), path).toBe(false);
+      }
+      // Dots inside a name are fine, as Gitea has them.
+      for (const path of ['a.b/c', '.github/x', 'acme/..hidden', 'acme/v1.0']) {
+        expect(isGiteaRepoPath(path), path).toBe(true);
+        expect(GiteaRepoSchema.safeParse({ issues_repo: path, template: 'x' }).success).toBe(true);
       }
       const section = (repo: string) =>
         `gitea:\n  url: https://codeberg.org\n  repos:\n    app: ${repo}\n`;
       // Nothing resolves it from the remotes, as gh does for GitHub.
       expect(loadError(section('{ template: self-dev }'))).toContain('gitea.repos.app.issues_repo');
       expect(loadError(section('{ issues_repo: app, template: x }'))).toContain(
-        'gitea.repos.app.issues_repo: 格式应为 owner/name',
+        'gitea.repos.app.issues_repo: 格式应为 owner/name，两段都不能是 . 或 ..',
+      );
+      expect(loadError(section('{ issues_repo: ../x, template: x }'))).toContain(
+        'gitea.repos.app.issues_repo: 格式应为 owner/name，两段都不能是 . 或 ..',
       );
     });
 
@@ -2302,7 +2326,9 @@ backlog:
         expect(messages[3]).toContain(
           'gitea.token_env: should be an environment variable name: letters, digits and _, not starting with a digit',
         );
-        expect(messages[4]).toContain('gitea.repos.app.issues_repo: should be owner/name');
+        expect(messages[4]).toContain(
+          'gitea.repos.app.issues_repo: should be owner/name, neither part . or ..',
+        );
         for (const text of [...Object.values(cfg.errors).flat(), ...messages]) {
           expect(text).not.toMatch(/[一-鿿]/);
         }

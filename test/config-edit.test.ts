@@ -672,7 +672,10 @@ describe('RepoSourceInputSchema', () => {
     );
     // issues_repo is required, as owner/name.
     expect(refused({ platform: 'gitea', template: 'a' })).toBe(true);
-    expect(issue({ issues_repo: 'group/sub/app' })?.message).toBe('格式应为 owner/name');
+    expect(issue({ issues_repo: 'group/sub/app' })?.message).toBe(
+      '格式应为 owner/name，两段都不能是 . 或 ..',
+    );
+    expect(issue({ issues_repo: '../app' })?.path).toEqual(['issues_repo']);
   });
 
   it('refuses the fields a platform does not have', () => {

@@ -113,10 +113,11 @@ export type GiteaSection = Pick<GitHubStatus, 'enabled' | 'host' | 'tokenEnv'>;
 /**
  * Whether config.yaml is known to have no gitea section (`gitea`, from GET /api/gitea; undefined
  * while it is not known): a repo of `gitea.repos` needs the Gitea's address, which the form does
- * not set, so the Master would refuse it.
+ * not set, so the Master would refuse it. A section always has its address (`gitea.url` is
+ * required), so `enabled` alone tells.
  */
 export function giteaSectionMissing(gitea: GiteaSection | undefined): boolean {
-  return gitea !== undefined && (!gitea.enabled || !gitea.host);
+  return gitea !== undefined && !gitea.enabled;
 }
 
 /**
