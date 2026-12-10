@@ -11,7 +11,11 @@ import {
   type HostCheck,
   type HostComment,
   type HostIssue,
+  type HostReview,
+  type HostReviewComment,
   type LabelDef,
+  type ReviewState,
+  type ReviewVerdict,
 } from '../host/code-host.js';
 import { t } from '../i18n.js';
 
@@ -47,6 +51,9 @@ const MAX_COMMENTS = 100;
 
 /** The most issues `listIssues` gives, whatever the limit asked for. */
 const MAX_ISSUES = 100;
+
+/** The most comments on lines of a pull request's changes the client gives: the latest. */
+const MAX_REVIEW_COMMENTS = 100;
 
 /**
  * How long the client keeps what it learned of a person's permission on a repo. Long enough that a
@@ -150,16 +157,6 @@ function forceRefused(branch: string): GiteaError {
     t({
       zh: `只能强制推送 ares1/ 开头的 Run 分支，不能强制推送 ${branch}`,
       en: `Only a Run's branch (ares1/...) may be force-pushed, not ${branch}`,
-    }),
-  );
-}
-
-/** A GiteaError for what the client does not do on Gitea yet: pull requests. */
-function pullRequestsUnsupported(): GiteaError {
-  return new GiteaError(
-    t({
-      zh: 'Gitea 上的 PR 尚未支持：Gitea 仓库只能用 deliver: push',
-      en: 'Pull requests on Gitea are not supported yet: a Gitea repo can only use deliver: push',
     }),
   );
 }
@@ -303,6 +300,129 @@ function fromRawIssue(raw: RawIssue, authors: Authors, comments: HostComment[]):
   };
 }
 
+/** A pull request as Gitea returns it. */
+const RawPull = z.object({
+  number: z.number().int().positive(),
+  html_url: z.string().min(1),
+  title: z.string(),
+  /** A merged one is closed, with `merged`. */
+  state: z.enum(['open', 'closed']),
+  merged: z.boolean().nullish(),
+  mergeable: z.boolean().nullish(),
+  merge_commit_sha: z.string().nullish(),
+  head: z.object({
+    ref: z.string(),
+    sha: z.string(),
+    /** The repo the branch is of: the repo itself, or a fork; absent once that is deleted. */
+    repo: z.object({ full_name: z.string() }).nullish(),
+  }),
+  base: z.object({ ref: z.string() }),
+});
+type RawPull = z.infer<typeof RawPull>;
+
+/**
+ * What a pull request's title starts with, whatever the case, to be a work in progress on Gitea,
+ * as Gitea is set by default (`[repository.pull-request] WORK_IN_PROGRESS_PREFIXES`).
+ */
+const WIP_PREFIXES: readonly string[] = ['WIP:', '[WIP]'];
+
+function isWorkInProgress(title: string): boolean {
+  const upper = title.toUpperCase();
+  return WIP_PREFIXES.some((prefix) => upper.startsWith(prefix));
+}
+
+/**
+ * The pull request as the Master needs it. Only an open one's `mergeable` counts. Gitea says it is
+ * false not only for a conflict with its base but also while it is still checking for one (or
+ * failed to), which cannot be told apart from a conflict here, and for a work in progress (a title
+ * with a WIP prefix), which can: that one is taken for not known.
+ */
+function fromRawPull(raw: RawPull): ChangeRequest {
+  const merged = raw.merged === true;
+  const state = merged ? 'merged' : raw.state;
+  return {
+    number: raw.number,
+    url: raw.html_url,
+    state,
+    mergeable: state === 'open' && !isWorkInProgress(raw.title) ? (raw.mergeable ?? null) : null,
+    mergeCommit: merged ? raw.merge_commit_sha || null : null,
+    headRefName: raw.head.ref,
+    baseRefName: raw.base.ref,
+  };
+}
+
+/** Whether the pull request is open from `head`, a branch of `repo` itself: not a fork's. */
+function openFromBranch(raw: RawPull, repo: string, head: string): boolean {
+  return (
+    raw.state === 'open' &&
+    raw.merged !== true &&
+    raw.head.ref === head &&
+    raw.head.repo?.full_name.toLowerCase() === repo.toLowerCase()
+  );
+}
+
+/** A review of a pull request as Gitea returns it. */
+const RawReview = z.object({
+  id: z.number().int(),
+  /** Absent for a review asked of a team. */
+  user: RawUser,
+  /** APPROVED, REQUEST_CHANGES, COMMENT, PENDING, or REQUEST_REVIEW (a review asked for). */
+  state: z.string(),
+  body: z.string().nullish(),
+  commit_id: z.string().nullish(),
+  submitted_at: z.string().nullish(),
+  dismissed: z.boolean().nullish(),
+});
+type RawReview = z.infer<typeof RawReview>;
+
+/** Gitea's states of a review given (or being written), by the neutral state they mean. */
+const REVIEW_STATES: ReadonlyMap<string, ReviewState> = new Map([
+  ['APPROVED', 'approved'],
+  ['REQUEST_CHANGES', 'changes_requested'],
+  ['COMMENT', 'commented'],
+  ['PENDING', 'pending'],
+]);
+
+/**
+ * The neutral state of a review, whatever the case: dismissed once somebody set it aside, whatever
+ * it said. null for a review asked for and not given yet (REQUEST_REVIEW) and for any state Gitea
+ * may add later: such reviews are left out.
+ */
+function reviewState(raw: RawReview): ReviewState | null {
+  const state = REVIEW_STATES.get(raw.state.toUpperCase());
+  if (!state) return null;
+  return state !== 'pending' && raw.dismissed === true ? 'dismissed' : state;
+}
+
+/** A comment of a review on a line of a pull request's changes, as Gitea returns it. */
+const RawReviewComment = z.object({
+  id: z.number().int(),
+  body: z.string().nullish(),
+  user: RawUser,
+  path: z.string(),
+  commit_id: z.string().nullish(),
+  /** The line in the new file; 0 for a comment on a line of the old one (a line removed). */
+  position: z.number().int().nullish(),
+});
+type RawReviewComment = z.infer<typeof RawReviewComment>;
+
+/**
+ * Where a pull request stands with its reviews, as Gitea does not say: each reviewer (by login,
+ * whatever the case) counts with their latest review that approves or asks for changes, leaving
+ * out comments, pending reviews and reviews somebody dismissed. changes_requested when any
+ * reviewer's is a request for changes, else approved when any reviewer's is an approval, else null.
+ */
+export function giteaReviewVerdict(reviews: readonly HostReview[]): ReviewVerdict | null {
+  const latest = new Map<string, ReviewState>();
+  for (const review of reviews) {
+    if (review.state !== 'approved' && review.state !== 'changes_requested') continue;
+    latest.set(review.author?.toLowerCase() ?? '', review.state);
+  }
+  const stances = [...latest.values()];
+  if (stances.includes('changes_requested')) return 'changes_requested';
+  return stances.includes('approved') ? 'approved' : null;
+}
+
 type Method = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 
 /** What Gitea answered a request with. */
@@ -331,11 +451,12 @@ export interface GiteaClientOptions {
  * and sent in the Authorization header alone, never in a URL. Every error the client throws has
  * the token's value masked, whatever it carries (Gitea's answer, the network's error, git's
  * stderr). `repo` is "owner/name", and an issue's number is its index, the one in its link. With
- * `account`, the client checks the token is that account's. Authors (of issues and comments) are
- * trusted by their permission on the repo (`giteaAuthor`): its owner always, anybody else by
- * `/repos/{owner}/{repo}/collaborators/{user}/permission`, which only a repo's admins may ask of
- * others (so the account needs admin on the repo), kept a few minutes. Gitea's pull requests and
- * CI are not supported yet: their methods fail with a GiteaError saying so.
+ * `account`, the client checks the token is that account's. Authors (of issues, comments, reviews
+ * and their comments) are trusted by their permission on the repo (`giteaAuthor`): its owner
+ * always, anybody else by `/repos/{owner}/{repo}/collaborators/{user}/permission`, which only a
+ * repo's admins may ask of others (so the account needs admin on the repo), kept a few minutes.
+ * Gitea's CI is not supported yet: its methods fail with a GiteaError saying so, and a pull request
+ * comes without checks, so it is sent back for rework by its reviews and conflicts only.
  */
 export class GiteaClient implements CodeHost {
   private readonly url: string;
@@ -850,23 +971,119 @@ export class GiteaClient implements CodeHost {
     await this.request('PATCH', `${repoApi(repo)}/issues/${number}`, { body: edit.body });
   }
 
-  async findOpenChangeRequest(_repo: string, _head: string): Promise<ChangeRequest | null> {
-    throw pullRequestsUnsupported();
+  /**
+   * Gitea lists pull requests without asking for their head branch, so the open ones are read page
+   * after page until the one from `head` turns up. A fork's branch of the same name is not the
+   * Run's: only one whose head is a branch of the repo itself counts.
+   */
+  async findOpenChangeRequest(repo: string, head: string): Promise<ChangeRequest | null> {
+    const fits = (raw: RawPull) => openFromBranch(raw, repo, head);
+    const pulls = await this.pages(`${repoApi(repo)}/pulls?state=open`, RawPull, (p) => p.number, {
+      enough: (found) => found.some(fits),
+    });
+    const own = pulls.find(fits);
+    return own ? fromRawPull(own) : null;
   }
 
   async createChangeRequest(
-    _repo: string,
-    _request: { head: string; base: string; title: string; body: string },
+    repo: string,
+    request: { head: string; base: string; title: string; body: string },
   ): Promise<{ number: number; url: string }> {
-    throw pullRequestsUnsupported();
+    // Gitea refuses a second open pull request of the branch into the same base: this fails then,
+    // with what Gitea wrote.
+    const created = await this.send(
+      'POST',
+      `${repoApi(repo)}/pulls`,
+      { head: request.head, base: request.base, title: request.title, body: request.body },
+      RawCreated,
+    );
+    return { number: created.number, url: created.html_url };
   }
 
-  async getChangeRequest(_repo: string, _number: number): Promise<ChangeRequestStatus> {
-    throw pullRequestsUnsupported();
+  /**
+   * The pull request with its reviews, oldest first, and while it is open the comments of its
+   * reviews on lines of its changes. Reviews asked for and not given, and of states the client
+   * does not know, are left out. The verdict is the client's own (`giteaReviewVerdict`): Gitea
+   * gives none. No checks: CI on Gitea is not supported yet.
+   */
+  async getChangeRequest(repo: string, number: number): Promise<ChangeRequestStatus> {
+    const path = `${repoApi(repo)}/pulls/${number}`;
+    const raw = await this.read(path, RawPull);
+    const pr = fromRawPull(raw);
+    const found = await this.pages(`${path}/reviews`, RawReview, (r) => r.id);
+    const kept = found
+      .flatMap((r) => {
+        const state = reviewState(r);
+        return state ? [{ raw: r, state }] : [];
+      })
+      .sort((a, b) => a.raw.id - b.raw.id);
+    // What was said on the lines matters only while the work may still change. A pending review
+    // is not submitted: nobody else sees what it says yet.
+    const submitted = kept.filter((r) => r.state !== 'pending').map((r) => r.raw.id);
+    const comments = pr.state === 'open' ? await this.reviewComments(path, submitted) : [];
+    // Everybody the pull request involves, asked about together.
+    const authors = await this.authors(repo, [
+      ...kept.map((r) => r.raw.user),
+      ...comments.map((c) => c.user),
+    ]);
+    const reviews: HostReview[] = kept.map(({ raw: r, state }) => ({
+      ...authors(r.user),
+      state,
+      body: r.body ?? '',
+      commit: r.commit_id || null,
+      submittedAt: state === 'pending' ? null : r.submitted_at || null,
+    }));
+    const reviewComments: HostReviewComment[] = comments.map((c) => ({
+      ...authors(c.user),
+      body: c.body ?? '',
+      path: c.path,
+      line: c.position != null && c.position > 0 ? c.position : null,
+      commit: c.commit_id || null,
+    }));
+    return {
+      ...pr,
+      headRefOid: raw.head.sha,
+      reviewVerdict: giteaReviewVerdict(reviews),
+      reviews,
+      reviewComments,
+      checks: [],
+    };
   }
 
-  async closeChangeRequest(_repo: string, _number: number, _comment: string): Promise<void> {
-    throw pullRequestsUnsupported();
+  /**
+   * The comments on lines of the pull request's changes (at `path`) of the reviews `reviewIds`:
+   * the latest (up to MAX_REVIEW_COMMENTS), oldest first. Gitea gives them review by review, each
+   * review's all at once.
+   */
+  private async reviewComments(
+    path: string,
+    reviewIds: readonly number[],
+  ): Promise<RawReviewComment[]> {
+    const all: RawReviewComment[] = [];
+    for (const id of reviewIds) {
+      all.push(...(await this.read(`${path}/reviews/${id}/comments`, z.array(RawReviewComment))));
+    }
+    return all.sort((a, b) => a.id - b.id).slice(-MAX_REVIEW_COMMENTS);
+  }
+
+  /**
+   * Gitea closes a pull request without a comment, so the comment is posted on its conversation
+   * first, then it is closed. One merged already is an error, before anything is posted.
+   */
+  async closeChangeRequest(repo: string, number: number, comment: string): Promise<void> {
+    const api = repoApi(repo);
+    const pr = fromRawPull(await this.read(`${api}/pulls/${number}`, RawPull));
+    if (pr.state === 'closed') return;
+    if (pr.state === 'merged') {
+      throw new GiteaError(
+        t({
+          zh: `PR #${number}（${repo}）已经合并，不能关闭`,
+          en: `Pull request #${number} of ${repo} is merged and cannot be closed`,
+        }),
+      );
+    }
+    await this.request('POST', `${api}/issues/${number}/comments`, { body: comment });
+    await this.request('PATCH', `${api}/pulls/${number}`, { state: 'closed' });
   }
 
   async commitChecks(_repo: string, _sha: string): Promise<HostCheck[]> {

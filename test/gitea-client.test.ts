@@ -3,11 +3,17 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { delimiter, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { GiteaClient, GiteaError, giteaAuthor, giteaGitEnv } from '../src/gitea/client.js';
+import {
+  GiteaClient,
+  GiteaError,
+  giteaAuthor,
+  giteaGitEnv,
+  giteaReviewVerdict,
+} from '../src/gitea/client.js';
 import { GhCli } from '../src/github/client.js';
 import { LABELS, labelDefs } from '../src/github/issues.js';
 import { GlabCli } from '../src/gitlab/client.js';
-import type { CodeHost, HostCheck } from '../src/host/code-host.js';
+import type { CodeHost, HostCheck, HostReview, ReviewState } from '../src/host/code-host.js';
 import { type CodeHostConfig, CodeHostFactory } from '../src/host/factory.js';
 import { setLang } from '../src/i18n.js';
 import { git, initRepo, tmpDir, writeFile } from './helpers.js';
@@ -824,8 +830,516 @@ describe('GiteaClient close', () => {
   });
 });
 
-describe('GiteaClient pull requests and CI', () => {
-  it('is a code host whose pull request and CI methods say they are not supported yet', async () => {
+/** A branch of a pull request as Gitea gives it, of `repo`: the repo itself, or a fork. */
+function prBranch(ref: string, sha: string, repo = REPO) {
+  const [owner = '', name = ''] = repo.split('/');
+  return {
+    label: ref,
+    ref,
+    sha,
+    repo_id: 1,
+    repo: { id: 1, name, full_name: repo, owner: user(owner) },
+  };
+}
+
+/** A pull request as Gitea gives it: open, from ares1/run-{number} of the repo into main. */
+function rawPull(number: number, more: Record<string, unknown> = {}) {
+  return {
+    id: 2000 + number,
+    number,
+    title: `Pull ${number}`,
+    body: `Body ${number}`,
+    state: 'open',
+    user: user('ares1-bot'),
+    html_url: `${BASE}/${REPO}/pulls/${number}`,
+    mergeable: true,
+    merged: false,
+    merged_at: null,
+    merge_commit_sha: null,
+    head: prBranch(`ares1/run-${number}`, `head-${number}`),
+    base: prBranch('main', 'base-sha'),
+    ...more,
+  };
+}
+
+/** A review of a pull request as Gitea gives it; `login` null for one asked of a team. */
+function rawReview(
+  id: number,
+  login: string | null,
+  state: string,
+  more: Record<string, unknown> = {},
+) {
+  return {
+    id,
+    user: login === null ? null : user(login, 300 + id),
+    team: login === null ? { id: 1, name: 'reviewers' } : null,
+    state,
+    body: `Review ${id}`,
+    commit_id: `commit-${id}`,
+    stale: false,
+    official: true,
+    dismissed: false,
+    comments_count: 0,
+    submitted_at: '2026-12-10T10:00:00Z',
+    html_url: `${BASE}/${REPO}/pulls/7#issuecomment-${id}`,
+    ...more,
+  };
+}
+
+/** A comment of a review on a line, as Gitea gives it: on line `id` of the new file. */
+function rawReviewComment(id: number, login: string, more: Record<string, unknown> = {}) {
+  return {
+    id,
+    body: `Line comment ${id}`,
+    user: user(login, 500 + id),
+    resolver: null,
+    pull_request_review_id: 1,
+    path: 'src/app.ts',
+    commit_id: 'head-7',
+    original_commit_id: 'head-7',
+    diff_hunk: '@@ -1 +1 @@',
+    position: id,
+    original_position: 0,
+    html_url: `${BASE}/${REPO}/pulls/7/files#issuecomment-${id}`,
+    ...more,
+  };
+}
+
+/** The routes of a pull request and of the one page of its reviews. */
+function pullRoutes(pull: { number: number }, reviews: unknown[] = []): Route[] {
+  return [
+    { path: `${API}/pulls/${pull.number}`, json: pull },
+    { path: `${API}/pulls/${pull.number}/reviews?page=1&limit=50`, json: reviews },
+  ];
+}
+
+/** Routes giving no line comments for the reviews of pull request 7. */
+function noReviewComments(...ids: number[]): Route[] {
+  return ids.map((id) => ({ path: `${API}/pulls/7/reviews/${id}/comments`, json: [] }));
+}
+
+/** A review as the client gives it, for `giteaReviewVerdict`. */
+function hostReview(author: string | null, state: ReviewState): HostReview {
+  return { author, trusted: true, role: 'WRITE', state, body: '', commit: 'c', submittedAt: null };
+}
+
+describe('GiteaClient pull requests', () => {
+  it("findOpenChangeRequest pages through the open pull requests for the branch's, not a fork's", async () => {
+    const page = (n: number) => `${API}/pulls?state=open&page=${n}&limit=50`;
+    const { cli, sent } = client([
+      {
+        path: page(1),
+        total: 4,
+        json: [
+          rawPull(9),
+          rawPull(8, { head: prBranch('ares1/run-1', 'fork-sha', 'mallory/widgets') }),
+          rawPull(6, { head: { ...prBranch('ares1/run-1', 'gone-sha'), repo: null } }),
+        ],
+      },
+      {
+        path: page(2),
+        total: 4,
+        json: [
+          rawPull(3, {
+            head: prBranch('ares1/run-1', 'own-sha', 'Acme/Widgets'),
+            mergeable: false,
+          }),
+        ],
+      },
+    ]);
+
+    expect(await cli.findOpenChangeRequest(REPO, 'ares1/run-1')).toEqual({
+      number: 3,
+      url: `${BASE}/${REPO}/pulls/3`,
+      state: 'open',
+      mergeable: false,
+      mergeCommit: null,
+      headRefName: 'ares1/run-1',
+      baseRefName: 'main',
+    });
+    expect(sent.map((s) => s.path)).toEqual([page(1), page(2)]);
+  });
+
+  it('findOpenChangeRequest stops at the page it finds the pull request on, and finds none of a fork', async () => {
+    const page = (n: number) => `${API}/pulls?state=open&page=${n}&limit=50`;
+    const found = client([{ path: page(1), total: 120, json: [rawPull(5), rawPull(4)] }]);
+    expect((await found.cli.findOpenChangeRequest(REPO, 'ares1/run-4'))?.number).toBe(4);
+    expect(found.sent).toHaveLength(1);
+
+    const none = client([
+      {
+        path: page(1),
+        json: [rawPull(8, { head: prBranch('ares1/run-1', 'fork-sha', 'mallory/widgets') })],
+      },
+    ]);
+    expect(await none.cli.findOpenChangeRequest(REPO, 'ares1/run-1')).toBeNull();
+    expect(none.sent).toHaveLength(1);
+  });
+
+  it('createChangeRequest sends the head, base, title and body as they are', async () => {
+    const body = 'Closes #4\n\n<!-- ares1:run -->\n`code` & "quotes" ~/x';
+    const { cli, sent } = client([
+      { method: 'POST', path: `${API}/pulls`, status: 201, json: rawPull(12) },
+      { method: 'POST', path: `${API}/pulls`, status: 409, json: { message: 'already exists' } },
+    ]);
+    const request = { head: 'ares1/run-12', base: 'main', title: 'Fix: a thing', body };
+
+    expect(await cli.createChangeRequest(REPO, request)).toEqual({
+      number: 12,
+      url: `${BASE}/${REPO}/pulls/12`,
+    });
+    expect(sent[0]?.body).toEqual(request);
+    expect((await giteaError(cli.createChangeRequest(REPO, request))).status).toBe(409);
+  });
+
+  it('getChangeRequest maps an open, a merged and a closed pull request', async () => {
+    const { cli, sent } = client([
+      ...pullRoutes(rawPull(7, { mergeable: false, head: prBranch('ares1/run-7', 'abc123') })),
+      ...pullRoutes(
+        rawPull(8, { state: 'closed', merged: true, mergeable: false, merge_commit_sha: 'm8' }),
+        [rawReview(1, 'acme', 'APPROVED')],
+      ),
+      ...pullRoutes(rawPull(9, { state: 'closed', merge_commit_sha: 'x9' }), [
+        rawReview(2, 'acme', 'COMMENT'),
+      ]),
+    ]);
+
+    expect(await cli.getChangeRequest(REPO, 7)).toEqual({
+      number: 7,
+      url: `${BASE}/${REPO}/pulls/7`,
+      state: 'open',
+      mergeable: false,
+      mergeCommit: null,
+      headRefName: 'ares1/run-7',
+      baseRefName: 'main',
+      headRefOid: 'abc123',
+      reviewVerdict: null,
+      reviews: [],
+      reviewComments: [],
+      checks: [],
+    });
+    expect(await cli.getChangeRequest(REPO, 8)).toMatchObject({
+      state: 'merged',
+      mergeable: null,
+      mergeCommit: 'm8',
+      headRefOid: 'head-8',
+      reviewVerdict: 'approved',
+      reviewComments: [],
+    });
+    expect(await cli.getChangeRequest(REPO, 9)).toMatchObject({
+      state: 'closed',
+      mergeable: null,
+      mergeCommit: null,
+      reviewComments: [],
+    });
+    // No line comments are read of a pull request merged or closed.
+    expect(sent.filter((s) => s.path.endsWith('/comments'))).toEqual([]);
+  });
+
+  it('getChangeRequest takes the mergeability of a work in progress for unknown', async () => {
+    const { cli } = client([
+      ...pullRoutes(rawPull(10, { title: 'WIP: try it', mergeable: false })),
+      ...pullRoutes(rawPull(11, { title: '[wip] try it', mergeable: false })),
+      ...pullRoutes(rawPull(12, { title: 'Fix the WIP: handling', mergeable: false })),
+      ...pullRoutes(rawPull(13, { title: 'WIP: try it', mergeable: true })),
+    ]);
+
+    expect((await cli.getChangeRequest(REPO, 10)).mergeable).toBeNull();
+    expect((await cli.getChangeRequest(REPO, 11)).mergeable).toBeNull();
+    expect((await cli.getChangeRequest(REPO, 12)).mergeable).toBe(false);
+    expect((await cli.getChangeRequest(REPO, 13)).mergeable).toBeNull();
+  });
+
+  it('getChangeRequest maps the states of reviews, oldest first, leaving out reviews asked for', async () => {
+    const { cli, sent } = client([
+      ...pullRoutes(rawPull(7), [
+        rawReview(5, 'writer', 'APPROVED', { commit_id: 'head-7' }),
+        rawReview(2, 'acme', 'REQUEST_CHANGES', { commit_id: 'head-7', body: 'Please rename' }),
+        rawReview(3, 'reader', 'COMMENT', { commit_id: '', body: null }),
+        rawReview(4, 'admin-user', 'REQUEST_CHANGES', { dismissed: true }),
+        rawReview(6, 'writer', 'PENDING', { commit_id: 'head-7' }),
+        rawReview(7, null, 'REQUEST_REVIEW'),
+        rawReview(8, 'reader', 'REQUEST_REVIEW'),
+        rawReview(9, 'reader', 'SOMETHING_NEW'),
+      ]),
+      ...noReviewComments(2, 3, 4, 5),
+      permission('writer', 'write'),
+      permission('reader', 'read'),
+      permission('admin-user', 'admin'),
+    ]);
+
+    const pr = await cli.getChangeRequest(REPO, 7);
+    expect(pr.reviews).toEqual([
+      {
+        author: 'acme',
+        trusted: true,
+        role: 'OWNER',
+        state: 'changes_requested',
+        body: 'Please rename',
+        commit: 'head-7',
+        submittedAt: '2026-12-10T10:00:00Z',
+      },
+      {
+        author: 'reader',
+        trusted: false,
+        role: 'READ',
+        state: 'commented',
+        body: '',
+        commit: null,
+        submittedAt: '2026-12-10T10:00:00Z',
+      },
+      {
+        author: 'admin-user',
+        trusted: true,
+        role: 'ADMIN',
+        state: 'dismissed',
+        body: 'Review 4',
+        commit: 'commit-4',
+        submittedAt: '2026-12-10T10:00:00Z',
+      },
+      {
+        author: 'writer',
+        trusted: true,
+        role: 'WRITE',
+        state: 'approved',
+        body: 'Review 5',
+        commit: 'head-7',
+        submittedAt: '2026-12-10T10:00:00Z',
+      },
+      {
+        author: 'writer',
+        trusted: true,
+        role: 'WRITE',
+        state: 'pending',
+        body: 'Review 6',
+        commit: 'head-7',
+        submittedAt: null,
+      },
+    ]);
+    // The owner still asks for changes; the admin's request was dismissed.
+    expect(pr.reviewVerdict).toBe('changes_requested');
+    // The line comments of the submitted reviews were read, not of the pending one.
+    expect(sent.filter((s) => s.path.endsWith('/comments')).map((s) => s.path)).toEqual([
+      `${API}/pulls/7/reviews/2/comments`,
+      `${API}/pulls/7/reviews/3/comments`,
+      `${API}/pulls/7/reviews/4/comments`,
+      `${API}/pulls/7/reviews/5/comments`,
+    ]);
+  });
+
+  it('getChangeRequest reads the line comments of each submitted review, oldest first', async () => {
+    const { cli, sent } = client([
+      ...pullRoutes(rawPull(7), [
+        rawReview(11, 'writer', 'COMMENT'),
+        rawReview(12, 'reader', 'REQUEST_CHANGES'),
+        rawReview(13, 'writer', 'PENDING'),
+      ]),
+      {
+        path: `${API}/pulls/7/reviews/11/comments`,
+        json: [
+          rawReviewComment(21, 'writer', { path: 'src/a.ts', position: 4, commit_id: 'head-7' }),
+          rawReviewComment(20, 'writer', {
+            path: 'src/b.ts',
+            position: 0,
+            original_position: 3,
+            commit_id: 'head-6',
+          }),
+        ],
+      },
+      {
+        path: `${API}/pulls/7/reviews/12/comments`,
+        json: [rawReviewComment(22, 'reader', { position: 9, commit_id: '' })],
+      },
+      permission('writer', 'write'),
+      permission('reader', 'read'),
+    ]);
+
+    expect((await cli.getChangeRequest(REPO, 7)).reviewComments).toEqual([
+      {
+        author: 'writer',
+        trusted: true,
+        role: 'WRITE',
+        body: 'Line comment 20',
+        path: 'src/b.ts',
+        line: null,
+        commit: 'head-6',
+      },
+      {
+        author: 'writer',
+        trusted: true,
+        role: 'WRITE',
+        body: 'Line comment 21',
+        path: 'src/a.ts',
+        line: 4,
+        commit: 'head-7',
+      },
+      {
+        author: 'reader',
+        trusted: false,
+        role: 'READ',
+        body: 'Line comment 22',
+        path: 'src/app.ts',
+        line: 9,
+        commit: null,
+      },
+    ]);
+    expect(sent.some((s) => s.path.includes('/reviews/13/'))).toBe(false);
+  });
+
+  it('getChangeRequest gives the latest 100 line comments', async () => {
+    const ids = (from: number, to: number) =>
+      Array.from({ length: to - from + 1 }, (_, i) => from + i);
+    const { cli } = client([
+      ...pullRoutes(rawPull(7), [
+        rawReview(1, 'writer', 'COMMENT'),
+        rawReview(2, 'writer', 'COMMENT'),
+      ]),
+      {
+        path: `${API}/pulls/7/reviews/1/comments`,
+        json: ids(1, 60).map((id) => rawReviewComment(id, 'writer')),
+      },
+      {
+        path: `${API}/pulls/7/reviews/2/comments`,
+        json: ids(61, 105)
+          .reverse()
+          .map((id) => rawReviewComment(id, 'writer')),
+      },
+      permission('writer', 'write'),
+    ]);
+
+    const comments = (await cli.getChangeRequest(REPO, 7)).reviewComments;
+    expect(comments.map((c) => c.line)).toEqual(ids(6, 105));
+  });
+
+  it('getChangeRequest trusts reviewers by their permission on the repo, asking once for each', async () => {
+    const { cli, sent } = client([
+      ...pullRoutes(rawPull(7), [
+        rawReview(1, 'acme', 'APPROVED'),
+        rawReview(2, 'writer', 'COMMENT'),
+        rawReview(3, 'admin-user', 'APPROVED'),
+        rawReview(4, 'reader', 'REQUEST_CHANGES'),
+        rawReview(5, 'nobody', 'REQUEST_CHANGES'),
+        rawReview(6, 'gone', 'REQUEST_CHANGES'),
+        rawReview(7, 'Ghost', 'REQUEST_CHANGES', { user: user('Ghost', -1) }),
+      ]),
+      ...noReviewComments(1, 3, 4, 5, 6, 7),
+      {
+        path: `${API}/pulls/7/reviews/2/comments`,
+        json: [rawReviewComment(30, 'writer'), rawReviewComment(31, 'nobody')],
+      },
+      permission('writer', 'write'),
+      permission('admin-user', 'admin'),
+      permission('reader', 'read'),
+      permission('nobody', 'none'),
+      { path: `${API}/collaborators/gone/permission`, status: 404, json: { message: 'not found' } },
+    ]);
+
+    const pr = await cli.getChangeRequest(REPO, 7);
+    expect(pr.reviews.map((r) => [r.author, r.trusted, r.role])).toEqual([
+      ['acme', true, 'OWNER'],
+      ['writer', true, 'WRITE'],
+      ['admin-user', true, 'ADMIN'],
+      ['reader', false, 'READ'],
+      ['nobody', false, 'NONE'],
+      ['gone', false, 'NONE'],
+      [null, false, 'NONE'],
+    ]);
+    expect(pr.reviewComments.map((c) => [c.author, c.trusted, c.role])).toEqual([
+      ['writer', true, 'WRITE'],
+      ['nobody', false, 'NONE'],
+    ]);
+    expect(sent.filter((s) => s.path.endsWith('/permission')).map((s) => s.path)).toEqual([
+      `${API}/collaborators/writer/permission`,
+      `${API}/collaborators/admin-user/permission`,
+      `${API}/collaborators/reader/permission`,
+      `${API}/collaborators/nobody/permission`,
+      `${API}/collaborators/gone/permission`,
+    ]);
+  });
+
+  it('closeChangeRequest comments first and then closes, leaving a closed one as it is', async () => {
+    const comment = 'Closing: the Run failed\n\n<!-- ares1:comment -->';
+    const { cli, sent } = client([
+      { path: `${API}/pulls/3`, json: rawPull(3) },
+      { method: 'POST', path: `${API}/issues/3/comments`, status: 201, json: rawComment(40) },
+      { method: 'PATCH', path: `${API}/pulls/3`, status: 201, json: rawPull(3) },
+      { path: `${API}/pulls/4`, json: rawPull(4, { state: 'closed' }) },
+    ]);
+
+    await cli.closeChangeRequest(REPO, 3, comment);
+    expect(sent.map((s) => [s.method, s.path, s.body])).toEqual([
+      ['GET', `${API}/pulls/3`, undefined],
+      ['POST', `${API}/issues/3/comments`, { body: comment }],
+      ['PATCH', `${API}/pulls/3`, { state: 'closed' }],
+    ]);
+
+    await cli.closeChangeRequest(REPO, 4, comment);
+    expect(sent.slice(3).map((s) => [s.method, s.path])).toEqual([['GET', `${API}/pulls/4`]]);
+  });
+
+  it('closeChangeRequest refuses a merged pull request before posting anything', async () => {
+    const { cli, sent } = client([
+      {
+        path: `${API}/pulls/5`,
+        json: rawPull(5, { state: 'closed', merged: true, merge_commit_sha: 'm5' }),
+      },
+    ]);
+
+    expect((await giteaError(cli.closeChangeRequest(REPO, 5, 'x'))).message).toBe(
+      'PR #5（acme/widgets）已经合并，不能关闭',
+    );
+    expect(sent).toHaveLength(1);
+  });
+});
+
+describe('giteaReviewVerdict', () => {
+  it("goes by each reviewer's latest approval or request for changes, whatever the case", () => {
+    expect(giteaReviewVerdict([])).toBeNull();
+    expect(
+      giteaReviewVerdict([
+        hostReview('alice', 'commented'),
+        hostReview('bob', 'pending'),
+        hostReview('carol', 'dismissed'),
+      ]),
+    ).toBeNull();
+    expect(giteaReviewVerdict([hostReview('alice', 'approved')])).toBe('approved');
+    expect(
+      giteaReviewVerdict([
+        hostReview('alice', 'changes_requested'),
+        hostReview('Alice', 'approved'),
+      ]),
+    ).toBe('approved');
+    expect(
+      giteaReviewVerdict([hostReview('alice', 'approved'), hostReview('bob', 'changes_requested')]),
+    ).toBe('changes_requested');
+    expect(
+      giteaReviewVerdict([
+        hostReview('alice', 'approved'),
+        hostReview('ALICE', 'changes_requested'),
+      ]),
+    ).toBe('changes_requested');
+  });
+
+  it('leaves comments, pending and dismissed reviews out of a stance', () => {
+    expect(
+      giteaReviewVerdict([
+        hostReview('alice', 'changes_requested'),
+        hostReview('alice', 'commented'),
+        hostReview('alice', 'pending'),
+      ]),
+    ).toBe('changes_requested');
+    // A request for changes set aside leaves the approval before it.
+    expect(
+      giteaReviewVerdict([hostReview('alice', 'approved'), hostReview('alice', 'dismissed')]),
+    ).toBe('approved');
+    expect(
+      giteaReviewVerdict([hostReview('alice', 'dismissed'), hostReview('bob', 'commented')]),
+    ).toBeNull();
+  });
+});
+
+describe('GiteaClient CI', () => {
+  it('is a code host whose CI methods say they are not supported yet', async () => {
     const { cli, sent } = client([]);
     const host: CodeHost = cli;
     const check: HostCheck = {
@@ -836,23 +1350,7 @@ describe('GiteaClient pull requests and CI', () => {
       url: null,
     };
 
-    const pr = 'Gitea 上的 PR 尚未支持：Gitea 仓库只能用 deliver: push';
     const ci = 'Gitea 上的 CI 检查尚未支持：Gitea 仓库的 watch_ci 只能是 false';
-    expect((await giteaError(host.findOpenChangeRequest(REPO, 'ares1/run-1'))).message).toBe(pr);
-    expect(
-      (
-        await giteaError(
-          host.createChangeRequest(REPO, {
-            head: 'ares1/run-1',
-            base: 'main',
-            title: 't',
-            body: 'b',
-          }),
-        )
-      ).message,
-    ).toBe(pr);
-    expect((await giteaError(host.getChangeRequest(REPO, 1))).message).toBe(pr);
-    expect((await giteaError(host.closeChangeRequest(REPO, 1, 'x'))).message).toBe(pr);
     expect((await giteaError(host.commitChecks(REPO, 'abc'))).message).toBe(ci);
     expect((await giteaError(host.checkLogTail(REPO, check))).message).toBe(ci);
     expect(sent).toEqual([]);
@@ -1363,6 +1861,10 @@ describe('GiteaClient in English', () => {
         { path: '/user', json: user('alice') },
         { path: '/user', text: '<html>proxy</html>' },
         { path: '/user', json: {} },
+        {
+          path: `${API}/pulls/5`,
+          json: rawPull(5, { state: 'closed', merged: true, merge_commit_sha: 'm5' }),
+        },
       ],
       { account: 'ares1-bot' },
     );
@@ -1375,7 +1877,7 @@ describe('GiteaClient in English', () => {
       (await giteaError(cli.viewer())).message,
       (await giteaError(noToken.cli.viewer())).message,
       (await giteaError(cli.getIssue('widgets', 1))).message,
-      (await giteaError(cli.findOpenChangeRequest(REPO, 'ares1/run-1'))).message,
+      (await giteaError(cli.closeChangeRequest(REPO, 5, 'Closing'))).message,
       (await giteaError(cli.commitChecks(REPO, 'abc'))).message,
       (await giteaError(cli.push(tmpDir(), REPO, 'main', { force: true }))).message,
       (await giteaError(cli.push(tmpDir(), REPO, 'ares1/run-1'))).message,
@@ -1397,7 +1899,7 @@ describe('GiteaClient in English', () => {
       'Gitea API GET /user returned data it cannot read (login): {}',
       'No Gitea API token: the environment variable GITEA_TOKEN is not set (gitea.token_env in config.yaml)',
       'A Gitea repo is named owner/name: widgets',
-      'Pull requests on Gitea are not supported yet: a Gitea repo can only use deliver: push',
+      'Pull request #5 of acme/widgets is merged and cannot be closed',
       'CI checks on Gitea are not supported yet: watch_ci can only be false for a Gitea repo',
     ]);
     // The push, the fetch with its ls-remote, and reading the origin.
