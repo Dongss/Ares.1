@@ -1440,6 +1440,14 @@ describe('a requirement to fix the target branch', () => {
     expect(noticeFor(onGitLab, undefined)?.body).toContain(
       'Master 在 GitLab 上开了修复它的 issue #3（https://gitlab.com/me/demo/-/issues/3）',
     );
+    const onGitea = filed({
+      source: 'gitea',
+      issue: { number: 4, url: 'https://codeberg.org/me/demo/issues/4' },
+      auto: false,
+    });
+    expect(noticeFor(onGitea, undefined)?.body).toContain(
+      'Master 在 Gitea 上开了修复它的 issue #4（https://codeberg.org/me/demo/issues/4）',
+    );
     expect(noticeFor(local, undefined)).toEqual({
       kind: 'target',
       title: '修复目标分支的需求等你采纳：demo',

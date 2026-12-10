@@ -141,9 +141,9 @@ export interface LoadedConfig {
   /**
    * Problems keyed by "agents.yaml#<id>", "workflows/<file>", a repo's
    * "<repo>:.ares1/workflows/<file>", or a repo's requirements source in config.yaml
-   * (`githubConfigKey` / `gitlabConfigKey` / `backlogConfigKey`). Those items are disabled; a
-   * repo named in more than one source is an error of every source after the first in the order
-   * github, gitlab, backlog, so that only the first keeps it.
+   * (`githubConfigKey` / `gitlabConfigKey` / `giteaConfigKey` / `backlogConfigKey`). Those items
+   * are disabled; a repo named in more than one source is an error of every source after the
+   * first in the order github, gitlab, gitea, backlog, so that only the first keeps it.
    */
   errors: Record<string, string[]>;
   /** Problems that disable nothing, keyed by "config.yaml" or a template file's key. */
@@ -324,7 +324,7 @@ export function loadConfig(
     });
   }
 
-  // GitHub, GitLab and local backlog repos refer to templates and agents; a broken reference
+  // GitHub, GitLab, Gitea and local backlog repos refer to templates and agents; a broken reference
   // disables that repo only. Settings that work but likely not as meant only add to config.yaml's
   // warnings.
   const repoWarnings: string[] = [];
@@ -340,12 +340,13 @@ export function loadConfig(
     return checked.problems;
   };
   // Two sources would both scout and accept for the repo. The first in the order github, gitlab,
-  // backlog keeps working as it did, so adding an entry elsewhere by mistake stops nothing; the
-  // later entry itself is disabled, and only the conflict is told: its settings are not used
+  // gitea, backlog keeps working as it did, so adding an entry elsewhere by mistake stops nothing;
+  // the later entry itself is disabled, and only the conflict is told: its settings are not used
   // either way.
   const githubRepos = master.github?.repos ?? {};
   const gitlabRepos = master.gitlab?.repos ?? {};
-  const earlierRepos = { github: githubRepos, gitlab: gitlabRepos };
+  const giteaRepos = master.gitea?.repos ?? {};
+  const earlierRepos = { github: githubRepos, gitlab: gitlabRepos, gitea: giteaRepos };
   const keptSource = (name: string, earlier: readonly (keyof typeof earlierRepos)[]) =>
     earlier.find((source) => Object.hasOwn(earlierRepos[source], name));
   for (const [name, repo] of Object.entries(githubRepos)) {
@@ -383,8 +384,35 @@ export function loadConfig(
     if (repo.watch_ci && !repo.push) repoWarnings.push(watchCiWithoutPush(name, 'GitLab'));
     if (problems.length > 0) errors[gitlabConfigKey(name)] = problems;
   }
-  for (const [name, repo] of Object.entries(master.backlog?.repos ?? {})) {
+  for (const [name, repo] of Object.entries(giteaRepos)) {
     const kept = keptSource(name, ['github', 'gitlab']);
+    if (kept) {
+      errors[giteaConfigKey(name)] = [inTwoSources(name, kept, 'gitea')];
+      continue;
+    }
+    const problems = checkSource(name, repo);
+    // The Gitea client cannot open pull requests nor read CI yet: a repo asking for either would
+    // have its Runs wait at the merge for good, or count on a CI nobody reads.
+    if (repo.deliver === 'pr') {
+      problems.push(
+        t({
+          zh: 'Gitea 上的 PR 还不支持：deliver 现在只能是 push。改回 deliver: push 之前，这个仓库的 Gitea 设置不生效',
+          en: "Gitea's pull requests are not supported yet: deliver can only be push for now. The repo's Gitea settings are not in effect until it is changed back to deliver: push",
+        }),
+      );
+    }
+    if (repo.watch_ci) {
+      problems.push(
+        t({
+          zh: 'Gitea 上的 CI 还不支持：watch_ci 现在只能是 false。关掉 watch_ci 之前，这个仓库的 Gitea 设置不生效',
+          en: "Gitea's CI is not supported yet: watch_ci can only be false for now. The repo's Gitea settings are not in effect until watch_ci is turned off",
+        }),
+      );
+    }
+    if (problems.length > 0) errors[giteaConfigKey(name)] = problems;
+  }
+  for (const [name, repo] of Object.entries(master.backlog?.repos ?? {})) {
+    const kept = keptSource(name, ['github', 'gitlab', 'gitea']);
     if (kept) {
       errors[backlogConfigKey(name)] = [inTwoSources(name, kept, 'backlog')];
       continue;
@@ -583,8 +611,9 @@ function loadTemplateSource(
 }
 
 /**
- * What GitHub, GitLab and local backlog repos share, checked against the templates and agents:
- * problems disable the repo; warnings are about settings that work, but likely not as meant.
+ * What GitHub, GitLab, Gitea and local backlog repos share, checked against the templates and
+ * agents: problems disable the repo; warnings are about settings that work, but likely not as
+ * meant.
  * `readOnlyClis`: the CLIs that can run an agent read-only, as the scout's agents must.
  */
 function proposalSourceProblems(
@@ -711,6 +740,11 @@ export function gitlabConfigKey(repoName: string): string {
   return sourceConfigKey('gitlab', repoName);
 }
 
+/** Key of a Gitea repo's problems in `errors`. */
+export function giteaConfigKey(repoName: string): string {
+  return sourceConfigKey('gitea', repoName);
+}
+
 /** Key of a local backlog repo's problems in `errors`. */
 export function backlogConfigKey(repoName: string): string {
   return sourceConfigKey('backlog', repoName);
@@ -745,14 +779,14 @@ function watchCiWithoutPush(name: string, platform: 'GitHub' | 'GitLab'): string
 
 /**
  * Why the entry of repo `name` in `dropped`'s repos is disabled: `kept`, a source before it in
- * the order github, gitlab, backlog, has the repo too, and keeps it.
+ * the order github, gitlab, gitea, backlog, has the repo too, and keeps it.
  */
 function inTwoSources(name: string, kept: RequirementSource, dropped: RequirementSource): string {
   const k = sourceWords(kept);
   const d = sourceWords(dropped);
   return t({
-    zh: `仓库 ${name} 同时写在 ${k.key} 和 ${d.key} 里：一个仓库只能选一种需求来源（GitHub issue、GitLab issue 或本地提案池）。${d.key} 里的设置没有生效，${k.side}照常工作；想${d.use}，就把它从 ${k.key} 里删掉`,
-    en: `Repo ${name} is in both ${k.key} and ${d.key}: a repo takes its requirements from one source only (GitHub issues, GitLab issues or the local backlog). The settings in ${d.key} are not in effect and ${k.side} keeps working as before; to ${d.use}, remove the repo from ${k.key}`,
+    zh: `仓库 ${name} 同时写在 ${k.key} 和 ${d.key} 里：一个仓库只能选一种需求来源（GitHub issue、GitLab issue、Gitea issue 或本地提案池）。${d.key} 里的设置没有生效，${k.side}照常工作；想${d.use}，就把它从 ${k.key} 里删掉`,
+    en: `Repo ${name} is in both ${k.key} and ${d.key}: a repo takes its requirements from one source only (GitHub issues, GitLab issues, Gitea issues or the local backlog). The settings in ${d.key} are not in effect and ${k.side} keeps working as before; to ${d.use}, remove the repo from ${k.key}`,
   });
 }
 
@@ -770,6 +804,12 @@ function sourceWords(source: RequirementSource): { key: string; side: string; us
         key: 'gitlab.repos',
         side: t({ zh: 'GitLab 一侧', en: 'GitLab' }),
         use: t({ zh: '改用 GitLab issue', en: 'use GitLab issues instead' }),
+      };
+    case 'gitea':
+      return {
+        key: 'gitea.repos',
+        side: t({ zh: 'Gitea 一侧', en: 'Gitea' }),
+        use: t({ zh: '改用 Gitea issue', en: 'use Gitea issues instead' }),
       };
     case 'backlog':
       return {
@@ -811,9 +851,9 @@ function parseMaster(file: string): { master: MasterConfig; warnings: string[] }
 
 /**
  * Keys of config.yaml the schema drops without a word: the top level and `defaults` are not
- * strict (unlike github, gitlab, backlog, notify and upgrade), so a typo such as `upgarde:` would
- * silently leave a setting off. Only warned about, so an existing config.yaml still starts the
- * Master.
+ * strict (unlike github, gitlab, gitea, backlog, notify and upgrade), so a typo such as
+ * `upgarde:` would silently leave a setting off. Only warned about, so an existing config.yaml
+ * still starts the Master.
  */
 function unknownMasterKeys(raw: unknown): string[] {
   const warnings: string[] = [];

@@ -1,6 +1,7 @@
 // Rewriting where one repo's requirements come from in the text of config.yaml, for setting it
-// on the dashboard: the repo's entry under `github.repos`, `gitlab.repos` or `backlog.repos`, and
-// the body of the request that asks for it (PUT /api/repos/:id/source).
+// on the dashboard: the repo's entry under `github.repos`, `gitlab.repos` or `backlog.repos`
+// (removed from `gitea.repos` as from the others when another is chosen), and the body of the
+// request that asks for it (PUT /api/repos/:id/source).
 //
 // The file is the user's as much as the dashboard's, so the edit leaves everything else as it is
 // written: sections it does not touch stay byte for byte, and in those it touches the other
@@ -20,6 +21,7 @@ import { errorMessage } from '../util.js';
 import {
   backlogConfigKey,
   ConfigError,
+  giteaConfigKey,
   githubConfigKey,
   gitlabConfigKey,
   type LoadedConfig,
@@ -124,7 +126,8 @@ const _sameAsApiType: Same<z.infer<typeof RepoSourceInputSchema>, RepoSourceInpu
 // The edit
 // ---------------------------------------------------------------------------
 
-const SOURCES = ['github', 'gitlab', 'backlog'] as const;
+// gitea is not one the request can ask for yet, but a repo set elsewhere leaves it too.
+const SOURCES = ['github', 'gitlab', 'gitea', 'backlog'] as const;
 type Source = (typeof SOURCES)[number];
 
 /** The fields of a repo's entry, in the order they are written. */
@@ -158,7 +161,7 @@ interface Target {
  * config.yaml's text with `repo` taking its requirements from where `input` says: its entry
  * removed from the other sources' `repos`, and written under the chosen one's (the section, or
  * its `repos`, made when missing; a `repos` left empty stays, since the section may have other
- * settings). `none` removes it from all three. The entry gets the fields of `input` only, in a
+ * settings). `none` removes it from all of them. The entry gets the fields of `input` only, in a
  * fixed order; one already under the chosen source is edited where it is, so the comments of the
  * lines that stay are kept. Throws a ConfigError when the text is not valid YAML or a section it
  * needs to write into is not a mapping. The result is not validated: that is the caller's.
@@ -301,7 +304,12 @@ function candidateProblems(deps: SourceEditDeps, file: string, repo: string): st
     return err instanceof ConfigError ? [...err.problems] : [errorMessage(err)];
   }
   // The loading rules check the scout's agents too: enabled, and of a CLI that runs read-only.
-  const keys = [githubConfigKey(repo), gitlabConfigKey(repo), backlogConfigKey(repo)];
+  const keys = [
+    githubConfigKey(repo),
+    gitlabConfigKey(repo),
+    giteaConfigKey(repo),
+    backlogConfigKey(repo),
+  ];
   return keys.flatMap((key) => candidate.errors[key] ?? []);
 }
 

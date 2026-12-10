@@ -147,7 +147,7 @@ export function agentUses(
     }
   }
   const scouts: AgentScoutUse[] = [];
-  for (const source of ['github', 'gitlab', 'backlog'] as const) {
+  for (const source of ['github', 'gitlab', 'gitea', 'backlog'] as const) {
     for (const [repo, settings] of Object.entries(config.master[source]?.repos ?? {})) {
       if (settings.scout?.agent === id) scouts.push({ repo, source, fallback: false });
       else if (settings.scout?.fallback_agents.includes(id)) {

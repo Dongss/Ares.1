@@ -391,20 +391,23 @@ const titleOf = (kind: NoticeKind, detail?: string) => withDetail(NOTICE_KINDS[k
 
 /**
  * Where the commits and calls of a `github.*` event or a scout's went: a code host as people know
- * it (the GitLab bridge records its own with `platform: 'gitlab'`, GitHub's go without), or the
- * git remote a repo of the local backlog pulls from and pushes to (`platform: 'git'`), by its name
- * (`remoteName`, e.g. origin) when the event has it. Shared by the notifications and the dashboard.
+ * it (the GitLab and Gitea bridges record their own with `platform: 'gitlab'` / `'gitea'`,
+ * GitHub's go without), or the git remote a repo of the local backlog pulls from and pushes to
+ * (`platform: 'git'`), by its name (`remoteName`, e.g. origin) when the event has it. Shared by the
+ * notifications and the dashboard.
  */
 export type EventHost =
-  | { platform: 'github' | 'gitlab'; name: 'GitHub' | 'GitLab' }
+  | { platform: 'github'; name: 'GitHub' }
+  | { platform: 'gitlab'; name: 'GitLab' }
+  | { platform: 'gitea'; name: 'Gitea' }
   | { platform: 'git'; remoteName: string | null };
 
 /** The host of a `github.*` event or a scout's, from its data (`EventHost`). */
 export function eventHost(data: Record<string, unknown>): EventHost {
   if (data.platform === 'git') return { platform: 'git', remoteName: text(data.remoteName) };
-  return data.platform === 'gitlab'
-    ? { platform: 'gitlab', name: 'GitLab' }
-    : { platform: 'github', name: 'GitHub' };
+  if (data.platform === 'gitlab') return { platform: 'gitlab', name: 'GitLab' };
+  if (data.platform === 'gitea') return { platform: 'gitea', name: 'Gitea' };
+  return { platform: 'github', name: 'GitHub' };
 }
 
 /**
@@ -442,23 +445,27 @@ export function hostShort(host: EventHost): string {
 
 /**
  * The title of a notification about a code host or a git remote (kind `github` or `pull`): its
- * kind's label, which names GitHub, naming GitLab instead for GitLab's events and the remote
- * repository for a git remote's. The kind stays the same either way.
+ * kind's label, which names GitHub, naming the other code host instead for GitLab's and Gitea's
+ * events and the remote repository for a git remote's. The kind stays the same either way.
  */
 function hostTitleOf(kind: 'github' | 'pull', host: EventHost, detail?: string): string {
   if (host.platform === 'github') return titleOf(kind, detail);
-  const git = host.platform === 'git';
-  const label =
-    kind === 'github'
-      ? git
+  let label: string;
+  if (host.platform === 'git') {
+    label =
+      kind === 'github'
         ? t({ zh: '远端仓库访问失败', en: 'Remote repository access failed' })
-        : t({ zh: 'GitLab 访问失败', en: 'GitLab access failed' })
-      : git
-        ? t({
+        : t({
             zh: '没能拉取远端仓库上的新提交',
             en: 'Could not pull new commits from the remote repository',
-          })
-        : t({ zh: '没能拉取 GitLab 上的新提交', en: 'Could not pull new commits from GitLab' });
+          });
+  } else {
+    const name = host.name;
+    label =
+      kind === 'github'
+        ? t({ zh: `${name} 访问失败`, en: `${name} access failed` })
+        : t({ zh: `没能拉取 ${name} 上的新提交`, en: `Could not pull new commits from ${name}` });
+  }
   return withDetail(label, detail);
 }
 
@@ -927,12 +934,13 @@ function targetPhaseText(phase: unknown): string {
 
 /**
  * The code host the CI of a target branch broken in phase ci ran on, as the events of that time
- * broken record it (`platform`): GitHub, GitLab; null for an event that does not say (recorded
- * before it was kept).
+ * broken record it (`platform`): GitHub, GitLab, Gitea; null for an event that does not say
+ * (recorded before it was kept).
  */
-export function targetCiHost(platform: unknown): 'GitHub' | 'GitLab' | null {
+export function targetCiHost(platform: unknown): 'GitHub' | 'GitLab' | 'Gitea' | null {
   if (platform === 'github') return 'GitHub';
-  return platform === 'gitlab' ? 'GitLab' : null;
+  if (platform === 'gitlab') return 'GitLab';
+  return platform === 'gitea' ? 'Gitea' : null;
 }
 
 /**
@@ -1006,8 +1014,9 @@ const sentences = (...parts: string[]) =>
  * A repo's target branch was found broken by itself (`repo.target_broken`, the first of a time
  * broken): on which commit, by which command of which phase, and a line of its output (masked
  * when the event was recorded). For phase ci, titled and opened as its CI failing on the
- * platform (GitHub or GitLab, when the event says), with the failed checks and their links, and
- * that it is fixed once that CI passes on a newer commit: no command to run on this machine.
+ * platform (GitHub, GitLab or Gitea, when the event says), with the failed checks and their
+ * links, and that it is fixed once that CI passes on a newer commit: no command to run on this
+ * machine.
  * Titled with the repo; leads to the Repos page, which says whether it is broken still and shows
  * the end of the output.
  */
@@ -1072,8 +1081,8 @@ function targetBrokenNotice(event: EventRow): Notice {
  * automatic spending was used up): titled as such with the repo; the body says which command
  * failed on which commit, where the requirement is (the issue's number and link, or the local
  * proposal) and how to accept it. Broken in phase ci, the body opens with its CI failing on the
- * platform (GitHub or GitLab, when the event says), the failed checks and their links. Leads to
- * the Issues page, at the proposal for a local one (`noticePath`).
+ * platform (GitHub, GitLab or Gitea, when the event says), the failed checks and their links.
+ * Leads to the Issues page, at the proposal for a local one (`noticePath`).
  */
 function targetRepairFiledNotice(filed: TargetRepairFiledEventData): Notice {
   const title = withDetail(
@@ -1083,7 +1092,8 @@ function targetRepairFiledNotice(filed: TargetRepairFiledEventData): Notice {
     }),
     filed.repo,
   );
-  const host = filed.source === 'gitlab' ? 'GitLab' : 'GitHub';
+  // The code host of an issue; only an issue's text names it, never a local proposal's.
+  const host = changeRequestTerms(filed.source === 'backlog' ? undefined : filed.source).host;
   const then = t({
     zh: '采纳后它的 Run 排在这个仓库其他 Run 前面，修好后等着的 Run 接着做',
     en: "Once accepted, its Run goes before the repo's other Runs, and the waiting Runs go on once it is fixed",
@@ -1165,8 +1175,8 @@ function targetWaitersText(waiting: unknown): string {
 
 /**
  * A repo's target branch broken by itself was found fixed (`repo.target_fixed`): on which commit
- * the command passes again (or, broken in phase ci, the CI on the platform passes: GitHub or
- * GitLab when the event says), from when to when it was broken, how long, and how many Runs that
+ * the command passes again (or, broken in phase ci, the CI on the platform passes: GitHub, GitLab
+ * or Gitea when the event says), from when to when it was broken, how long, and how many Runs that
  * waited for it go on. Titled with the repo, as the notice of its breaking.
  */
 function targetFixedNotice(event: EventRow): Notice {
@@ -1423,8 +1433,8 @@ export function noticeFor(event: EventRow, goal: string | undefined): Notice | n
       return {
         kind: 'proposals',
         title: titleOf('proposals', t({ zh: `${pending} 条`, en: String(pending) })),
-        // A repo of the local backlog has its proposals in the Master; a repo of gitlab.repos has
-        // them on GitLab (`platform`), the others on GitHub.
+        // A repo of the local backlog has its proposals in the Master; a repo of gitlab.repos or
+        // gitea.repos has them on GitLab or Gitea (`platform`), the others on GitHub.
         body:
           event.data.backlog === true
             ? t({

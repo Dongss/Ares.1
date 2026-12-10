@@ -2239,14 +2239,15 @@ export function proposalsHoldingScout(
 }
 
 /**
- * Where a repo's requirements are, as the scout's prompt says it: issues on GitHub or GitLab, or
- * the local backlog of a repo on neither (backlog.repos), where proposals stay in the Master and
- * are accepted on the dashboard.
+ * Where a repo's requirements are, as the scout's prompt says it: issues on GitHub, GitLab or
+ * Gitea, or the local backlog of a repo on none of them (backlog.repos), where proposals stay in
+ * the Master and are accepted on the dashboard.
  */
-export type ScoutSource = 'github' | 'gitlab' | 'local';
+export type ScoutSource = 'github' | 'gitlab' | 'gitea' | 'local';
 
 /** The code host a source's issues are on, as people know it; the same in every language. */
-const hostName = (source: ScoutSource) => (source === 'gitlab' ? 'GitLab' : 'GitHub');
+const hostName = (source: ScoutSource) =>
+  source === 'gitlab' ? 'GitLab' : source === 'gitea' ? 'Gitea' : 'GitHub';
 
 interface ScoutPromptInput {
   repoName: string;

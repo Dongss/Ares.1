@@ -1073,7 +1073,7 @@ export interface AgentTemplateUse {
  */
 export interface AgentScoutUse {
   repo: string;
-  source: 'github' | 'gitlab' | 'backlog';
+  source: 'github' | 'gitlab' | 'gitea' | 'backlog';
   fallback: boolean;
 }
 

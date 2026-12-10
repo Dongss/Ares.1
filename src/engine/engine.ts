@@ -6606,7 +6606,7 @@ export class Engine {
   /**
    * Where the commit a merge Run (`mergeRemote`) merges comes from, as its texts name it in the
    * language in use: a local backlog repo's git remote (`backlogRemoteOf`), 「远端仓库 origin」 /
-   * "the remote origin"; else the code host the Run goes with, GitHub or GitLab.
+   * "the remote origin"; else the code host the Run goes with, GitHub, GitLab or Gitea.
    */
   private mergeRemoteHost(run: Pick<Run, 'issue' | 'repoId'>): string {
     const remoteName = this.backlogRemoteOf(run);
@@ -6651,14 +6651,15 @@ export class Engine {
 
   /**
    * The data of a `github.pr_*` event the engine records about the Run's pull request, with
-   * `platform: 'gitlab'` when the Run goes with GitLab, as the bridge records its own events
-   * there; GitHub's go without, as before.
+   * `platform: 'gitlab'` (or `'gitea'`) when the Run goes with GitLab (or Gitea), as the bridge
+   * records its own events there; GitHub's go without, as before.
    */
   private pullRequestEventData(
     run: Pick<Run, 'issue' | 'repoId'>,
     data: Record<string, unknown>,
   ): Record<string, unknown> {
-    return this.platformOf(run) === 'gitlab' ? { ...data, platform: 'gitlab' } : data;
+    const platform = this.platformOf(run);
+    return platform === 'github' ? data : { ...data, platform };
   }
 
   /**

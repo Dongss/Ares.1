@@ -497,6 +497,8 @@ function sourceName(source: AgentScoutUse['source']): string {
       return 'GitHub';
     case 'gitlab':
       return 'GitLab';
+    case 'gitea':
+      return 'Gitea';
     case 'backlog':
       return t({ zh: '本地提案池', en: 'local backlog' });
   }

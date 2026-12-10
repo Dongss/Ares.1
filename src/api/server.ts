@@ -1864,11 +1864,19 @@ export function createApi(deps: ApiDeps): Hono {
         return c.json(await gitlabIssues.startScout(repo, 'manual', goal), 201);
       case 'backlog':
         return c.json(await backlog.startScout(repo, 'manual', goal), 201);
+      case 'gitea':
+        // No bridge files proposals as Gitea issues yet.
+        throw new ConflictError(
+          t({
+            zh: `仓库 ${repo} 的需求来自 Gitea（config.yaml 的 gitea.repos），Gitea 上的侦察还不支持`,
+            en: `The requirements of ${repo} come from Gitea (gitea.repos of config.yaml), where scouting is not supported yet`,
+          }),
+        );
       default:
         throw new NotFoundError(
           t({
-            zh: `config.yaml 的 github.repos、gitlab.repos 和 backlog.repos 里都没有 ${repo}`,
-            en: `${repo} is in none of github.repos, gitlab.repos and backlog.repos of config.yaml`,
+            zh: `config.yaml 的 github.repos、gitlab.repos、gitea.repos 和 backlog.repos 里都没有 ${repo}`,
+            en: `${repo} is in none of github.repos, gitlab.repos, gitea.repos and backlog.repos of config.yaml`,
           }),
         );
     }

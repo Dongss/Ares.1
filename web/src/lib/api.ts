@@ -114,7 +114,7 @@ function usesOf(status: number, data: unknown): AgentUses | null {
         !!u &&
         typeof u === 'object' &&
         str(u.repo) &&
-        ['github', 'gitlab', 'backlog'].includes(u.source) &&
+        ['github', 'gitlab', 'gitea', 'backlog'].includes(u.source) &&
         typeof u.fallback === 'boolean',
     ),
   };

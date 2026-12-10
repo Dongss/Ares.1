@@ -81,11 +81,11 @@ defaults:
 # 侦察的提案存在 Master 里，在看板上采纳，或按 auto_accept 自动采纳后直接建 Run；人也可以用 POST /api/proposals 写自己的需求，
 # 马上开工或先存着（先存着的不会自动采纳，也不计入挡住自动侦察的 max_proposals）；不需要 gh 或 glab。字段的含义和 github.repos
 # 里的同名字段一样（说明见${brandName()}仓库的 docs/running/local-backlog.md）。一个仓库只能写在 github.repos、gitlab.repos、
-# backlog.repos 中的一处，按这个顺序检查，后出现的不生效
+# gitea.repos、backlog.repos 中的一处，按这个顺序检查，后出现的不生效
 # backlog:
 #   poll_minutes: 5              # 多久检查一次本地提案池：自动采纳范围内的提案、该侦察时侦察
 #   repos:
-#     my-local-repo:             # 看板上登记的仓库名，不能和 github.repos、gitlab.repos 里的重名
+#     my-local-repo:             # 看板上登记的仓库名，不能和 github.repos、gitlab.repos、gitea.repos 里的重名
 #       template: self-dev       # 采纳的提案建 Run 用的模板
 #       scout:                   # 不写 = 不侦察，这个仓库只做人写的需求
 #         agent: claude-reviewer # 以只读方式运行，要用支持只读的 CLI（claude-code、codex、opencode）的 Agent
@@ -184,11 +184,11 @@ defaults:
 # own with POST /api/proposals, started at once or kept for later (those kept are never accepted automatically, and do not count toward the
 # max_proposals that hold the automatic scout back). No gh or glab needed. The fields
 # mean what they mean in github.repos (see docs/running/local-backlog.md in the ${brandName()} repo). A repo can be in only one of github.repos,
-# gitlab.repos and backlog.repos; they are checked in that order, and a later one does not take effect
+# gitlab.repos, gitea.repos and backlog.repos; they are checked in that order, and a later one does not take effect
 # backlog:
 #   poll_minutes: 5              # how often to go over the local backlog: auto-accept proposals within range, scout when it is time
 #   repos:
-#     my-local-repo:             # the repo name registered on the dashboard; not one of github.repos or gitlab.repos
+#     my-local-repo:             # the repo name registered on the dashboard; not one of github.repos, gitlab.repos or gitea.repos
 #       template: self-dev       # template of the Runs created from accepted proposals
 #       scout:                   # omitted = no scouting: the repo works on the requirements humans write
 #         agent: claude-reviewer # runs read-only, so it needs an agent of a CLI that supports that (claude-code, codex, opencode)

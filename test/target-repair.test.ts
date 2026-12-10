@@ -94,6 +94,16 @@ describe('the target repair events', () => {
       source: 'gitlab',
       issue: { number: 7 },
     });
+    expect(targetRepairFiledData(filed({ source: 'gitea' }).data)).toMatchObject({
+      source: 'gitea',
+      issue: { number: 7 },
+    });
+    // An issue's place, never a proposal's.
+    expect(
+      targetRepairFiledData(
+        filed({ source: 'gitea', issue: undefined, proposalId: 'proposal-1' }).data,
+      ),
+    ).toBeNull();
     const local = filed({ source: 'backlog', issue: undefined, proposalId: 'proposal-1' });
     expect(targetRepairFiledData(local.data)).toEqual({
       repo: 'acme/app',

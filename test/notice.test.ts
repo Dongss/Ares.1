@@ -1,5 +1,6 @@
 // The notifications of a disk low on room and of one with room again (src/notify/notice.ts), and
-// how they reach a human through the system notifications and the webhook.
+// how they reach a human through the system notifications and the webhook; and how the
+// notifications name the code host an event is about.
 
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -8,7 +9,17 @@ import { DISK_LOW_FREE_BYTES, DISK_OK_FREE_BYTES } from '../src/config/flow.js';
 import { homePaths } from '../src/config/load.js';
 import { DiskWatch, type DiskWatchOptions } from '../src/host/disk-watch.js';
 import { setLang } from '../src/i18n.js';
-import { NOTICE_KINDS, noticeFor, noticePath, sizeText } from '../src/notify/notice.js';
+import {
+  eventHost,
+  hostName,
+  hostShort,
+  NOTICE_KINDS,
+  noticeFor,
+  noticePath,
+  sizeText,
+  targetCiHost,
+  targetCiName,
+} from '../src/notify/notice.js';
 import type { Fetch, WebhookPayload } from '../src/notify/webhook.js';
 import type { EventRow } from '../src/store/types.js';
 import { fakeDiskProbe, fakeSleepTimer, GiB, type Harness, harness } from './helpers.js';
@@ -343,5 +354,69 @@ describe('a disk low on room', () => {
       }
       for (const s of system) expect(s).not.toMatch(/[一-鿿]/);
     });
+  });
+});
+
+describe('the code host of an event', () => {
+  it('tells GitHub, GitLab, Gitea and a git remote apart by the platform the event records', () => {
+    expect(eventHost({})).toEqual({ platform: 'github', name: 'GitHub' });
+    expect(eventHost({ platform: 'github' })).toEqual({ platform: 'github', name: 'GitHub' });
+    expect(eventHost({ platform: 'gitlab' })).toEqual({ platform: 'gitlab', name: 'GitLab' });
+    expect(eventHost({ platform: 'gitea' })).toEqual({ platform: 'gitea', name: 'Gitea' });
+    expect(eventHost({ platform: 'git', remoteName: 'origin' })).toEqual({
+      platform: 'git',
+      remoteName: 'origin',
+    });
+    // A platform it does not know is GitHub's, as the events recorded before others were.
+    expect(eventHost({ platform: 'bitbucket' })).toEqual({ platform: 'github', name: 'GitHub' });
+  });
+
+  it('names Gitea as it is, in every language', () => {
+    for (const lang of ['zh', 'en'] as const) {
+      setLang(lang);
+      const gitea = eventHost({ platform: 'gitea' });
+      expect(hostName(gitea)).toBe('Gitea');
+      expect(hostShort(gitea)).toBe('Gitea');
+    }
+  });
+
+  it('names the CI a target branch broke by on Gitea, and leaves one it does not know unnamed', () => {
+    expect(targetCiHost('gitea')).toBe('Gitea');
+    expect(targetCiHost('gitlab')).toBe('GitLab');
+    expect(targetCiHost('github')).toBe('GitHub');
+    expect(targetCiHost(undefined)).toBeNull();
+    expect(targetCiHost('bitbucket')).toBeNull();
+    expect(targetCiName('gitea')).toBe('Gitea 上的 CI');
+    setLang('en');
+    expect(targetCiName('gitea')).toBe('the CI on Gitea');
+  });
+
+  it("titles a Gitea event's notice by Gitea, in Chinese and in English", () => {
+    const ev = (type: string, data: Record<string, unknown>): EventRow => ({
+      id: 9,
+      runId: null,
+      ts: '2026-12-01T00:00:00.000Z',
+      type,
+      data: { repo: 'demo', branch: 'main', platform: 'gitea', ...data },
+    });
+    const error = ev('github.error', { message: '401 Unauthorized' });
+    const blocked = ev('github.pull_blocked', { reason: 'dirty', worktree: '/w/demo' });
+    expect(noticeFor(error, undefined)).toMatchObject({ kind: 'github', title: 'Gitea 访问失败' });
+    expect(noticeFor(blocked, undefined)).toMatchObject({
+      kind: 'pull',
+      title: '没能拉取 Gitea 上的新提交：demo',
+    });
+    setLang('en');
+    const notices = [error, blocked].map((e) => noticeFor(e, undefined));
+    expect(notices.map((n) => n?.title)).toEqual([
+      'Gitea access failed',
+      'Could not pull new commits from Gitea: demo',
+    ]);
+    for (const notice of notices) {
+      const text = `${notice?.title}\n${notice?.body}`;
+      expect(text).not.toContain('GitHub');
+      expect(text).not.toContain('GitLab');
+      expect(text).not.toMatch(/[一-鿿]/);
+    }
   });
 });

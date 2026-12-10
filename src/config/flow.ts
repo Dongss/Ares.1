@@ -23,8 +23,8 @@
 // disks, when a disk is low and when it is fine again, how long a CLI's `--version` may take when
 // the Master checks whether it is on this machine, how long the raw output of agents is kept, which
 // worktrees of failed or cancelled Runs of issues are left over for the Master to remove, where a
-// repo's requirements come from (GitHub, GitLab or the local backlog) and how often that source is
-// polled, whether a repo delivers
+// repo's requirements come from (GitHub, GitLab, Gitea or the local backlog) and how often that
+// source is polled, whether a repo delivers
 // through pull requests (GitHub's) or merge requests (GitLab's) and what each is called, which
 // code host a Run goes with, what a repo's entry in a source of requirements takes for the fields
 // it leaves out, the defaults and limits of a repo's service settings, which names a repo's
@@ -65,6 +65,8 @@ import type {
   AgentConfig,
   BacklogConfig,
   Escalate,
+  GiteaConfig,
+  GiteaRepoConfig,
   GitHubConfig,
   GitHubRepoConfig,
   GitLabConfig,
@@ -87,12 +89,12 @@ export const PROPOSAL_SIZES = REQUIREMENT_SIZES;
 export type ProposalSize = RequirementSize;
 
 /**
- * What a repo's entry under `github.repos`, `gitlab.repos` or `backlog.repos` takes for a field
- * it leaves out: the schema fills these in, and the dashboard's form starts from them and leaves
- * out of its request the fields that equal them. `push` is in all three sources; `deliver` and
- * `watch_ci` (whether the platform's CI failing on the target branch counts as the branch broken)
- * are the code hosts' only (GitHub, GitLab), and `remote` (the git remote a local backlog repo
- * pushes to and pulls from) the local backlog's only.
+ * What a repo's entry under `github.repos`, `gitlab.repos`, `gitea.repos` or `backlog.repos`
+ * takes for a field it leaves out: the schema fills these in, and the dashboard's form starts from
+ * them and leaves out of its request the fields that equal them. `push` is in every source;
+ * `deliver` and `watch_ci` (whether the platform's CI failing on the target branch counts as the
+ * branch broken) are the code hosts' only (GitHub, GitLab, Gitea), and `remote` (the git remote a
+ * local backlog repo pushes to and pulls from) the local backlog's only.
  */
 export const REPO_SOURCE_DEFAULTS = {
   auto_accept: { max_risk: 'none', max_size: 'L' },
@@ -1051,8 +1053,8 @@ export const REPO_WORKFLOWS_DIR = '.ares1/workflows';
 
 /**
  * Whether an event of type `type` says a target branch is at another commit now: a Run merged
- * into it, or it was pulled from the code host (GitHub or GitLab). What is read from the branch
- * (the repo's own templates, its example env file) may have changed.
+ * into it, or it was pulled from the code host (GitHub, GitLab or Gitea). What is read from the
+ * branch (the repo's own templates, its example env file) may have changed.
  */
 export function targetBranchMovedBy(type: string): boolean {
   return type === 'merge.done' || type === 'github.pulled' || type === 'github.merged_remote';
@@ -1087,25 +1089,27 @@ export function runsAgent(kind: StageDef['kind']): boolean {
 }
 
 /**
- * Whether a repo's settings in its code host's section (`github.repos` / `gitlab.repos`) deliver
- * its Runs' work through a pull request: GitHub's `deliver: pr`, or GitLab's `deliver: mr`, its
- * merge request. Each platform's schema takes its own word only, so either word is the platform's.
+ * Whether a repo's settings in its code host's section (`github.repos` / `gitlab.repos` /
+ * `gitea.repos`) deliver its Runs' work through a pull request: GitHub's and Gitea's
+ * `deliver: pr`, or GitLab's `deliver: mr`, its merge request. Each platform's schema takes its
+ * own word only, so either word is the platform's.
  */
 export function repoDeliversByPr(repo: {
-  deliver: GitHubRepoConfig['deliver'] | GitLabRepoConfig['deliver'];
+  deliver: GitHubRepoConfig['deliver'] | GitLabRepoConfig['deliver'] | GiteaRepoConfig['deliver'];
 }): boolean {
   return repo.deliver === 'pr' || repo.deliver === 'mr';
 }
 
 /**
- * Whether the repo delivers its Runs' work through pull requests: `deliver: pr` on GitHub, or
- * merge requests, `deliver: mr` on GitLab (`repoDeliversByPr`). The merge stage then leaves the
- * local target branch alone and the Run waits for its pull request on the code host (`pr_open`).
- * Goes by what config.yaml says, also when push is off, which disables the repo for its code
- * host: its Runs then wait at the merge until the configuration is fixed, rather than merge
- * locally what was meant to go through a pull request. Goes by the settings of the source the
- * repo's requirements come from (`requirementSource`): a name GitHub shares with GitLab is
- * GitHub's, and a repo of the local backlog has no code host to open one on.
+ * Whether the repo delivers its Runs' work through pull requests: `deliver: pr` on GitHub and
+ * Gitea, or merge requests, `deliver: mr` on GitLab (`repoDeliversByPr`). The merge stage then
+ * leaves the local target branch alone and the Run waits for its pull request on the code host
+ * (`pr_open`). Goes by what config.yaml says, also when push is off, which disables the repo for
+ * its code host (and so does `deliver: pr` on Gitea, whose pull requests are not supported yet):
+ * its Runs then wait at the merge until the configuration is fixed, rather than merge locally what
+ * was meant to go through a pull request. Goes by the settings of the source the repo's
+ * requirements come from (`requirementSource`): a name GitHub shares with GitLab is GitHub's, and
+ * a repo of the local backlog has no code host to open one on.
  */
 export function deliversByPr(master: RequirementSources, repoName: string): boolean {
   const source = requirementSource(master, repoName);
@@ -1114,19 +1118,21 @@ export function deliversByPr(master: RequirementSources, repoName: string): bool
       ? master.github?.repos[repoName]
       : source === 'gitlab'
         ? master.gitlab?.repos[repoName]
-        : undefined;
+        : source === 'gitea'
+          ? master.gitea?.repos[repoName]
+          : undefined;
   return repo !== undefined && repoDeliversByPr(repo);
 }
 
 /**
  * The words for a code host and the change requests Runs deliver through there, in what the
- * Master writes for people: GitHub's pull requests (PR #12), GitLab's merge requests (MR !12).
- * Only the words differ: the `pr_open` status, the Run's `pr`, the `github.pr_*` events, labels
- * and hidden markers are the same on both.
+ * Master writes for people: GitHub's and Gitea's pull requests (PR #12), GitLab's merge requests
+ * (MR !12). Only the words differ: the `pr_open` status, the Run's `pr`, the `github.pr_*` events,
+ * labels and hidden markers are the same on all of them.
  */
 export interface ChangeRequestTerms {
   /** The platform as people know it, the same in every language. */
-  host: 'GitHub' | 'GitLab';
+  host: 'GitHub' | 'GitLab' | 'Gitea';
   /** The short name, the same in every language: PR, MR. */
   short: 'PR' | 'MR';
   /** The long name English texts use: pull request, merge request. */
@@ -1135,7 +1141,7 @@ export interface ChangeRequestTerms {
   longCapital: 'Pull request' | 'Merge request';
   /** The `deliver` setting that delivers through them: pr, mr. */
   deliver: 'pr' | 'mr';
-  /** How a change request's number is written: #12 on GitHub, !12 on GitLab. */
+  /** How a change request's number is written: #12 on GitHub and Gitea, !12 on GitLab. */
   number(n: number): string;
 }
 
@@ -1152,7 +1158,7 @@ export function changeRequestTerms(platform: HostPlatform | undefined): ChangeRe
     };
   }
   return {
-    host: 'GitHub',
+    host: platform === 'gitea' ? 'Gitea' : 'GitHub',
     short: 'PR',
     long: 'pull request',
     longCapital: 'Pull request',
@@ -1165,31 +1171,36 @@ export function changeRequestTerms(platform: HostPlatform | undefined): ChangeRe
  * The code host a Run goes with, for the words of what is written about it: its issue's
  * (`RunIssue.platform`); for a Run of no issue, such as one the Master created to merge the
  * target branch's new commits, its repo's source of requirements (`source`, from
- * `requirementSource`): GitLab for a repo of `gitlab.repos`, GitHub otherwise.
+ * `requirementSource`): GitLab for a repo of `gitlab.repos`, Gitea for one of `gitea.repos`,
+ * GitHub otherwise.
  */
 export function runPlatform(
   run: Pick<Run, 'issue'>,
   source: RequirementSource | null | undefined,
 ): HostPlatform {
   if (run.issue) return run.issue.platform ?? 'github';
-  return source === 'gitlab' ? 'gitlab' : 'github';
+  return source === 'gitlab' || source === 'gitea' ? source : 'github';
 }
 
-/** Where a repo's requirements come from: GitHub issues, GitLab issues, or the local backlog. */
-export type RequirementSource = 'github' | 'gitlab' | 'backlog';
+/**
+ * Where a repo's requirements come from: GitHub issues, GitLab issues, Gitea issues, or the local
+ * backlog.
+ */
+export type RequirementSource = 'github' | 'gitlab' | 'gitea' | 'backlog';
 
 /** The parts of config.yaml that say where repos' requirements come from. */
 export interface RequirementSources {
   github?: Pick<GitHubConfig, 'repos'> | undefined;
   gitlab?: Pick<GitLabConfig, 'repos'> | undefined;
+  gitea?: Pick<GiteaConfig, 'repos'> | undefined;
   backlog?: Pick<BacklogConfig, 'repos'> | undefined;
 }
 
 /**
  * Where a repo's requirements come from: GitHub issues (`github.repos`), GitLab issues
- * (`gitlab.repos`), the local backlog (`backlog.repos`), or none of them (null). A repo in more
- * than one is a configuration error that disables all but the first of them in that order, which
- * keeps the repo.
+ * (`gitlab.repos`), Gitea issues (`gitea.repos`), the local backlog (`backlog.repos`), or none of
+ * them (null). A repo in more than one is a configuration error that disables all but the first
+ * of them in that order, which keeps the repo.
  */
 export function requirementSource(
   master: RequirementSources,
@@ -1197,6 +1208,7 @@ export function requirementSource(
 ): RequirementSource | null {
   if (master.github && Object.hasOwn(master.github.repos, repoName)) return 'github';
   if (master.gitlab && Object.hasOwn(master.gitlab.repos, repoName)) return 'gitlab';
+  if (master.gitea && Object.hasOwn(master.gitea.repos, repoName)) return 'gitea';
   if (master.backlog && Object.hasOwn(master.backlog.repos, repoName)) return 'backlog';
   return null;
 }
@@ -1220,6 +1232,7 @@ export function sourcePollMinutes(
   master: {
     github?: Pick<GitHubConfig, 'repos' | 'poll_minutes'> | undefined;
     gitlab?: Pick<GitLabConfig, 'repos' | 'poll_minutes'> | undefined;
+    gitea?: Pick<GiteaConfig, 'repos' | 'poll_minutes'> | undefined;
     backlog?: Pick<BacklogConfig, 'repos' | 'poll_minutes'> | undefined;
   },
   repoName: string,
@@ -3369,7 +3382,7 @@ export function targetCiDetails(from: TargetCiDetails): TargetCiDetails {
   };
 }
 
-const HOST_PLATFORMS: readonly HostPlatform[] = ['github', 'gitlab'];
+const HOST_PLATFORMS: readonly HostPlatform[] = ['github', 'gitlab', 'gitea'];
 
 /**
  * `platform` and `checks` of an event's data (`targetCiDetails`), each only when it is there with
@@ -3667,7 +3680,9 @@ export function targetCiChanged(
  * that of its requirements, GitHub or GitLab (`requirementSource`), when its entry there pushes
  * (`push: true`, whether it delivers by push or through pull or merge requests). Otherwise null:
  * a repo of the local backlog or of none has no code host, and without `push` the Master neither
- * pulls nor pushes the target branch there, so the code need not be on it at all.
+ * pulls nor pushes the target branch there, so the code need not be on it at all. Null for a repo
+ * of Gitea too: reading its CI is not supported yet (loading refuses its `watch_ci: true`), so the
+ * bridge never asks the client for checks it cannot give.
  */
 export function targetCiPlatform(
   master: RequirementSources,
@@ -4037,10 +4052,10 @@ export function targetWaitLifted(events: readonly Pick<EventRow, 'type' | 'data'
 
 /**
  * The event recorded once the Master opened the requirement to fix a repo's target branch broken
- * by itself, in the repo's source of requirements (`requirementSource`): an issue on GitHub or
- * GitLab, a proposal in the local backlog. Global (no Run), its `data.repo` the repo's name. Its
- * `brokenAt` says which time broken it is for, so that one time broken gets one requirement
- * (`targetRepairDue`), across Master restarts too.
+ * by itself, in the repo's source of requirements (`requirementSource`): an issue on GitHub,
+ * GitLab or Gitea, a proposal in the local backlog. Global (no Run), its `data.repo` the repo's
+ * name. Its `brokenAt` says which time broken it is for, so that one time broken gets one
+ * requirement (`targetRepairDue`), across Master restarts too.
  */
 export const TARGET_REPAIR_FILED_EVENT = 'repo.target_repair_filed';
 
@@ -4052,7 +4067,7 @@ export const TARGET_REPAIR_FILED_EVENT = 'repo.target_repair_filed';
  */
 export const TARGET_REPAIR_CLOSED_EVENT = 'repo.target_repair_closed';
 
-/** An issue on GitHub or GitLab as the target repair events record it. */
+/** An issue on GitHub, GitLab or Gitea as the target repair events record it. */
 export interface TargetRepairIssue {
   number: number;
   url: string;
@@ -4062,15 +4077,15 @@ export interface TargetRepairIssue {
  * The data of `repo.target_repair_filed` (`TARGET_REPAIR_FILED_EVENT`): the time broken it is
  * for (`brokenAt`, `targetBrokenStart`) and the commit, phase and command the requirement asks
  * to fix, where it went (`source`), and whether it was accepted at once under the repo's
- * auto-accept setting. Exactly one of `issue` (source github or gitlab) and `proposalId` (source
- * backlog). For phase ci, the code host and the failed checks as the repo's health had them
+ * auto-accept setting. Exactly one of `issue` (source github, gitlab or gitea) and `proposalId`
+ * (source backlog). For phase ci, the code host and the failed checks as the repo's health had them
  * (`TargetCiDetails`), absent on events recorded before they were kept.
  */
 export interface TargetRepairFiledEventData extends TargetRepair, TargetCiDetails {
   /** The repo's name. */
   repo: string;
   source: RequirementSource;
-  /** The issue opened on GitHub or GitLab. */
+  /** The issue opened on GitHub, GitLab or Gitea. */
   issue?: TargetRepairIssue;
   /** The proposal added to the local backlog (`Proposal.id`). */
   proposalId?: string;
@@ -4096,7 +4111,7 @@ export interface TargetRepairClosedEventData {
   runId?: string;
 }
 
-const REQUIREMENT_SOURCES: readonly RequirementSource[] = ['github', 'gitlab', 'backlog'];
+const REQUIREMENT_SOURCES: readonly RequirementSource[] = ['github', 'gitlab', 'gitea', 'backlog'];
 
 /** An issue as the target repair events record it when its fields have their types, else null. */
 function targetRepairIssue(value: unknown): TargetRepairIssue | null {
@@ -4125,7 +4140,7 @@ function targetRepairPlace(
 
 /**
  * `data` of `repo.target_repair_filed` when every field is there with its type, else null: an
- * issue for source github or gitlab, a proposal for source backlog, never both.
+ * issue for source github, gitlab or gitea, a proposal for source backlog, never both.
  */
 export function targetRepairFiledData(
   data: Record<string, unknown>,
@@ -4140,7 +4155,7 @@ export function targetRepairFiledData(
   if (!knownPhase || !knownSource) return null;
   const place = targetRepairPlace(data);
   if (!place) return null;
-  // An issue on GitHub or GitLab, a proposal in the local backlog.
+  // An issue on a code host, a proposal in the local backlog.
   const onHost = knownSource !== 'backlog';
   if ('issue' in place ? !onHost : onHost) return null;
   return {
@@ -4287,9 +4302,9 @@ export const TARGET_REPAIR_STATE_EVENTS = [
  * Home page tells under the broken repo.
  */
 export interface TargetRepairState {
-  /** Where it was filed: an issue on GitHub or GitLab, a proposal of the local backlog. */
+  /** Where it was filed: an issue on GitHub, GitLab or Gitea, a proposal of the local backlog. */
   source: RequirementSource;
-  /** The issue on GitHub or GitLab; null for a proposal of the local backlog. */
+  /** The issue on GitHub, GitLab or Gitea; null for a proposal of the local backlog. */
   issue: TargetRepairIssue | null;
   /** The proposal of the local backlog (`Proposal.id`); null for an issue. */
   proposalId: string | null;

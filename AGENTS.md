@@ -299,8 +299,9 @@ test/
     (`targetCiDetails` / `targetCiDetailsData`, at most `TARGET_BROKEN_CHECKS_MAX` checks), which
     links of a CI check may be opened from a page or a text (`ciCheckLink`), which template a repo's
     Runs get by id, the home directory's or the repo's own (`resolveTemplate`), where a repo's
-    requirements come from, GitHub, GitLab or the local backlog (`requirementSource`: a name in
-    more than one of `github.repos`, `gitlab.repos`, `backlog.repos` is the first's), and how
+    requirements come from, GitHub, GitLab, Gitea or the local backlog (`requirementSource`: a
+    name in more than one of `github.repos`, `gitlab.repos`, `gitea.repos`, `backlog.repos` is
+    the first's), and how
     often that source is polled (`sourcePollMinutes`), the defaults of a repo's entry there, which
     the schema fills in and the dashboard's form starts from (`REPO_SOURCE_DEFAULTS`), the
     defaults of an agent's entry in agents.yaml, likewise (`AGENT_DEFAULTS`), which ids a new

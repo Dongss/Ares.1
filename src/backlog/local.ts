@@ -1105,8 +1105,9 @@ export class LocalBacklog {
 
   /**
    * The repo a human writes a requirement into, with its settings: its requirements must come from
-   * the local backlog (`requirementSource`). One of GitHub or GitLab is refused (ConflictError),
-   * saying where its requirements are written; one of no source is not found. Then as repoSetup:
+   * the local backlog (`requirementSource`). One of GitHub, GitLab or Gitea is refused
+   * (ConflictError), saying where its requirements are written; one of no source is not found.
+   * Then as repoSetup:
    * its settings without problems (InvalidStateError), registered on the dashboard (NotFoundError).
    */
   private writable(name: string): { repo: Repo; cfg: BacklogRepoConfig } {
@@ -1127,11 +1128,18 @@ export class LocalBacklog {
             en: `The requirements of ${name} come from GitLab (gitlab.repos of config.yaml): write them as GitLab issues and add the ${LABELS.ready} label to start one`,
           }),
         );
+      case 'gitea':
+        throw new ConflictError(
+          t({
+            zh: `仓库 ${name} 的需求来自 Gitea（config.yaml 的 gitea.repos）：在它的 Gitea issue 里写需求，加上标签 ${LABELS.ready} 开工`,
+            en: `The requirements of ${name} come from Gitea (gitea.repos of config.yaml): write them as Gitea issues and add the ${LABELS.ready} label to start one`,
+          }),
+        );
       default:
         throw new NotFoundError(
           t({
-            zh: `config.yaml 的 github.repos、gitlab.repos 和 backlog.repos 里都没有 ${name}`,
-            en: `${name} is in none of github.repos, gitlab.repos and backlog.repos of config.yaml`,
+            zh: `config.yaml 的 github.repos、gitlab.repos、gitea.repos 和 backlog.repos 里都没有 ${name}`,
+            en: `${name} is in none of github.repos, gitlab.repos, gitea.repos and backlog.repos of config.yaml`,
           }),
         );
     }

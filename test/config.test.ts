@@ -31,6 +31,7 @@ import {
   baselineRecheckKey,
   baselineRecheckWorktreeName,
   budgetPauses,
+  changeRequestTerms,
   childReady,
   chooseStageAgent,
   ciCheckLink,
@@ -87,6 +88,7 @@ import {
   requirementSource,
   resolveTemplate,
   roomUnderMaxRuns,
+  runPlatform,
   runsAgent,
   runsNoCommands,
   type ScoutAgentState,
@@ -123,6 +125,7 @@ import {
   targetBrokenToRecord,
   targetCiChanged,
   targetCiData,
+  targetCiDetailsData,
   targetCiHealthChange,
   targetCiOf,
   targetCiOutput,
@@ -144,6 +147,7 @@ import {
   backlogConfigKey,
   ConfigError,
   findTemplate,
+  giteaConfigKey,
   githubConfigKey,
   gitlabConfigKey,
   homePaths,
@@ -159,6 +163,7 @@ import {
   defaultRollbackTarget,
   effectiveStage,
   failTarget,
+  GiteaRepoSchema,
   GitHubRepoSchema,
   GitLabRepoSchema,
   listenAddressProblem,
@@ -317,8 +322,8 @@ defaults:
     expect(cfg.master.notify.system).toBe(false);
     expect(cfg.master.defaults).toEqual({ timeout_minutes: 60, command_timeout_minutes: 10 });
     expect(cfg.warnings['config.yaml']).toEqual([
-      '未知的配置项 upgarde，已忽略（是不是写错了？可用：language、port、listen、dashboard_url、bins、defaults、concurrency、github、gitlab、backlog、notify、upgrade、keep_awake）',
-      '未知的配置项 notfy，已忽略（是不是写错了？可用：language、port、listen、dashboard_url、bins、defaults、concurrency、github、gitlab、backlog、notify、upgrade、keep_awake）',
+      '未知的配置项 upgarde，已忽略（是不是写错了？可用：language、port、listen、dashboard_url、bins、defaults、concurrency、github、gitlab、gitea、backlog、notify、upgrade、keep_awake）',
+      '未知的配置项 notfy，已忽略（是不是写错了？可用：language、port、listen、dashboard_url、bins、defaults、concurrency、github、gitlab、gitea、backlog、notify、upgrade、keep_awake）',
       '未知的配置项 defaults.timeout_minute，已忽略（是不是写错了？可用：timeout_minutes、command_timeout_minutes）',
     ]);
     expect(cfg.errors).toEqual({});
@@ -1167,7 +1172,7 @@ stages:
     }
     /** The reason told when a repo is in both github.repos and backlog.repos. */
     const BOTH =
-      '仓库 app 同时写在 github.repos 和 backlog.repos 里：一个仓库只能选一种需求来源（GitHub issue、GitLab issue 或本地提案池）。backlog.repos 里的设置没有生效，GitHub 一侧照常工作；想改用本地提案池，就把它从 github.repos 里删掉';
+      '仓库 app 同时写在 github.repos 和 backlog.repos 里：一个仓库只能选一种需求来源（GitHub issue、GitLab issue、Gitea issue 或本地提案池）。backlog.repos 里的设置没有生效，GitHub 一侧照常工作；想改用本地提案池，就把它从 github.repos 里删掉';
 
     it('is off unless written, and reads its repos with the defaults of github.repos', () => {
       expect(load('port: 4870\n').master.backlog).toBeUndefined();
@@ -1536,7 +1541,7 @@ backlog:
 `);
         expect(cfg.errors).toEqual({
           [backlogConfigKey('app')]: [
-            'Repo app is in both github.repos and backlog.repos: a repo takes its requirements from one source only (GitHub issues, GitLab issues or the local backlog). The settings in backlog.repos are not in effect and GitHub keeps working as before; to use the local backlog instead, remove the repo from github.repos',
+            'Repo app is in both github.repos and backlog.repos: a repo takes its requirements from one source only (GitHub issues, GitLab issues, Gitea issues or the local backlog). The settings in backlog.repos are not in effect and GitHub keeps working as before; to use the local backlog instead, remove the repo from github.repos',
           ],
           [backlogConfigKey('local')]: [
             'Template nope does not exist or is invalid',
@@ -1566,7 +1571,7 @@ backlog:
     function inBoth(name: string, kept: 'github' | 'gitlab', dropped: 'gitlab' | 'backlog') {
       const side = kept === 'github' ? 'GitHub' : 'GitLab';
       const use = dropped === 'gitlab' ? '改用 GitLab issue' : '改用本地提案池';
-      return `仓库 ${name} 同时写在 ${kept}.repos 和 ${dropped}.repos 里：一个仓库只能选一种需求来源（GitHub issue、GitLab issue 或本地提案池）。${dropped}.repos 里的设置没有生效，${side} 一侧照常工作；想${use}，就把它从 ${kept}.repos 里删掉`;
+      return `仓库 ${name} 同时写在 ${kept}.repos 和 ${dropped}.repos 里：一个仓库只能选一种需求来源（GitHub issue、GitLab issue、Gitea issue 或本地提案池）。${dropped}.repos 里的设置没有生效，${side} 一侧照常工作；想${use}，就把它从 ${kept}.repos 里删掉`;
     }
 
     it('is shown, commented out, in the default config.yaml, and loads once uncommented', () => {
@@ -1907,11 +1912,11 @@ backlog:
 `);
         expect(cfg.errors).toEqual({
           [gitlabConfigKey('all')]: [
-            'Repo all is in both github.repos and gitlab.repos: a repo takes its requirements from one source only (GitHub issues, GitLab issues or the local backlog). The settings in gitlab.repos are not in effect and GitHub keeps working as before; to use GitLab issues instead, remove the repo from github.repos',
+            'Repo all is in both github.repos and gitlab.repos: a repo takes its requirements from one source only (GitHub issues, GitLab issues, Gitea issues or the local backlog). The settings in gitlab.repos are not in effect and GitHub keeps working as before; to use GitLab issues instead, remove the repo from github.repos',
           ],
           [gitlabConfigKey('lab')]: ['Template nope does not exist or is invalid'],
           [backlogConfigKey('lab')]: [
-            'Repo lab is in both gitlab.repos and backlog.repos: a repo takes its requirements from one source only (GitHub issues, GitLab issues or the local backlog). The settings in backlog.repos are not in effect and GitLab keeps working as before; to use the local backlog instead, remove the repo from gitlab.repos',
+            'Repo lab is in both gitlab.repos and backlog.repos: a repo takes its requirements from one source only (GitHub issues, GitLab issues, Gitea issues or the local backlog). The settings in backlog.repos are not in effect and GitLab keeps working as before; to use the local backlog instead, remove the repo from gitlab.repos',
           ],
         });
         // An invalid config.yaml keeps the language in use: English, from the load above.
@@ -1931,6 +1936,299 @@ backlog:
         expect(messages[1]).toContain(
           'gitlab.host: should be a host name such as gitlab.example.com, without https://',
         );
+        for (const text of [...Object.values(cfg.errors).flat(), ...messages]) {
+          expect(text).not.toMatch(/[一-鿿]/);
+        }
+      } finally {
+        // Back to the default language, zod's messages included, for the other tests.
+        load('port: 4870\n');
+      }
+    });
+  });
+
+  describe('gitea', () => {
+    function load(config: string) {
+      const paths = home();
+      writeFile(paths.configFile, config);
+      return loadConfig(paths, ['claude-code'], ['claude-code']);
+    }
+    /** What loading `config` throws, or '' when it loads. */
+    function loadError(config: string): string {
+      try {
+        load(config);
+      } catch (err) {
+        expect(err).toBeInstanceOf(ConfigError);
+        return (err as Error).message;
+      }
+      return '';
+    }
+    const URL_CREDENTIALS =
+      'gitea.url: 地址里不能带用户名和密码，API 令牌请放在 token_env 指定的环境变量里';
+    const URL_SCHEME = 'gitea.url: 应为 http:// 或 https:// 开头的地址';
+    const PR_UNSUPPORTED =
+      'Gitea 上的 PR 还不支持：deliver 现在只能是 push。改回 deliver: push 之前，这个仓库的 Gitea 设置不生效';
+    const CI_UNSUPPORTED =
+      'Gitea 上的 CI 还不支持：watch_ci 现在只能是 false。关掉 watch_ci 之前，这个仓库的 Gitea 设置不生效';
+    /** The reason told when repo `name` is in `kept`'s repos and also in `dropped`'s. */
+    function inBoth(name: string, kept: 'github' | 'gitlab' | 'gitea', dropped: string) {
+      const side = { github: 'GitHub', gitlab: 'GitLab', gitea: 'Gitea' }[kept];
+      const use = dropped === 'gitea' ? '改用 Gitea issue' : '改用本地提案池';
+      return `仓库 ${name} 同时写在 ${kept}.repos 和 ${dropped}.repos 里：一个仓库只能选一种需求来源（GitHub issue、GitLab issue、Gitea issue 或本地提案池）。${dropped}.repos 里的设置没有生效，${side} 一侧照常工作；想${use}，就把它从 ${kept}.repos 里删掉`;
+    }
+
+    it('is off unless written, and reads its section and repos with their defaults', () => {
+      expect(load('port: 4870\n').master.gitea).toBeUndefined();
+      const empty = load('gitea: { url: "https://codeberg.org" }\n');
+      expect(empty.master.gitea).toEqual({
+        url: 'https://codeberg.org',
+        token_env: 'GITEA_TOKEN',
+        poll_minutes: 5,
+        repos: {},
+      });
+      expect(empty.errors).toEqual({});
+      expect(empty.warnings).toEqual({});
+      const cfg = load(`gitea:
+  url: https://git.example.com/gitea/
+  token_env: ARES1_GITEA_TOKEN
+  account: ares1-bot
+  poll_minutes: 2
+  repos:
+    app: { issues_repo: acme/app, template: self-dev }
+    full:
+      issues_repo: acme/full.repo_1
+      template: self-dev
+      scout: { agent: claude-reviewer, auto: false }
+      auto_accept: { max_risk: low, max_size: M, max_per_day: 2 }
+      auto_merge: true
+      daily_budget_usd: 4
+      max_run_attempts: 2
+      push: true
+      deliver: push
+      watch_ci: false
+`);
+      expect(cfg.errors).toEqual({});
+      expect(cfg.warnings).toEqual({});
+      expect(cfg.master.gitea).toEqual({
+        // The trailing / is left out, the path the Gitea is served under kept.
+        url: 'https://git.example.com/gitea',
+        token_env: 'ARES1_GITEA_TOKEN',
+        account: 'ares1-bot',
+        poll_minutes: 2,
+        repos: {
+          app: {
+            issues_repo: 'acme/app',
+            template: 'self-dev',
+            auto_accept: { max_risk: 'none', max_size: 'L' },
+            auto_merge: false,
+            max_run_attempts: 3,
+            push: false,
+            deliver: 'push',
+            watch_ci: false,
+          },
+          full: {
+            issues_repo: 'acme/full.repo_1',
+            template: 'self-dev',
+            scout: {
+              agent: 'claude-reviewer',
+              fallback_agents: [],
+              auto: false,
+              interval_minutes: 0,
+              max_proposals: 5,
+            },
+            auto_accept: { max_risk: 'low', max_size: 'M', max_per_day: 2 },
+            auto_merge: true,
+            daily_budget_usd: 4,
+            max_run_attempts: 2,
+            push: true,
+            deliver: 'push',
+            watch_ci: false,
+          },
+        },
+      });
+      expect(requirementSource(cfg.master, 'full')).toBe('gitea');
+    });
+
+    it('takes an http or https address, written the same way however it ends', () => {
+      for (const [url, written] of [
+        ['https://codeberg.org', 'https://codeberg.org'],
+        ['https://codeberg.org/', 'https://codeberg.org'],
+        ['HTTPS://Codeberg.ORG/', 'https://codeberg.org'],
+        ['http://localhost:3000', 'http://localhost:3000'],
+        ['https://example.com:8443/git//', 'https://example.com:8443/git'],
+      ]) {
+        expect(load(`gitea: { url: "${url}" }\n`).master.gitea?.url, url).toBe(written);
+      }
+    });
+
+    it('refuses an address with a user name or password, of another scheme, or none', () => {
+      for (const url of ['https://me:secret@codeberg.org', 'https://token@codeberg.org']) {
+        expect(loadError(`gitea: { url: "${url}" }\n`), url).toContain(URL_CREDENTIALS);
+      }
+      for (const url of ['ftp://codeberg.org', 'codeberg.org', 'ssh://git@codeberg.org', '']) {
+        expect(loadError(`gitea: { url: "${url}" }\n`), url).toContain(URL_SCHEME);
+      }
+      for (const url of ['https://codeberg.org/?page=1', 'https://codeberg.org/#top']) {
+        expect(loadError(`gitea: { url: "${url}" }\n`), url).toContain(
+          'gitea.url: 地址里不能带 ? 或 # 之后的部分',
+        );
+      }
+      // It has no default: which Gitea is the user's to say.
+      expect(loadError('gitea: {}\n')).toContain('gitea.url');
+    });
+
+    it('takes an environment variable name as token_env, and checks the rest of the section', () => {
+      for (const name of ['GITEA_TOKEN', 'FORGEJO_TOKEN', 'my_token_2', '_T']) {
+        const cfg = load(`gitea: { url: "https://codeberg.org", token_env: ${name} }\n`);
+        expect(cfg.master.gitea?.token_env).toBe(name);
+      }
+      for (const bad of ['', '2TOKEN', 'MY-TOKEN', 'MY TOKEN', '$GITEA_TOKEN']) {
+        expect(
+          loadError(`gitea: { url: "https://codeberg.org", token_env: "${bad}" }\n`),
+          bad,
+        ).toContain('gitea.token_env: 应为环境变量名：字母、数字和 _，不以数字开头');
+      }
+      for (const bad of ['poll_minutes: 0', 'account: ""', 'host: codeberg.org']) {
+        expect(loadError(`gitea: { url: "https://codeberg.org", ${bad} }\n`), bad).not.toBe('');
+      }
+    });
+
+    it('needs the repo as owner/name', () => {
+      for (const path of ['acme/app', 'my-org/my.repo_1']) {
+        expect(GiteaRepoSchema.parse({ issues_repo: path, template: 'x' }).issues_repo).toBe(path);
+      }
+      for (const bad of ['app', '', '/app', 'acme/', 'acme/sub/app', 'https://codeberg.org/a/b']) {
+        const parsed = GiteaRepoSchema.safeParse({ issues_repo: bad, template: 'x' });
+        expect(
+          parsed.error?.issues.map((i) => i.message),
+          bad,
+        ).toEqual(['格式应为 owner/name']);
+      }
+      const section = (repo: string) =>
+        `gitea:\n  url: https://codeberg.org\n  repos:\n    app: ${repo}\n`;
+      // Nothing resolves it from the remotes, as gh does for GitHub.
+      expect(loadError(section('{ template: self-dev }'))).toContain('gitea.repos.app.issues_repo');
+      expect(loadError(section('{ issues_repo: app, template: x }'))).toContain(
+        'gitea.repos.app.issues_repo: 格式应为 owner/name',
+      );
+    });
+
+    it('disables a repo asking for pull requests or CI, not supported yet, and says why', () => {
+      const repo = (fields: string, template = 'self-dev') =>
+        `gitea:\n  url: https://codeberg.org\n  repos:\n    app: { issues_repo: a/b, template: ${template}${fields} }\n`;
+      for (const fields of ['', ', deliver: push, push: true', ', watch_ci: false']) {
+        const cfg = load(repo(fields));
+        expect(cfg.errors, fields).toEqual({});
+        expect(cfg.warnings, fields).toEqual({});
+      }
+      expect(load(repo(', deliver: pr, push: true')).errors).toEqual({
+        [giteaConfigKey('app')]: [PR_UNSUPPORTED],
+      });
+      expect(load(repo(', watch_ci: true, push: true')).errors).toEqual({
+        [giteaConfigKey('app')]: [CI_UNSUPPORTED],
+      });
+      // Told together with the repo's other problems.
+      expect(load(repo(', deliver: pr, watch_ci: true', 'nope')).errors).toEqual({
+        [giteaConfigKey('app')]: ['模板 nope 不存在或无效', PR_UNSUPPORTED, CI_UNSUPPORTED],
+      });
+      // GitLab's word is no Gitea's.
+      expect(loadError(repo(', deliver: mr'))).toContain('gitea.repos.app.deliver');
+    });
+
+    it('disables only the repo whose template or scout agent is missing', () => {
+      const cfg = load(`gitea:
+  url: https://codeberg.org
+  repos:
+    app: { issues_repo: acme/app, template: nope, scout: { agent: nobody } }
+    fine: { issues_repo: acme/fine, template: self-dev, scout: { agent: claude-reviewer } }
+`);
+      expect(cfg.errors).toEqual({
+        [giteaConfigKey('app')]: ['模板 nope 不存在或无效', '侦察用的 Agent nobody 不存在或未启用'],
+      });
+    });
+
+    it('keeps a repo in two sources in the first of github, gitlab, gitea, backlog only', () => {
+      const cfg = load(`github:
+  repos:
+    hub: { template: self-dev }
+gitlab:
+  repos:
+    lab: { issues_repo: acme/lab, template: self-dev }
+gitea:
+  url: https://codeberg.org
+  repos:
+    hub: { issues_repo: acme/hub, template: nope }
+    lab: { issues_repo: acme/lab, template: self-dev, deliver: pr }
+    tea: { issues_repo: acme/tea, template: self-dev }
+    teatwo: { issues_repo: acme/teatwo, template: self-dev }
+backlog:
+  repos:
+    teatwo: { template: self-dev }
+    local: { template: self-dev }
+`);
+      // Only the conflicts are told: the later entries' settings are not used either way.
+      expect(cfg.errors).toEqual({
+        [giteaConfigKey('hub')]: [inBoth('hub', 'github', 'gitea')],
+        [giteaConfigKey('lab')]: [inBoth('lab', 'gitlab', 'gitea')],
+        [backlogConfigKey('teatwo')]: [inBoth('teatwo', 'gitea', 'backlog')],
+      });
+      expect(cfg.warnings).toEqual({});
+      const sources = ['hub', 'lab', 'tea', 'teatwo', 'local'].map((name) =>
+        requirementSource(cfg.master, name),
+      );
+      expect(sources).toEqual(['github', 'gitlab', 'gitea', 'gitea', 'backlog']);
+    });
+
+    it('says so in English when config.yaml says so', () => {
+      try {
+        const cfg = load(`language: en
+github:
+  repos:
+    hub: { template: self-dev }
+gitea:
+  url: https://codeberg.org
+  repos:
+    hub: { issues_repo: acme/hub, template: self-dev }
+    pr: { issues_repo: acme/pr, template: self-dev, deliver: pr, push: true }
+    ci: { issues_repo: acme/ci, template: self-dev, watch_ci: true, push: true }
+    both: { issues_repo: acme/both, template: self-dev }
+backlog:
+  repos:
+    both: { template: self-dev }
+`);
+        expect(cfg.errors).toEqual({
+          [giteaConfigKey('hub')]: [
+            'Repo hub is in both github.repos and gitea.repos: a repo takes its requirements from one source only (GitHub issues, GitLab issues, Gitea issues or the local backlog). The settings in gitea.repos are not in effect and GitHub keeps working as before; to use Gitea issues instead, remove the repo from github.repos',
+          ],
+          [giteaConfigKey('pr')]: [
+            "Gitea's pull requests are not supported yet: deliver can only be push for now. The repo's Gitea settings are not in effect until it is changed back to deliver: push",
+          ],
+          [giteaConfigKey('ci')]: [
+            "Gitea's CI is not supported yet: watch_ci can only be false for now. The repo's Gitea settings are not in effect until watch_ci is turned off",
+          ],
+          [backlogConfigKey('both')]: [
+            'Repo both is in both gitea.repos and backlog.repos: a repo takes its requirements from one source only (GitHub issues, GitLab issues, Gitea issues or the local backlog). The settings in backlog.repos are not in effect and Gitea keeps working as before; to use the local backlog instead, remove the repo from gitea.repos',
+          ],
+        });
+        const messages = [
+          loadError('language: en\ngitea: { url: "https://me:secret@codeberg.org" }\n'),
+          loadError('language: en\ngitea: { url: "ftp://codeberg.org" }\n'),
+          loadError('language: en\ngitea: { url: "https://codeberg.org/?a=1" }\n'),
+          loadError('language: en\ngitea: { url: "https://codeberg.org", token_env: "2X" }\n'),
+          loadError(
+            'language: en\ngitea:\n  url: https://codeberg.org\n  repos:\n    app: { issues_repo: app, template: x }\n',
+          ),
+        ];
+        expect(messages[0]).toContain(
+          'gitea.url: the address cannot carry a user name and password; put the API token in the environment variable token_env names',
+        );
+        expect(messages[1]).toContain('gitea.url: should be an http:// or https:// URL');
+        expect(messages[2]).toContain(
+          'gitea.url: the address cannot have a query (?) or a fragment (#)',
+        );
+        expect(messages[3]).toContain(
+          'gitea.token_env: should be an environment variable name: letters, digits and _, not starting with a digit',
+        );
+        expect(messages[4]).toContain('gitea.repos.app.issues_repo: should be owner/name');
         for (const text of [...Object.values(cfg.errors).flat(), ...messages]) {
           expect(text).not.toMatch(/[一-鿿]/);
         }
@@ -5513,6 +5811,24 @@ describe('the CI of a target branch', () => {
     expect(targetCiPlatform(master, 'nowhere')).toBeNull();
     expect(targetCiPlatform({}, 'gh')).toBeNull();
   });
+
+  it('follows no repo of Gitea, whose CI the Master cannot read yet, even one that pushes', () => {
+    const master = {
+      gitea: { repos: { tea: { push: true, watch_ci: true }, quiet: { push: false } } },
+    } as never;
+    expect(targetCiPlatform(master, 'tea')).toBeNull();
+    expect(targetCiPlatform(master, 'quiet')).toBeNull();
+  });
+
+  it('reads the code host and the checks of an event, Gitea included', () => {
+    const checks = [{ name: 'test', url: null, conclusion: 'failure' }];
+    for (const platform of ['github', 'gitlab', 'gitea'] as const) {
+      expect(targetCiDetailsData({ platform, checks })).toEqual({ platform, checks });
+    }
+    // One of another type, or none, is left out.
+    expect(targetCiDetailsData({ platform: 'bitbucket', checks })).toEqual({ checks });
+    expect(targetCiDetailsData({})).toEqual({});
+  });
 });
 
 describe('targetCiHealthChange', () => {
@@ -6036,11 +6352,81 @@ describe('requirementSource', () => {
     expect(source([], [], 'constructor', [])).toBeNull();
   });
 
+  it('tells Gitea issues apart, in the order github, gitlab, gitea, backlog', () => {
+    const repos = (...names: string[]) =>
+      ({ repos: Object.fromEntries(names.map((n) => [n, {}])) }) as never;
+    const master = {
+      github: repos('hub', 'all'),
+      gitlab: repos('lab', 'all', 'labtea'),
+      gitea: repos('tea', 'all', 'labtea', 'tealocal'),
+      backlog: repos('local', 'all', 'tealocal'),
+    };
+    const sources = ['hub', 'lab', 'tea', 'local', 'all', 'labtea', 'tealocal', 'x'].map((name) =>
+      requirementSource(master, name),
+    );
+    expect(sources).toEqual([
+      'github',
+      'gitlab',
+      'gitea',
+      'backlog',
+      'github',
+      'gitlab',
+      'gitea',
+      null,
+    ]);
+    expect(requirementSource({ gitea: repos('tea') }, 'tea')).toBe('gitea');
+    expect(requirementSource({ gitea: repos('tea') }, 'constructor')).toBeNull();
+  });
+
   it("keys each source's entry problems the way loading records them", () => {
     expect(sourceConfigKey('github', 'app')).toBe(githubConfigKey('app'));
     expect(sourceConfigKey('gitlab', 'app')).toBe(gitlabConfigKey('app'));
+    expect(sourceConfigKey('gitea', 'app')).toBe(giteaConfigKey('app'));
     expect(sourceConfigKey('backlog', 'app')).toBe(backlogConfigKey('app'));
     expect(sourceConfigKey('backlog', 'app')).toBe('config.yaml#backlog.repos.app');
+    expect(giteaConfigKey('app')).toBe('config.yaml#gitea.repos.app');
+  });
+});
+
+describe('runPlatform', () => {
+  const issue = (platform?: 'gitlab' | 'gitea') => ({
+    repo: 'acme/app',
+    number: 1,
+    url: 'https://example.com/acme/app/issues/1',
+    auto: false,
+    ...(platform ? { platform } : {}),
+  });
+
+  it("goes with the issue's code host, GitHub's when the issue names none", () => {
+    expect(runPlatform({ issue: issue() }, 'gitea')).toBe('github');
+    expect(runPlatform({ issue: issue('gitlab') }, null)).toBe('gitlab');
+    expect(runPlatform({ issue: issue('gitea') }, null)).toBe('gitea');
+    expect(runPlatform({ issue: issue('gitea') }, 'github')).toBe('gitea');
+  });
+
+  it("goes with the repo's source for a Run of no issue", () => {
+    expect(runPlatform({ issue: null }, 'gitea')).toBe('gitea');
+    expect(runPlatform({ issue: null }, 'gitlab')).toBe('gitlab');
+    expect(runPlatform({ issue: null }, 'github')).toBe('github');
+    expect(runPlatform({ issue: null }, 'backlog')).toBe('github');
+    expect(runPlatform({ issue: null }, null)).toBe('github');
+  });
+});
+
+describe('changeRequestTerms', () => {
+  it("names Gitea's pull requests as GitHub's are named, under Gitea", () => {
+    const gitea = changeRequestTerms('gitea');
+    expect({ ...gitea, number: gitea.number(12) }).toEqual({
+      host: 'Gitea',
+      short: 'PR',
+      long: 'pull request',
+      longCapital: 'Pull request',
+      deliver: 'pr',
+      number: '#12',
+    });
+    expect(changeRequestTerms('github').host).toBe('GitHub');
+    expect(changeRequestTerms(undefined).host).toBe('GitHub');
+    expect(changeRequestTerms('gitlab').number(12)).toBe('!12');
   });
 });
 
@@ -6092,6 +6478,19 @@ describe('deliversByPr', () => {
     expect(repoDeliversByPr({ deliver: 'mr' })).toBe(true);
     expect(repoDeliversByPr({ deliver: 'push' })).toBe(false);
   });
+
+  it('goes by gitea.repos for a repo of Gitea, which delivers by push', () => {
+    const gitea = {
+      repos: { tea: { deliver: 'push' }, pr: { deliver: 'pr' }, hub: { deliver: 'pr' } },
+    } as never;
+    expect(deliversByPr({ gitea }, 'tea')).toBe(false);
+    expect(deliversByPr({ github, gitea }, 'tea')).toBe(false);
+    // deliver: pr is refused when loading; the Runs wait at the merge rather than merge locally.
+    expect(deliversByPr({ gitea }, 'pr')).toBe(true);
+    // GitHub keeps a name Gitea shares, and delivers it by push.
+    expect(deliversByPr({ github, gitea }, 'hub')).toBe(false);
+    expect(deliversByPr({ gitea }, 'nope')).toBe(false);
+  });
 });
 
 describe('sourcePollMinutes', () => {
@@ -6099,13 +6498,14 @@ describe('sourcePollMinutes', () => {
     const master = {
       github: { poll_minutes: 1, repos: { hub: {}, all: {} } },
       gitlab: { poll_minutes: 2, repos: { lab: {}, all: {} } },
-      backlog: { poll_minutes: 3, repos: { local: {}, all: {} } },
+      gitea: { poll_minutes: 4, repos: { tea: {}, all: {}, both: {} } },
+      backlog: { poll_minutes: 3, repos: { local: {}, all: {}, both: {} } },
     } as never;
-    const minutes = ['hub', 'lab', 'local', 'all', 'none', 'constructor'].map((name) =>
-      sourcePollMinutes(master, name),
+    const minutes = ['hub', 'lab', 'tea', 'local', 'all', 'both', 'none', 'constructor'].map(
+      (name) => sourcePollMinutes(master, name),
     );
     // A repo in more than one source is the first's; one in none waits the default.
-    expect(minutes).toEqual([1, 2, 3, 1, 5, 5]);
+    expect(minutes).toEqual([1, 2, 4, 3, 1, 4, 5, 5]);
     expect(sourcePollMinutes({}, 'hub')).toBe(5);
   });
 });

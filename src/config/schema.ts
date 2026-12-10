@@ -67,8 +67,9 @@ export type AutoAcceptConfig = z.infer<typeof AutoAcceptSchema>;
 
 /**
  * What a repo's requirements are worked with, wherever they come from: GitHub issues
- * (`github.repos`), GitLab issues (`gitlab.repos`) or the local backlog (`backlog.repos`). Each
- * spreads its shape, so the fields read and validate the same in all of them.
+ * (`github.repos`), GitLab issues (`gitlab.repos`), Gitea issues (`gitea.repos`) or the local
+ * backlog (`backlog.repos`). Each spreads its shape, so the fields read and validate the same in
+ * all of them.
  */
 export const ProposalSourceSchema = z.strictObject({
   /**
@@ -94,7 +95,10 @@ export const ProposalSourceSchema = z.strictObject({
    */
   max_run_attempts: z.number().int().min(1).default(REPO_SOURCE_DEFAULTS.max_run_attempts),
 });
-/** The settings GitHub, GitLab and local backlog repos share, for what works with any of them. */
+/**
+ * The settings GitHub, GitLab, Gitea and local backlog repos share, for what works with any of
+ * them.
+ */
 export type ProposalSourceConfig = z.infer<typeof ProposalSourceSchema>;
 
 /** GitHub Issues as the backlog of one registered repo. */
@@ -204,9 +208,96 @@ export const GitLabSchema = z.strictObject({
 export type GitLabConfig = z.infer<typeof GitLabSchema>;
 
 /**
+ * Gitea Issues as the backlog of one registered repo, on a Gitea or a Forgejo (Codeberg, say):
+ * the Master talks to them through the same REST API.
+ */
+export const GiteaRepoSchema = z.strictObject({
+  /**
+   * "owner/name", as in the repo's link. Required: nothing resolves it from the repo's remotes.
+   */
+  issues_repo: z.string().regex(/^[\w.-]+\/[\w.-]+$/, {
+    error: () => t({ zh: '格式应为 owner/name', en: 'should be owner/name' }),
+  }),
+  ...ProposalSourceSchema.shape,
+  /** Push the target branch to the Gitea repo after each merge. */
+  push: z.boolean().default(REPO_SOURCE_DEFAULTS.push),
+  /**
+   * How a Run's work reaches Gitea: push, as on GitHub. Gitea's pull requests (pr) are not
+   * supported yet, so loading refuses `deliver: pr` and the entry is disabled until it is changed.
+   */
+  deliver: z.enum(['push', 'pr']).default(REPO_SOURCE_DEFAULTS.deliver),
+  /**
+   * The CI Gitea runs on the target branch counted as a check of the branch, as on GitHub. Not
+   * supported yet, so loading refuses `watch_ci: true` and the entry is disabled until it is off.
+   */
+  watch_ci: z.boolean().default(REPO_SOURCE_DEFAULTS.watch_ci),
+});
+export type GiteaRepoConfig = z.infer<typeof GiteaRepoSchema>;
+
+/** An environment variable's name, as a shell takes it: letters, digits and _, no digit first. */
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+export const GiteaSchema = z.strictObject({
+  /**
+   * The Gitea's address, e.g. https://codeberg.org, or with the path it is served under, e.g.
+   * https://example.com/gitea: the API is under its /api/v1, and git reaches the repos under it.
+   * Only http and https, no user name and password (the token is `token_env`'s), no query or
+   * fragment; written without the trailing /, whether it was given or not.
+   */
+  url: httpUrl(() =>
+    t({
+      zh: '地址里不能带用户名和密码，API 令牌请放在 token_env 指定的环境变量里',
+      en: 'the address cannot carry a user name and password; put the API token in the environment variable token_env names',
+    }),
+  )
+    .refine(
+      (url) => {
+        const parsed = URL.parse(url);
+        return !parsed?.search && !parsed?.hash;
+      },
+      {
+        error: () =>
+          t({
+            zh: '地址里不能带 ? 或 # 之后的部分',
+            en: 'the address cannot have a query (?) or a fragment (#)',
+          }),
+      },
+    )
+    .transform((url) => {
+      const parsed = new URL(url);
+      return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+    }),
+  /**
+   * The environment variable of the Master's the API token is read from (a personal access token
+   * of `account`, with the scopes to read and write the repos' issues and to push to them). It
+   * never goes to agents or the commands run on their work.
+   */
+  token_env: z
+    .string()
+    .regex(ENV_NAME, {
+      error: () =>
+        t({
+          zh: '应为环境变量名：字母、数字和 _，不以数字开头',
+          en: 'should be an environment variable name: letters, digits and _, not starting with a digit',
+        }),
+    })
+    .default('GITEA_TOKEN'),
+  /** The account the token must belong to; omitted = whichever account it belongs to. */
+  account: z.string().min(1).optional(),
+  /** How often to look for ares1:ready issues and catch up on issue updates. */
+  poll_minutes: z.number().positive().default(5),
+  /**
+   * Keyed by the repo name registered on the dashboard. A repo takes its requirements from one
+   * source only, so a name of `github.repos` or `gitlab.repos` is an error here.
+   */
+  repos: z.record(z.string(), GiteaRepoSchema).default({}),
+});
+export type GiteaConfig = z.infer<typeof GiteaSchema>;
+
+/**
  * The local backlog as the source of one registered repo's requirements: the scout's proposals
  * are kept by the Master, and accepted ones (on the dashboard, or by `auto_accept`) become Runs.
- * For repos on neither GitHub nor GitLab; nothing here calls either. With `push`, the target
+ * For repos on no code host; nothing here calls one. With `push`, the target
  * branch is kept in step with a plain git remote instead, through this machine's git and its
  * credentials.
  */
@@ -236,7 +327,7 @@ export const BacklogSchema = z.strictObject({
   poll_minutes: z.number().positive().default(5),
   /**
    * Keyed by the repo name registered on the dashboard. A repo takes its requirements from one
-   * source only, so a name of `github.repos` or `gitlab.repos` is an error here.
+   * source only, so a name of `github.repos`, `gitlab.repos` or `gitea.repos` is an error here.
    */
   repos: z.record(z.string(), BacklogRepoSchema).default({}),
 });
@@ -392,6 +483,8 @@ export const MasterConfigSchema = z.object({
   github: GitHubSchema.optional(),
   /** Omitted = no GitLab integration. */
   gitlab: GitLabSchema.optional(),
+  /** Omitted = no Gitea integration. */
+  gitea: GiteaSchema.optional(),
   /** Omitted = no local backlog. */
   backlog: BacklogSchema.optional(),
   /** Notifications sent by the Master itself, when a human is needed. */

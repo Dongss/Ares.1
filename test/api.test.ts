@@ -4536,7 +4536,8 @@ backlog:
     expect(await write('nowhere')).toMatchObject({
       status: 404,
       json: {
-        error: 'config.yaml 的 github.repos、gitlab.repos 和 backlog.repos 里都没有 nowhere',
+        error:
+          'config.yaml 的 github.repos、gitlab.repos、gitea.repos 和 backlog.repos 里都没有 nowhere',
       },
     });
     expect(await write('other')).toMatchObject({
@@ -4627,7 +4628,7 @@ backlog:
         .json.error,
     ];
     expect(errors).toEqual([
-      'nowhere is in none of github.repos, gitlab.repos and backlog.repos of config.yaml',
+      'nowhere is in none of github.repos, gitlab.repos, gitea.repos and backlog.repos of config.yaml',
       'Repo other is not registered on the dashboard',
       'title: A requirement needs a title; what: A requirement needs what to do',
       'title: at most 200 characters',
@@ -5404,7 +5405,8 @@ backlog:
     expect(await call('POST', '/api/scouts', { repo: 'nowhere' })).toMatchObject({
       status: 404,
       json: {
-        error: 'config.yaml 的 github.repos、gitlab.repos 和 backlog.repos 里都没有 nowhere',
+        error:
+          'config.yaml 的 github.repos、gitlab.repos、gitea.repos 和 backlog.repos 里都没有 nowhere',
       },
     });
     expect(gh.calls).toEqual([]);
@@ -5449,7 +5451,7 @@ backlog:
     expect(again.json.error).toBe(`Proposal ${p.id} was accepted already`);
     const scout = await call('POST', '/api/scouts', { repo: 'nowhere' });
     expect(scout.json.error).toBe(
-      'nowhere is in none of github.repos, gitlab.repos and backlog.repos of config.yaml',
+      'nowhere is in none of github.repos, gitlab.repos, gitea.repos and backlog.repos of config.yaml',
     );
     const status = (await call('GET', '/api/backlog')).json as BacklogStatus;
     expect(status.repos[1]?.problems).toEqual(['Repo other is not registered on the dashboard']);
