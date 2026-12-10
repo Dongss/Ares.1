@@ -11,6 +11,7 @@
 import type { TargetRepairBasis } from '../config/flow.js';
 import { codeBlock } from '../github/issues.js';
 import { t } from '../i18n.js';
+import { targetCiHost } from '../notify/notice.js';
 import type { ScoutProposal, TargetBrokenPhase } from '../store/types.js';
 
 /** What a requirement to fix a target branch says, as a proposal's fields. */
@@ -107,6 +108,7 @@ export function targetRepairRequirement(
       checks: command,
       titleCommand,
       output,
+      host: targetCiHost(basis.platform),
     });
   }
   const phase = phaseText(basis.phase);
@@ -182,21 +184,24 @@ interface CiRepairParts {
    * it where the code host gave one (`targetCiOutput` in src/config/flow.ts).
    */
   output: string;
+  /** The code host the checks ran on (`targetCiHost`); null when the time broken does not say. */
+  host: 'GitHub' | 'GitLab' | 'Gitea' | null;
 }
 
 /**
  * `targetRepairRequirement` of a target branch broken by its CI on the code host (phase ci): the
- * checks ran on GitHub or GitLab, not on the Master's machine, and the agent fixing them cannot
- * read the code host (it gets no credentials), so the text says it is the code host's CI that
- * failed, names the checks, gives their conclusions, links and the end of their logs the Master
- * read, says to look behind the link of a check that has none, to reproduce the failure on this
- * machine with the repo's own commands first and to fix it by the log where it does not
- * reproduce, and that the code host's CI tells whether it is fixed once the fix is merged and
- * pushed: the checks pass on a new commit of the target branch.
+ * checks ran on GitHub, GitLab or Gitea (`parts.host`, named when known), not on the Master's
+ * machine, and the agent fixing them cannot read the code host (it gets no credentials), so the
+ * text says it is the code host's CI that failed, names the checks, gives their conclusions,
+ * links and the end of their logs the Master read, says to look behind the link of a check that
+ * has none, to reproduce the failure on this machine with the repo's own commands first and to
+ * fix it by the log where it does not reproduce, and that the code host's CI tells whether it is
+ * fixed once the fix is merged and pushed: the checks pass on a new commit of the target branch.
  */
 function ciRepairRequirement(parts: CiRepairParts): TargetRepairRequirement {
-  const { repo, branch, commit, sha, checks, titleCommand, output } = parts;
+  const { repo, branch, commit, sha, checks, titleCommand, output, host } = parts;
   const phase = phaseText('ci');
+  const where = host ? { zh: ` ${host} `, en: host } : { zh: '代码平台', en: 'the code host' };
   const tail =
     output.trim() === ''
       ? t({
@@ -214,8 +219,8 @@ function ciRepairRequirement(parts: CiRepairParts): TargetRepairRequirement {
     }),
     ...TARGET_REPAIR_KIND,
     why: t({
-      zh: `${repo} 的目标分支 ${branch} 本身坏了：${phase}在它的提交 ${sha} 上失败（${checks}）。这是代码平台（GitHub 或 GitLab）上跑的 CI 失败了，不是本机的哪条命令失败了。修好之前，这个仓库的其他 Run 都停下来等它修好，仓库的开发停着。`,
-      en: `The target branch ${branch} of ${repo} is broken by itself: the ${phase} fail on its commit ${sha} (${checks}). It is the CI on the code host (GitHub or GitLab) that fails, not a command on this machine. Until it is fixed, the repo's other Runs stop and wait for it, and work on the repo stands still.`,
+      zh: `${repo} 的目标分支 ${branch} 本身坏了：${phase}在它的提交 ${sha} 上失败（${checks}）。这是${where.zh}上跑的 CI 失败了，不是本机的哪条命令失败了。修好之前，这个仓库的其他 Run 都停下来等它修好，仓库的开发停着。`,
+      en: `The target branch ${branch} of ${repo} is broken by itself: the ${phase} fail on its commit ${sha} (${checks}). It is the CI on ${where.en} that fails, not a command on this machine. Until it is fixed, the repo's other Runs stop and wait for it, and work on the repo stands still.`,
     }),
     evidence: [
       t({
@@ -227,8 +232,8 @@ function ciRepairRequirement(parts: CiRepairParts): TargetRepairRequirement {
         en: `Failed CI checks: ${checks}`,
       }),
       t({
-        zh: '这些检查跑在代码平台（GitHub 或 GitLab）上，结论和日志是平台给出的，不是在本机跑出来的',
-        en: 'These checks run on the code host (GitHub or GitLab), which gave their conclusions and logs: they did not run on this machine',
+        zh: `这些检查跑在${where.zh}上，结论和日志是平台给出的，不是在本机跑出来的`,
+        en: `These checks run on ${where.en}, which gave their conclusions and logs: they did not run on this machine`,
       }),
     ],
     what: [
@@ -237,8 +242,8 @@ function ciRepairRequirement(parts: CiRepairParts): TargetRepairRequirement {
         en: `Make the failed CI checks (${checks}) pass again on the target branch ${branch}. ${tail}`,
       }),
       t({
-        zh: '名称下面没有日志的检查，是读不到它的日志（比如不是 GitHub Actions 跑的检查、日志已经过期，或者平台一时访问不了），完整的日志要到它的链接里去看。',
-        en: 'A check with no log under its name is one whose log could not be read (not run by GitHub Actions, say, or expired, or the code host could not be reached): its full log is behind its link.',
+        zh: '名称下面没有日志的检查，是读不到它的日志（比如不是 GitHub Actions、Gitea Actions 这类平台自带的 CI 跑的检查、日志已经过期，或者平台一时访问不了），完整的日志要到它的链接里去看。',
+        en: "A check with no log under its name is one whose log could not be read (not run by the code host's own CI, GitHub Actions or Gitea Actions, say, or expired, or the code host could not be reached): its full log is behind its link.",
       }),
       t({
         zh: '这是平台 CI 的失败：先在本机用仓库自己的命令（准备、构建、测试、lint 这些）复现，复现出来就照本机的输出修；本机复现不了的（比如只在平台的环境、操作系统或密钥下才失败），就按日志里的报错修。',

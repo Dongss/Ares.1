@@ -12,6 +12,7 @@ import {
   type HostComment,
   type HostIssue,
   type LabelDef,
+  logTail,
 } from '../host/code-host.js';
 import { t } from '../i18n.js';
 
@@ -164,16 +165,6 @@ function pullRequestsUnsupported(): GiteaError {
   );
 }
 
-/** A GiteaError for what the client does not do on Gitea yet: CI checks. */
-function ciUnsupported(): GiteaError {
-  return new GiteaError(
-    t({
-      zh: 'Gitea 上的 CI 检查尚未支持：Gitea 仓库的 watch_ci 只能是 false',
-      en: 'CI checks on Gitea are not supported yet: watch_ci can only be false for a Gitea repo',
-    }),
-  );
-}
-
 /** Schemes of the remote URLs a Gitea repo is cloned from. */
 const REMOTE_SCHEMES: readonly string[] = ['https:', 'http:', 'ssh:', 'git+ssh:', 'ssh+git:'];
 
@@ -276,6 +267,109 @@ type RawComment = z.infer<typeof RawComment>;
 /** An issue or a pull request Gitea created. */
 const RawCreated = z.object({ number: z.number().int().positive(), html_url: z.string().min(1) });
 
+/**
+ * The states of a commit status on Gitea (and Forgejo), by how the Master counts them: pending
+ * and running have not finished; success, warning and skipped passed (a warning fails nothing);
+ * failure and error failed. Gitea Actions sets failure for a job that failed or was cancelled.
+ */
+const STATUS_OUTCOMES: ReadonlyMap<string, 'running' | 'passed' | 'failed'> = new Map([
+  ['pending', 'running'],
+  ['running', 'running'],
+  ['success', 'passed'],
+  ['warning', 'passed'],
+  ['skipped', 'passed'],
+  ['failure', 'failed'],
+  ['error', 'failed'],
+]);
+
+/** A commit status as Gitea gives it among the latest of a commit's (`commitChecks`). */
+const RawStatus = z.object({
+  id: z.number().int(),
+  /** Its state (`STATUS_OUTCOMES`); Gitea calls it status here, state elsewhere. */
+  status: z.string(),
+  /** What it checks, its name; "default" when whoever set it gave none, as Gitea has it. */
+  context: z.string().nullish(),
+  /** Where to see it; Gitea Actions gives one relative to the Gitea's address. */
+  target_url: z.string().nullish(),
+});
+export type GiteaCommitStatus = z.infer<typeof RawStatus>;
+
+/** Where a commit's statuses are: the Gitea's address, the repo (owner/name), the commit. */
+export interface GiteaCommitAt {
+  url: string;
+  repo: string;
+  sha: string;
+}
+
+/**
+ * The run and the job of Gitea Actions a status's link (`link`, made whole) leads to: a page of
+ * the repo `at.repo` on the same Gitea, `<url>/<owner>/<name>/actions/runs/<run>/jobs/<job>`.
+ * null for any other link, another CI service's included.
+ */
+function actionsJobOf(link: string | null, at: GiteaCommitAt): { run: string; job: string } | null {
+  const url = link === null ? null : URL.parse(link);
+  const base = URL.parse(at.url);
+  if (!url || !base || url.origin !== base.origin) return null;
+  // Gitea takes owner and repo names whatever their case.
+  const prefix = `${base.pathname.replace(/\/+$/, '')}/${at.repo}/actions/runs/`.toLowerCase();
+  const path = url.pathname.toLowerCase();
+  if (!path.startsWith(prefix)) return null;
+  const found = /^(\d+)\/jobs\/(\d+)\/?$/.exec(path.slice(prefix.length));
+  return found?.[1] && found[2] ? { run: found[1], job: found[2] } : null;
+}
+
+/**
+ * The statuses of commit `at.sha` of the repo `at.repo` on the Gitea at `at.url` as checks: the
+ * latest of each context (of the highest id; Gitea gives only those already, this keeps an old one
+ * from counting where a Gitea gives more), in the order Gitea listed them, of the states the
+ * client knows (`STATUS_OUTCOMES`): one of another state is left out, holding nothing up. A check
+ * is named by its context, its conclusion is its state in capitals once it finished (SUCCESS,
+ * FAILURE, ERROR, ...), its link the target URL made whole against the Gitea's address. One whose
+ * link leads to a job of Gitea Actions of the repo (`actionsJobOf`) has its log read by the run,
+ * the job and the commit (`logRef`, "<run>/<job>/<sha>"), which `checkLogTail` checks first.
+ */
+export function giteaChecks(
+  statuses: readonly GiteaCommitStatus[],
+  at: GiteaCommitAt,
+): HostCheck[] {
+  const latest = new Map<string, GiteaCommitStatus>();
+  for (const status of statuses) {
+    const context = status.context || 'default';
+    const known = latest.get(context);
+    if (!known || status.id > known.id) latest.set(context, status);
+  }
+  return [...latest].flatMap(([name, status]) => {
+    const state = status.status.toLowerCase();
+    const outcome = STATUS_OUTCOMES.get(state);
+    if (!outcome) return [];
+    const done = outcome !== 'running';
+    const url = status.target_url ? (URL.parse(status.target_url, at.url)?.href ?? null) : null;
+    const check: HostCheck = {
+      name,
+      done,
+      failed: outcome === 'failed',
+      conclusion: done ? state.toUpperCase() : null,
+      url,
+    };
+    const job = actionsJobOf(url, at);
+    if (job) check.logRef = `${job.run}/${job.job}/${at.sha}`;
+    return [check];
+  });
+}
+
+/** A job of Gitea Actions, as `checkLogTail` checks it is the one a status links to. */
+const RawActionsJob = z.object({
+  run_id: z.number().int(),
+  name: z.string(),
+  head_sha: z.string().nullish(),
+});
+
+/**
+ * The time Gitea writes at the start of each line of a job's log it gives, with its offset from
+ * UTC (Z for none).
+ */
+const LOG_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}) ?/gm;
+
 /** Who wrote an issue or a comment, by the permission the client found for its author. */
 type Authors = (user: RawUser) => HostAuthored;
 
@@ -334,8 +428,10 @@ export interface GiteaClientOptions {
  * `account`, the client checks the token is that account's. Authors (of issues and comments) are
  * trusted by their permission on the repo (`giteaAuthor`): its owner always, anybody else by
  * `/repos/{owner}/{repo}/collaborators/{user}/permission`, which only a repo's admins may ask of
- * others (so the account needs admin on the repo), kept a few minutes. Gitea's pull requests and
- * CI are not supported yet: their methods fail with a GiteaError saying so.
+ * others (so the account needs admin on the repo), kept a few minutes. A commit's CI is its
+ * commit statuses (`giteaChecks`), Gitea Actions' jobs among them, whose logs are read where the
+ * Gitea gives them (`checkLogTail`). Gitea's pull requests are not supported yet: their methods
+ * fail with a GiteaError saying so.
  */
 export class GiteaClient implements CodeHost {
   private readonly url: string;
@@ -477,14 +573,15 @@ export class GiteaClient implements CodeHost {
   }
 
   /**
-   * The entries of the list at `path` (with its query or without), each read with `entry`, told
-   * apart by `key`: page after page of `perPage` entries, until Gitea has given as many as it says
-   * there are (X-Total-Count; without it, until a page is not full), a page brings nothing new
-   * (a Gitea that ignores `page`), `enough` says so, or `maxPages` were read.
+   * The entries of the list at `path` (with its query or without), each page read with `page`
+   * (a list of them, or what holds one), told apart by `key`: page after page of `perPage`
+   * entries, until Gitea has given as many as it says there are (X-Total-Count; without it, until
+   * a page is not full), a page brings nothing new (a Gitea that ignores `page`), `enough` says
+   * so, or `maxPages` were read.
    */
   private async pages<T>(
     path: string,
-    entry: z.ZodType<T>,
+    page: z.ZodType<T[]>,
     key: (item: T) => number,
     opts: { perPage?: number; maxPages?: number; enough?: (found: readonly T[]) => boolean } = {},
   ): Promise<T[]> {
@@ -494,10 +591,10 @@ export class GiteaClient implements CodeHost {
     const found: T[] = [];
     const seen = new Set<number>();
     let given = 0;
-    for (let page = 1; page <= maxPages; page++) {
-      const pagePath = `${path}${sep}page=${page}&limit=${perPage}`;
+    for (let n = 1; n <= maxPages; n++) {
+      const pagePath = `${path}${sep}page=${n}&limit=${perPage}`;
       const { text, headers } = await this.request('GET', pagePath);
-      const items = this.parse(text, z.array(entry), `Gitea API GET ${pagePath}`);
+      const items = this.parse(text, page, `Gitea API GET ${pagePath}`);
       given += items.length;
       const fresh = items.filter((item) => !seen.has(key(item)));
       for (const item of fresh) {
@@ -514,7 +611,7 @@ export class GiteaClient implements CodeHost {
 
   /** The labels of the repo itself, which issues are labelled with by their ids. */
   private repoLabels(repo: string): Promise<RawLabel[]> {
-    return this.pages(`${repoApi(repo)}/labels`, RawLabel, (l) => l.id);
+    return this.pages(`${repoApi(repo)}/labels`, z.array(RawLabel), (l) => l.id);
   }
 
   /** Create the label as `def` describes it; Gitea's label is returned, with its id. */
@@ -620,7 +717,7 @@ export class GiteaClient implements CodeHost {
   private async comments(repo: string, number: number): Promise<RawComment[]> {
     const all = await this.pages(
       `${repoApi(repo)}/issues/${number}/comments`,
-      RawComment,
+      z.array(RawComment),
       (c) => c.id,
     );
     return all.sort((a, b) => a.id - b.id).slice(-MAX_COMMENTS);
@@ -662,7 +759,7 @@ export class GiteaClient implements CodeHost {
     const perPage = Math.min(query.limit, MAX_PAGE);
     const found = await this.pages(
       `${repoApi(repo)}/issues?${params.join('&')}`,
-      RawIssue,
+      z.array(RawIssue),
       (r) => r.number,
       {
         perPage,
@@ -869,12 +966,47 @@ export class GiteaClient implements CodeHost {
     throw pullRequestsUnsupported();
   }
 
-  async commitChecks(_repo: string, _sha: string): Promise<HostCheck[]> {
-    throw ciUnsupported();
+  /**
+   * The commit's statuses as checks (`giteaChecks`): those of `/commits/{sha}/status`, which gives
+   * the latest of each context, page after page; Gitea Actions' jobs and what other CI services
+   * report alike. A commit without any has none (Gitea answers with no list then).
+   */
+  async commitChecks(repo: string, sha: string): Promise<HostCheck[]> {
+    const page = z
+      .object({ statuses: z.array(RawStatus).nullish() })
+      .transform((combined) => combined.statuses ?? []);
+    const path = `${repoApi(repo)}/commits/${encodeURIComponent(sha)}/status`;
+    const statuses = await this.pages(path, page, (s) => s.id);
+    return giteaChecks(statuses, { url: this.url, repo, sha });
   }
 
-  async checkLogTail(_repo: string, _check: HostCheck): Promise<string | null> {
-    throw ciUnsupported();
+  /**
+   * The log of the Gitea Actions job the check is (`logRef`), best effort. The job is read first
+   * (`/actions/jobs/{job}`), and its log (`/actions/jobs/{job}/logs`) only when it is the check's:
+   * of the run the link names, of the commit, and named in the check's context as Gitea Actions
+   * names its jobs' statuses ("<workflow> / <job> (<event>)"). An older Gitea links its jobs by
+   * the indexes of the run and the job rather than their ids, so another job may answer to the
+   * number, and a Gitea or a Forgejo without these endpoints answers 404. Then, as for a check of
+   * which no log can be read, a token that may not read the repo's Actions or any other failure,
+   * null rather than an error: the requirement to fix the branch gives the check's link, which
+   * leads to its log all the same. The time at the start of each line is left out, as it would
+   * take up most of what is kept.
+   */
+  async checkLogTail(repo: string, check: HostCheck): Promise<string | null> {
+    const ref = /^(\d+)\/(\d+)\/([0-9a-f]+)$/i.exec(check.logRef ?? '');
+    if (!ref) return null;
+    const [, run, job, sha = ''] = ref;
+    try {
+      const api = `${repoApi(repo)}/actions/jobs/${job}`;
+      const found = await this.read(api, RawActionsJob);
+      if (String(found.run_id) !== run) return null;
+      if (found.head_sha && found.head_sha.toLowerCase() !== sha.toLowerCase()) return null;
+      if (!check.name.includes(` / ${found.name} (`)) return null;
+      const { text } = await this.request('GET', `${api}/logs`);
+      return logTail(text.replace(LOG_TIMESTAMP, ''));
+    } catch {
+      return null;
+    }
   }
 
   /** The URL git reaches the repo at. A repo that is no owner/name fails here. */

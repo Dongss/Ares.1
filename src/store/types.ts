@@ -588,10 +588,10 @@ export interface Proposal {
 /**
  * What failed on the target branch. setup: a Run's setup command; verify: a task's verify
  * command; both found by running the command again on this machine (a baseline recheck). ci: the
- * CI checks of the branch's commit on its code host (GitHub, GitLab), recorded only by the bridge
- * for a repo with `watch_ci`; its `command` is the failed checks' names joined, its `outputTail`
- * each check's conclusion and link, and whether it is fixed is the code host's CI to say, on a
- * newer commit.
+ * CI checks of the branch's commit on its code host (GitHub, GitLab, Gitea), recorded only by the
+ * bridge for a repo with `watch_ci`; its `command` is the failed checks' names joined, its
+ * `outputTail` each check's conclusion and link, and whether it is fixed is the code host's CI to
+ * say, on a newer commit.
  */
 export const TARGET_BROKEN_PHASES = ['setup', 'verify', 'ci'] as const;
 export type TargetBrokenPhase = (typeof TARGET_BROKEN_PHASES)[number];

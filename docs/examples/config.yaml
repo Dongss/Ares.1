@@ -180,7 +180,7 @@ gitlab:
 # 用保活脚本时写进定时任务的环境（见 docs/running/gitea.md 的「把令牌交给 Master」）。令牌要能读写 issue、
 # 读写仓库（push: true 时推送目标分支）；令牌的账号要是仓库的管理员，Master 才查得到 issue 作者的权限：
 # 仓库所有者和有写或管理员权限的人才算受信任，其他人开的 issue 建出的 Run 先等你在看板上确认需求。
-# Gitea 上还不支持 PR 和 CI：deliver 只能是 push，watch_ci 只能是 false，写了别的这个仓库停用。不写 gitea 就不接入
+# Gitea 上还不支持 PR：deliver 只能是 push，写了 pr 这个仓库停用。不写 gitea 就不接入
 gitea:
   url: https://codeberg.org    # Gitea 或 Forgejo 的地址，只能是 http:// 或 https://，不带用户名和密码；
                                # 装在子路径下的把路径写全，如 https://example.com/gitea
@@ -208,6 +208,9 @@ gitea:
       auto_merge: true
       push: true               # true = 合并后用令牌经 https 把目标分支推送到 Gitea（不用 SSH 密钥），每轮检查时
                                # 也把 Gitea 上的新提交快进到本地；默认 false
+      watch_ci: true           # true = 目标分支头提交在 Gitea 上的 CI（commit status，含 Gitea Actions 的任务）失败时，
+                               # 记为目标分支本身坏了（phase ci），排队的 Run 等它修好；CI 在更新的提交上通过时记为修好。
+                               # 默认 false；要求 push: true。读失败任务的日志时令牌和账号还要能读仓库的 Actions
       daily_budget_usd: 5
 
 # 本地提案池：给没有 GitHub、GitLab 或 Gitea issue 可用的仓库用（只在本机的仓库、没有这些账号、托管在内网其他服务上的项目）。

@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { FakeAdapter, type FakeContext, type FakeOutcome } from '../src/adapters/fake.js';
 import { socketAddress } from '../src/api/server.js';
-import { giteaAuthor } from '../src/gitea/client.js';
+import { type GiteaCommitStatus, giteaAuthor, giteaChecks } from '../src/gitea/client.js';
 import { githubAuthor } from '../src/github/client.js';
 import { LABELS } from '../src/github/issues.js';
 import { gitlabAuthor } from '../src/gitlab/client.js';
@@ -1551,12 +1551,17 @@ export class FakeGitLab extends FakeGitHub {
  * linked as Gitea does (<url>/<owner>/<name>/issues/<n>), their authors judged as the Gitea client
  * does, by their permission on the repo (`giteaAuthor`: write and up trusted). Gitea closes an
  * issue without a reason, so one the Master closes as not planned carries LABELS.notPlanned, as
- * the client leaves it (and one closed as completed loses it). Otherwise FakeGitHub's: the calls,
- * the repos they named, the pushes and fetches. The Gitea client has no pull requests yet, so
- * nothing the Master does opens one here.
+ * the client leaves it (and one closed as completed loses it). A commit's CI is set as its commit
+ * statuses (`setCommitStatuses`), made checks as the client makes them, and a check's log is read
+ * only where the client could read one (its `logRef`). Otherwise FakeGitHub's: the calls, the
+ * repos they named, the pushes and fetches. The Gitea client has no pull requests yet, so nothing
+ * the Master does opens one here.
  */
 export class FakeGitea extends FakeGitHub {
-  constructor(project = 'org/demo', url = 'https://gitea.example.com') {
+  constructor(
+    project = 'org/demo',
+    readonly url = 'https://gitea.example.com',
+  ) {
     super({
       project,
       issueUrl: (n) => `${url}/${project}/issues/${n}`,
@@ -1564,6 +1569,21 @@ export class FakeGitea extends FakeGitHub {
       authored: (a) => giteaAuthor(a.login, a.permission ?? null),
       owner: GITEA_OWNER,
     });
+  }
+
+  /**
+   * The commit statuses of commit `sha`, the latest of each context among them, as Gitea gives
+   * them: the checks of the commit are what the client makes of them (`giteaChecks`), linked
+   * against this Gitea's address.
+   */
+  setCommitStatuses(sha: string, statuses: readonly GiteaCommitStatus[]): void {
+    this.setCommitChecks(sha, giteaChecks(statuses, { url: this.url, repo: this.project, sha }));
+  }
+
+  /** As the client: no log for a check that leads to no job of Gitea Actions. */
+  override async checkLogTail(repo: string, check: HostCheck): Promise<string | null> {
+    const log = await super.checkLogTail(repo, check);
+    return check.logRef ? log : null;
   }
 
   override async close(

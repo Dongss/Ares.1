@@ -291,7 +291,7 @@ test/
     kept (`baselineRecheckWorktreeName` / `baselineRecheckKey` / `targetBrokenTail` /
     `TARGET_BROKEN_TAIL_MAX`), how the CI of a repo's target branch on its code host stands
     as a whole (`targetCiState`), which repos' the Master follows and on which code host
-    (`targetCiPlatform`; none on Gitea yet), what the latest `repo.target_ci` says of it, which the API's
+    (`targetCiPlatform`), what the latest `repo.target_ci` says of it, which the API's
     `RepoView.targetCi` shows (`targetCiOf`), and when a change of it is recorded
     (`targetCiChanged`), when that CI records the target branch broken (phase ci, a repo with
     `watch_ci`) or fixed (passing on a newer commit) (`targetCiHealthChange`), what the output
