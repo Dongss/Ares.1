@@ -185,7 +185,33 @@ interface CiRepairParts {
    */
   output: string;
   /** The code host the checks ran on (`targetCiHost`); null when the time broken does not say. */
-  host: 'GitHub' | 'GitLab' | 'Gitea' | null;
+  host: CiHost | null;
+}
+
+type CiHost = 'GitHub' | 'GitLab' | 'Gitea';
+
+/** The CI each code host runs itself, whose logs the Master reads. */
+const HOST_CI: Readonly<Record<CiHost, string>> = {
+  GitHub: 'GitHub Actions',
+  GitLab: 'GitLab CI/CD',
+  Gitea: 'Gitea Actions',
+};
+
+/**
+ * The text's line on a check whose log could not be read: one of the code host's own CI is named
+ * by that CI (no other platform's), else the CI of each code host is.
+ */
+function unreadLogText(host: CiHost | null): string {
+  if (host) {
+    return t({
+      zh: `名称下面没有日志的检查，是读不到它的日志（比如不是 ${host} 自带的 CI（${HOST_CI[host]}）跑的检查、日志已经过期，或者平台一时访问不了），完整的日志要到它的链接里去看。`,
+      en: `A check with no log under its name is one whose log could not be read (not run by ${host}'s own CI, ${HOST_CI[host]}, say, or expired, or the code host could not be reached): its full log is behind its link.`,
+    });
+  }
+  return t({
+    zh: '名称下面没有日志的检查，是读不到它的日志（比如不是 GitHub Actions、GitLab CI/CD、Gitea Actions 这类平台自带的 CI 跑的检查、日志已经过期，或者平台一时访问不了），完整的日志要到它的链接里去看。',
+    en: "A check with no log under its name is one whose log could not be read (not run by the code host's own CI, such as GitHub Actions, GitLab CI/CD or Gitea Actions, or expired, or the code host could not be reached): its full log is behind its link.",
+  });
 }
 
 /**
@@ -241,10 +267,7 @@ function ciRepairRequirement(parts: CiRepairParts): TargetRepairRequirement {
         zh: `让失败的 CI 检查（${checks}）在目标分支 ${branch} 上重新通过。${tail}`,
         en: `Make the failed CI checks (${checks}) pass again on the target branch ${branch}. ${tail}`,
       }),
-      t({
-        zh: '名称下面没有日志的检查，是读不到它的日志（比如不是 GitHub Actions、Gitea Actions 这类平台自带的 CI 跑的检查、日志已经过期，或者平台一时访问不了），完整的日志要到它的链接里去看。',
-        en: "A check with no log under its name is one whose log could not be read (not run by the code host's own CI, GitHub Actions or Gitea Actions, say, or expired, or the code host could not be reached): its full log is behind its link.",
-      }),
+      unreadLogText(host),
       t({
         zh: '这是平台 CI 的失败：先在本机用仓库自己的命令（准备、构建、测试、lint 这些）复现，复现出来就照本机的输出修；本机复现不了的（比如只在平台的环境、操作系统或密钥下才失败），就按日志里的报错修。',
         en: "This is a failure of the CI on the code host: first reproduce it on this machine with the repo's own commands (its setup, build, test and lint commands and the like), and fix it by what they print here; where it does not reproduce here (it fails only with the code host's environment, operating system or secrets, say), fix it by the errors in the log.",

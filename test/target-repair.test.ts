@@ -708,10 +708,11 @@ describe('the requirement to fix a target branch', () => {
 
     it('names the code host the checks ran on when the time broken says, Gitea included', () => {
       const failed = { name: 'test', url: null, conclusion: 'FAILURE' };
-      for (const [platform, host] of [
-        ['github', 'GitHub'],
-        ['gitlab', 'GitLab'],
-        ['gitea', 'Gitea'],
+      const hostCi = ['GitHub Actions', 'GitLab CI/CD', 'Gitea Actions'];
+      for (const [platform, host, own] of [
+        ['github', 'GitHub', 'GitHub Actions'],
+        ['gitlab', 'GitLab', 'GitLab CI/CD'],
+        ['gitea', 'Gitea', 'Gitea Actions'],
       ] as const) {
         const on = { ...ci, platform, checks: [failed] };
         const r = targetRepairRequirement(on, at);
@@ -721,6 +722,8 @@ describe('the requirement to fix a target branch', () => {
         expect(r.evidence, platform).toContain(
           `这些检查跑在 ${host} 上，结论和日志是平台给出的，不是在本机跑出来的`,
         );
+        // A check with no log: one not run by the host's own CI, no other platform's named.
+        expect(r.what, platform).toContain(`比如不是 ${host} 自带的 CI（${own}）跑的检查`);
         setLang('en');
         const en = targetRepairRequirement(on, at);
         expect(en.why, platform).toContain(
@@ -729,9 +732,22 @@ describe('the requirement to fix a target branch', () => {
         expect(en.evidence, platform).toContain(
           `These checks run on ${host}, which gave their conclusions and logs: they did not run on this machine`,
         );
+        expect(en.what, platform).toContain(`not run by ${host}'s own CI, ${own}, say`);
         expect(text(en), platform).not.toMatch(HAN);
         setLang('zh');
+        for (const other of hostCi.filter((name) => name !== own)) {
+          expect(text(r), platform).not.toContain(other);
+          expect(text(en), platform).not.toContain(other);
+        }
       }
+      // Not knowing the host, it names the CI of each.
+      expect(targetRepairRequirement(ci, at).what).toContain(
+        '比如不是 GitHub Actions、GitLab CI/CD、Gitea Actions 这类平台自带的 CI 跑的检查',
+      );
+      setLang('en');
+      expect(targetRepairRequirement(ci, at).what).toContain(
+        "not run by the code host's own CI, such as GitHub Actions, GitLab CI/CD or Gitea Actions",
+      );
     });
 
     it('says to look on the code host when it gave nothing of them', () => {
