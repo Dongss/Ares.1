@@ -55,6 +55,7 @@ import {
   type RecheckPhase,
   type RequirementSize,
   type Run,
+  type RunStatus,
   type Scout,
   TARGET_BROKEN_PHASES,
   type TargetBrokenPhase,
@@ -3323,6 +3324,38 @@ export function leftoverRunTmpDirs(
   executing: ReadonlySet<string>,
 ): string[] {
   return names.filter((name) => !name.startsWith(TRIAL_WORKTREE_PREFIX) && !executing.has(name));
+}
+
+/** How many hex digits of its commit a related repo's snapshot is named with. */
+const RELATED_SNAPSHOT_COMMIT_DIGITS = 12;
+
+/**
+ * The directory name of the snapshot of the related repo `repoName` at `commit` in a Run's
+ * directory of snapshots: `<name>-<first 12 digits of the commit>`. A new commit is a new name, so
+ * a snapshot already there is the one wanted and is reused, and another commit's goes. Characters
+ * a repo name registered by the API never has are replaced, so the name stays one path segment.
+ */
+export function relatedSnapshotName(repoName: string, commit: string): string {
+  const name = repoName.replace(/[^\w.-]/g, '_');
+  return `${name}-${commit.slice(0, RELATED_SNAPSHOT_COMMIT_DIGITS)}`;
+}
+
+/**
+ * The directories of related repo snapshots left behind: of `names`, the entries of the data
+ * directory's related/ (Run ids), those of a finished Run (FINISHED_RUN_STATUSES) or of a Run the
+ * store does not have (`statusOf` gives undefined). A finished Run's agents read none any more,
+ * and it removes its own when it ends unless the Master stopped first or the removal failed; an
+ * entry no Run has is nobody's. A Run that may go on (queued, running, paused, blocked,
+ * waiting_approval) keeps its own: its next round reuses the snapshots whose commit did not move.
+ */
+export function leftoverRelatedSnapshots(
+  names: readonly string[],
+  statusOf: (runId: string) => RunStatus | undefined,
+): string[] {
+  return names.filter((name) => {
+    const status = statusOf(name);
+    return status === undefined || FINISHED_RUN_STATUSES.includes(status);
+  });
 }
 
 /**

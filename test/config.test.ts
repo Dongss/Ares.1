@@ -53,6 +53,7 @@ import {
   iterationProgress,
   iterationStatusOf,
   knownQuotaWait,
+  leftoverRelatedSnapshots,
   leftoverRunTmpDirs,
   leftoverServiceContainers,
   leftoverTrialWorktrees,
@@ -87,6 +88,7 @@ import {
   redoDelayMs,
   redoDueAfter,
   redoDueAt,
+  relatedSnapshotName,
   repoDeliversByPr,
   requirementSource,
   resolveTemplate,
@@ -159,6 +161,7 @@ import {
   loadConfig,
   type RepoRemotes,
   type RepoTemplateSource,
+  relatedSnapshotsDir,
 } from '../src/config/load.js';
 import {
   agentEffort,
@@ -4978,6 +4981,52 @@ describe("Runs' temporary directories", () => {
     // The trials' go with their own sweep, whatever is executing.
     expect(leftoverRunTmpDirs(['trial-repo-aaaaaaaaaa-01'], new Set())).toEqual([]);
     expect(leftoverRunTmpDirs([], new Set(['run-0123456789']))).toEqual([]);
+  });
+});
+
+describe('related repo snapshots', () => {
+  it('names a snapshot after its repo and the start of its commit', () => {
+    const commit = '0123456789abcdef0123456789abcdef01234567';
+    expect(relatedSnapshotName('backend', commit)).toBe('backend-0123456789ab');
+    expect(relatedSnapshotName('my.lib-2', commit)).toBe('my.lib-2-0123456789ab');
+    // Another commit is another snapshot.
+    expect(relatedSnapshotName('backend', `f${commit.slice(1)}`)).not.toBe(
+      relatedSnapshotName('backend', commit),
+    );
+    // Always a single path segment, whatever the name.
+    expect(relatedSnapshotName('a/b c', commit)).toBe('a_b_c-0123456789ab');
+  });
+
+  it("keeps each Run's own directory under the data directory", () => {
+    const paths = homePaths('/home/x');
+    expect(paths.relatedDir).toBe(join('/home/x', 'data', 'related'));
+    expect(relatedSnapshotsDir(paths, 'run-0123456789')).toBe(
+      join('/home/x', 'data', 'related', 'run-0123456789'),
+    );
+  });
+
+  it('lists those of finished Runs and of Runs not in the store', () => {
+    const statuses: Record<string, RunStatus> = {
+      'run-queued': 'queued',
+      'run-running': 'running',
+      'run-paused': 'paused',
+      'run-blocked': 'blocked',
+      'run-approval': 'waiting_approval',
+      'run-completed': 'completed',
+      'run-failed': 'failed',
+      'run-cancelled': 'cancelled',
+      'run-dropped': 'dropped',
+    };
+    const names = [...Object.keys(statuses), 'run-gone', 'junk'];
+    expect(leftoverRelatedSnapshots(names, (id) => statuses[id])).toEqual([
+      'run-completed',
+      'run-failed',
+      'run-cancelled',
+      'run-dropped',
+      'run-gone',
+      'junk',
+    ]);
+    expect(leftoverRelatedSnapshots([], () => undefined)).toEqual([]);
   });
 });
 

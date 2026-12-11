@@ -64,6 +64,12 @@ export interface HomePaths {
    */
   agentRunDir: string;
   /**
+   * The read-only snapshots of related repos the agents of a Run read (`workspace/related.ts`):
+   * a directory for each Run (`relatedSnapshotsDir`), made when one of its rounds needs one. In
+   * no worktree, so nothing of a snapshot goes into a commit.
+   */
+  relatedDir: string;
+  /**
    * Each repo's environment variables, one file per repo (`config/repo-env.ts`). Readable by
    * the owner only, and apart from config.yaml and the database: the dashboard shows the one
    * and a rolled-back upgrade rolls back the other. The API's access token is kept here too,
@@ -93,6 +99,7 @@ export function homePaths(home: string): HomePaths {
     artifactsDir: join(dataDir, 'artifacts'),
     agentGhConfigDir: join(dataDir, 'agent-gh-config'),
     agentRunDir: join(dataDir, 'agent-run'),
+    relatedDir: join(dataDir, 'related'),
     secretsDir: join(home, 'secrets'),
     tmpDir: join(home, 'tmp'),
   };
@@ -101,6 +108,14 @@ export function homePaths(home: string): HomePaths {
 /** The temporary directory of the Run `runId` (`HomePaths.tmpDir`): `<home>/tmp/<runId>`. */
 export function runTmpDir(paths: Pick<HomePaths, 'tmpDir'>, runId: string): string {
   return join(paths.tmpDir, runId);
+}
+
+/**
+ * The directory of the Run `runId`'s related repo snapshots (`HomePaths.relatedDir`):
+ * `<data>/related/<runId>`, one snapshot in it for each related repo (`relatedSnapshotName`).
+ */
+export function relatedSnapshotsDir(paths: Pick<HomePaths, 'relatedDir'>, runId: string): string {
+  return join(paths.relatedDir, runId);
 }
 
 /**

@@ -139,6 +139,8 @@ src/
                       it: pulling by fast-forward, pushing once it moved, whether a Run merges
   workspace/remote-merge.ts the target branch diverged from the remote's: the Master merges it by
                       itself or hands the merge to a Run; shared by GitHub, GitLab, local backlog
+  workspace/related.ts read-only snapshots of a repo's related repos for a Run's agents: exporting
+                      a target branch's commit, reusing or replacing it, removing it
   workspace/detect.ts the setup, verify and start commands a repo's root files suggest, and the
                       variables its example env file lists (pure; the rules follow the table of
                       docs/examples/README.md)
@@ -266,7 +268,9 @@ test/
     that are over: `runRawLogsOver` / `scoutRawLogOver`), leftover worktrees (`leftoverWorkspaces`), how trial worktrees and their
     temporary directories are named and which are left over (`trialWorktreeName` /
     `leftoverTrialWorktrees`), which Runs'
-    temporary directories under the home's tmp/ are left over (`leftoverRunTmpDirs`), whether a
+    temporary directories under the home's tmp/ are left over (`leftoverRunTmpDirs`), how a
+    related repo's snapshot is named and which Runs' directories of snapshots are left over
+    (`relatedSnapshotName` / `leftoverRelatedSnapshots`), whether a
     repo's target branch is broken by itself, by its `repo.target_broken` / `repo.target_fixed`
     events (`targetBranchHealth`), and since when it has been broken the whole time
     (`targetBrokenStart`), which queued Runs wait for it to be fixed rather than start:
