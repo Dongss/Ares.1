@@ -2149,6 +2149,59 @@ describe('iterations of the local backlog', () => {
     expect(gh.calls).toEqual([]);
   });
 
+  it("lists the steps of the iteration under way as proposals to a related repo's scout", async () => {
+    // Runs wait at the merge gate: the iteration stays under way.
+    const t = await start(config({ autoMerge: false }));
+    // An iteration turned down as a whole: one entry, as its own scout sees it. Its mid risk
+    // step has it wait for a human.
+    const mid = plan([
+      step('第一步'),
+      step('第二步', { dependsOn: [1] }),
+      step('收尾', { risk: 'mid', criteria: [], dependsOn: [1, 2], closeout: true }),
+    ]);
+    const rejected = await planned(t, mid, [proposal('卡住的 Run', 'high')]);
+    t.master.backlog.rejectIteration(rejected.id, '方向不对');
+    const loose = proposalsOf(t).find((p) => p.iterationId === null);
+    if (!loose) throw new Error('no proposal outside the iteration');
+    // Then one under way, accepted without a human, its first step a Run.
+    const next = plan([
+      step('新的第一步'),
+      step('新的收尾', { criteria: [], dependsOn: [1], closeout: true }),
+    ]);
+    t.scripts.scout = () => ({ structured: { gaps: [], proposals: [], iteration: next } });
+    const second = await scoutByHand(t);
+    expect(second.error).toBeNull();
+    expect(second.status).toBe('completed');
+    const underWay = t.master.store
+      .listIterations({ repoId: t.repo.id })
+      .find((it) => it.id !== rejected.id);
+    if (!underWay) throw new Error('no second iteration');
+    expect(underWay.status).toBe('active');
+    const [first, closing] = stepProposals(t, underWay.id);
+    if (!first || !closing) throw new Error('no steps');
+
+    const digest = await t.master.backlog.requirementsDigest(t.repo);
+    expect(digest).toContain(`- ${loose.id} 卡住的 Run（侦察提的）`);
+    expect(digest).toContain(`- ${first.id} 新的第一步（侦察提的，Run ${first.runId}：`);
+    expect(digest).toContain(`- ${closing.id} 新的收尾（侦察提的，自动采纳）`);
+    expect(digest).toContain(`迭代「本地仓库也能永动」（侦察提的，子项：第一步、第二步、收尾）`);
+    expect(digest).toContain('理由：方向不对');
+    // The scout of the repo itself leaves those steps to the iteration's own digest.
+    t.scripts.scout = () => ({ structured: { gaps: [], proposals: [] } });
+    await scoutByHand(t);
+    expect(lastScoutPrompt(t).split(closing.id)).toHaveLength(2);
+
+    // The Master routes demo to the local backlog, the source config.yaml gives it; a repo on no
+    // source has no requirements to show, and the backlog refuses a repo not in backlog.repos.
+    expect(await t.master.relatedRequirements(t.repo)).toContain(`- ${closing.id} 新的收尾`);
+    const elsewhere = { ...t.repo, name: 'elsewhere' };
+    expect(await t.master.relatedRequirements(elsewhere)).toBeNull();
+    await expect(t.master.backlog.requirementsDigest(elsewhere)).rejects.toThrow(
+      'config.yaml 的 backlog.repos 里没有 elsewhere',
+    );
+    expect(gh.calls).toEqual([]);
+  });
+
   it.each<{ steps: Kind[]; auto: boolean }>([
     // The riskiest step is mid and the largest M: within max_risk mid and max_size M.
     {

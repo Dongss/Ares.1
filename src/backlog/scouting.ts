@@ -248,6 +248,15 @@ export interface ProposalSource<C extends ProposalSourceConfig> {
   /** The requirements the repo has already, for the scout's prompt. */
   known(scout: Scout, repo: Repo, cfg: C): Promise<KnownRequirements>;
   /**
+   * The requirements a repo of the source has already, as the scout of a repo it is related to
+   * (`Repo.related`) is shown them, the repo scouted on its own source or another: the digest of
+   * `known` without what only its own scout needs (no iteration of its own: the steps of one under
+   * way are listed as requirements like the others; no search for older rejections). Only what
+   * the Master trusts is in it, as in `known`. Throws when the repo is not the source's in
+   * config.yaml or its requirements could not be read.
+   */
+  requirementsDigest?(repo: Repo): Promise<string>;
+  /**
    * Write the scout's proposals out, accepting those the settings allow without a human, and
    * mark each one with where it went (`issue` or `local`) or why it could not (`error`). The
    * scout keeps them as they are once this returns.
@@ -311,6 +320,17 @@ export interface ScoutingDeps {
    * Master's own source; null when it does not run from one (then no repo is).
    */
   masterOrigin?: MasterOrigin | null;
+  /**
+   * The requirements a registered repo has already on its own source of requirements
+   * (`requirementSource`: GitHub's, GitLab's or Gitea's issues, or the local backlog), whatever
+   * the source of the repo scouted, for the scout of a repo it is related to (`Repo.related`),
+   * so that the scout sees the rest of the project and does not propose what is being done there
+   * already: the source's `requirementsDigest`, trusted authors only. null: the repo has no
+   * source of requirements in config.yaml, so there are none to show. Throws (rejects) when they
+   * could not be read; the scout goes on without them. Without it, no related repo's requirements
+   * are shown.
+   */
+  relatedRequirements?: (repo: Repo) => Promise<string | null>;
 }
 
 /**

@@ -59,7 +59,7 @@ import { RawLogPruner } from './logs/prune.js';
 import { type ExecFile, type SendNotice, SystemNotifier } from './notify/system.js';
 import { type Fetch, saveWebhookCurlFile, WebhookNotifier } from './notify/webhook.js';
 import { backupRestoredNotice, Store } from './store/store.js';
-import type { EventRow, HostPlatform } from './store/types.js';
+import type { EventRow, HostPlatform, Repo } from './store/types.js';
 import {
   copyUpgradeScript,
   execPathMissing,
@@ -434,6 +434,20 @@ export class Master {
     else if (source !== null) void this.bridgeOf(source).closeTargetRepairsNow(repoName);
   }
 
+  /**
+   * The requirements a registered repo has already on the source of its requirements
+   * (`requirementSource`), for the scout of a repo it is related to
+   * (`ScoutingDeps.relatedRequirements`): GitHub's, GitLab's or Gitea's bridge gives its issues,
+   * the local backlog its proposals, trusted authors only. null when it has no source in
+   * config.yaml; rejects when they could not be read.
+   */
+  async relatedRequirements(repo: Repo): Promise<string | null> {
+    const source = requirementSource(this.config.master, repo.name);
+    if (source === null) return null;
+    if (source === 'backlog') return this.backlog.requirementsDigest(repo);
+    return this.bridgeOf(source).requirementsDigest(repo);
+  }
+
   /** The bridge of the code host's issues. */
   private bridgeOf(platform: HostPlatform): IssueBridge {
     switch (platform) {
@@ -589,7 +603,22 @@ export class Master {
       ? await git(installDir, ['remote', 'get-url', 'origin']).catch(() => null)
       : null;
     const masterOrigin = installDir && originUrl ? { installDir, url: originUrl } : null;
-    const scouting = new Scouting({ store, engine, paths, config, adapters, masterOrigin });
+    const scouting = new Scouting({
+      store,
+      engine,
+      paths,
+      config,
+      adapters,
+      masterOrigin,
+      // The bridges and the local backlog are made below, and the Master with them, before any
+      // scout can start: read when a scout asks.
+      relatedRequirements: async (repo) => {
+        if (!master) {
+          throw new Error(t({ zh: 'Master 还没有打开', en: 'The Master is not open yet' }));
+        }
+        return master.relatedRequirements(repo);
+      },
+    });
     // One bridge per code host: each polls, keeps its timers and records its errors on its own.
     const bridge = (platform: HostPlatform, host: CodeHost | undefined) =>
       new IssueBridge({

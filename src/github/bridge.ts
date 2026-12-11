@@ -197,6 +197,11 @@ const SCOUT_RECENT_CLOSED = 30;
 /** How many issues closed as not planned the scout sees besides, with their reasons. */
 const SCOUT_NOT_PLANNED = 300;
 /**
+ * How many of the latest closed issues of a related repo the scout sees: fewer than of the repo
+ * scouted, whose own work it plans.
+ */
+const RELATED_RECENT_CLOSED = 15;
+/**
  * How many different GitHub errors one streak of failures records (and notifies). Error messages
  * may carry what changes on every call, such as a request id; without a cap such a streak would
  * keep growing the set and keep notifying. Past it, the streak records no new github.error.
@@ -1062,17 +1067,20 @@ export class IssueBridge {
     });
   }
 
+  /** The error of a repo not in the platform's section of config.yaml. */
+  private notInSection(name: string): NotFoundError {
+    const repos = this.platform.reposPath();
+    return new NotFoundError(
+      t({
+        zh: `config.yaml 的 ${repos} 里没有 ${name}`,
+        en: `${name} is not in ${repos} of config.yaml`,
+      }),
+    );
+  }
+
   private repoSetup(name: string): { repo: Repo; cfg: HostRepoConfig } {
     const cfg = this.platform.repoConfig(name);
-    if (!cfg) {
-      const repos = this.platform.reposPath();
-      throw new NotFoundError(
-        t({
-          zh: `config.yaml 的 ${repos} 里没有 ${name}`,
-          en: `${name} is not in ${repos} of config.yaml`,
-        }),
-      );
-    }
+    if (!cfg) throw this.notInSection(name);
     const problems = this.cfg.errors[this.platform.configKey(name)];
     if (problems) {
       const path = this.platform.configPath(name);
@@ -3112,6 +3120,7 @@ export class IssueBridge {
         return full;
       },
       known: (scout, repo) => this.knownIssues(scout, repo),
+      requirementsDigest: (repo) => this.requirementsDigest(repo),
       file: (scout, repo, cfg, proposals) => this.fileProposals(scout, repo, cfg, proposals),
       fileIteration: (scout, repo, cfg, plan) => this.fileIteration(scout, repo, cfg, plan),
       adjustIteration: (scout, repo, _cfg, iteration, update) =>
@@ -3175,6 +3184,25 @@ export class IssueBridge {
       // Only a GitHub name tells whether the repo is the Master's own source.
       github: this.platform.platform === 'github' ? scout.issuesRepo : null,
     };
+  }
+
+  /**
+   * The issues of a repo of the platform's section, for the scout of a repo it is related to
+   * (`ProposalSource.requirementsDigest`): the open ones and the latest closed with their
+   * comments, by people the Master trusts (see issueDigest). No search for older issues closed as
+   * not planned: the related repo's own scout keeps those in sight. Throws when the repo is not
+   * in the platform's section of config.yaml, or its issues could not be read.
+   */
+  async requirementsDigest(repo: Repo): Promise<string> {
+    const cfg = this.platform.repoConfig(repo.name);
+    if (!cfg) throw this.notInSection(repo.name);
+    const full = await this.issuesRepo(repo, cfg);
+    const gh = this.host();
+    const [open, closed] = await Promise.all([
+      gh.listIssues(full, { state: 'open', limit: 100 }),
+      gh.listIssues(full, { state: 'closed', limit: RELATED_RECENT_CLOSED, comments: true }),
+    ]);
+    return issueDigest(open, closed, await this.masterLogin(), []);
   }
 
   /**

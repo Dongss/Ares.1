@@ -158,6 +158,15 @@ export interface HumanRequirement {
  */
 export type RequirementEdit = Partial<Omit<HumanRequirement, 'start'>>;
 
+/** The error of a repo not in backlog.repos of config.yaml. */
+const notInBacklog = (name: string) =>
+  new NotFoundError(
+    t({
+      zh: `config.yaml 的 backlog.repos 里没有 ${name}`,
+      en: `${name} is not in backlog.repos of config.yaml`,
+    }),
+  );
+
 /** The items of a list a human wrote, each trimmed, the empty ones left out. */
 const items = (list: readonly string[] | undefined): string[] =>
   (list ?? []).map((s) => s.trim()).filter((s) => s !== '');
@@ -812,14 +821,7 @@ export class LocalBacklog {
   /** A repo of backlog.repos and its settings; throws why the Master cannot work on it. */
   private repoSetup(name: string): { repo: Repo; cfg: BacklogRepoConfig } {
     const cfg = this.cfg.master.backlog?.repos[name];
-    if (!cfg) {
-      throw new NotFoundError(
-        t({
-          zh: `config.yaml 的 backlog.repos 里没有 ${name}`,
-          en: `${name} is not in backlog.repos of config.yaml`,
-        }),
-      );
-    }
+    if (!cfg) throw notInBacklog(name);
     const problems = this.cfg.errors[backlogConfigKey(name)];
     if (problems) {
       throw new InvalidStateError(
@@ -2111,6 +2113,7 @@ export class LocalBacklog {
     prepareScout: async () => '',
     // Without a GitHub repo, the repo is the Master's own source only by its path.
     known: async (_scout, repo) => ({ issues: this.digest(repo), github: null }),
+    requirementsDigest: (repo) => this.requirementsDigest(repo),
     file: async (scout, repo, cfg, proposals) => this.fileProposals(scout, repo, cfg, proposals),
     fileIteration: async (scout, repo, cfg, plan) => this.fileIteration(scout, repo, cfg, plan),
     adjustIteration: async (scout, repo, cfg, iteration, update) =>
@@ -2142,21 +2145,42 @@ export class LocalBacklog {
    * iterations: the steps of the one under way are left to the iteration's own digest.
    */
   private digest(repo: Repo): string {
-    const store = this.deps.store;
-    const runOf = (runId: string): ProposalRun | undefined => {
-      try {
-        return store.getRun(runId);
-      } catch (err) {
-        if (err instanceof NotFoundError) return undefined;
-        throw err;
-      }
-    };
     return localProposalDigest(
-      store.listProposals({ repoId: repo.id }),
-      runOf,
+      this.deps.store.listProposals({ repoId: repo.id }),
+      this.proposalRunOf,
       this.localIterations(repo),
     );
   }
+
+  /**
+   * The repo's proposals, for the scout of a repo it is related to
+   * (`ProposalSource.requirementsDigest`): its own scout is shown the steps of its iteration under
+   * way in the iteration's digest, which the related repo's scout is not, so they are listed here
+   * as proposals like the others; those of the iterations that ended go as in `digest`. Throws
+   * when the repo is not in backlog.repos of config.yaml.
+   */
+  async requirementsDigest(repo: Repo): Promise<string> {
+    if (!this.cfg.master.backlog?.repos[repo.name]) throw notInBacklog(repo.name);
+    // An iteration not passed leaves its steps listed as proposals of their own.
+    const ended = this.localIterations(repo).filter(
+      (it) => !ITERATION_OPEN_STATUSES.includes(it.status),
+    );
+    return localProposalDigest(
+      this.deps.store.listProposals({ repoId: repo.id }),
+      this.proposalRunOf,
+      ended,
+    );
+  }
+
+  /** The Run an accepted proposal became, for the digests; undefined once deleted. */
+  private readonly proposalRunOf = (runId: string): ProposalRun | undefined => {
+    try {
+      return this.deps.store.getRun(runId);
+    } catch (err) {
+      if (err instanceof NotFoundError) return undefined;
+      throw err;
+    }
+  };
 
   /**
    * Keep each proposal in the backlog; one within auto-accept is accepted at once while the work
