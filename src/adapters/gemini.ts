@@ -17,9 +17,13 @@ import {
  * Gemini CLI adapter (command line checked against `gemini --help` of Gemini CLI 0.46.0; the
  * modes and event shapes below as its source has them):
  *   gemini --output-format stream-json --model <m> --approval-mode <yolo|auto_edit> --skip-trust
- *     --extensions none --allowed-mcp-server-names ares1-none [--resume <session id>] [<args>]
+ *     --extensions none --allowed-mcp-server-names ares1-none [--include-directories <dir> ...]
+ *     [--resume <session id>] [<args>]
  * The prompt is sent on stdin: with no -p and stdin not a terminal, the CLI runs without one and
  * takes stdin as the prompt. The workdir is the process's cwd.
+ * - Directories outside the workdir (`addDirs`): its tools refuse any path outside the workspace,
+ *   so each is added to it with `--include-directories`. The CLI caps them at 5 only in its own
+ *   macOS sandbox, which is never switched on here.
  * - "full": yolo, every tool approved, as nobody could approve one. "safe": auto_edit, which
  *   approves file edits only; without a terminal, what would need an approval (shell commands)
  *   is denied. That is not strict: the model may enter plan mode and approve its own plan to leave
@@ -46,6 +50,7 @@ import {
 export class GeminiAdapter implements AgentAdapter {
   readonly cli = 'gemini';
   readonly supportsReadOnly = CLI_TRAITS.gemini.readOnly;
+  readonly extraDirs = CLI_TRAITS.gemini.extraDirs;
 
   constructor(readonly bin: string = CLI_TRAITS.gemini.bin) {}
 
@@ -63,6 +68,9 @@ export class GeminiAdapter implements AgentAdapter {
       '--allowed-mcp-server-names',
       NO_MCP_SERVER,
     ];
+    // One option for each. The CLI splits a value at its commas, which a snapshot's own name never
+    // has (`relatedSnapshotName`).
+    for (const dir of input.addDirs ?? []) args.push('--include-directories', dir);
     const resume = input.readOnly ? undefined : input.resumeSessionId;
     if (resume) args.push('--resume', resume);
     // No effort, whatever the input says: the CLI has none.

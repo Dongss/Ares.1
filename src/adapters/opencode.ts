@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CLI_TRAITS } from '../config/clis.js';
@@ -34,6 +34,8 @@ import {
  *   searching only. OpenCode leaves a denied tool out of what the model is offered, so these hold:
  *   `supportsReadOnly` is true and "safe" is strict. "safe" and read-only also switch formatters
  *   and language servers off, which run programs of the repo.
+ * - A path outside the workdir takes the `external_directory` permission besides the tool's own:
+ *   "full" has it everywhere; "safe" and read-only only below the directories in `addDirs`.
  * - Nothing else loosens them: OPENCODE_CONFIG_DIR is an empty directory of this execution (under
  *   the Run's TMPDIR), so the user's own config directory (~/.config/opencode: providers,
  *   permissions, plugins, MCP servers) is not read, nor is a config file named in OPENCODE_CONFIG;
@@ -56,6 +58,7 @@ import {
 export class OpenCodeAdapter implements AgentAdapter {
   readonly cli = 'opencode';
   readonly supportsReadOnly = CLI_TRAITS.opencode.readOnly;
+  readonly extraDirs = CLI_TRAITS.opencode.extraDirs;
 
   constructor(readonly bin: string = CLI_TRAITS.opencode.bin) {}
 
@@ -216,29 +219,56 @@ export interface OpenCodeConfig {
   /** With "safe" and read-only: no formatter and no language server, which run programs. */
   formatter?: false;
   lsp?: false;
-  permission: Record<string, PermissionAction>;
+  /** A tool's action, or its actions by the pattern of what it touches (a path, say). */
+  permission: Record<string, PermissionAction | Record<string, PermissionAction>>;
 }
 
 /**
  * The config of an execution: its permissions (all for "full"; reading, searching and editing
  * for "safe"; reading and searching for a read-only run), and the repo's AGENTS.md (else its
- * CLAUDE.md) as instructions, by absolute path.
+ * CLAUDE.md) as instructions, by absolute path. A tool that touches a path outside the workdir
+ * needs the `external_directory` permission too, which "safe" and read-only runs have only for
+ * the directories in `addDirs` (`externalDirectories`).
  */
 export function openCodeConfig(
-  input: Pick<StartInput, 'workdir' | 'permission' | 'readOnly'>,
+  input: Pick<StartInput, 'workdir' | 'permission' | 'readOnly' | 'addDirs'>,
 ): OpenCodeConfig {
   const mode = input.readOnly ? 'readOnly' : input.permission;
   const instructions = ['AGENTS.md', 'CLAUDE.md']
     .map((name) => join(input.workdir, name))
     .find((path) => existsSync(path));
+  const external = externalDirectories(input.addDirs ?? []);
   return {
     ...(instructions ? { instructions: [instructions] } : {}),
     autoupdate: false,
     share: 'disabled',
     snapshot: false,
     ...(mode === 'full' ? {} : { formatter: false as const, lsp: false as const }),
-    permission: PERMISSIONS[mode],
+    permission: external
+      ? { ...PERMISSIONS[mode], external_directory: external }
+      : PERMISSIONS[mode],
   };
+}
+
+/**
+ * The `external_directory` rules that let tools touch what is in `dirs`, by each directory's path
+ * and, when it differs, its real path, whichever the tool goes by. OpenCode asks the permission
+ * for `<the directory touched>/*`, and its `*` matches any path below, slashes included. Undefined
+ * without directories, so the config stays as it was. They come after `*` in the config, so they
+ * win over its deny: the last rule that matches decides.
+ */
+function externalDirectories(
+  dirs: readonly string[],
+): Record<string, PermissionAction> | undefined {
+  if (dirs.length === 0) return undefined;
+  const paths = dirs.flatMap((dir) => {
+    try {
+      return [dir, realpathSync(dir)];
+    } catch {
+      return [dir];
+    }
+  });
+  return Object.fromEntries([...new Set(paths)].map((path) => [join(path, '*'), 'allow' as const]));
 }
 
 /**

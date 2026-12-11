@@ -1,5 +1,6 @@
 // Unified agent adapter interface: every CLI is started, streamed and stopped the same way.
 
+import type { ExtraDirsWay } from '../config/clis.js';
 import type { Effort } from '../config/schema.js';
 
 export interface StartInput {
@@ -19,6 +20,12 @@ export interface StartInput {
    * Used for decisions such as scouting; only adapters with `supportsReadOnly` honor it.
    */
   readOnly?: boolean;
+  /**
+   * Directories outside the workdir the agent reads (the snapshots of related repos), absolute.
+   * Adapters whose CLI must be told of them (`extraDirs` `arg` or `config`) pass them on; the
+   * prompt gives their paths whatever the CLI.
+   */
+  addDirs?: readonly string[];
   timeoutMs: number;
   extraArgs: string[];
   /**
@@ -106,6 +113,11 @@ export interface AgentAdapter {
   readonly bin?: string;
   /** Whether `StartInput.readOnly` is enforced by the CLI. */
   readonly supportsReadOnly?: boolean;
+  /**
+   * How its CLI reads `StartInput.addDirs` (`CLI_TRAITS`' `extraDirs`); omitted = nothing is
+   * known of it, as with `none`.
+   */
+  readonly extraDirs?: ExtraDirsWay;
   start(input: StartInput): AgentExecution;
 }
 

@@ -5,9 +5,9 @@ import { StreamJsonParser } from '../src/adapters/claude-code.js';
 import { CodexJsonParser } from '../src/adapters/codex.js';
 import { CursorStreamParser } from '../src/adapters/cursor-agent.js';
 import { GeminiStreamParser } from '../src/adapters/gemini.js';
-import { OpenCodeJsonParser } from '../src/adapters/opencode.js';
-import type { AgentAdapter, AgentResult } from '../src/adapters/types.js';
-import { CLI_TRAITS, cliTraits, type KnownCli } from '../src/config/clis.js';
+import { OpenCodeJsonParser, openCodeConfig } from '../src/adapters/opencode.js';
+import type { AgentAdapter, AgentResult, StartInput } from '../src/adapters/types.js';
+import { CLI_TRAITS, cliTraits, type ExtraDirsWay, type KnownCli } from '../src/config/clis.js';
 import { effortFieldProblem, effortInModelName } from '../src/config/effort.js';
 import { agentSettingWarnings } from '../src/config/flow.js';
 import { setLang } from '../src/i18n.js';
@@ -99,6 +99,46 @@ const SUCCESSFUL_RUN = {
   },
 } satisfies Record<KnownCli, () => AgentResult>;
 
+/** A start of an agent, as the adapters' command lines and configs are built from it. */
+const START: StartInput = {
+  workdir: '/work/repo',
+  prompt: 'do it',
+  model: 'some-model',
+  permission: 'full',
+  timeoutMs: 1000,
+  extraArgs: [],
+  env: {},
+  logPath: '/work/logs/a.jsonl',
+};
+
+/** The ways an agent runs: each permission, and read-only. */
+const MODES = [
+  { permission: 'full' },
+  { permission: 'safe' },
+  { permission: 'safe', readOnly: true },
+] as const;
+
+/** Directories outside the workdir, as the snapshots of related repos are. */
+const EXTRA_DIRS = ['/data/related/r1/api-0123456789ab', '/data/related/r1/lib-ba9876543210'];
+
+/** The command line a built-in adapter starts its CLI with. */
+function argsOf(adapter: AgentAdapter, input: StartInput): string[] {
+  return (adapter as unknown as { buildArgs(input: StartInput): string[] }).buildArgs(input);
+}
+
+/** What the documents' table of CLIs says of each way to read directories outside the workdir. */
+const EXTRA_DIRS_CELL: Record<ExtraDirsWay, RegExp> = {
+  arg: /^每个目录传一次 `--[\w-]+`$/,
+  config: /^在它运行用的配置里允许（`\w+`）$/,
+  free: /^本来就能读，不用传$/,
+  none: /^不保证能读，只在提示词里给路径$/,
+};
+
+/** The config a built-in adapter gives its CLI, for the CLIs it gives one. */
+const CLI_CONFIG: Partial<Record<KnownCli, (input: StartInput) => unknown>> = {
+  opencode: (input) => openCodeConfig(input),
+};
+
 describe('CLI traits', () => {
   for (const adapter of builtinAdapters()) {
     describe(adapter.cli, () => {
@@ -117,6 +157,36 @@ describe('CLI traits', () => {
       it('runs read-only exactly when the description says it can', () => {
         expect(adapter.supportsReadOnly === true).toBe(traits?.readOnly);
         expect(BUILTIN_READ_ONLY_CLIS.includes(adapter.cli)).toBe(traits?.readOnly);
+      });
+
+      it('passes directories outside the workdir as the description says', () => {
+        expect(adapter.extraDirs).toBe(traits?.extraDirs);
+        const way = traits?.extraDirs;
+        const config = CLI_CONFIG[adapter.cli as KnownCli];
+        for (const mode of MODES) {
+          const before = { ...START, ...mode };
+          const given = { ...before, addDirs: EXTRA_DIRS };
+          const args = argsOf(adapter, given);
+          if (way === 'arg') {
+            // Each directory once, after an option of its own.
+            for (const dir of EXTRA_DIRS) {
+              expect(args.filter((a) => a === dir)).toHaveLength(1);
+              expect(args[args.indexOf(dir) - 1]).toMatch(/^--/);
+            }
+            expect(args).toHaveLength(argsOf(adapter, before).length + 2 * EXTRA_DIRS.length);
+          } else {
+            expect(args).toEqual(argsOf(adapter, before));
+          }
+          if (config) {
+            const text = JSON.stringify(config(given));
+            for (const dir of EXTRA_DIRS) expect(text.includes(dir)).toBe(way === 'config');
+            expect(config({ ...before, addDirs: [] })).toEqual(config(before));
+          }
+          // None given: as before.
+          expect(argsOf(adapter, { ...before, addDirs: [] })).toEqual(argsOf(adapter, before));
+        }
+        // A CLI the adapter configures has its config here.
+        if (way === 'config') expect(config).toBeDefined();
       });
     });
   }
@@ -161,6 +231,7 @@ describe('CLI traits', () => {
     expect(cliTraits('claude-code')).toMatchObject({
       bin: 'claude',
       readOnly: true,
+      extraDirs: 'arg',
       effort: 'arg',
       reportsCost: true,
       strictSafe: true,
@@ -168,6 +239,7 @@ describe('CLI traits', () => {
     expect(cliTraits('cursor-agent')).toMatchObject({
       bin: 'cursor-agent',
       readOnly: false,
+      extraDirs: 'none',
       effort: 'model',
       reportsCost: false,
       strictSafe: true,
@@ -175,6 +247,7 @@ describe('CLI traits', () => {
     expect(cliTraits('codex')).toMatchObject({
       bin: 'codex',
       readOnly: true,
+      extraDirs: 'free',
       effort: 'arg',
       reportsCost: false,
       strictSafe: false,
@@ -185,6 +258,7 @@ describe('CLI traits', () => {
     expect(cliTraits('gemini')).toMatchObject({
       bin: 'gemini',
       readOnly: false,
+      extraDirs: 'arg',
       effort: 'none',
       reportsCost: false,
       strictSafe: false,
@@ -195,6 +269,7 @@ describe('CLI traits', () => {
     expect(cliTraits('opencode')).toMatchObject({
       bin: 'opencode',
       readOnly: true,
+      extraDirs: 'config',
       effort: 'model',
       effortExample: 'anthropic/claude-sonnet-4-5#high',
       reportsCost: true,
@@ -212,7 +287,7 @@ describe('CLI traits', () => {
     }
   });
 
-  it("matches the documents' table of CLIs: executable, read-only and cost", () => {
+  it("matches the documents' table of CLIs: executable, read-only, cost and other directories", () => {
     const doc = readFileSync(
       join(import.meta.dirname, '..', 'docs', 'running', 'agents.md'),
       'utf8',
@@ -229,12 +304,20 @@ describe('CLI traits', () => {
     );
     expect([...rows.keys()]).toEqual(Object.keys(CLI_TRAITS));
     for (const [cli, traits] of Object.entries(CLI_TRAITS)) {
-      const [bin, readOnly, , cost] = rows.get(cli) ?? [];
+      const [bin, readOnly, , cost, extraDirs] = rows.get(cli) ?? [];
       expect(bin, cli).toBe(`\`${traits.bin}\``);
       expect(readOnly, cli).toBe(traits.readOnly ? '能' : '不能');
       expect(cost, cli).toBe(
         traits.reportsCost ? 'CLI 自己报' : '不报，配了 `price` 由 Master 估算',
       );
+      expect(extraDirs, cli).toMatch(EXTRA_DIRS_CELL[traits.extraDirs]);
+      // The option the table names is the one the adapter passes.
+      const option = /`(--[\w-]+)`/.exec(extraDirs ?? '')?.[1];
+      const adapter = builtinAdapters().find((a) => a.cli === cli);
+      if (traits.extraDirs === 'arg' && adapter) {
+        const args = argsOf(adapter, { ...START, addDirs: EXTRA_DIRS });
+        for (const dir of EXTRA_DIRS) expect(args[args.indexOf(dir) - 1], cli).toBe(option);
+      }
     }
   });
 

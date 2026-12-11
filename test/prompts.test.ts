@@ -18,6 +18,7 @@ import {
   mergeSubject,
   type PromptContext,
   planPrompt,
+  type RelatedSnapshot,
   reviewPrompt,
   reworkPrompt,
   taskPrompt,
@@ -650,6 +651,114 @@ describe("the repo's environment in prompts", () => {
     expect(p.review).toContain('raise it as a must issue');
     expect(p.acceptance).toContain('add it to checks as a fail');
     expect(prompts({ names: [], files: [] }, goal)).toEqual(prompts(undefined, goal));
+  });
+});
+
+describe('related repos in prompts', () => {
+  afterEach(() => setLang('zh'));
+  const CJK = /[一-鿿]/;
+  const API = {
+    name: 'api',
+    commit: '0123456789abcdef0123456789abcdef01234567',
+    path: '/data/related/r1/api-0123456789ab',
+  };
+  const LIB = {
+    name: 'lib',
+    commit: 'ba9876543210fedcba9876543210fedcba987654',
+    path: '/data/related/r1/lib-ba9876543210',
+  };
+  /** Every agent's prompt, with these related repos or none, the goal in the language in use. */
+  const prompts = (relatedRepos?: RelatedSnapshot[], goal = ctx().goal) => {
+    const c = (stage: Partial<StageDef>): PromptContext => ({
+      ...ctx(stage),
+      goal,
+      ...(relatedRepos ? { relatedRepos } : {}),
+    });
+    return {
+      assess: assessPrompt(c({ id: 'assess', kind: 'assess' }), [], null),
+      plan: planPrompt(c({ planning: 'llm' }), null),
+      task: taskPrompt(c({}), 'tests failed', 'full', targetMerge(['a.ts'])),
+      safeTask: taskPrompt(c({}), null, 'safe'),
+      review: reviewPrompt(c({ id: 'review', kind: 'review' }), 'abc123', ' a.ts | 1 +', ['t']),
+      acceptance: acceptancePrompt(c({ id: 'accept', serve: true }), 'abc123', '', {
+        url: 'http://127.0.0.1:5000',
+        port: 5000,
+        container: null,
+      }),
+      noService: acceptancePrompt(c({ id: 'accept' }), 'abc123', '', null),
+      rework: reworkPrompt('tests failed', relatedRepos ? { relatedRepos } : {}),
+    };
+  };
+
+  it("gives every agent each related repo's name, snapshot path and full commit, in order", () => {
+    for (const [name, prompt] of Object.entries(prompts([API, LIB]))) {
+      expect(prompt, name).toContain('## 相关仓库');
+      expect(prompt, name).toContain(
+        `- \`api\`：\`${API.path}\`（提交 \`${API.commit}\`）\n- \`lib\`：\`${LIB.path}\`（提交 \`${LIB.commit}\`）\n`,
+      );
+      expect(prompt, name).toContain('Master 把它们目标分支上已提交的内容导出成了只读快照');
+      expect(prompt, name).toContain(
+        '- 快照是只读的：不要修改或删除里面的文件，不要在里面新建文件，也不要在里面运行会写文件的命令',
+      );
+      expect(prompt, name).toContain(
+        '- 不要把快照里的文件复制进工作目录当成你的改动；改动只在你自己的工作目录里做。',
+      );
+      expect(prompt, name).toContain(
+        '- 两轮之间快照可能换成相关仓库更新的提交，路径也会跟着变，以这里给出的路径和提交为准。',
+      );
+    }
+  });
+
+  it('leaves every prompt as it was without related repos', () => {
+    const before = prompts();
+    expect(prompts([])).toEqual(before);
+    for (const [name, prompt] of Object.entries(before)) {
+      expect(prompt, name).not.toContain('相关仓库');
+    }
+    // The section is all that is added.
+    for (const [name, prompt] of Object.entries(prompts([API]))) {
+      const start = prompt.indexOf('## 相关仓库');
+      const end = prompt.indexOf('\n## ', start + 1) + 1;
+      expect(`${prompt.slice(0, start)}${prompt.slice(end)}`, name).toBe(
+        before[name as keyof typeof before],
+      );
+    }
+  });
+
+  it('gives a rework resuming the session the snapshots again, between the problems and the format', () => {
+    const prompt = reworkPrompt('测试没过', { relatedRepos: [API] });
+    expect(prompt.indexOf('## 问题')).toBeLessThan(prompt.indexOf('## 相关仓库'));
+    expect(prompt.indexOf('## 相关仓库')).toBeLessThan(prompt.indexOf('## 输出格式'));
+    expect(prompt).toContain(`\`${API.path}\`（提交 \`${API.commit}\`）`);
+    // With the reminder of the image, both.
+    const both = reworkPrompt('测试没过', {
+      relatedRepos: [API],
+      repoEnvironment: { names: [], files: [], image: 'node:24' },
+      permission: 'full',
+    });
+    expect(both).toContain('## 相关仓库');
+    expect(both).toContain('## 仓库的运行环境');
+    expect(reworkPrompt('测试没过', { relatedRepos: [] })).toBe(reworkPrompt('测试没过'));
+  });
+
+  it('writes it in English, with no Chinese left', () => {
+    setLang('en');
+    const goal = 'Add feature.txt';
+    for (const [name, prompt] of Object.entries(prompts([API, LIB], goal))) {
+      expect(prompt, name).not.toMatch(CJK);
+      expect(prompt, name).toContain('## Related repositories');
+      expect(prompt, name).toContain(
+        `- \`api\`: \`${API.path}\` (commit \`${API.commit}\`)\n- \`lib\`: \`${LIB.path}\` (commit \`${LIB.commit}\`)\n`,
+      );
+      expect(prompt, name).toContain('as read-only snapshots, outside your working directory');
+      expect(prompt, name).toContain(
+        '- Do not copy files from a snapshot into your working directory as your own changes; make changes only in your own working directory.',
+      );
+      expect(prompt, name).toContain(
+        '- Between rounds, a snapshot may be replaced by a newer commit of its repository, at another path',
+      );
+    }
+    expect(prompts([], goal)).toEqual(prompts(undefined, goal));
   });
 });
 

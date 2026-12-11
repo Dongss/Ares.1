@@ -16,12 +16,14 @@ import {
  * cursor-agent adapter:
  *   cursor-agent -p --output-format stream-json --trust --model <m> [--force] [--resume <id>]
  * The prompt is sent on stdin. Effort is part of the model name (e.g. grok-4.7-high), so
- * `effort` is not used. The CLI reports tokens but no cost; the Master estimates it from the
- * agent's configured price, if any.
+ * `effort` is not used. Directories outside the workdir (`addDirs`) are not passed: it has no
+ * option for them (`extraDirs` in src/config/clis.ts), and the prompt gives their paths. The CLI
+ * reports tokens but no cost; the Master estimates it from the agent's configured price, if any.
  */
 export class CursorAgentAdapter implements AgentAdapter {
   readonly cli = 'cursor-agent';
   readonly supportsReadOnly = CLI_TRAITS['cursor-agent'].readOnly;
+  readonly extraDirs = CLI_TRAITS['cursor-agent'].extraDirs;
 
   constructor(readonly bin: string = CLI_TRAITS['cursor-agent'].bin) {}
 

@@ -1,9 +1,9 @@
 // What each agent CLI the Master has a built-in adapter for can do, in one place: the executable
-// it starts by default, whether it can run read-only, how it takes an effort, whether it reports
-// its cost and whether `permission: safe` is exactly what it does. The adapters, the loading rules
-// of agents.yaml (`effortFieldProblem`, `agentSettingWarnings`) and the dashboard's form all read
-// it, so that adding a CLI means adding its entry here. Pure logic (src/i18n.ts only), so the
-// dashboard can import it.
+// it starts by default, whether it can run read-only, how it reads directories outside its
+// workdir, how it takes an effort, whether it reports its cost and whether `permission: safe` is
+// exactly what it does. The adapters, the loading rules of agents.yaml (`effortFieldProblem`,
+// `agentSettingWarnings`) and the dashboard's form all read it, so that adding a CLI means adding
+// its entry here. Pure logic (src/i18n.ts only), so the dashboard can import it.
 
 import { t } from '../i18n.js';
 
@@ -15,11 +15,22 @@ import { t } from '../i18n.js';
  */
 export type EffortWay = 'arg' | 'model' | 'none';
 
+/**
+ * How a CLI gets to read directories outside its workdir (`StartInput.addDirs`: the snapshots of
+ * related repos): `arg` = its adapter names each on the command line; `config` = its adapter
+ * allows them in the config the CLI runs with; `free` = the CLI reads any absolute path as it is,
+ * nothing to pass; `none` = it cannot, or nothing makes sure that it can. The prompt gives the
+ * paths whatever the CLI.
+ */
+export type ExtraDirsWay = 'arg' | 'config' | 'free' | 'none';
+
 interface CliTraitsBase {
   /** The executable its adapter starts when config.yaml's `bins` names none. */
   bin: string;
   /** Whether the CLI itself enforces a read-only run (the adapter's `supportsReadOnly`). */
   readOnly: boolean;
+  /** How it reads directories outside its workdir (the adapter's `extraDirs`). */
+  extraDirs: ExtraDirsWay;
   /**
    * Whether it reports what a run cost; otherwise the Master estimates it from the agent's price.
    * A description only: the Master goes by the cost a run's result has, whatever the CLI. Tests
@@ -61,6 +72,9 @@ export const CLI_TRAITS = {
   'claude-code': {
     bin: 'claude',
     readOnly: true,
+    // Its file tools read outside the working directories only with an approval nobody can give
+    // in print mode; `--add-dir` makes each one a working directory.
+    extraDirs: 'arg',
     effort: 'arg',
     reportsCost: true,
     strictSafe: true,
@@ -68,6 +82,10 @@ export const CLI_TRAITS = {
   'cursor-agent': {
     bin: 'cursor-agent',
     readOnly: false,
+    // The options of the version its adapter is written for name no more directories, and nothing
+    // says its tools read outside the workspace without an approval, which nobody can give in
+    // print mode. A `full` agent may still read them through its shell; a `safe` one maybe not.
+    extraDirs: 'none',
     effort: 'model',
     effortExample: 'grok-4.7-high',
     reportsCost: false,
@@ -76,6 +94,9 @@ export const CLI_TRAITS = {
   codex: {
     bin: 'codex',
     readOnly: true,
+    // Both of its sandboxes (read-only, workspace-write) let it read any file; they only limit
+    // writing. Its `--add-dir` would make a directory writable, which a snapshot must not be.
+    extraDirs: 'free',
     effort: 'arg',
     reportsCost: false,
     // Codex edits through its shell and patch tools, so its adapter runs `safe` in the same
@@ -92,6 +113,8 @@ export const CLI_TRAITS = {
     // Plan mode only lets the model read, but in a run without a terminal the CLI lets the model
     // approve its own plan to leave it, and then approves every tool: no read-only it enforces.
     readOnly: false,
+    // Its tools refuse paths outside the workspace; `--include-directories` adds each one to it.
+    extraDirs: 'arg',
     effort: 'none',
     reportsCost: false,
     // auto_edit approves edits only, but the model can leave it the same way, through plan mode.
@@ -108,6 +131,9 @@ export const CLI_TRAITS = {
     // for "safe"), and OpenCode leaves a denied tool out of what the model is offered. No config
     // of the user's or of the repo is read, so nothing loosens them.
     readOnly: true,
+    // A path outside the workdir takes its `external_directory` permission, which its adapter's
+    // config allows for each directory (else only "full" has it, through `*`).
+    extraDirs: 'config',
     // The model's variant, after `#`: provider/model#variant. Which variants there are depends on
     // the model, and one it does not have fails the run.
     effort: 'model',

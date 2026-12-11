@@ -1,4 +1,11 @@
-import { chmodSync, existsSync, readdirSync, readFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  symlinkSync,
+} from 'node:fs';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -473,6 +480,43 @@ describe('the config OpenCode runs with', () => {
       'instructions',
     );
   });
+
+  it('allows the directories outside the workdir it is given, by their path and real path', () => {
+    const dir = workdir();
+    const target = tmpDir('ares1-opencode-snapshot-');
+    const link = join(tmpDir('ares1-opencode-links-'), 'api-0123456789ab');
+    symlinkSync(target, link);
+    const missing = join(tmpDir('ares1-opencode-gone-'), 'lib-ba9876543210');
+    const addDirs = [link, missing];
+    const external = {
+      [join(link, '*')]: 'allow',
+      [join(realpathSync(target), '*')]: 'allow',
+      [join(missing, '*')]: 'allow',
+    };
+    const modes = [
+      { permission: 'full' },
+      { permission: 'safe' },
+      { permission: 'safe', readOnly: true },
+    ] as const;
+    for (const mode of modes) {
+      const before = openCodeConfig({ workdir: dir, ...mode });
+      const config = openCodeConfig({ workdir: dir, ...mode, addDirs });
+      // After the other rules, `*` included: the last rule that matches wins.
+      expect(config).toEqual({
+        ...before,
+        permission: { ...before.permission, external_directory: external },
+      });
+      expect(Object.keys(config.permission).at(-1)).toBe('external_directory');
+      // None: the config as before.
+      expect(openCodeConfig({ workdir: dir, ...mode, addDirs: [] })).toEqual(before);
+    }
+    // A directory with no other real path is named once.
+    const plain = realpathSync(tmpDir('ares1-opencode-plain-'));
+    expect(
+      openCodeConfig({ workdir: dir, permission: 'safe', addDirs: [plain] }).permission
+        .external_directory,
+    ).toEqual({ [join(plain, '*')]: 'allow' });
+  });
 });
 
 // A stand-in `opencode` that records how it was called (outside the workdir), with what its
@@ -685,6 +729,22 @@ describe('OpenCodeAdapter', () => {
           .split('\n'),
       ).toHaveLength(RUN.length + 1),
     );
+  });
+
+  it('allows the directories outside the workdir in the config it runs with, not on the command line', async () => {
+    const { adapter, input, calls, workdir } = setup();
+    expect(adapter.extraDirs).toBe('config');
+    const addDirs = [tmpDir('ares1-opencode-snapshot-')];
+    await adapter.start(
+      input({ lines: RUN, session: sessionInfo() }, { permission: 'safe', addDirs }),
+    ).result;
+    const [run] = calls();
+    expect(run?.args).toEqual([...RUN_ARGS, 'anthropic/claude-sonnet-4-5']);
+    const config = JSON.parse(run?.env.OPENCODE_CONFIG_CONTENT ?? '');
+    expect(config).toEqual(openCodeConfig({ workdir, permission: 'safe', addDirs }));
+    expect(config.permission.external_directory).toMatchObject({
+      [join(addDirs[0] ?? '', '*')]: 'allow',
+    });
   });
 
   it('runs "safe" and read-only with their permissions, writing nothing in the workdir', async () => {

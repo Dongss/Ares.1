@@ -17,19 +17,24 @@ import {
 /**
  * Claude Code adapter:
  *   claude -p --output-format stream-json --verbose --model <m> [--effort <e>]
- *     --permission-mode auto --setting-sources project,local --strict-mcp-config
+ *     [--add-dir <dir> ...] --permission-mode auto --setting-sources project,local
+ *     --strict-mcp-config
  *     [--session-id <uuid> | --resume <id>] [--json-schema <schema>]
  * The prompt is sent on stdin to avoid argument length limits.
  */
 export class ClaudeCodeAdapter implements AgentAdapter {
   readonly cli = 'claude-code';
   readonly supportsReadOnly = CLI_TRAITS['claude-code'].readOnly;
+  readonly extraDirs = CLI_TRAITS['claude-code'].extraDirs;
 
   constructor(readonly bin: string = CLI_TRAITS['claude-code'].bin) {}
 
   buildArgs(input: StartInput, sessionId: string | undefined): string[] {
     const args = ['-p', '--output-format', 'stream-json', '--verbose', '--model', input.model];
     if (input.effort) args.push('--effort', input.effort);
+    // Each with an option of its own, and an option next: `--add-dir` takes several values, so
+    // anything else right after it would be read as one more directory.
+    for (const dir of input.addDirs ?? []) args.push('--add-dir', dir);
     const mode = input.readOnly ? 'default' : input.permission === 'full' ? 'auto' : 'acceptEdits';
     args.push(
       '--permission-mode',

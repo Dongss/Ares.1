@@ -147,6 +147,18 @@ describe('CodexAdapter', () => {
     expect(new CodexAdapter().supportsReadOnly).toBe(true);
   });
 
+  it('passes no directory outside the workdir: its sandboxes read any, and --add-dir would make it writable', () => {
+    const { adapter, input } = setup();
+    const addDirs = ['/data/related/r1/api-0123456789ab'];
+    expect(new CodexAdapter().extraDirs).toBe('free');
+    for (const readOnly of [false, true]) {
+      const args = adapter.buildArgs(input('x', { addDirs, readOnly }));
+      expect(args).toEqual(adapter.buildArgs(input('x', { readOnly })));
+      expect(args).not.toContain('--add-dir');
+      expect(args).not.toContain(addDirs[0]);
+    }
+  });
+
   it('runs "full" in the writable sandbox without approvals, prompt on stdin, and parses it', async () => {
     const { adapter, input, events, call, dir } = setup();
     const result = await adapter.start(

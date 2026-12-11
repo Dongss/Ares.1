@@ -357,11 +357,12 @@ test/
     (`commandState` / `commandsFor`), and what the Master answers to them (`commandReply`):
     `src/github/issues.ts`
   - what each agent CLI can do: the executable it starts by default, whether it can run
-    read-only, how it takes an effort (an argument, in the model name, or none), whether it
-    reports its cost and whether `permission: safe` is exactly what it does (`CLI_TRAITS` /
-    `cliTraits`): `src/config/clis.ts`; the built-in adapters' default executables and
-    `supportsReadOnly`, `effortInModelName`, `effortFieldProblem` and `agentSettingWarnings` all
-    read it
+    read-only, how it reads directories outside its workdir (an argument, its config, freely or
+    not for sure: `extraDirs`), how it takes an effort (an argument, in the model name, or none),
+    whether it reports its cost and whether `permission: safe` is exactly what it does
+    (`CLI_TRAITS` / `cliTraits`): `src/config/clis.ts`; the built-in adapters' default
+    executables, `supportsReadOnly` and `extraDirs`, `effortInModelName`, `effortFieldProblem`
+    and `agentSettingWarnings` all read it
   - which CLIs take their effort in the model name, so that their agents have no `effort` field,
     and which take none (`effortInModelName` / `effortFieldProblem`, by `CLI_TRAITS`), and the
     efforts there are (`EFFORTS`): `src/config/effort.ts`

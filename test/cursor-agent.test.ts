@@ -101,6 +101,17 @@ function setup() {
 }
 
 describe('CursorAgentAdapter', () => {
+  it('passes no directory outside the workdir: it has no option for one', () => {
+    const { adapter, input } = setup();
+    const addDirs = ['/data/related/r1/api-0123456789ab'];
+    expect(adapter.extraDirs).toBe('none');
+    for (const permission of ['full', 'safe'] as const) {
+      const args = adapter.buildArgs(input('x', { addDirs, permission }));
+      expect(args).toEqual(adapter.buildArgs(input('x', { permission })));
+      expect(args).not.toContain(addDirs[0]);
+    }
+  });
+
   it('passes the agreed flags, sends the prompt on stdin, and parses the result', async () => {
     const { adapter, input, events, call, dir } = setup();
     const result = await adapter.start(input('MODE=ok do it', { outputSchema: { type: 'object' } }))

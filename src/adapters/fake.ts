@@ -53,7 +53,9 @@ export class FakeAdapter implements AgentAdapter {
     // Masked as runProcess masks a CLI's JSON lines.
     const mask = secretMasker(withJsonEscaped(input.secrets ?? []));
     const log = (obj: unknown) => appendFileSync(input.logPath, `${mask(JSON.stringify(obj))}\n`);
-    log({ type: 'start', sessionId, prompt: input.prompt });
+    // The directories outside the workdir it was given, for tests to check; none, as before.
+    const addDirs = input.addDirs?.length ? { addDirs: input.addDirs } : {};
+    log({ type: 'start', sessionId, prompt: input.prompt, ...addDirs });
     input.onEvent?.({ type: 'session', sessionId });
 
     const stopped = new Promise<'stopped'>((resolve) => {

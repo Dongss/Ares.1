@@ -418,6 +418,32 @@ describe('GeminiAdapter', () => {
     expect(result.sessionId).toBe('sess-9');
   });
 
+  it('adds each directory outside the workdir to the workspace with its own --include-directories', async () => {
+    const { adapter, input, call } = setup();
+    const addDirs = ['/data/related/r1/api-0123456789ab', '/data/related/r1/lib-ba9876543210'];
+    await adapter.start(
+      input({ lines: RUN }, { addDirs, resumeSessionId: 'sess-9', extraArgs: ['--debug'] }),
+    ).result;
+    expect(call().args).toEqual([
+      ...COMMON,
+      'yolo',
+      ...ISOLATION,
+      '--include-directories',
+      addDirs[0],
+      '--include-directories',
+      addDirs[1],
+      '--resume',
+      'sess-9',
+      '--debug',
+    ]);
+    // None: the command line as before.
+    for (const none of [undefined, []]) {
+      expect(
+        adapter.buildArgs(input({ lines: RUN }, { addDirs: none, permission: 'safe' })),
+      ).toEqual([...COMMON, 'auto_edit', ...ISOLATION]);
+    }
+  });
+
   it('keeps the resumed session when the CLI reports none', async () => {
     const { adapter, input } = setup();
     const result = await adapter.start(

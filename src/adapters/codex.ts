@@ -35,12 +35,15 @@ import {
  *   the user's settings: personal MCP servers, hooks and approved commands (which may carry
  *   credentials, or run commands outside the sandbox) stay out of agent runs. The login in
  *   CODEX_HOME still applies; settings an agent needs go in its `args` as `-c key=value`.
+ * - Directories outside the workdir (`addDirs`) are not passed: both sandboxes let it read any
+ *   file, and its `--add-dir` would make them writable.
  * - The output schema goes to a temporary file, in the strict form Codex's API requires.
  * Codex reports tokens but no cost; the Master estimates it from the agent's price, if any.
  */
 export class CodexAdapter implements AgentAdapter {
   readonly cli = 'codex';
   readonly supportsReadOnly = CLI_TRAITS.codex.readOnly;
+  readonly extraDirs = CLI_TRAITS.codex.extraDirs;
 
   constructor(readonly bin: string = CLI_TRAITS.codex.bin) {}
 

@@ -161,6 +161,35 @@ describe('ClaudeCodeAdapter', () => {
     expect(args.filter((a) => a === '--effort')).toHaveLength(1);
   });
 
+  it('gives each directory outside the workdir its own --add-dir, an option right after', async () => {
+    const { adapter, input, call } = setup();
+    const addDirs = ['/data/related/r1/api-0123456789ab', '/data/related/r1/lib-ba9876543210'];
+    await adapter.start(input('MODE=ok', { addDirs })).result;
+    const { args } = call();
+    const at = args.indexOf('--add-dir');
+    expect(args.slice(at, at + 5)).toEqual([
+      '--add-dir',
+      addDirs[0],
+      '--add-dir',
+      addDirs[1],
+      '--permission-mode',
+    ]);
+    expect(args.filter((a) => a === '--add-dir')).toHaveLength(2);
+    // Read-only too: its tools read only the working directories.
+    const readOnly = adapter.buildArgs(input('x', { addDirs, readOnly: true }), undefined);
+    expect(readOnly.filter((a) => a === '--add-dir')).toHaveLength(2);
+    expect(readOnly).toEqual(expect.arrayContaining(['--tools', 'Read,Grep,Glob']));
+  });
+
+  it('passes no --add-dir without directories, as before', () => {
+    const { adapter, input } = setup();
+    for (const addDirs of [undefined, []]) {
+      const args = adapter.buildArgs(input('x', { addDirs }), 'sid');
+      expect(args).not.toContain('--add-dir');
+      expect(args).toEqual(adapter.buildArgs(input('x'), 'sid'));
+    }
+  });
+
   it('starts the CLI with the environment it is given: the agent one has no GitHub access', async () => {
     const { adapter, input, call, dir } = setup();
     const ghDir = join(dir, 'gh-config');

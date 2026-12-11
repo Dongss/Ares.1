@@ -42,6 +42,21 @@ export interface PromptContext {
    * review and acceptance stages), absent for the others.
    */
   repoEnvironment?: RepoEnvironment;
+  /**
+   * The read-only snapshots of the repo's related repos this round, in the order the repo lists
+   * them: given to the agents of every agent stage; absent or empty without related repos.
+   */
+  relatedRepos?: readonly RelatedSnapshot[];
+}
+
+/** A related repo's snapshot an agent reads: what its target branch had committed at `commit`. */
+export interface RelatedSnapshot {
+  /** The related repo's name, as registered. */
+  name: string;
+  /** The full commit id of its target branch the snapshot was exported from. */
+  commit: string;
+  /** The snapshot's directory, absolute, outside the agent's workdir. */
+  path: string;
 }
 
 /**
@@ -329,6 +344,50 @@ ${service}
 }
 
 /**
+ * The related repos' snapshots an agent reads (`PromptContext.relatedRepos`): each one's name,
+ * absolute path and full commit, and that they are read-only, to read and never to change or
+ * copy in as the agent's own work, which is only done in its workdir. The paths are given whatever
+ * the CLI, as some can read them without being told (`extraDirs` in src/config/clis.ts). A
+ * snapshot may be another commit, at another path, from one round to the next, which a rework
+ * resuming the session is told again. '' without related repos, so the prompt stays as it was.
+ */
+function relatedReposSection(related: readonly RelatedSnapshot[] | undefined): string {
+  if (!related || related.length === 0) return '';
+  const listed = related
+    .map((r) =>
+      t({
+        zh: `- \`${r.name}\`：\`${r.path}\`（提交 \`${r.commit}\`）\n`,
+        en: `- \`${r.name}\`: \`${r.path}\` (commit \`${r.commit}\`)\n`,
+      }),
+    )
+    .join('');
+  return t({
+    zh: `## 相关仓库
+
+这个仓库在看板上登记了以下相关仓库。Master 把它们目标分支上已提交的内容导出成了只读快照，放在你的工作目录以外；要照着它们的代码做时（比如调用对方的接口、使用库的 API），直接去读快照，不要猜：
+
+${listed}
+- 快照只有相关仓库目标分支在上面这个提交时已提交的内容：没有未提交的改动和私密文件，子模块和 Git LFS 管理的文件也没有展开。
+- 快照是只读的：不要修改或删除里面的文件，不要在里面新建文件，也不要在里面运行会写文件的命令（比如安装依赖、构建）。
+- 不要把快照里的文件复制进工作目录当成你的改动；改动只在你自己的工作目录里做。相关仓库也需要改时，在 summary 里写明。
+- 两轮之间快照可能换成相关仓库更新的提交，路径也会跟着变，以这里给出的路径和提交为准。
+
+`,
+    en: `## Related repositories
+
+This repository registers the related repositories below on the dashboard. The Master exported what is committed on their target branches as read-only snapshots, outside your working directory: when the work has to follow their code (calling their API or using a library's interface, say), read it in the snapshots rather than guess:
+
+${listed}
+- A snapshot holds only what was committed on the related repository's target branch at the commit given: no uncommitted changes and no secret files, and submodules and Git LFS files are not expanded.
+- Snapshots are read-only: do not modify or delete their files, create no files in them, and run nothing in them that writes files (installing dependencies or building, say).
+- Do not copy files from a snapshot into your working directory as your own changes; make changes only in your own working directory. When a related repository has to change too, say so in summary.
+- Between rounds, a snapshot may be replaced by a newer commit of its repository, at another path: go by the paths and commits given here.
+
+`,
+  });
+}
+
+/**
  * A merge the Master started in the worktree for the agent to finish: of the target branch's
  * latest commit, after merging the Run into it conflicted (`target`), or of a commit of the target
  * branch on the code host that a Run the Master created for it merges in (`remote`).
@@ -569,7 +628,7 @@ export function taskPrompt(
     permission === 'safe'
       ? ''
       : runEnvironmentSection(ctx.repoEnvironment, { example: ctx.verifyCommands[0] });
-  const rest = `${stepSection(step)}${inputsSection(ctx.inputs)}${earlierAttemptsSection(ctx.earlierAttempts, 'task')}${stageFeedback}${mergeSection(merge)}${lastFeedback}${repoEnvironmentSection(ctx.repoEnvironment, 'task')}${runEnvironment}`;
+  const rest = `${stepSection(step)}${inputsSection(ctx.inputs)}${relatedReposSection(ctx.relatedRepos)}${earlierAttemptsSection(ctx.earlierAttempts, 'task')}${stageFeedback}${mergeSection(merge)}${lastFeedback}${repoEnvironmentSection(ctx.repoEnvironment, 'task')}${runEnvironment}`;
   return t({
     zh: `你是${brandName()}调度的开发 Agent，正在仓库的一个独立工作目录（git worktree）中工作。
 
@@ -641,12 +700,19 @@ This repository registers the container image \`${image}\` as its runtime enviro
  *   only its image is mentioned, briefly.
  * @param opts.permission the running agent's permission: a "safe" agent cannot run commands, so
  *   it is not told of `ares1-run`.
+ * @param opts.relatedRepos the related repos' snapshots of this round, given in full again: the
+ *   session's first prompt may have named other commits, at other paths.
  */
 export function reworkPrompt(
   feedback: string,
-  opts: { repoEnvironment?: RepoEnvironment; permission?: AgentPermission } = {},
+  opts: {
+    repoEnvironment?: RepoEnvironment;
+    permission?: AgentPermission;
+    relatedRepos?: readonly RelatedSnapshot[];
+  } = {},
 ): string {
   const runEnvironment = reworkRunEnvironmentSection(opts.repoEnvironment, opts.permission);
+  const related = relatedReposSection(opts.relatedRepos);
   return t({
     zh: `上一次的结果没有通过验收，请在当前改动的基础上继续修改。
 
@@ -654,7 +720,7 @@ export function reworkPrompt(
 
 ${feedback}
 
-${runEnvironment}${taskReportFormat()}
+${related}${runEnvironment}${taskReportFormat()}
 `,
     en: `The previous result did not pass. Keep working on top of the current changes.
 
@@ -662,7 +728,7 @@ ${runEnvironment}${taskReportFormat()}
 
 ${feedback}
 
-${runEnvironment}${taskReportFormat()}
+${related}${runEnvironment}${taskReportFormat()}
 `,
   });
 }
@@ -771,7 +837,7 @@ export function planPrompt(
           en: `the Master runs the verify commands (${commands}) and commits it on its own once all of them pass`,
         })
       : t({ zh: 'Master 单独提交', en: 'the Master commits it on its own' });
-  const rest = `${requirements}${inputsSection(ctx.inputs)}${earlierAttemptsSection(ctx.earlierAttempts, 'task')}${stageFeedback}${previousPlanSection(previous)}${lastFeedback}`;
+  const rest = `${requirements}${inputsSection(ctx.inputs)}${relatedReposSection(ctx.relatedRepos)}${earlierAttemptsSection(ctx.earlierAttempts, 'task')}${stageFeedback}${previousPlanSection(previous)}${lastFeedback}`;
   return t({
     zh: `你是${brandName()}的「任务拆分」Agent。阶段「${stageName}」开始之前，先把下面的目标拆成按顺序执行的几步。你只能读文件和搜索，不能修改任何文件，也不能执行命令。
 
@@ -900,7 +966,7 @@ export function reviewPrompt(
         en: `## Additional notes\n\n${ctx.stageFeedback}\n\n`,
       })
     : '';
-  const rest = `${previousReviewSection(previousReview)}${checks}${inputsSection(ctx.inputs)}${notes}${repoEnvironmentSection(ctx.repoEnvironment, 'review')}${runEnvironmentSection(ctx.repoEnvironment)}`;
+  const rest = `${previousReviewSection(previousReview)}${checks}${inputsSection(ctx.inputs)}${relatedReposSection(ctx.relatedRepos)}${notes}${repoEnvironmentSection(ctx.repoEnvironment, 'review')}${runEnvironmentSection(ctx.repoEnvironment)}`;
   return t({
     zh: `你是${brandName()}调度的代码评审 Agent。请评审当前分支相对基线 commit ${baseCommit} 的全部改动（可以运行 \`git diff ${baseCommit}...HEAD\` 查看），判断改动是否达成目标、是否存在缺陷。
 
@@ -1082,7 +1148,7 @@ export function acceptancePrompt(
     : '';
   const serviceSection = acceptanceServiceSection(service, ctx.stage.serve === true);
   const serviceWhere = service ? (service.container ? 'container' : 'machine') : undefined;
-  const rest = `${previousAcceptanceSection(previous)}${inputsSection(ctx.inputs)}${notes}${repoEnvironmentSection(ctx.repoEnvironment, 'acceptance')}${runEnvironmentSection(ctx.repoEnvironment, { service: serviceWhere })}`;
+  const rest = `${previousAcceptanceSection(previous)}${inputsSection(ctx.inputs)}${relatedReposSection(ctx.relatedRepos)}${notes}${repoEnvironmentSection(ctx.repoEnvironment, 'acceptance')}${runEnvironmentSection(ctx.repoEnvironment, { service: serviceWhere })}`;
   return t({
     zh: `你是${brandName()}调度的验收 Agent。当前分支相对基线 commit ${baseCommit} 做了改动（可以运行 \`git diff ${baseCommit}...HEAD\` 查看）。请像使用者一样实际操作这些改动做出来的产品，逐条核对目标里的验收标准是否达成，每条都给出证据。
 
@@ -1334,7 +1400,7 @@ export function assessPrompt(
       })
     : '';
   const earlier = earlierAttemptsSection(ctx.earlierAttempts, 'assess');
-  const rest = `${requirements}${earlier}${history}${inputsSection(ctx.inputs)}${notes}${lastFeedback}`;
+  const rest = `${requirements}${earlier}${history}${inputsSection(ctx.inputs)}${relatedReposSection(ctx.relatedRepos)}${notes}${lastFeedback}`;
   const intro = t({
     zh: `你是${brandName()}的「需求评估」Agent。Run 开始编码之前，先判断下面这个需求是否合理、能不能开工。你只能读文件和搜索，不能修改任何文件，也不能执行命令。
 
