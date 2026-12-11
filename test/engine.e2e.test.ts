@@ -16500,7 +16500,14 @@ stages:
   };
 
   it("gives the agents of every agent stage a read-only snapshot of a related repo's target branch", async () => {
-    const seen: { lib?: string; overwrote?: boolean; created?: boolean; snapshot?: string } = {};
+    const seen: {
+      lib?: string;
+      overwrote?: boolean;
+      created?: boolean;
+      snapshot?: string;
+      /** The write bits of the snapshot's directory and of its file. */
+      modes?: number[];
+    } = {};
     h = await start({
       agents: `${ASSESS_AGENTS_YAML}  acceptor:\n    cli: fake\n    model: acceptor\n`,
       workflow: EVERY_AGENT_STAGE,
@@ -16518,6 +16525,7 @@ stages:
           const snapshot = ctx.input.addDirs?.[0] ?? '';
           seen.snapshot = snapshot;
           seen.lib = readFileSync(join(snapshot, 'lib.txt'), 'utf8');
+          seen.modes = [snapshot, join(snapshot, 'lib.txt')].map((p) => statSync(p).mode & 0o222);
           seen.overwrote = writes(join(snapshot, 'lib.txt'));
           seen.created = writes(join(snapshot, 'new.txt'));
           writeFile(join(ctx.input.workdir, 'feature.txt'), 'ok\n');
@@ -16553,9 +16561,7 @@ stages:
     if (process.getuid?.() !== 0) {
       expect(seen).toMatchObject({ overwrote: false, created: false });
     }
-    expect(statSync(path).mode & 0o222).toBe(0);
-    expect(statSync(join(path, 'lib.txt')).mode & 0o222).toBe(0);
-    expect(readFileSync(join(path, 'lib.txt'), 'utf8')).toBe('from lib\n');
+    expect(seen.modes).toEqual([0, 0]);
     expect(path.startsWith(homePaths(h.home).relatedDir)).toBe(true);
 
     // Recorded once a round, the snapshot exported the first time and reused after.
@@ -16689,6 +16695,12 @@ stages:
     const { repo: lib, dir } = registerLib(h);
     const { repo: gone } = registerLib(h, 'gone', 'no-such-branch');
     h.master.store.updateRepo(h.repo.id, { related: [gone.id, lib.id] });
+    // What the Run's directory of snapshots holds as the reviewer runs.
+    let entries: string[] = [];
+    h.scripts.reviewer = (ctx) => {
+      entries = readdirSync(dirname(ctx.input.addDirs?.[0] ?? ''));
+      return review();
+    };
     const run = h.run();
     await h.waitStatus(run.id, 'completed');
     const commit = git(dir, 'rev-parse', 'main');
@@ -16709,7 +16721,7 @@ stages:
       expect(event?.skipped?.[0]?.error).not.toBe('');
     }
     // Nothing of it in the Run's directory of snapshots.
-    expect(readdirSync(dirname(path))).toEqual([basename(path)]);
+    expect(entries).toEqual([basename(path)]);
   });
 
   it('leaves a repo without related repos as it was', async () => {
@@ -16754,5 +16766,188 @@ stages:
     } finally {
       setLang('zh');
     }
+  });
+
+  describe('removing them', () => {
+    /** The Run's directory of snapshots. */
+    const runSnapshots = (t: Harness, runId: string) =>
+      relatedSnapshotsDir(homePaths(t.home), runId);
+
+    const gone = (t: Harness, runId: string) =>
+      waitFor(() => !existsSync(runSnapshots(t, runId)), `the snapshots of ${runId} to go`);
+
+    /** Whether the agent's snapshot of lib is there to read as it runs. */
+    const readable = (ctx: FakeContext) => {
+      const snapshot = ctx.input.addDirs?.[0];
+      return snapshot !== undefined && existsSync(join(snapshot, 'lib.txt'));
+    };
+
+    /** The coder hangs until released, so that its Run stays executing. */
+    const hangingCoder = () => {
+      let release = () => {};
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const coder = async (ctx: FakeContext) => {
+        await released;
+        writeFile(join(ctx.input.workdir, 'feature.txt'), 'ok\n');
+        return done();
+      };
+      return { coder, release };
+    };
+
+    it('once the Run completed', async () => {
+      h = await start();
+      relateLib(h);
+      const read: boolean[] = [];
+      h.scripts.reviewer = (ctx) => {
+        read.push(readable(ctx));
+        return review();
+      };
+      const run = h.run();
+      await h.waitStatus(run.id, 'completed');
+      await gone(h, run.id);
+      expect(read).toEqual([true]);
+      // Only the Run's own directory: the others' stay where they are.
+      expect(existsSync(homePaths(h.home).relatedDir)).toBe(true);
+    });
+
+    it('once the Run failed, its checks never passing', async () => {
+      h = await start({
+        workflow: NO_GATE_WORKFLOW.replace(
+          '    max_retries: 2\n',
+          '    max_retries: 1\n    on_exhausted: fail\n',
+        ),
+      });
+      relateLib(h);
+      const read: boolean[] = [];
+      h.scripts.coder = (ctx) => {
+        read.push(readable(ctx));
+        writeFile(join(ctx.input.workdir, 'feature.txt'), 'bad\n');
+        return done();
+      };
+      const run = h.run();
+      const failed = await h.waitStatus(run.id, 'failed');
+      expect(failed.error).toContain('on_exhausted: fail');
+      await gone(h, run.id);
+      expect(read).toEqual([true, true]);
+      // The worktree is kept for a human to look at; the snapshots are of no use to anybody.
+      expect(existsSync(failed.worktreePath as string)).toBe(true);
+    });
+
+    it('once the Run is cancelled while executing', async () => {
+      const { coder } = hangingCoder();
+      h = await start({ scripts: { coder, reviewer: () => review() } });
+      relateLib(h);
+      const run = h.run();
+      await waitFor(() => h?.fake.calls.length === 1, 'the coder');
+      const dir = runSnapshots(h, run.id);
+      expect(readdirSync(dir)).toHaveLength(1);
+      const cancelled = await h.master.engine.cancel(run.id);
+      expect(cancelled.status).toBe('cancelled');
+      // Gone by the time the cancellation is done.
+      expect(existsSync(dir)).toBe(false);
+      expect(existsSync(cancelled.worktreePath as string)).toBe(true);
+    });
+
+    it('keeps them while a paused Run may go on, and removes them once it is cancelled', async () => {
+      const { coder } = hangingCoder();
+      h = await start({ scripts: { coder, reviewer: () => review() } });
+      relateLib(h);
+      const run = h.run();
+      await waitFor(() => h?.fake.calls.length === 1, 'the coder');
+      const dir = runSnapshots(h, run.id);
+      await h.master.engine.pause(run.id);
+      expect(h.master.store.getRun(run.id).status).toBe('paused');
+      // Its next round reuses them.
+      expect(readdirSync(dir)).toHaveLength(1);
+      await h.master.engine.cancel(run.id);
+      expect(existsSync(dir)).toBe(false);
+    });
+
+    it('removes them once a Run waiting for an approval is cancelled', async () => {
+      h = await start({ workflow: TEST_WORKFLOW_YAML });
+      relateLib(h);
+      const run = h.run();
+      await h.waitStatus(run.id, 'waiting_approval');
+      const dir = runSnapshots(h, run.id);
+      expect(readdirSync(dir)).toHaveLength(1);
+      await h.master.engine.cancel(run.id);
+      expect(existsSync(dir)).toBe(false);
+    });
+
+    it('once its assessment dropped the Run', async () => {
+      h = await start({ agents: ASSESS_AGENTS_YAML, workflow: ASSESS_WORKFLOW_YAML });
+      relateLib(h);
+      const read: boolean[] = [];
+      let n = 0;
+      h.scripts.assessor = (ctx) => {
+        read.push(readable(ctx));
+        return ++n === 1
+          ? assessment('ask', { questions: ['和已有的 X 重复，还要做吗？'] })
+          : assessment('drop', { summary: '和 X 重复，人已同意不做' });
+      };
+      const run = h.run();
+      await h.waitStatus(run.id, 'blocked');
+      // Waiting for a human's reply, the Run may go on: they stay.
+      expect(readdirSync(runSnapshots(h, run.id))).toHaveLength(1);
+      await h.master.engine.retry(run.id, { note: '同意，不做了' });
+      await h.waitStatus(run.id, 'dropped');
+      await gone(h, run.id);
+      expect(read).toEqual([true, true]);
+    });
+
+    it('removes at start those of the Runs that ended and of Runs it does not have', async () => {
+      const first = await start();
+      first.master.engine.setWorking(false);
+      const ended = first.run();
+      await first.master.engine.cancel(ended.id);
+      const queued = first.run();
+      await first.close();
+
+      /** A snapshot as an export leaves it, read-only, in the Run's directory of snapshots. */
+      const leave = (runId: string) => {
+        const dir = relatedSnapshotsDir(homePaths(first.home), runId);
+        const snapshot = join(dir, relatedSnapshotName('lib', '0123456789abcdef'));
+        writeFile(join(snapshot, 'lib.txt'), 'x\n');
+        chmodSync(join(snapshot, 'lib.txt'), 0o444);
+        chmodSync(snapshot, 0o555);
+        return dir;
+      };
+      const endedDir = leave(ended.id);
+      const unknownDir = leave('run-0123456789');
+      const queuedDir = leave(queued.id);
+
+      h = await start({ home: first.home, repoDir: first.repoDir });
+      await waitFor(() => !existsSync(endedDir) && !existsSync(unknownDir), 'the sweep at start');
+      // Again, nothing more to remove: the queued Run's next round reuses its own.
+      await h.master.engine.sweepLeftoverRelatedSnapshots();
+      expect(h.master.store.getRun(queued.id).status).toBe('queued');
+      expect(readdirSync(homePaths(h.home).relatedDir)).toEqual([queued.id]);
+      expect(readdirSync(queuedDir)).toEqual([relatedSnapshotName('lib', '0123456789abcdef')]);
+    });
+
+    it('shares one sweep between two calls at once, and never sweeps an executing Run', async () => {
+      const { coder, release } = hangingCoder();
+      h = await start({ scripts: { coder, reviewer: () => review() } });
+      relateLib(h);
+      const run = h.run();
+      await waitFor(() => h?.fake.calls.length === 1, 'the coder');
+      const left = relatedSnapshotsDir(homePaths(h.home), 'run-0123456789');
+      writeFile(join(left, 'lib-0123456789ab', 'lib.txt'), 'x\n');
+      const { engine } = h.master;
+      const sweeps = [
+        engine.sweepLeftoverRelatedSnapshots(),
+        engine.sweepLeftoverRelatedSnapshots(),
+      ];
+      expect(sweeps[0]).toBe(sweeps[1]);
+      await Promise.all(sweeps);
+      expect(existsSync(left)).toBe(false);
+      expect(readdirSync(runSnapshots(h, run.id))).toHaveLength(1);
+
+      release();
+      await h.waitStatus(run.id, 'completed');
+      await gone(h, run.id);
+    });
   });
 });

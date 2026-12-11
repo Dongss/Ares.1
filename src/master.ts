@@ -48,7 +48,7 @@ import {
 import { allRepoSecretValues, repoSecretValues } from './config/repo-env.js';
 import { RepoWorkflows } from './config/repo-workflows.js';
 import { ConfigWatcher } from './config/watch.js';
-import { Engine } from './engine/engine.js';
+import { Engine, leftoverRelatedSnapshotsWarning } from './engine/engine.js';
 import { IssueBridge } from './github/bridge.js';
 import type { CodeHost } from './host/code-host.js';
 import { type DiskProbe, DiskWatch, type DiskWatchTimer } from './host/disk-watch.js';
@@ -669,10 +669,11 @@ export class Master {
     const sleepWatch = new SleepWatch({ store, now: opts.now, timer: opts.sleepTimer });
     // Leftover worktrees of failed and cancelled Runs, and of trials a Master stopped in, go with
     // the raw logs: at start, once the engine has recovered the Runs, and then daily; so do the
-    // temporary directories of the Runs not executing and of those trials, the services a Master
-    // stopped in, their process groups on this machine and their containers, and the env-files of
-    // containers left a day in the system's temporary directory. Settled together, which a round
-    // for a disk recorded low waits for before it looks at the disk again.
+    // temporary directories of the Runs not executing and of those trials, the related repo
+    // snapshots of the Runs that ended, the services a Master stopped in, their process groups on
+    // this machine and their containers, and the env-files of containers left a day in the
+    // system's temporary directory. Settled together, which a round for a disk recorded low waits
+    // for before it looks at the disk again.
     const logPruner = new RawLogPruner(store, opts.now, () =>
       Promise.allSettled([
         engine.sweepLeftoverServiceGroups().catch((err) => {
@@ -693,6 +694,9 @@ export class Master {
               en: `[temporary directories] Could not remove the leftover temporary directories of Runs not executing: ${errorMessage(err)}`,
             }),
           );
+        }),
+        engine.sweepLeftoverRelatedSnapshots().catch((err) => {
+          console.warn(leftoverRelatedSnapshotsWarning(err));
         }),
         trials.sweepLeftovers().catch((err) => {
           console.warn(

@@ -54,6 +54,7 @@ import {
   LEFTOVER_WORKSPACE_EVENTS,
   type LeftoverWorkspaceReason,
   type LowDisk,
+  leftoverRelatedSnapshots,
   leftoverRunTmpDirs,
   leftoverWorkspaces,
   levelRank,
@@ -925,6 +926,12 @@ export class Engine {
   private sweepingGroups: Promise<ServiceGroupRecord[]> | undefined;
   /** The `sweepLeftoverRunTmpDirs` in progress; a second call joins it, `stop` waits for it. */
   private sweepingTmpDirs: Promise<void> | undefined;
+  /**
+   * The `sweepLeftoverRelatedSnapshots` in progress; a second call joins it, `stop` waits for it.
+   */
+  private sweepingSnapshots: Promise<void> | undefined;
+  /** The removals of ended Runs' related repo snapshots in progress; `stop` waits for them. */
+  private readonly snapshotRemovals = new Set<Promise<void>>();
   /** Wakes `checkReplyTimeouts` at the next discussion's deadline. */
   private replyTimer: ReturnType<typeof setTimeout> | undefined;
   /** Wakes `checkDirtyTargets` while Runs wait for their target branch's changes to clear. */
@@ -1070,6 +1077,11 @@ export class Engine {
       await this.discardInFlight(this.store.getRun(run.id));
       this.requeueHead(run.id, 'run.recovered');
     }
+    // The snapshots of the Runs that ended without them going: the last Master stopped first, or
+    // could not remove them. In the background: no Run's agent reads them any more.
+    this.sweepLeftoverRelatedSnapshots().catch((err) => {
+      console.warn(leftoverRelatedSnapshotsWarning(err));
+    });
     this.restoreLimitWaits();
     this.restoreConflictWaits();
     // An agent may have stayed out of quota long enough meanwhile, with work waiting for it.
@@ -1180,7 +1192,10 @@ export class Engine {
       this.sweeping?.catch(() => {}),
       this.sweepingGroups?.catch(() => {}),
       this.sweepingTmpDirs?.catch(() => {}),
+      this.sweepingSnapshots?.catch(() => {}),
     ]);
+    // Those of the Runs that ended as the active ones stopped, or just before.
+    await Promise.all(this.snapshotRemovals);
   }
 
   /**
@@ -1352,10 +1367,32 @@ export class Engine {
       this.active.delete(runId);
       throw err;
     }
-    active.done = this.drive(runId, controller.signal).finally(() => {
-      if (this.active.get(runId) === active) this.active.delete(runId);
-      setImmediate(() => this.kick());
+    active.done = this.drive(runId, controller.signal).finally(async () => {
+      try {
+        // Ended, by its stages or by the engine (completed, failed, dropped by its assessment, a
+        // merge of the remote's commit no longer needed): its agents read its related repos'
+        // snapshots no more. Still executing meanwhile, so that no sweep removes them alongside.
+        // A Run stopped by a pause, a cancellation or a shutdown is still running here: a
+        // cancellation removes them once it has recorded the Run cancelled.
+        if (this.runEnded(runId)) await this.removeRelatedSnapshots(runId);
+      } finally {
+        if (this.active.get(runId) === active) this.active.delete(runId);
+        setImmediate(() => this.kick());
+      }
     });
+  }
+
+  /**
+   * Whether the Run has ended (FINISHED_RUN_STATUSES). False when it cannot be read: what awaits
+   * an executing Run's end (a pause, a cancellation, a shutdown) is never failed by this, and the
+   * sweep takes its snapshots later if it did end.
+   */
+  private runEnded(runId: string): boolean {
+    try {
+      return FINISHED_RUN_STATUSES.includes(this.store.getRun(runId).status);
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -2573,6 +2610,9 @@ export class Engine {
     // Runs that overlap it wait for it no longer (`conflictWith`), also when it was not executing
     // but waiting for its pull request.
     if (run.blocked?.kind === 'pr_open') this.kick();
+    // Executing or not (queued, paused, blocked, waiting for an approval), no agent of it reads
+    // its related repos' snapshots any more.
+    await this.removeRelatedSnapshots(runId);
     return this.store.getRun(runId);
   }
 
@@ -2730,14 +2770,58 @@ export class Engine {
         failed.push(`${dir}: ${errorMessage(err)}`);
       }
     }
-    if (failed.length > 0) {
-      throw new Error(
-        t({
-          zh: `${failed.length} 个目录没删掉，下次再试：\n${failed.join('\n')}`,
-          en: `${failed.length === 1 ? '1 directory was' : `${failed.length} directories were`} not removed and will be tried again next time:\n${failed.join('\n')}`,
-        }),
-      );
+    if (failed.length > 0) throw notRemovedError(failed);
+  }
+
+  /**
+   * Removes the directories of related repo snapshots under the data directory's related/ that
+   * are left over (`leftoverRelatedSnapshots`): those of Runs that ended, which a Master stopped
+   * before it removed them (crashed, restarted) or could not remove then, and those of Runs the
+   * store does not have. Never one of a Run executing now, nor of one that may go on (queued,
+   * paused, blocked, waiting for an approval): its next round reuses them. Called once the Runs
+   * are recovered at start, and then daily with the leftover worktrees. Ends early when the engine
+   * stops. A directory that cannot be removed does not stop the others: once each has been tried,
+   * the call rejects naming those left, which the next sweep tries again. A call while one is in
+   * progress joins it.
+   */
+  sweepLeftoverRelatedSnapshots(): Promise<void> {
+    this.sweepingSnapshots ??= this.sweepLeftoverRelatedSnapshotsNow().finally(() => {
+      this.sweepingSnapshots = undefined;
+    });
+    return this.sweepingSnapshots;
+  }
+
+  private async sweepLeftoverRelatedSnapshotsNow(): Promise<void> {
+    const root = this.deps.paths.relatedDir;
+    let names: string[];
+    try {
+      names = readdirSync(root);
+    } catch {
+      return; // no Run has had a related repo yet
     }
+    const statusOf = (runId: string): RunStatus | undefined => {
+      try {
+        return this.store.getRun(runId).status;
+      } catch (err) {
+        if (err instanceof NotFoundError) return undefined;
+        throw err;
+      }
+    };
+    const failed: string[] = [];
+    for (const name of leftoverRelatedSnapshots(names, statusOf)) {
+      // One at a time, so that the Master goes on meanwhile and a stop ends the sweep early.
+      await new Promise((resolve) => setImmediate(resolve));
+      if (this.stopping) return;
+      // An ended Run still leaving its drive loop removes its own.
+      if (this.active.has(name)) continue;
+      const dir = join(root, name);
+      try {
+        await removeSnapshotDir(dir);
+      } catch (err) {
+        failed.push(`${dir}: ${errorMessage(err)}`);
+      }
+    }
+    if (failed.length > 0) throw notRemovedError(failed);
   }
 
   /**
@@ -6937,8 +7021,12 @@ export class Engine {
       );
       return true;
     });
-    // Runs that overlap it wait for it no longer (`conflictWith`).
-    if (closed) this.kick();
+    if (closed) {
+      // Ended while not executing, as by a cancellation: its agents read the snapshots no more.
+      void this.removeRelatedSnapshots(run.id);
+      // Runs that overlap it wait for it no longer (`conflictWith`).
+      this.kick();
+    }
     return closed;
   }
 
@@ -8053,6 +8141,31 @@ export class Engine {
   }
 
   /**
+   * Removes the Run's directory of related repo snapshots (`relatedSnapshotsDir`) once it has
+   * ended: none of its agents reads them any more. Nothing there is fine. Never rejects: what
+   * cannot be removed is warned about in the Master's log, and left to the sweep
+   * (`sweepLeftoverRelatedSnapshots`), so that it fails no Run and holds up no removal of a
+   * worktree. `stop` waits for the removal.
+   */
+  private removeRelatedSnapshots(runId: string): Promise<void> {
+    const dir = relatedSnapshotsDir(this.deps.paths, runId);
+    const removal: Promise<void> = removeSnapshotDir(dir)
+      .catch((err) => {
+        console.warn(
+          t({
+            zh: `[相关仓库] 没能删除 Run ${runId} 的相关仓库快照 ${dir}，之后的清理会再试：${errorMessage(err)}`,
+            en: `[related repos] Could not remove the related repo snapshots ${dir} of Run ${runId}; the next sweep will try again: ${errorMessage(err)}`,
+          }),
+        );
+      })
+      .finally(() => {
+        this.snapshotRemovals.delete(removal);
+      });
+    this.snapshotRemovals.add(removal);
+    return removal;
+  }
+
+  /**
    * The environment of the Run's commands (setup, verify, a command stage's, a merge's checks)
    * and of its service, as a recheck's and a trial's are made (`repoCommandEnv`): the agents'
    * with the variables the Run's repo has now, read anew each time, which cannot undo the agents'
@@ -8218,4 +8331,22 @@ function unknownAgent(agentId: string): string {
 
 function alreadyFinished(status: string): string {
   return t({ zh: `Run 已经结束（${status}）`, en: `The Run has already finished (${status})` });
+}
+
+/** The error of a sweep that could not remove the directories `failed` lists (`dir: why`). */
+function notRemovedError(failed: readonly string[]): Error {
+  return new Error(
+    t({
+      zh: `${failed.length} 个目录没删掉，下次再试：\n${failed.join('\n')}`,
+      en: `${failed.length === 1 ? '1 directory was' : `${failed.length} directories were`} not removed and will be tried again next time:\n${failed.join('\n')}`,
+    }),
+  );
+}
+
+/** What the Master's log says when `sweepLeftoverRelatedSnapshots` rejected with `err`. */
+export function leftoverRelatedSnapshotsWarning(err: unknown): string {
+  return t({
+    zh: `[相关仓库] 补删已结束的 Run 留下的相关仓库快照失败：${errorMessage(err)}`,
+    en: `[related repos] Could not remove the leftover related repo snapshots of Runs that ended: ${errorMessage(err)}`,
+  });
 }
