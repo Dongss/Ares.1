@@ -270,7 +270,9 @@ test/
     `leftoverTrialWorktrees`), which Runs'
     temporary directories under the home's tmp/ are left over (`leftoverRunTmpDirs`), how a
     related repo's snapshot is named and which Runs' directories of snapshots are left over
-    (`relatedSnapshotName` / `leftoverRelatedSnapshots`), whether a
+    (`relatedSnapshotName` / `leftoverRelatedSnapshots`), when a stage round's related repo
+    snapshots are recorded, `run.related_snapshots` (`relatedSnapshotsDue` /
+    `relatedSnapshotsData`), whether a
     repo's target branch is broken by itself, by its `repo.target_broken` / `repo.target_fixed`
     events (`targetBranchHealth`), and since when it has been broken the whole time
     (`targetBrokenStart`), which queued Runs wait for it to be fixed rather than start:

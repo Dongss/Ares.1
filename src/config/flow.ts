@@ -3359,6 +3359,107 @@ export function leftoverRelatedSnapshots(
 }
 
 /**
+ * The event that records the related repos' snapshots the agents of a stage round read
+ * (`RelatedSnapshotsEventData`): on the Run, when the round first uses them, and again in the same
+ * round only once they change (`relatedSnapshotsDue`). A Run whose repo has no related repos never
+ * records one.
+ */
+export const RELATED_SNAPSHOTS_EVENT = 'run.related_snapshots';
+
+/** A related repo's snapshot as `run.related_snapshots` records it. */
+export interface RelatedSnapshotRecord {
+  repoId: string;
+  /** The related repo's name when the snapshot was made. */
+  name: string;
+  /** The full commit of its target branch the snapshot holds. */
+  commit: string;
+  /** The snapshot's directory, absolute. */
+  path: string;
+  /** Whether the snapshot was there already, made by an earlier round or attempt of the Run. */
+  reused: boolean;
+}
+
+/**
+ * A related repo the agents got no snapshot of, as `run.related_snapshots` records it: its target
+ * branch could not be read, or the export failed. The Run goes on without it.
+ */
+export interface RelatedSnapshotSkipped {
+  repoId: string;
+  name: string;
+  /** Why, in the Master's language at the time, as git or the export said it. */
+  error: string;
+}
+
+/** The data of `run.related_snapshots` (`RELATED_SNAPSHOTS_EVENT`). */
+export interface RelatedSnapshotsEventData {
+  /** The stage round whose agents read them. */
+  stageRunId: string;
+  stageId: string;
+  /** The snapshots given to the agents, in the order the repo lists its related repos. */
+  repos: RelatedSnapshotRecord[];
+  /** Left out when every related repo got its snapshot. */
+  skipped?: RelatedSnapshotSkipped[];
+}
+
+/** `data` of `run.related_snapshots` when every field is there with its type, else null. */
+export function relatedSnapshotsData(
+  data: Record<string, unknown>,
+): RelatedSnapshotsEventData | null {
+  const { stageRunId, stageId, repos, skipped } = data;
+  if (typeof stageRunId !== 'string' || typeof stageId !== 'string' || !Array.isArray(repos)) {
+    return null;
+  }
+  const records: RelatedSnapshotRecord[] = [];
+  for (const r of repos as unknown[]) {
+    if (typeof r !== 'object' || r === null) return null;
+    const { repoId, name, commit, path, reused } = r as Record<string, unknown>;
+    if (
+      typeof repoId !== 'string' ||
+      typeof name !== 'string' ||
+      typeof commit !== 'string' ||
+      typeof path !== 'string' ||
+      typeof reused !== 'boolean'
+    ) {
+      return null;
+    }
+    records.push({ repoId, name, commit, path, reused });
+  }
+  if (skipped === undefined) return { stageRunId, stageId, repos: records };
+  if (!Array.isArray(skipped)) return null;
+  const left: RelatedSnapshotSkipped[] = [];
+  for (const s of skipped as unknown[]) {
+    if (typeof s !== 'object' || s === null) return null;
+    const { repoId, name, error } = s as Record<string, unknown>;
+    if (typeof repoId !== 'string' || typeof name !== 'string' || typeof error !== 'string') {
+      return null;
+    }
+    left.push({ repoId, name, error });
+  }
+  return { stageRunId, stageId, repos: records, skipped: left };
+}
+
+/**
+ * Whether a stage round's related repo snapshots `next` are recorded (`run.related_snapshots`),
+ * given the latest one the Run recorded (`latest`, null when none): always in a round that has
+ * recorded none yet, and in the same round only when what its agents get changed: a repo's
+ * snapshot is of another commit or at another path, or a repo got one or lost it. Whether a
+ * snapshot was reused, and why one was skipped, change nothing by themselves: every attempt after
+ * the first reuses what it can, and the same failure may be worded anew.
+ */
+export function relatedSnapshotsDue(
+  latest: Pick<RelatedSnapshotsEventData, 'stageRunId' | 'repos' | 'skipped'> | null,
+  next: Pick<RelatedSnapshotsEventData, 'stageRunId' | 'repos' | 'skipped'>,
+): boolean {
+  if (!latest || latest.stageRunId !== next.stageRunId) return true;
+  const given = (d: Pick<RelatedSnapshotsEventData, 'repos' | 'skipped'>) =>
+    JSON.stringify([
+      d.repos.map((r) => [r.repoId, r.commit, r.path]),
+      (d.skipped ?? []).map((s) => s.repoId),
+    ]);
+  return given(latest) !== given(next);
+}
+
+/**
  * How the containers of the services a Run's stages start (`serve: true`) in the repo's image
  * are named, before the Run's and the stage round's ids (`serviceContainerName`). A command's own
  * container is named `ares1-<random id>`, a word of hex digits, which never starts like this or

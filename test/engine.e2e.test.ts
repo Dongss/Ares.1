@@ -31,7 +31,10 @@ import {
   MAX_ENOSPC_REQUEUES,
   RATE_LIMIT_WAIT,
   REDO_BACKOFF_MAX_HOURS,
+  RELATED_SNAPSHOTS_EVENT,
   rateLimitDelayMs,
+  relatedSnapshotName,
+  relatedSnapshotsData,
   serviceContainerName,
   TARGET_HEALTH_EVENTS,
   TARGET_REPAIR_CANCELLED_EVENT,
@@ -41,6 +44,7 @@ import {
   targetCiHealthChange,
   trialServiceContainerName,
 } from '../src/config/flow.js';
+import { homePaths, relatedSnapshotsDir } from '../src/config/load.js';
 import { repoEnvFile, saveRepoFiles, writeRepoEnv } from '../src/config/repo-env.js';
 import {
   ACCEPTANCE_REPORT_JSON_SCHEMA,
@@ -74,6 +78,7 @@ import {
   serviceContainerLabels,
   serviceGroupRecordPath,
 } from '../src/verify/serve.js';
+import { removeSnapshotDir } from '../src/workspace/related.js';
 import {
   ASSESS_AGENTS_YAML,
   ASSESS_WORKFLOW_YAML,
@@ -16388,6 +16393,364 @@ ${repo}`;
         expect(text).not.toMatch(/[一-鿿]/);
       }
       expect(failed.error).toContain('PR #7 was closed without being merged');
+    } finally {
+      setLang('zh');
+    }
+  });
+});
+
+describe('engine: related repos', () => {
+  /** The data directories' related/ of the test's Masters: read-only snapshots, which rm fails on. */
+  let relatedDirs: string[] = [];
+  afterEach(async () => {
+    for (const dir of relatedDirs) await removeSnapshotDir(dir);
+    relatedDirs = [];
+  });
+
+  /** Assessment, coding planned by its own agent, review, acceptance, merging without approval. */
+  const EVERY_AGENT_STAGE = `
+id: dev
+name: 测试流程
+defaults:
+  max_loops: 1
+stages:
+  - id: assess
+    name: 需求评估
+    kind: assess
+    agent: assessor
+  - id: implement
+    name: 编码
+    kind: agent
+    agent: coder
+    planning: llm
+  - id: review
+    name: 评审
+    kind: review
+    agent: reviewer
+    inputs: [diff]
+  - id: accept
+    name: 验收
+    kind: acceptance
+    agent: acceptor
+  - id: merge
+    name: 合并
+    kind: merge
+`;
+  /** TEST_WORKFLOW_YAML merging without approval. */
+  const NO_GATE_WORKFLOW = TEST_WORKFLOW_YAML.replace('    gate: true\n', '');
+
+  const start = async (opts: HarnessOptions = {}): Promise<Harness> => {
+    const t = await harness({ workflow: NO_GATE_WORKFLOW, ...opts });
+    relatedDirs.push(homePaths(t.home).relatedDir);
+    return t;
+  };
+
+  /** Registers a repo whose main has lib.txt, which no other repo has; its directory too. */
+  const registerLib = (t: Harness, name = 'lib', targetBranch = 'main') => {
+    const dir = initRepo();
+    writeFile(join(dir, 'lib.txt'), 'from lib\n');
+    git(dir, 'add', '-A');
+    git(dir, 'commit', '-q', '-m', 'lib');
+    const repo = t.master.store.createRepo({
+      name,
+      path: dir,
+      targetBranch,
+      verifyCommands: [],
+      setupCommands: [],
+      mergeMode: 'direct',
+    });
+    return { repo, dir };
+  };
+
+  /** `registerLib`, listed as a related repo of the harness's repo. */
+  const relateLib = (t: Harness) => {
+    const lib = registerLib(t);
+    t.master.store.updateRepo(t.repo.id, { related: [lib.repo.id] });
+    return lib;
+  };
+
+  /** Moves a repo's main on by a commit adding `file`; gives the new commit. */
+  const advance = (dir: string, file: string): string => {
+    writeFile(join(dir, file), `${file}\n`);
+    git(dir, 'add', '-A');
+    git(dir, 'commit', '-q', '-m', file);
+    return git(dir, 'rev-parse', 'main');
+  };
+
+  const snapshotPath = (t: Harness, runId: string, commit: string, name = 'lib') =>
+    join(relatedSnapshotsDir(homePaths(t.home), runId), relatedSnapshotName(name, commit));
+
+  const snapshotEvents = (t: Harness, runId: string) =>
+    t.master.store
+      .listEvents(runId)
+      .filter((e) => e.type === RELATED_SNAPSHOTS_EVENT)
+      .map((e) => relatedSnapshotsData(e.data));
+
+  /** How the prompt lists a related repo's snapshot. */
+  const listed = (path: string, commit: string, name = 'lib') =>
+    `- \`${name}\`：\`${path}\`（提交 \`${commit}\`）\n`;
+
+  const writes = (path: string): boolean => {
+    try {
+      writeFileSync(path, 'changed\n');
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  it("gives the agents of every agent stage a read-only snapshot of a related repo's target branch", async () => {
+    const seen: { lib?: string; overwrote?: boolean; created?: boolean; snapshot?: string } = {};
+    h = await start({
+      agents: `${ASSESS_AGENTS_YAML}  acceptor:\n    cli: fake\n    model: acceptor\n`,
+      workflow: EVERY_AGENT_STAGE,
+      scripts: {
+        assessor: () => assessment('go'),
+        coder: (ctx) => {
+          if (ctx.input.readOnly) {
+            return {
+              finalMessage: `\`\`\`json\n${JSON.stringify({
+                tasks: [{ title: 'a', instructions: '写 feature.txt' }],
+              })}\n\`\`\``,
+            };
+          }
+          // As the agent runs: lib's file is there to read, and nothing there can be changed.
+          const snapshot = ctx.input.addDirs?.[0] ?? '';
+          seen.snapshot = snapshot;
+          seen.lib = readFileSync(join(snapshot, 'lib.txt'), 'utf8');
+          seen.overwrote = writes(join(snapshot, 'lib.txt'));
+          seen.created = writes(join(snapshot, 'new.txt'));
+          writeFile(join(ctx.input.workdir, 'feature.txt'), 'ok\n');
+          return done();
+        },
+        reviewer: () => review(),
+        acceptor: () => acceptance(),
+      },
+    });
+    const { repo: lib, dir } = relateLib(h);
+    const run = h.run();
+    const completed = await h.waitStatus(run.id, 'completed');
+    const commit = git(dir, 'rev-parse', 'main');
+    const path = snapshotPath(h, run.id, commit);
+
+    // Every agent got its path to read, the read-only ones too.
+    expect(h.fake.calls.map((c) => [c.model, c.readOnly === true, c.addDirs])).toEqual([
+      ['assessor', true, [path]],
+      ['coder', true, [path]],
+      ['coder', false, [path]],
+      ['reviewer', false, [path]],
+      ['acceptor', false, [path]],
+    ]);
+    const attempts = h.master.store.listRunAttempts(run.id);
+    expect(attempts).toHaveLength(5);
+    for (const attempt of attempts) {
+      expect(attempt.prompt).toContain('## 相关仓库');
+      expect(attempt.prompt).toContain(listed(path, commit));
+    }
+    expect(seen.snapshot).toBe(path);
+    expect(seen.lib).toBe('from lib\n');
+    // root may write anywhere; the modes say read-only all the same.
+    if (process.getuid?.() !== 0) {
+      expect(seen).toMatchObject({ overwrote: false, created: false });
+    }
+    expect(statSync(path).mode & 0o222).toBe(0);
+    expect(statSync(join(path, 'lib.txt')).mode & 0o222).toBe(0);
+    expect(readFileSync(join(path, 'lib.txt'), 'utf8')).toBe('from lib\n');
+    expect(path.startsWith(homePaths(h.home).relatedDir)).toBe(true);
+
+    // Recorded once a round, the snapshot exported the first time and reused after.
+    const rounds = new Map(h.master.store.listStageRuns(run.id).map((sr) => [sr.stageId, sr.id]));
+    expect(snapshotEvents(h, run.id)).toEqual(
+      ['assess', 'implement', 'review', 'accept'].map((stageId, i) => ({
+        stageRunId: rounds.get(stageId),
+        stageId,
+        repos: [{ repoId: lib.id, name: 'lib', commit, path, reused: i > 0 }],
+      })),
+    );
+
+    // Nothing of the snapshot went into the Run's commits, nor into main.
+    const base = completed.baseCommit as string;
+    expect(git(h.repoDir, 'log', '--name-only', '--format=', `${base}..main`)).toBe('feature.txt');
+    expect(git(h.repoDir, 'ls-tree', '-r', '--name-only', 'main').split('\n')).toEqual([
+      'README.md',
+      'feature.txt',
+    ]);
+  });
+
+  it("exports the related repo's new commit for the next round once its target branch moved", async () => {
+    h = await start();
+    const { dir } = relateLib(h);
+    const first = git(dir, 'rev-parse', 'main');
+    let second = '';
+    // What the coder found in its snapshot and in the Run's directory of snapshots, each round.
+    const seen: { files: string[]; snapshots: string[] }[] = [];
+    h.scripts.coder = (ctx) => {
+      const snapshot = ctx.input.addDirs?.[0] ?? '';
+      seen.push({
+        files: readdirSync(snapshot).sort(),
+        snapshots: readdirSync(dirname(snapshot)).sort(),
+      });
+      writeFile(join(ctx.input.workdir, 'feature.txt'), 'ok\n');
+      return done();
+    };
+    let reviews = 0;
+    h.scripts.reviewer = () => {
+      reviews++;
+      if (reviews > 1) return review();
+      // lib's main moves on between the two rounds.
+      second = advance(dir, 'lib-2.txt');
+      return review([{ severity: 'must', description: '再对照一下 lib' }]);
+    };
+    const run = h.run();
+    await h.waitStatus(run.id, 'completed');
+    const p1 = snapshotPath(h, run.id, first);
+    const p2 = snapshotPath(h, run.id, second);
+    expect(p2).not.toBe(p1);
+
+    expect(h.fake.calls.map((c) => [c.model, c.addDirs])).toEqual([
+      ['coder', [p1]],
+      ['reviewer', [p1]],
+      ['coder', [p2]],
+      ['reviewer', [p2]],
+    ]);
+    const coding = h.master.store
+      .listRunAttempts(run.id)
+      .filter((a) => a.model === 'coder')
+      .map((a) => a.prompt);
+    expect(coding[0]).toContain(listed(p1, first));
+    expect(coding[1]).toContain(listed(p2, second));
+    expect(coding[1]).not.toContain(first);
+    // The new commit's files, and the old snapshot replaced by the new one.
+    expect(seen).toEqual([
+      { files: ['README.md', 'lib.txt'], snapshots: [basename(p1)] },
+      { files: ['README.md', 'lib-2.txt', 'lib.txt'], snapshots: [basename(p2)] },
+    ]);
+
+    const events = snapshotEvents(h, run.id);
+    expect(
+      events.map((e) => [e?.stageId, e?.repos.map((r) => [r.commit, r.path, r.reused])]),
+    ).toEqual([
+      ['implement', [[first, p1, false]]],
+      ['review', [[first, p1, true]]],
+      ['implement', [[second, p2, false]]],
+      ['review', [[second, p2, true]]],
+    ]);
+    // Each of the four rounds recorded its own.
+    expect(new Set(events.map((e) => e?.stageRunId)).size).toBe(4);
+  });
+
+  it('records a round again only once a commit moved, and tells a resumed session again', async () => {
+    h = await start();
+    const { dir } = relateLib(h);
+    const first = git(dir, 'rev-parse', 'main');
+    let second = '';
+    let calls = 0;
+    h.scripts.coder = (ctx) => {
+      calls++;
+      // lib's main moves on while the first attempt runs; the third passes the verify command.
+      if (calls === 1) second = advance(dir, 'lib-2.txt');
+      writeFile(join(ctx.input.workdir, 'feature.txt'), calls < 3 ? 'bad\n' : 'ok\n');
+      return done();
+    };
+    const run = h.run();
+    await h.waitStatus(run.id, 'completed');
+    const p1 = snapshotPath(h, run.id, first);
+    const p2 = snapshotPath(h, run.id, second);
+
+    expect(h.fake.calls.map((c) => [c.model, Boolean(c.resumeSessionId), c.addDirs])).toEqual([
+      ['coder', false, [p1]],
+      ['coder', true, [p2]],
+      ['coder', true, [p2]],
+      ['reviewer', false, [p2]],
+    ]);
+    const prompts = h.master.store.listRunAttempts(run.id).map((a) => a.prompt);
+    expect(prompts[0]).toContain(listed(p1, first));
+    // A rework resuming the session gets the snapshots in full again, with the new commit.
+    for (const prompt of prompts.slice(1, 3)) {
+      expect(prompt).toMatch(/^上一次的结果没有通过验收/);
+      expect(prompt).toContain('## 相关仓库');
+      expect(prompt).toContain(listed(p2, second));
+      expect(prompt).not.toContain(first);
+    }
+
+    // The round's second attempt got another commit, its third the same one again.
+    const implement = h.master.store.listStageRuns(run.id).find((sr) => sr.stageId === 'implement');
+    expect(
+      snapshotEvents(h, run.id).map((e) => [e?.stageRunId, e?.repos.map((r) => r.commit)]),
+    ).toEqual([
+      [implement?.id, [first]],
+      [implement?.id, [second]],
+      [expect.any(String), [second]],
+    ]);
+  });
+
+  it('goes on without a related repo whose target branch cannot be read', async () => {
+    h = await start();
+    const { repo: lib, dir } = registerLib(h);
+    const { repo: gone } = registerLib(h, 'gone', 'no-such-branch');
+    h.master.store.updateRepo(h.repo.id, { related: [gone.id, lib.id] });
+    const run = h.run();
+    await h.waitStatus(run.id, 'completed');
+    const commit = git(dir, 'rev-parse', 'main');
+    const path = snapshotPath(h, run.id, commit);
+
+    expect(h.fake.calls.map((c) => c.addDirs)).toEqual([[path], [path]]);
+    for (const attempt of h.master.store.listRunAttempts(run.id)) {
+      expect(attempt.prompt).toContain(listed(path, commit));
+      expect(attempt.prompt).not.toContain('`gone`');
+    }
+    const events = snapshotEvents(h, run.id);
+    expect(events).toHaveLength(2);
+    for (const event of events) {
+      expect(event?.repos.map((r) => r.name)).toEqual(['lib']);
+      expect(event?.skipped).toEqual([
+        { repoId: gone.id, name: 'gone', error: expect.any(String) },
+      ]);
+      expect(event?.skipped?.[0]?.error).not.toBe('');
+    }
+    // Nothing of it in the Run's directory of snapshots.
+    expect(readdirSync(dirname(path))).toEqual([basename(path)]);
+  });
+
+  it('leaves a repo without related repos as it was', async () => {
+    h = await start();
+    // Being another repo's related repo changes nothing for it.
+    const { repo: lib } = registerLib(h);
+    h.master.store.updateRepo(lib.id, { related: [h.repo.id] });
+    const run = h.run();
+    await h.waitStatus(run.id, 'completed');
+
+    expect(h.fake.calls.map((c) => [c.model, c.addDirs])).toEqual([
+      ['coder', undefined],
+      ['reviewer', undefined],
+    ]);
+    for (const attempt of h.master.store.listRunAttempts(run.id)) {
+      expect(attempt.prompt).not.toContain('相关仓库');
+    }
+    expect(snapshotEvents(h, run.id)).toEqual([]);
+    expect(existsSync(homePaths(h.home).relatedDir)).toBe(false);
+  });
+
+  it('lists the snapshots in English', async () => {
+    setLang('en');
+    try {
+      h = await start();
+      const { dir } = relateLib(h);
+      const run = h.run();
+      await h.waitStatus(run.id, 'completed');
+      const commit = git(dir, 'rev-parse', 'main');
+      const path = snapshotPath(h, run.id, commit);
+      const prompts = h.master.store.listRunAttempts(run.id).map((a) => a.prompt);
+      expect(prompts).toHaveLength(2);
+      for (const prompt of prompts) {
+        const from = prompt.indexOf('## Related repositories');
+        expect(from).toBeGreaterThanOrEqual(0);
+        const rest = prompt.slice(from);
+        const end = rest.indexOf('\n## ', 1);
+        const section = end < 0 ? rest : rest.slice(0, end);
+        expect(section).toContain(`- \`lib\`: \`${path}\` (commit \`${commit}\`)\n`);
+        expect(section).not.toMatch(/[一-鿿]/);
+      }
     } finally {
       setLang('zh');
     }

@@ -65,12 +65,18 @@ import {
   type QuotaWaiting,
   RATE_LIMIT_WAIT,
   type RateLimitWait,
+  RELATED_SNAPSHOTS_EVENT,
   REPO_SOURCE_DEFAULTS,
   REPO_WORKFLOWS_DIR,
+  type RelatedSnapshotRecord,
+  type RelatedSnapshotSkipped,
+  type RelatedSnapshotsEventData,
   type RunLimitWait,
   type RunTouches,
   rateLimitDelayMs,
   recordedLimitWait,
+  relatedSnapshotsData,
+  relatedSnapshotsDue,
   requirementSource,
   roomUnderMaxRuns,
   runPlatform,
@@ -103,6 +109,7 @@ import {
   type HomePaths,
   type LoadedConfig,
   loadRepoTemplates,
+  relatedSnapshotsDir,
   repoTemplateKey,
   runTmpDir,
 } from '../config/load.js';
@@ -237,6 +244,12 @@ import {
   writeRepoFiles,
 } from '../workspace/git.js';
 import {
+  removeSnapshotDir,
+  type SyncedSnapshot,
+  syncRelatedSnapshots,
+  type WantedSnapshot,
+} from '../workspace/related.js';
+import {
   ACCEPTANCE_REPORT_JSON_SCHEMA,
   AcceptanceReportSchema,
   ASSESS_REPORT_JSON_SCHEMA,
@@ -280,6 +293,7 @@ import {
   type PreviousReview,
   type PromptContext,
   planPrompt,
+  type RelatedSnapshot,
   type RepoEnvironment,
   reviewPrompt,
   reworkPrompt,
@@ -632,6 +646,12 @@ interface ExecuteOptions {
    * `ARES1_SERVICE_URL` reaches the service from them too.
    */
   serviceContainer?: string;
+  /**
+   * Directories outside the worktree the agent reads, absolute: the snapshots of the repo's
+   * related repos this round (`prepareRelatedSnapshots`), handed to its CLI as it takes them
+   * (`StartInput.addDirs`), read-only agents' too. Left out or empty: none, as before.
+   */
+  addDirs?: readonly string[];
   signal: AbortSignal;
 }
 
@@ -4196,6 +4216,97 @@ export class Engine {
   }
 
   /**
+   * The read-only snapshots of the related repos of the Run's repo (`Repo.related`) for the agent
+   * of `sr` about to start, in the order the repo lists them: what each one's local target branch
+   * has committed now, read with `rev-parse` and never fetched here (the Master keeps it in step),
+   * exported into the Run's own directory of snapshots (`relatedSnapshotsDir`, outside every
+   * worktree, so nothing of them goes into a commit). A snapshot already there of the same commit
+   * is reused, one of a commit the branch moved on from is replaced (`syncRelatedSnapshots`).
+   * Only committed files: none of a related repo's secret files, nor its environment variables.
+   *
+   * A related repo whose target branch cannot be read, or whose export fails, gets no snapshot
+   * this round, and the Run goes on without it; the event says why. The round's snapshots are
+   * recorded (`run.related_snapshots`) when it first uses them and again only when they change
+   * (`relatedSnapshotsDue`). A repo without related repos gets [] and nothing else: no directory,
+   * no event; the snapshots of related repos it dropped while the Run went on are removed.
+   */
+  private async prepareRelatedSnapshots(
+    run: Run,
+    sr: StageRun,
+    signal: AbortSignal,
+  ): Promise<RelatedSnapshot[]> {
+    const dir = relatedSnapshotsDir(this.deps.paths, run.id);
+    const repo = this.store.getRepo(run.repoId);
+    // Still registered: removing a repo takes it out of every repo's related repos anyway.
+    const related = repo.related.flatMap((id) => {
+      const rel = this.store.findRepo(id);
+      return rel && rel.id === id ? [rel] : [];
+    });
+    if (related.length === 0) {
+      if (existsSync(dir)) {
+        // Related repos dropped while the Run went on: nothing reads their snapshots any more.
+        // What cannot go now goes when the Run ends.
+        await removeSnapshotDir(dir).catch(() => {});
+        this.checkAbort(signal);
+      }
+      return [];
+    }
+    const wanted: WantedSnapshot[] = [];
+    const skipped: RelatedSnapshotSkipped[] = [];
+    for (const rel of related) {
+      try {
+        const commit = await revParse(rel.path, rel.targetBranch);
+        wanted.push({ repoId: rel.id, name: rel.name, repoPath: rel.path, commit });
+      } catch (err) {
+        skipped.push({ repoId: rel.id, name: rel.name, error: errorMessage(err) });
+      }
+      this.checkAbort(signal);
+    }
+    // Only the related repos' git objects are read, without their merge locks: a commit's objects
+    // never change, and a target branch's ref is replaced whole when it moves, so a merge into
+    // one meanwhile leaves this round the commit before it, which the next round replaces. Their
+    // locks would hold this round up behind another repo's merges, and two repos related to each
+    // other behind each other's.
+    let synced: SyncedSnapshot[];
+    try {
+      synced = await syncRelatedSnapshots(dir, wanted, { signal });
+    } catch (err) {
+      this.checkAbort(signal);
+      // The Run's directory of snapshots itself could not be made or read: none this round.
+      const error = errorMessage(err);
+      synced = wanted.map((w) => ({ repoId: w.repoId, name: w.name, commit: w.commit, error }));
+    }
+    this.checkAbort(signal);
+    const repos: RelatedSnapshotRecord[] = [];
+    for (const s of synced) {
+      if (s.error !== undefined) {
+        skipped.push({ repoId: s.repoId, name: s.name, error: s.error });
+      } else {
+        repos.push({
+          repoId: s.repoId,
+          name: s.name,
+          commit: s.commit,
+          path: s.path,
+          reused: s.reused,
+        });
+      }
+    }
+    // In the order the repo lists them, as the snapshots are.
+    skipped.sort((a, b) => repo.related.indexOf(a.repoId) - repo.related.indexOf(b.repoId));
+    const data: RelatedSnapshotsEventData = {
+      stageRunId: sr.id,
+      stageId: sr.stageId,
+      repos,
+      ...(skipped.length > 0 ? { skipped } : {}),
+    };
+    const latest = this.store.listEventsFromLast(run.id, RELATED_SNAPSHOTS_EVENT)[0];
+    if (relatedSnapshotsDue(latest ? relatedSnapshotsData(latest.data) : null, data)) {
+      this.store.event(run.id, RELATED_SNAPSHOTS_EVENT, { ...data });
+    }
+    return repos.map(({ name, commit, path }) => ({ name, commit, path }));
+  }
+
+  /**
    * Where a work task stands in the plan of its stage round (`planning: llm`), with the summaries
    * of the steps before it; undefined when the round was not split into several steps
    * (`planSteps`): a plan of a single step is the whole stage, prompted as without a plan.
@@ -4278,9 +4389,11 @@ export class Engine {
     task = await this.syncTargetBeforeTask(run, task, workdir, signal);
     const merge = await this.conflictMerge(run, sr, task, workdir, signal);
     const verify = stageVerifyCommands(eff.def, repo.verifyCommands);
+    const related = await this.prepareRelatedSnapshots(run, sr, signal);
     const ctx: PromptContext = {
       ...this.promptContext(run, sr, eff, verify),
       repoEnvironment: await this.repoEnvironment(run, workdir),
+      relatedRepos: related,
     };
     this.checkAbort(signal);
     // A merge started just now reset the worktree: no earlier session matches it.
@@ -4292,6 +4405,8 @@ export class Engine {
       ? reworkPrompt(task.pendingFeedback ?? '', {
           repoEnvironment: ctx.repoEnvironment,
           permission: agent.permission,
+          // Again in full: the session's first prompt may have named other commits and paths.
+          relatedRepos: related,
         })
       : taskPrompt(
           ctx,
@@ -4307,6 +4422,7 @@ export class Engine {
       outputSchema: TASK_REPORT_JSON_SCHEMA,
       timeoutMs: this.agentTimeoutMs(eff, agent),
       repoEnv: true,
+      addDirs: related.map((r) => r.path),
       signal,
     });
 
@@ -4951,9 +5067,11 @@ export class Engine {
     this.checkAbort(signal);
     const base = await this.reviewBase(run, head);
     const stat = await diffStat(workdir, base);
+    const related = await this.prepareRelatedSnapshots(run, sr, signal);
     const ctx: PromptContext = {
       ...this.promptContext(run, sr, eff, []),
       repoEnvironment: await this.repoEnvironment(run, workdir),
+      relatedRepos: related,
     };
     this.checkAbort(signal);
     let prompt = reviewPrompt(
@@ -4978,6 +5096,7 @@ export class Engine {
       timeoutMs: this.agentTimeoutMs(eff, agent),
       // A reviewer runs the work's tests and tools as the coding agent does.
       repoEnv: true,
+      addDirs: related.map((r) => r.path),
       signal,
     });
 
@@ -5063,9 +5182,12 @@ export class Engine {
     this.checkAbort(signal);
     const base = await this.reviewBase(run, head);
     const stat = await diffStat(workdir, base);
+    // Before the service starts, which waits for nothing of them.
+    const related = await this.prepareRelatedSnapshots(run, sr, signal);
     const ctx: PromptContext = {
       ...this.promptContext(run, sr, eff, []),
       repoEnvironment: await this.repoEnvironment(run, workdir),
+      relatedRepos: related,
     };
     this.checkAbort(signal);
     const previous = this.previousAcceptance(run, sr);
@@ -5094,6 +5216,7 @@ export class Engine {
           // address. A service on this machine (the repo registered its image only after the
           // service started) is reached from this machine alone, as the prompt says.
           ...(service?.container ? { serviceContainer: service.container } : {}),
+          addDirs: related.map((r) => r.path),
           signal,
         });
       });
@@ -5170,12 +5293,18 @@ export class Engine {
     signal: AbortSignal,
   ): Promise<void> {
     const workdir = this.workdir(run);
-    const ctx = this.promptContext(run, sr, eff, []);
+    const related = await this.prepareRelatedSnapshots(run, sr, signal);
+    const ctx: PromptContext = {
+      ...this.promptContext(run, sr, eff, []),
+      relatedRepos: related,
+    };
     const { attempt, result } = await this.execute(run, task, agent, adapter, {
       prompt: assessPrompt(ctx, run.discussion, task.pendingFeedback),
       outputSchema: ASSESS_REPORT_JSON_SCHEMA,
       timeoutMs: this.agentTimeoutMs(eff, agent),
       readOnly: true,
+      // Read-only agents read them too: an assessment judges the goal against their code.
+      addDirs: related.map((r) => r.path),
       signal,
     });
 
@@ -5303,12 +5432,17 @@ export class Engine {
   ): Promise<void> {
     const workdir = this.workdir(run);
     const repo = this.store.getRepo(run.repoId);
-    const ctx = this.promptContext(run, sr, eff, stageVerifyCommands(eff.def, repo.verifyCommands));
+    const related = await this.prepareRelatedSnapshots(run, sr, signal);
+    const ctx: PromptContext = {
+      ...this.promptContext(run, sr, eff, stageVerifyCommands(eff.def, repo.verifyCommands)),
+      relatedRepos: related,
+    };
     const { attempt, result } = await this.execute(run, task, agent, adapter, {
       prompt: planPrompt(ctx, task.pendingFeedback, this.previousPlan(run, sr)),
       outputSchema: PLAN_REPORT_JSON_SCHEMA,
       timeoutMs: this.agentTimeoutMs(eff, agent),
       readOnly: true,
+      addDirs: related.map((r) => r.path),
       signal,
     });
 
@@ -5572,6 +5706,7 @@ export class Engine {
       resumeSessionId: opts.resume,
       permission: opts.readOnly ? 'safe' : agent.permission,
       readOnly: opts.readOnly,
+      ...(opts.addDirs?.length ? { addDirs: opts.addDirs } : {}),
       outputSchema: opts.outputSchema,
       timeoutMs: opts.timeoutMs,
       extraArgs: agent.args,

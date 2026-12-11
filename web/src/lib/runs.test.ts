@@ -1377,6 +1377,69 @@ describe('a Run terminated because its iteration was closed', () => {
   });
 });
 
+describe('the related repo snapshots of a round', () => {
+  afterEach(() => setLang('zh'));
+
+  const snapshot = (name: string, commit: string, reused = false) => ({
+    repoId: `repo-${name}`,
+    name,
+    commit,
+    path: `/data/related/run-1/${name}-${commit.slice(0, 12)}`,
+    reused,
+  });
+  const given = {
+    stageRunId: 'sr-1',
+    stageId: 'implement',
+    repos: [snapshot('api', '1234567890abcdef'), snapshot('lib', 'abcdef1234567890', true)],
+  };
+  const skipped = [
+    {
+      repoId: 'repo-web',
+      name: 'web',
+      error: 'git rev-parse failed: fatal: Needed a single revision\nusage: …',
+    },
+    { repoId: 'repo-cli', name: 'cli', error: '' },
+  ];
+  const event = (data: Record<string, unknown>) => ({ type: 'run.related_snapshots', data });
+
+  it('names each repo at its commit, those reused and those left out, in both languages', () => {
+    expect(eventText(event(given))).toBe(
+      '相关仓库快照：api@12345678、lib@abcdef12（沿用已有快照）',
+    );
+    // The first line of why a repo got none, or its name alone without one.
+    expect(eventText(event({ ...given, skipped }))).toBe(
+      '相关仓库快照：api@12345678、lib@abcdef12（沿用已有快照）；没能准备快照，这一轮的 Agent 读不到：web（git rev-parse failed: fatal: Needed a single revision）、cli',
+    );
+    expect(eventText(event({ ...given, repos: [], skipped: skipped.slice(0, 1) }))).toBe(
+      '没能准备相关仓库快照，这一轮的 Agent 读不到：web（git rev-parse failed: fatal: Needed a single revision）',
+    );
+
+    setLang('en');
+    const english = [
+      eventText(event(given)),
+      eventText(event({ ...given, skipped })),
+      eventText(event({ ...given, repos: [], skipped: skipped.slice(1) })),
+    ];
+    expect(english).toEqual([
+      'Related repo snapshots: api@12345678, lib@abcdef12 (reused)',
+      "Related repo snapshots: api@12345678, lib@abcdef12 (reused); no snapshot could be prepared of the rest, so this round's agents go without: web (git rev-parse failed: fatal: Needed a single revision), cli",
+      "No related repo snapshot could be prepared, so this round's agents go without: cli",
+    ]);
+    for (const text of english) expect(text).not.toMatch(/[一-鿿]/);
+  });
+
+  it('cuts a long error short, and says nothing of its own for data it cannot read', () => {
+    const long = 'x'.repeat(500);
+    const text = eventText(
+      event({ ...given, repos: [], skipped: [{ repoId: 'r', name: 'web', error: long }] }),
+    );
+    expect(text).toBe(`没能准备相关仓库快照，这一轮的 Agent 读不到：web（${'x'.repeat(199)}…）`);
+    expect(eventText(event({}))).toBeNull();
+    expect(eventText(event({ ...given, repos: [{ name: 'api' }] }))).toBeNull();
+    expect(eventText(event({ ...given, skipped: 'web' }))).toBeNull();
+  });
+});
+
 describe('what a human did with a command on the issue', () => {
   afterEach(() => setLang('zh'));
 

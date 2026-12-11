@@ -21,6 +21,8 @@ import {
   type EnospcStep,
   enospcRequeueData,
   RAW_LOG_KEEP_DAYS,
+  RELATED_SNAPSHOTS_EVENT,
+  relatedSnapshotsData,
   runPlatform as runPlatformOf,
   runRawLogsExpired,
   sizeMeanings,
@@ -1080,6 +1082,52 @@ function enospcRequeueText(data: Record<string, unknown>): string | null {
   });
 }
 
+/** The longest part of a skipped related repo's error a `run.related_snapshots` text shows. */
+const RELATED_ERROR_SHOWN = 200;
+
+/**
+ * The words of a `run.related_snapshots` event, from its data (`relatedSnapshotsData`): the
+ * related repos whose read-only snapshots the round's agents read, each `name@commit`, those
+ * reused from an earlier round or attempt marked so, and those that got none this round, with the
+ * first line of why. null when its data cannot be read.
+ */
+function relatedSnapshotsText(data: Record<string, unknown>): string | null {
+  const event = relatedSnapshotsData(data);
+  if (!event) return null;
+  const given = event.repos.map((r) => {
+    const at = `${r.name}@${shortSha(r.commit)}`;
+    if (!r.reused) return at;
+    return t({ zh: `${at}（沿用已有快照）`, en: `${at} (reused)` });
+  });
+  const skipped = (event.skipped ?? []).map((s) => {
+    const firstLine = (s.error.split('\n').find((line) => line.trim()) ?? '').trim();
+    const why =
+      firstLine.length > RELATED_ERROR_SHOWN
+        ? `${firstLine.slice(0, RELATED_ERROR_SHOWN - 1)}…`
+        : firstLine;
+    if (!why) return s.name;
+    return t({ zh: `${s.name}（${why}）`, en: `${s.name} (${why})` });
+  });
+  const shown =
+    given.length > 0
+      ? t({
+          zh: `相关仓库快照：${join(given)}`,
+          en: `Related repo snapshots: ${join(given)}`,
+        })
+      : '';
+  if (skipped.length === 0) return shown;
+  if (!shown) {
+    return t({
+      zh: `没能准备相关仓库快照，这一轮的 Agent 读不到：${join(skipped)}`,
+      en: `No related repo snapshot could be prepared, so this round's agents go without: ${join(skipped)}`,
+    });
+  }
+  return t({
+    zh: `${shown}；没能准备快照，这一轮的 Agent 读不到：${join(skipped)}`,
+    en: `${shown}; no snapshot could be prepared of the rest, so this round's agents go without: ${join(skipped)}`,
+  });
+}
+
 /**
  * 「执行中 2 / 上限 3」: how many Runs execute across all repos (`executing`) against config.yaml's
  * `concurrency.max_runs`; `allRepos` when the list shows one repo only, so the count is not
@@ -1806,6 +1854,10 @@ export function eventText(
   }
   if (event.type === ENOSPC_REQUEUE_EVENT) {
     const text = enospcRequeueText(event.data);
+    if (text !== null) return text;
+  }
+  if (event.type === RELATED_SNAPSHOTS_EVENT) {
+    const text = relatedSnapshotsText(event.data);
     if (text !== null) return text;
   }
   if (event.type === 'run.blocked' && event.data.kind === 'environment') {

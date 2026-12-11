@@ -83,12 +83,15 @@ import {
   quotaTold,
   RATE_LIMIT_WAIT,
   REDO_BACKOFF_MAX_HOURS,
+  RELATED_SNAPSHOTS_EVENT,
   rateLimitDelayMs,
   recordedLimitWait,
   redoDelayMs,
   redoDueAfter,
   redoDueAt,
   relatedSnapshotName,
+  relatedSnapshotsData,
+  relatedSnapshotsDue,
   repoDeliversByPr,
   requirementSource,
   resolveTemplate,
@@ -5027,6 +5030,75 @@ describe('related repo snapshots', () => {
       'junk',
     ]);
     expect(leftoverRelatedSnapshots([], () => undefined)).toEqual([]);
+  });
+
+  const record = (name: string, commit: string, reused = false) => ({
+    repoId: `repo-${name}`,
+    name,
+    commit,
+    path: `/data/related/run-1/${relatedSnapshotName(name, commit)}`,
+    reused,
+  });
+  const A1 = 'a'.repeat(40);
+  const A2 = 'b'.repeat(40);
+
+  it("reads a run.related_snapshots event's data back, or null when it is not of that shape", () => {
+    const data = {
+      stageRunId: 'sr-1',
+      stageId: 'implement',
+      repos: [record('api', A1)],
+      skipped: [{ repoId: 'repo-web', name: 'web', error: 'gone' }],
+    };
+    expect(RELATED_SNAPSHOTS_EVENT).toBe('run.related_snapshots');
+    expect(relatedSnapshotsData(data)).toEqual(data);
+    // skipped is left out when every repo got its snapshot.
+    const { skipped: _, ...allGiven } = data;
+    expect(relatedSnapshotsData(allGiven)).toEqual(allGiven);
+    for (const bad of [
+      {},
+      { ...data, stageRunId: 1 },
+      { ...data, repos: 'api' },
+      { ...data, repos: [{ ...record('api', A1), reused: 'no' }] },
+      { ...data, repos: [null] },
+      { ...data, skipped: [{ repoId: 'repo-web', name: 'web' }] },
+      { ...data, skipped: 'web' },
+    ]) {
+      expect(relatedSnapshotsData(bad)).toBeNull();
+    }
+  });
+
+  it("records a round's snapshots first, then only when what its agents get changes", () => {
+    const round = (
+      repos: ReturnType<typeof record>[],
+      skipped?: string[],
+      stageRunId = 'sr-1',
+    ) => ({
+      stageRunId,
+      repos,
+      ...(skipped
+        ? { skipped: skipped.map((name) => ({ repoId: `repo-${name}`, name, error: 'x' })) }
+        : {}),
+    });
+    const first = round([record('api', A1), record('lib', A1)]);
+    // Nothing recorded yet, or the latest of another round.
+    expect(relatedSnapshotsDue(null, first)).toBe(true);
+    expect(relatedSnapshotsDue(round(first.repos, undefined, 'sr-0'), first)).toBe(true);
+    // The same snapshots again, reused this time, or the same repo skipped for other words.
+    expect(
+      relatedSnapshotsDue(first, round([record('api', A1, true), record('lib', A1, true)])),
+    ).toBe(false);
+    const withSkipped = round([record('api', A1)], ['lib']);
+    expect(
+      relatedSnapshotsDue(withSkipped, {
+        ...withSkipped,
+        skipped: [{ repoId: 'repo-lib', name: 'lib', error: 'other words' }],
+      }),
+    ).toBe(false);
+    // A target branch moved on, a repo lost or got its snapshot, or one more is related.
+    expect(relatedSnapshotsDue(first, round([record('api', A2), record('lib', A1)]))).toBe(true);
+    expect(relatedSnapshotsDue(first, withSkipped)).toBe(true);
+    expect(relatedSnapshotsDue(withSkipped, first)).toBe(true);
+    expect(relatedSnapshotsDue(first, round([...first.repos, record('web', A1)]))).toBe(true);
   });
 });
 
