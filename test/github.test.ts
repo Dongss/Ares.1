@@ -2820,8 +2820,15 @@ describe("issues: the scout's snapshots of related repos", () => {
     const scout = await t.master.issues.startScout('demo', 'manual');
     expect((await scoutDone(t, scout.id)).status).toBe('completed');
 
-    const path = snapshotPath(t, scout.id, git(dir, 'rev-parse', 'main'));
+    const commit = git(dir, 'rev-parse', 'main');
+    const path = snapshotPath(t, scout.id, commit);
     expect(seen.addDirs).toEqual([path]);
+    // The prompt names the snapshot its CLI was given, and the README in it; lib is on no source.
+    const prompt = t.fake.calls[0]?.prompt ?? '';
+    expect(prompt).toContain(
+      `### lib\n快照：${path}（提交 ${commit}）\nREADME：${join(path, 'README.md')}\n`,
+    );
+    expect(prompt).toContain('它在 config.yaml 里没有需求来源，没有已有的需求可列。');
     expect(seen.lib).toBe('from lib\n');
     expect(seen.modes).toEqual([0, 0]);
     // root may write anywhere; the modes say read-only all the same.
@@ -2900,6 +2907,42 @@ describe("issues: the scout's snapshots of related repos", () => {
     expect(t.fake.calls.map((c) => c.addDirs)).toEqual([[path]]);
     expect(entries).toEqual([basename(path)]);
     expect(existsSync(scoutSnapshotsDir(homePaths(t.home), scout.id))).toBe(false);
+    // The prompt says gone has no snapshot this time, in the order demo lists them.
+    const prompt = t.fake.calls[0]?.prompt ?? '';
+    expect(prompt).toMatch(
+      /### gone\n快照：这次没有（.*no-such-branch.*）.*\nREADME：没有快照，读不到\n/,
+    );
+    expect(prompt.indexOf('### gone')).toBeLessThan(prompt.indexOf('### lib'));
+    expect(prompt).toContain(`### lib\n快照：${path}（提交 `);
+  });
+
+  it('shows the scout the local proposals of a related repo in the backlog', async () => {
+    const t = await start(`${config()}
+backlog:
+  repos:
+    lib:
+      template: dev
+`);
+    homes.push(t.home);
+    relateLib(t);
+    gh.add({ title: 'demo 自己的需求' });
+    const wanted = t.master.backlog.write('lib', {
+      title: '库要支持分页',
+      what: '分页的做法',
+      start: false,
+    });
+    t.scripts.scout = () => NOTHING_FOUND;
+    const scout = await t.master.issues.startScout('demo', 'manual');
+    expect((await scoutDone(t, scout.id)).status).toBe('completed');
+
+    // lib's requirements come from its own source, the local backlog, though demo's are on GitHub.
+    const prompt = t.fake.calls[0]?.prompt ?? '';
+    const section = prompt.slice(prompt.indexOf('### lib'));
+    expect(section).toContain(
+      `它已有的本地提案：\n#### 等人决定\n- ${wanted.id} 库要支持分页（人写的）\n`,
+    );
+    expect(section).not.toContain('demo 自己的需求');
+    expect(section).toContain('它最近的 Run：\n（还没有 Run）');
   });
 
   it('makes no snapshots for a repo without related repos', async () => {
@@ -2913,6 +2956,7 @@ describe("issues: the scout's snapshots of related repos", () => {
 
     expect(t.fake.calls).toHaveLength(1);
     expect(t.fake.calls[0]).not.toHaveProperty('addDirs');
+    expect(t.fake.calls[0]?.prompt).not.toContain('## 相关仓库');
     expect(existsSync(scoutSnapshotsRoot(homePaths(t.home)))).toBe(false);
   });
 });

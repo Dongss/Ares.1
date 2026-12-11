@@ -17,6 +17,7 @@
  */
 import { type ChildProcess, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import type { Dirent } from 'node:fs';
 import { chmod, lstat, mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { relatedSnapshotName } from '../config/flow.js';
@@ -199,6 +200,31 @@ export async function syncRelatedSnapshots(
     await removeSnapshotDir(join(root, entry)).catch(() => {});
   }
   return synced;
+}
+
+/** A README's name: README.md, or the same in another case or with another extension or none. */
+const README_NAME = /^readme(\..+)?$/i;
+
+/**
+ * The README at the root of the snapshot `dir`, an absolute path when `dir` is one, for the scout
+ * to read the related repo's goals in: README.md if there is one, else another case or extension
+ * of it (readme.md, README, README.rst, ...), the first by name; null without any, or when `dir`
+ * cannot be read. Only a regular file: a symlink in a snapshot may lead outside it.
+ */
+export async function snapshotReadme(dir: string): Promise<string | null> {
+  let entries: Dirent[];
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  const rank = (name: string) =>
+    name === 'README.md' ? 0 : name.toLowerCase() === 'readme.md' ? 1 : 2;
+  const [first] = entries
+    .filter((e) => e.isFile() && README_NAME.test(e.name))
+    .map((e) => e.name)
+    .sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : a > b ? 1 : 0));
+  return first === undefined ? null : join(dir, first);
 }
 
 async function isDirectory(path: string): Promise<boolean> {

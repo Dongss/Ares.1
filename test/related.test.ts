@@ -1,4 +1,12 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { relatedSnapshotName } from '../src/config/flow.js';
@@ -7,6 +15,7 @@ import {
   exportSnapshot,
   removeSnapshotDir,
   type SyncedSnapshot,
+  snapshotReadme,
   syncRelatedSnapshots,
 } from '../src/workspace/related.js';
 import { git, initRepo, tmpDir, writeFile } from './helpers.js';
@@ -234,5 +243,44 @@ describe('syncRelatedSnapshots', () => {
     expect(ok).toMatchObject({ repoId: 'repo-b', reused: false });
     expect(ok?.error).toBeUndefined();
     expect(readdirSync(runDir)).toEqual([relatedSnapshotName('b', b.commit)]);
+  });
+});
+
+describe('snapshotReadme', () => {
+  /** A directory with these files at its root. */
+  const dirWith = (...names: string[]) => {
+    const dir = tmpDir();
+    for (const name of names) writeFile(join(dir, name), '# x\n');
+    return dir;
+  };
+
+  it('finds README.md first, then another case or extension, the first by name', async () => {
+    let dir = dirWith('README.rst', 'README.md', 'readme.txt');
+    expect(await snapshotReadme(dir)).toBe(join(dir, 'README.md'));
+    // A file system may not tell README.md from readme.md: one directory each.
+    dir = dirWith('README.rst', 'Readme.md');
+    expect(await snapshotReadme(dir)).toBe(join(dir, 'Readme.md'));
+    dir = dirWith('README.rst', 'README');
+    expect(await snapshotReadme(dir)).toBe(join(dir, 'README'));
+    dir = dirWith('readme.zh-CN.md');
+    expect(await snapshotReadme(dir)).toBe(join(dir, 'readme.zh-CN.md'));
+  });
+
+  it('finds none without a README file at the root', async () => {
+    // Not a README by name, nor in a subdirectory.
+    const dir = dirWith('READMEFIRST.txt', 'readme-old.md', join('docs', 'README.md'));
+    expect(await snapshotReadme(dir)).toBeNull();
+    // A directory of that name, and a symlink, which may lead outside the snapshot.
+    mkdirSync(join(dir, 'README'));
+    symlinkSync(join(dir, 'docs', 'README.md'), join(dir, 'README.md'));
+    expect(await snapshotReadme(dir)).toBeNull();
+    expect(await snapshotReadme(join(dir, 'never-made'))).toBeNull();
+  });
+
+  it('reads a read-only snapshot', async () => {
+    const repo = relatedRepo();
+    const dest = join(newRunDir(), 'a-snap');
+    await exportSnapshot({ repoPath: repo.path, commit: repo.commit, dest });
+    expect(await snapshotReadme(dest)).toBe(join(dest, 'README.md'));
   });
 });

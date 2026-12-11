@@ -22,6 +22,7 @@ import {
   type LowDisk,
   limitedScout,
   lowDisks,
+  requirementSource,
   type ScoutAgentState,
   scoutAgentChoice,
   scoutAgentsWait,
@@ -48,7 +49,10 @@ import {
   type PlannedIteration,
   type ProposalRun,
   parseScoutReport,
+  relatedRunDigest,
   runDigest,
+  type ScoutRelatedRepo,
+  type ScoutRelatedRequirements,
   type ScoutSource,
   scoutPrompt,
   scoutReportJsonSchema,
@@ -69,6 +73,7 @@ import {
 import {
   removeSnapshotDir,
   type SyncedSnapshot,
+  snapshotReadme,
   syncRelatedSnapshots,
   type WantedSnapshot,
 } from '../workspace/related.js';
@@ -990,20 +995,6 @@ export class Scouting {
       const known = await source.known(scout, repo, cfg);
       // With an iteration under way the scout follows it rather than planning another.
       const open = this.openIteration(repo.id);
-      // A repo whose template is gone gets no Runs anyway; such a scout is told nothing splits.
-      const template = findTemplate(this.cfg, repo.name, cfg.template)?.template;
-      const prompt = scoutPrompt({
-        repoName: repo.name,
-        source: source.kind,
-        max: scoutCfg.max_proposals,
-        runs: runDigest(store, repo.id, this.cfg.master.concurrency.per_repo),
-        issues: known.issues,
-        splits: template ? templateSplits(template) : false,
-        autoAcceptsL: autoAcceptsL(cfg.auto_accept),
-        upgrade: this.upgradeFailureFor(repo, known.github),
-        iteration: open ? iterationDigest(open, (id) => this.runOf(id)) : null,
-        goal: scout.goal,
-      });
       // Read the target branch as committed, like a Run does, not whatever the main worktree has
       // checked out or left uncommitted. A detached worktree creates no branch.
       workdir = this.scoutDir(scout.id);
@@ -1021,6 +1012,24 @@ export class Scouting {
       if (this.stopping) throw new Interrupted();
       const related = await this.prepareScoutSnapshots(scout, repo);
       const addDirs = related.flatMap((r) => ('path' in r.snapshot ? [r.snapshot.path] : []));
+      const relatedRepos = await this.relatedRepos(related);
+      if (this.stopping) throw new Interrupted();
+      // A repo whose template is gone gets no Runs anyway; such a scout is told nothing splits.
+      const template = findTemplate(this.cfg, repo.name, cfg.template)?.template;
+      const prompt = scoutPrompt({
+        repoName: repo.name,
+        source: source.kind,
+        max: scoutCfg.max_proposals,
+        runs: runDigest(store, repo.id, this.cfg.master.concurrency.per_repo),
+        issues: known.issues,
+        splits: template ? templateSplits(template) : false,
+        autoAcceptsL: autoAcceptsL(cfg.auto_accept),
+        upgrade: this.upgradeFailureFor(repo, known.github),
+        iteration: open ? iterationDigest(open, (id) => this.runOf(id)) : null,
+        goal: scout.goal,
+        // Without related repos, none: the prompt is as it was before there were any.
+        related: relatedRepos,
+      });
       const exec = adapter.start({
         workdir,
         prompt,
@@ -1198,6 +1207,45 @@ export class Scouting {
       }
       return { repo: rel, snapshot: { error: s?.error ?? unread.get(rel.id) ?? '' } };
     });
+  }
+
+  /**
+   * What the scout's prompt says of each of the repo's related repos, in their order: its
+   * snapshot (`prepareScoutSnapshots`) and the README there, the requirements it has already on
+   * its own source of requirements (`requirementSource`, whichever the scouted repo's is), and
+   * its recent Runs. Requirements that could not be read say why; the scout goes on without them.
+   */
+  private async relatedRepos(related: readonly ScoutSnapshot[]): Promise<ScoutRelatedRepo[]> {
+    return Promise.all(
+      related.map(async ({ repo: rel, snapshot }): Promise<ScoutRelatedRepo> => {
+        const readme = 'path' in snapshot ? await snapshotReadme(snapshot.path) : null;
+        return {
+          name: rel.name,
+          snapshot,
+          readme,
+          requirements: await this.relatedRequirements(rel),
+          runs: relatedRunDigest(this.deps.store, rel.id),
+        };
+      }),
+    );
+  }
+
+  /**
+   * The requirements a related repo has already, as its own source gives them
+   * (`ScoutingDeps.relatedRequirements`): none without a source in config.yaml, or without the
+   * dependency; why not when they could not be read.
+   */
+  private async relatedRequirements(rel: Repo): Promise<ScoutRelatedRequirements> {
+    const where = requirementSource(this.cfg.master, rel.name);
+    const read = this.deps.relatedRequirements;
+    if (where === null || !read) return { kind: 'none' };
+    const source: ScoutSource = where === 'backlog' ? 'local' : where;
+    try {
+      const text = await read(rel);
+      return text === null ? { kind: 'none' } : { kind: 'digest', source, text };
+    } catch (err) {
+      return { kind: 'failed', source, error: errorMessage(err) };
+    }
   }
 
   /**
