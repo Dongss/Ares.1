@@ -32,7 +32,13 @@ import {
   splitUnfinishedRuns,
   templateSplits,
 } from '../config/flow.js';
-import { findTemplate, type HomePaths, type LoadedConfig } from '../config/load.js';
+import {
+  findTemplate,
+  type HomePaths,
+  type LoadedConfig,
+  scoutSnapshotsDir,
+  scoutSnapshotsRoot,
+} from '../config/load.js';
 import type { AgentConfig, ProposalSourceConfig, ScoutConfig } from '../config/schema.js';
 import { type Engine, estimateCost, InvalidStateError } from '../engine/engine.js';
 import {
@@ -60,6 +66,12 @@ import {
   pruneWorktrees,
   revParse,
 } from '../workspace/git.js';
+import {
+  removeSnapshotDir,
+  type SyncedSnapshot,
+  syncRelatedSnapshots,
+  type WantedSnapshot,
+} from '../workspace/related.js';
 import { autoAcceptedToday, overBudget, spentToday } from './guard.js';
 
 /** Error of a scout cut short by the Master stopping. */
@@ -302,6 +314,16 @@ export interface ProposalSource<C extends ProposalSourceConfig> {
   awaitingRedo?(repo: Repo): number;
 }
 
+/**
+ * A related repo of the scouted repo (`Repo.related`) as its scout reads it: the read-only
+ * snapshot of its target branch made for the scout, where it is and the commit it holds; or why
+ * there is none this time.
+ */
+interface ScoutSnapshot {
+  repo: Repo;
+  snapshot: { path: string; commit: string } | { error: string };
+}
+
 /** A scout in progress: its agent once started, and the whole scout including the cleanup. */
 interface ScoutEntry {
   scoutId: string;
@@ -335,16 +357,18 @@ export interface ScoutingDeps {
 
 /**
  * The scouts of every repo: at most one per repo at a time, each reading the repo's target
- * branch in a temporary worktree with its agent read-only; an agent out of quota gives way to the
- * repo's next scout agent (`fallback_agents`, see scoutAgentChoice). The automatic scout waits
- * while the repo has work that goes on by itself, while the Master waits to upgrade, past the day's
- * budget, within the set interval, while it backs off after scouts that found nothing or failed,
- * while its agent's quota is out or its agent cannot reach its API, and while enough proposals and
- * stuck Runs wait for a human.
+ * branch in a temporary worktree, and its related repos' in read-only snapshots, with its agent
+ * read-only; an agent out of quota gives way to the repo's next scout agent (`fallback_agents`,
+ * see scoutAgentChoice). The automatic scout waits while the repo has work that goes on by
+ * itself, while the Master waits to upgrade, past the day's budget, within the set interval,
+ * while it backs off after scouts that found nothing or failed, while its agent's quota is out or
+ * its agent cannot reach its API, and while enough proposals and stuck Runs wait for a human.
  */
 export class Scouting {
   private readonly scouting = new Map<string, ScoutEntry>();
   private stopping = false;
+  /** Aborted as the Master stops: an export of a scout's snapshots stops with it. */
+  private readonly stopped = new AbortController();
 
   constructor(private readonly deps: ScoutingDeps) {}
 
@@ -356,7 +380,7 @@ export class Scouting {
 
   /**
    * Record the scouts a previous Master left running as interrupted, and delete the temporary
-   * worktrees it did not get to.
+   * worktrees and snapshots of related repos it did not get to.
    */
   async start(): Promise<void> {
     for (const s of this.deps.store.listScouts({ limit: 1000 })) {
@@ -371,9 +395,13 @@ export class Scouting {
     await this.removeLeftoverScoutDirs();
   }
 
-  /** Stop the scouts in progress; resolves once they recorded it and deleted their worktrees. */
+  /**
+   * Stop the scouts in progress; resolves once they recorded it and deleted their worktrees and
+   * snapshots.
+   */
   async stop(): Promise<void> {
     this.stopping = true;
+    this.stopped.abort();
     await Promise.all(
       [...this.scouting.values()].map(async (s) => {
         await s.exec?.stop();
@@ -387,8 +415,40 @@ export class Scouting {
     return join(this.deps.paths.worktreesDir, 'scouts', scoutId);
   }
 
-  /** Temporary worktrees of scouts that a previous Master did not get to delete. */
+  /**
+   * Remove the scout's snapshots of related repos (`prepareScoutSnapshots`), if it has any. One
+   * that cannot be removed now is left for the next start's cleanup.
+   */
+  private async removeScoutSnapshots(scoutId: string): Promise<void> {
+    const dir = scoutSnapshotsDir(this.deps.paths, scoutId);
+    try {
+      await removeSnapshotDir(dir);
+    } catch (err) {
+      console.warn(
+        t({
+          zh: `[侦察] 删除侦察的相关仓库快照 ${dir} 失败：${errorMessage(err)}`,
+          en: `[scout] Could not remove the scout's snapshots of related repos ${dir}: ${errorMessage(err)}`,
+        }),
+      );
+    }
+  }
+
+  /**
+   * Temporary worktrees and snapshots of related repos of scouts that a previous Master did not
+   * get to delete. No scout runs yet, so every scout's snapshots there are left over.
+   */
   private async removeLeftoverScoutDirs(): Promise<void> {
+    const snapshots = scoutSnapshotsRoot(this.deps.paths);
+    let entries: string[] = [];
+    try {
+      entries = readdirSync(snapshots);
+    } catch {
+      // no scout has had snapshots yet
+    }
+    for (const entry of entries) {
+      // Read-only, which rmSync cannot remove: tried again at the next start if this fails too.
+      await removeSnapshotDir(join(snapshots, entry)).catch(() => {});
+    }
     let ids: string[];
     try {
       ids = readdirSync(join(this.deps.paths.worktreesDir, 'scouts'));
@@ -959,6 +1019,8 @@ export class Scouting {
         );
       }
       if (this.stopping) throw new Interrupted();
+      const related = await this.prepareScoutSnapshots(scout, repo);
+      const addDirs = related.flatMap((r) => ('path' in r.snapshot ? [r.snapshot.path] : []));
       const exec = adapter.start({
         workdir,
         prompt,
@@ -966,6 +1028,8 @@ export class Scouting {
         effort: agent.effort,
         permission: 'safe',
         readOnly: true,
+        // Its CLI gets to read them as it takes directories outside its workdir (`extraDirs`).
+        ...(addDirs.length > 0 ? { addDirs } : {}),
         outputSchema: scoutReportJsonSchema(),
         timeoutMs: (agent.timeout_minutes ?? this.cfg.master.defaults.timeout_minutes) * 60_000,
         extraArgs: agent.args,
@@ -1081,8 +1145,59 @@ export class Scouting {
       });
     } finally {
       if (workdir) await dropWorktree(repo.path, workdir);
+      await this.removeScoutSnapshots(scout.id);
     }
     return 'ended';
+  }
+
+  /**
+   * The read-only snapshots of the repo's related repos still registered, for its scout to read,
+   * in the order the repo lists them (`Repo.related`): each one's target branch as committed,
+   * exported into the scout's own directory of snapshots (`scoutSnapshotsDir`), which goes when
+   * the scout ends. A related repo whose target branch cannot be read or exported has no
+   * snapshot, with why; the scout goes on without it. Without related repos, nothing: no
+   * directory either. Throws `Interrupted` once the Master stops meanwhile.
+   */
+  private async prepareScoutSnapshots(scout: Scout, repo: Repo): Promise<ScoutSnapshot[]> {
+    // Still registered: removing a repo takes it out of every repo's related repos anyway.
+    const related = repo.related.flatMap((id) => {
+      const rel = this.deps.store.findRepo(id);
+      return rel && rel.id === id ? [rel] : [];
+    });
+    if (related.length === 0) return [];
+    const wanted: WantedSnapshot[] = [];
+    const unread = new Map<string, string>();
+    for (const rel of related) {
+      try {
+        const commit = await revParse(rel.path, rel.targetBranch);
+        wanted.push({ repoId: rel.id, name: rel.name, repoPath: rel.path, commit });
+      } catch (err) {
+        unread.set(rel.id, errorMessage(err));
+      }
+      if (this.stopping) throw new Interrupted();
+    }
+    // Only the related repos' git objects are read, without their merge locks, as a Run's round
+    // does: a merge into one meanwhile leaves the scout the commit before it.
+    let synced: SyncedSnapshot[];
+    try {
+      synced = await syncRelatedSnapshots(scoutSnapshotsDir(this.deps.paths, scout.id), wanted, {
+        signal: this.stopped.signal,
+      });
+    } catch (err) {
+      if (this.stopping) throw new Interrupted();
+      // The scout's directory of snapshots itself could not be made or read: none this time.
+      const error = errorMessage(err);
+      synced = wanted.map((w) => ({ repoId: w.repoId, name: w.name, commit: w.commit, error }));
+    }
+    if (this.stopping) throw new Interrupted();
+    const byRepo = new Map(synced.map((s) => [s.repoId, s]));
+    return related.map((rel): ScoutSnapshot => {
+      const s = byRepo.get(rel.id);
+      if (s && s.error === undefined) {
+        return { repo: rel, snapshot: { path: s.path, commit: s.commit } };
+      }
+      return { repo: rel, snapshot: { error: s?.error ?? unread.get(rel.id) ?? '' } };
+    });
   }
 
   /**

@@ -119,6 +119,25 @@ export function relatedSnapshotsDir(paths: Pick<HomePaths, 'relatedDir'>, runId:
 }
 
 /**
+ * Where the scouts' read-only snapshots of related repos go: `<home>/worktrees/scouts-related`,
+ * a directory for each scout in it (`scoutSnapshotsDir`). Not under the data directory's
+ * related/, whose sweep takes every directory there for a Run's, nor under worktrees/scouts/,
+ * where every entry is a scout's worktree.
+ */
+export function scoutSnapshotsRoot(paths: Pick<HomePaths, 'worktreesDir'>): string {
+  return join(paths.worktreesDir, 'scouts-related');
+}
+
+/**
+ * The directory of the scout `scoutId`'s related repo snapshots (`scoutSnapshotsRoot`):
+ * `<home>/worktrees/scouts-related/<scoutId>`, one snapshot in it for each related repo
+ * (`relatedSnapshotName`), there only while the scout runs.
+ */
+export function scoutSnapshotsDir(paths: Pick<HomePaths, 'worktreesDir'>, scoutId: string): string {
+  return join(scoutSnapshotsRoot(paths), scoutId);
+}
+
+/**
  * Create the home layout and write default config files that do not exist yet, in the
  * language in use. The default template is written only into a new workflows/: one left empty
  * had its templates deleted on purpose, e.g. to use those the repos keep in .ares1/workflows/,

@@ -1,7 +1,16 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, symlinkSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AGENT_GH_TOKEN } from '../src/adapters/process.js';
 import type { RunDetail, RunSummary } from '../src/api/types.js';
@@ -24,6 +33,7 @@ import {
   type ProposalSize,
   REDO_BACKOFF_MAX_HOURS,
   type Risk,
+  relatedSnapshotName,
   scoutBackoff,
   scoutFailureStreak,
   startOrder,
@@ -33,7 +43,13 @@ import {
   targetBranchHealth,
   targetRepairOf,
 } from '../src/config/flow.js';
-import { findTemplate, githubConfigKey } from '../src/config/load.js';
+import {
+  findTemplate,
+  githubConfigKey,
+  homePaths,
+  scoutSnapshotsDir,
+  scoutSnapshotsRoot,
+} from '../src/config/load.js';
 import { saveRepoFiles, writeRepoEnv } from '../src/config/repo-env.js';
 import { type FailedCheck, mergeRemoteGoal, mergeRemoteMessage } from '../src/github/bridge.js';
 import {
@@ -111,6 +127,7 @@ import {
   type Scout,
   type ScoutProposal,
 } from '../src/store/types.js';
+import { removeSnapshotDir } from '../src/workspace/related.js';
 import {
   ASSESS_AGENTS_YAML,
   ASSESS_WORKFLOW_YAML,
@@ -2731,6 +2748,172 @@ describe('issues: scout', () => {
     };
     expect(status.enabled).toBe(true);
     expect(status.repos.map((r) => r.name)).toEqual(['demo']);
+  });
+});
+
+describe("issues: the scout's snapshots of related repos", () => {
+  /** The test's homes: a snapshot left by a failing test is read-only, which rm fails on. */
+  let homes: string[] = [];
+  afterEach(async () => {
+    for (const home of homes) await removeSnapshotDir(scoutSnapshotsRoot(homePaths(home)));
+    homes = [];
+  });
+
+  const startWithRelated = async (): Promise<Harness> => {
+    const t = await start();
+    homes.push(t.home);
+    return t;
+  };
+
+  /** Registers a repo whose main has lib.txt, which the scouted repo has not; its directory too. */
+  const registerLib = (t: Harness, name = 'lib', targetBranch = 'main') => {
+    const dir = initRepo();
+    writeFile(join(dir, 'lib.txt'), 'from lib\n');
+    git(dir, 'add', '-A');
+    git(dir, 'commit', '-q', '-m', 'lib');
+    const repo = t.master.store.createRepo({
+      name,
+      path: dir,
+      targetBranch,
+      verifyCommands: [],
+      setupCommands: [],
+      mergeMode: 'direct',
+    });
+    return { repo, dir };
+  };
+
+  /** `registerLib`, listed as a related repo of the scouted repo. */
+  const relateLib = (t: Harness) => {
+    const lib = registerLib(t);
+    t.master.store.updateRepo(t.repo.id, { related: [lib.repo.id] });
+    return lib;
+  };
+
+  /** Where the scout's snapshot of `name` at `commit` is. */
+  const snapshotPath = (t: Harness, scoutId: string, commit: string, name = 'lib') =>
+    join(scoutSnapshotsDir(homePaths(t.home), scoutId), relatedSnapshotName(name, commit));
+
+  const writes = (path: string): boolean => {
+    try {
+      writeFileSync(path, 'changed\n');
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const NOTHING_FOUND = { structured: { gaps: [], proposals: [] } };
+
+  it("hands the scout's agent a read-only snapshot of a related repo and removes it after", async () => {
+    const t = await startWithRelated();
+    const { dir } = relateLib(t);
+    const seen: { addDirs?: readonly string[]; lib?: string; modes?: number[]; wrote?: boolean[] } =
+      {};
+    t.scripts.scout = (ctx) => {
+      const snapshot = ctx.input.addDirs?.[0] ?? '';
+      seen.addDirs = ctx.input.addDirs;
+      seen.lib = readFileSync(join(snapshot, 'lib.txt'), 'utf8');
+      seen.modes = [snapshot, join(snapshot, 'lib.txt')].map((p) => statSync(p).mode & 0o222);
+      seen.wrote = [writes(join(snapshot, 'lib.txt')), writes(join(snapshot, 'new.txt'))];
+      return NOTHING_FOUND;
+    };
+    const scout = await t.master.issues.startScout('demo', 'manual');
+    expect((await scoutDone(t, scout.id)).status).toBe('completed');
+
+    const path = snapshotPath(t, scout.id, git(dir, 'rev-parse', 'main'));
+    expect(seen.addDirs).toEqual([path]);
+    expect(seen.lib).toBe('from lib\n');
+    expect(seen.modes).toEqual([0, 0]);
+    // root may write anywhere; the modes say read-only all the same.
+    if (process.getuid?.() !== 0) expect(seen.wrote).toEqual([false, false]);
+    // Still read-only, with no environment of the repo.
+    expect(t.fake.calls[0]).toMatchObject({ readOnly: true, permission: 'safe' });
+    expect(existsSync(scoutSnapshotsDir(homePaths(t.home), scout.id))).toBe(false);
+    // Nothing of the snapshot in the scouted repo.
+    expect(git(t.repoDir, 'ls-tree', '-r', '--name-only', 'main')).toBe('README.md');
+  });
+
+  it('removes the snapshots when the scout fails', async () => {
+    const t = await startWithRelated();
+    relateLib(t);
+    let there = false;
+    t.scripts.scout = (ctx) => {
+      there = existsSync(join(ctx.input.addDirs?.[0] ?? '', 'lib.txt'));
+      return { status: 'failed', error: '侦察出错了' };
+    };
+    const scout = await t.master.issues.startScout('demo', 'manual');
+    const done = await scoutDone(t, scout.id);
+    expect(done.status).toBe('failed');
+    expect(done.error).toBe('侦察出错了');
+    expect(there).toBe(true);
+    expect(existsSync(scoutSnapshotsDir(homePaths(t.home), scout.id))).toBe(false);
+  });
+
+  it('removes the snapshots when the Master stops during the scout', async () => {
+    const first = await startWithRelated();
+    relateLib(first);
+    let snapshot = '';
+    first.scripts.scout = (ctx) => {
+      snapshot = ctx.input.addDirs?.[0] ?? '';
+      return new Promise(() => {});
+    };
+    const scout = await first.master.issues.startScout('demo', 'manual');
+    await waitFor(() => snapshot !== '', 'scout to start');
+    expect(existsSync(join(snapshot, 'lib.txt'))).toBe(true);
+
+    await first.close();
+    expect(existsSync(scoutSnapshotsDir(homePaths(first.home), scout.id))).toBe(false);
+    const second = await restart(first);
+    expect(second.master.store.getScout(scout.id).status).toBe('interrupted');
+  });
+
+  it('removes at start the snapshots a previous Master left behind', async () => {
+    const first = await startWithRelated();
+    await first.close();
+    // A Master that died during a scout: its snapshot is there, read-only.
+    const left = scoutSnapshotsDir(homePaths(first.home), 'scout_left_behind');
+    const snapshot = join(left, relatedSnapshotName('lib', '0123456789abcdef'));
+    writeFile(join(snapshot, 'lib.txt'), 'x\n');
+    chmodSync(join(snapshot, 'lib.txt'), 0o444);
+    chmodSync(snapshot, 0o555);
+
+    await restart(first);
+    expect(existsSync(left)).toBe(false);
+    expect(readdirSync(scoutSnapshotsRoot(homePaths(first.home)))).toEqual([]);
+  });
+
+  it('goes on without a related repo whose target branch cannot be read', async () => {
+    const t = await startWithRelated();
+    const { repo: lib, dir } = registerLib(t);
+    const { repo: gone } = registerLib(t, 'gone', 'no-such-branch');
+    t.master.store.updateRepo(t.repo.id, { related: [gone.id, lib.id] });
+    // What the scout's directory of snapshots holds as its agent runs.
+    let entries: string[] = [];
+    t.scripts.scout = (ctx) => {
+      entries = readdirSync(dirname(ctx.input.addDirs?.[0] ?? ''));
+      return NOTHING_FOUND;
+    };
+    const scout = await t.master.issues.startScout('demo', 'manual');
+    expect((await scoutDone(t, scout.id)).status).toBe('completed');
+
+    const path = snapshotPath(t, scout.id, git(dir, 'rev-parse', 'main'));
+    expect(t.fake.calls.map((c) => c.addDirs)).toEqual([[path]]);
+    expect(entries).toEqual([basename(path)]);
+    expect(existsSync(scoutSnapshotsDir(homePaths(t.home), scout.id))).toBe(false);
+  });
+
+  it('makes no snapshots for a repo without related repos', async () => {
+    const t = await startWithRelated();
+    // Being another repo's related repo changes nothing for it.
+    const { repo: lib } = registerLib(t);
+    t.master.store.updateRepo(lib.id, { related: [t.repo.id] });
+    t.scripts.scout = () => NOTHING_FOUND;
+    const scout = await t.master.issues.startScout('demo', 'manual');
+    expect((await scoutDone(t, scout.id)).status).toBe('completed');
+
+    expect(t.fake.calls).toHaveLength(1);
+    expect(t.fake.calls[0]).not.toHaveProperty('addDirs');
+    expect(existsSync(scoutSnapshotsRoot(homePaths(t.home)))).toBe(false);
   });
 });
 

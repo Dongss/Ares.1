@@ -39,7 +39,7 @@ node dist/cli.js      # 数据目录 ~/.ares1（或 $ARES1_HOME），端口 4870
 | `data/agent-gh-config/` | 给 Agent 用的空 gh 配置目录，每次用之前清空（见「Agent 拿不到 GitHub 和 GitLab 凭据」） |
 | `data/agent-run/` | 登记了容器镜像的仓库，编码、评审、验收 Agent 运行期间，每个 Run 一个 `<Run id>/`，放 `ares1-run`、它的 env-file 和它起容器前留下的标记文件 `used`，Agent 结束就删（见「运行环境（容器镜像）」的「Agent 用 ares1-run 在容器里运行命令」） |
 | `data/related/` | 登记了相关仓库的仓库，每个 Run 一个 `<Run id>/`，放这个 Run 的 Agent 读的相关仓库只读快照（`<仓库名>-<提交号前 12 位>/`），Run 结束就删，遗留的在启动时和每天补删（见 [多仓库：相关仓库和快照](multi-repo.md)） |
-| `worktrees/` | 每个 Run 的工作目录；`scouts/` 下是侦察的临时工作目录，`trial-<仓库 id>-<随机串>` 是试运行的临时工作目录，`trial-<仓库 id>-recheck<随机串>` 是在基线提交上复核失败命令的临时工作目录（见「目标分支本身坏了时」），都是用完就删 |
+| `worktrees/` | 每个 Run 的工作目录；`scouts/` 下是侦察的临时工作目录，`scouts-related/<侦察 id>/` 下是登记了相关仓库的仓库的侦察读的相关仓库只读快照（侦察结束就删，遗留的在启动时删），`trial-<仓库 id>-<随机串>` 是试运行的临时工作目录，`trial-<仓库 id>-recheck<随机串>` 是在基线提交上复核失败命令的临时工作目录（见「目标分支本身坏了时」），都是用完就删 |
 | `tmp/` | 每个 Run 一个 `<Run id>/`，是这个 Run 的命令、服务和 Agent 的 `TMPDIR`（见下面「Run 的临时目录」）；每次试运行一个 `trial-<仓库 id>-<随机串>/`（和它的临时工作目录同名），是试运行的命令和服务的 `TMPDIR`，用完就删（见「试运行准备命令和检查命令」）；基线复核的 `trial-<仓库 id>-recheck<随机串>/` 也一样 |
 | `data/master-running.json` | Master 运行时的标记，正常停止时删掉（见「保活」） |
 | `data/self-upgrade.sh`、`data/find-node.sh`、`data/webhook.sh` | 自动升级时从安装目录复制过来的升级脚本、找 node 的脚本和发 webhook 通知的脚本（见「稳定副本和自动升级」） |
