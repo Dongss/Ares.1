@@ -1504,6 +1504,19 @@ class SlotHistory {
 }
 
 /**
+ * The first line of the Run's goal, cut short; in place of an untrusted goal nobody confirmed
+ * (`trustedGoal`), only its issue's number and why its text is left out.
+ */
+function goalLine(run: Run): string {
+  return trustedGoal(run)
+    ? oneLine(run.goal.split('\n')[0] ?? '', 100)
+    : t({
+        zh: `#${run.issue?.number}（issue 的作者不是仓库成员，也没有人确认过，内容不列出）`,
+        en: `#${run.issue?.number} (written by someone who is not a member of the repo and confirmed by nobody, so not shown)`,
+      });
+}
+
+/**
  * Recent Runs of the repo, with what went wrong in them: the scout's best evidence. It opens with
  * the repo's `concurrency.per_repo` at the time (`perRepo`) and how many of the Runs executed side
  * by side with another, so that the scout can weigh what working side by side costs in waits,
@@ -1545,12 +1558,7 @@ export function runDigest(store: Store, repoId: string, perRepo: number, limit =
       const took = times ? tookText(times) : '';
       const status = statusText(run.status);
       const date = run.createdAt.slice(0, 10);
-      const goal = trusted
-        ? oneLine(run.goal.split('\n')[0] ?? '', 100)
-        : t({
-            zh: `#${run.issue?.number}（issue 的作者不是仓库成员，也没有人确认过，内容不列出）`,
-            en: `#${run.issue?.number} (written by someone who is not a member of the repo and confirmed by nobody, so not shown)`,
-          });
+      const goal = goalLine(run);
       const roundList =
         [...rounds].map(([id, n]) => `${name(id)}×${n}`).join(' ') || t({ zh: '无', en: 'none' });
       const cost = `$${run.costUsd.toFixed(2)}`;
@@ -1607,6 +1615,54 @@ export function runDigest(store: Store, repoId: string, perRepo: number, limit =
     })
     .join('\n');
   return `${head}\n${digests}`;
+}
+
+/** Runs listed of each related repo in the scout's prompt. */
+const MAX_RELATED_RUNS = 5;
+
+/** Characters kept of each Run's line in a related repo's digest. */
+const RELATED_RUN_CHARS = 200;
+
+/**
+ * What a related repo's Run came to, the one thing that says most, labeled; null when nothing
+ * does. Why it was terminated says more than an error it may have had before; what it is stuck on
+ * now, more than an error of the past. A Run waiting for a human to confirm its untrusted goal
+ * says so in place of its goal.
+ */
+function relatedRunOutcome(store: Store, run: Run): string | null {
+  if (run.status === 'cancelled') {
+    const reason = terminationReason(store.listEvents(run.id));
+    return `${t({ zh: '终止', en: 'terminated' })}${colon()}${reason}`;
+  }
+  if (run.blocked && run.blocked.kind !== 'untrusted_issue') {
+    return `${t({ zh: '卡住', en: 'stuck' })}${colon()}${run.blocked.message}`;
+  }
+  if (run.error) return `${t({ zh: '错误', en: 'error' })}${colon()}${run.error}`;
+  return null;
+}
+
+/**
+ * The recent Runs of a related repo, for the scout of a repo it is related to: at most `limit`,
+ * newest first, one line each with the Run's status, date, goal and what it came to. Far shorter
+ * than `runDigest`: the scout only needs to know what is done or under way there, not how its Runs
+ * went.
+ */
+export function relatedRunDigest(store: Store, repoId: string, limit = MAX_RELATED_RUNS): string {
+  const runs = store.listRuns({ repoId }).slice(0, limit);
+  if (runs.length === 0) return t({ zh: '（还没有 Run）', en: '(no Runs yet)' });
+  return runs
+    .map((run) => {
+      const status = statusText(run.status);
+      const date = run.createdAt.slice(0, 10);
+      const goal = goalLine(run);
+      const outcome = relatedRunOutcome(store, run);
+      const line = t({
+        zh: `- ${run.id}（${status}，${date}）${goal}${outcome ? `；${outcome}` : ''}`,
+        en: `- ${run.id} (${status}, ${date}) ${goal}${outcome ? `; ${outcome}` : ''}`,
+      });
+      return oneLine(line, RELATED_RUN_CHARS);
+    })
+    .join('\n');
 }
 
 /**
@@ -2249,6 +2305,33 @@ export type ScoutSource = 'github' | 'gitlab' | 'gitea' | 'local';
 const hostName = (source: ScoutSource) =>
   source === 'gitlab' ? 'GitLab' : source === 'gitea' ? 'Gitea' : 'GitHub';
 
+/**
+ * The requirements a related repo already has, as its scout-to-be would list them: the digest of
+ * its source (`issueDigest` on a code host, trusted authors only; `localProposalDigest` in the
+ * local backlog), why it could not be read this time, or none, the repo having no source of
+ * requirements in config.yaml.
+ */
+export type ScoutRelatedRequirements =
+  | { kind: 'digest'; source: ScoutSource; text: string }
+  | { kind: 'failed'; source: ScoutSource; error: string }
+  | { kind: 'none' };
+
+/** What the scout of a repo with related repos (`Repo.related`) sees of each of them. */
+export interface ScoutRelatedRepo {
+  /** The related repo's registered name. */
+  name: string;
+  /**
+   * The read-only snapshot of its target branch made for this scout, outside the scout's
+   * workdir: where it is and the commit it holds; or why there is none this time.
+   */
+  snapshot: { path: string; commit: string } | { error: string };
+  /** The absolute path of the README in the snapshot; null without one. */
+  readme: string | null;
+  requirements: ScoutRelatedRequirements;
+  /** Its recent Runs (`relatedRunDigest`). */
+  runs: string;
+}
+
 interface ScoutPromptInput {
   repoName: string;
   /** Where proposals go and the requirements there are come from; github when omitted. */
@@ -2290,6 +2373,11 @@ interface ScoutPromptInput {
    * not from the code host, so it is no text of an untrusted author.
    */
   goal?: string | null;
+  /**
+   * The repo's related repos, which make the project together with it; missing or empty without
+   * any, and then the prompt has no section on them.
+   */
+  related?: readonly ScoutRelatedRepo[];
 }
 
 /**
@@ -2324,7 +2412,105 @@ export function scoutPrompt(input: ScoutPromptInput): string {
         requirementsSection(source),
       ];
   const runs = t({ zh: '## 最近的 Run', en: '## Recent Runs' });
-  return `${sections.join('\n\n')}\n\n${upgradeSection(input.upgrade, source)}${runs}\n${input.runs}\n\n${existingHeading(source)}\n${input.issues}\n`;
+  return `${sections.join('\n\n')}\n\n${upgradeSection(input.upgrade, source)}${runs}\n${input.runs}\n\n${existingHeading(source)}\n${input.issues}\n${relatedSection(input)}`;
+}
+
+/**
+ * The section on the repo's related repos, after the requirements there are, opening with a blank
+ * line; empty without related repos, so that the prompt stays as it was. It tells the scout the
+ * project is made of the repos together, what their snapshots are and how to treat them, and
+ * then, repo by repo, its snapshot, README, requirements and recent Runs.
+ */
+function relatedSection(input: ScoutPromptInput): string {
+  const related = input.related ?? [];
+  if (related.length === 0) return '';
+  const repo = input.repoName;
+  const names = join(related.map((r) => r.name));
+  const n = related.length;
+  const intro = t({
+    zh: `## 相关仓库
+这个项目由本仓库 ${repo} 和相关仓库 ${names} 共同组成，做差距分析时要把它们放在一起看。
+- 每个相关仓库的快照是它目标分支已提交内容的只读副本，不在你的工作目录里：只能读，不要修改，也不要在里面运行会写文件的命令（安装依赖、构建、测试之类）。相关仓库的目标去它的 README 里读。
+- 差距分析可以写跨仓库的缺口：要几个仓库合起来才能做到的能力，在 gap 里写明缺在哪个仓库。
+- 迭代和提案都只针对本仓库 ${repo}：本仓库的 Run 只改本仓库，相关仓库对它们也是只读的。不要为相关仓库单独提提案，也不要提非得改相关仓库才能做成的需求。
+- 相关仓库里已有的需求和正在做的 Run（见下面各仓库的小节）不要在本仓库换个说法重复提。
+- 证据引用相关仓库的文件时写成「仓库名:文件:行号」，不要写快照的绝对路径。`,
+    en: `## Related repositories
+The project is made of this repo, ${repo}, and the related repo${n === 1 ? '' : 's'} ${names}: look at them together in the gap analysis.
+- Each related repo's snapshot is a read-only copy of what is committed on its target branch, outside your working directory. Only read it: do not change it, and do not run commands in it that write files (installing dependencies, building, testing and the like). Read a related repo's goals in its README.
+- The gap analysis may include gaps across repos: for a capability that takes several of the repos together, say in gap which repo it is missing in.
+- Iterations and proposals are for this repo, ${repo}, only: its Runs change only this repo, and the related repos are read-only to them as well. Do not propose anything for a related repo on its own, nor a requirement that can only be done by changing a related repo.
+- Do not propose here again, in other words, the requirements a related repo already has or the Runs under way there (see each repo's section below).
+- When your evidence cites a related repo's file, write it as repo name:file:line, not with the snapshot's absolute path.`,
+  });
+  return `\n${[intro, ...related.map(relatedRepoSection)].join('\n\n')}\n`;
+}
+
+/** Characters kept of why a related repo has no snapshot or its requirements could not be read. */
+const RELATED_ERROR_CHARS = 300;
+
+/** A related repo's part of the section on related repos: a heading of its own and what is known. */
+function relatedRepoSection(repo: ScoutRelatedRepo): string {
+  const { snapshot, readme, requirements } = repo;
+  const hasSnapshot = 'path' in snapshot;
+  const snapshotLine = hasSnapshot
+    ? t({
+        zh: `快照：${snapshot.path}（提交 ${snapshot.commit}）`,
+        en: `Snapshot: ${snapshot.path} (commit ${snapshot.commit})`,
+      })
+    : t({
+        zh: `快照：这次没有（${oneLine(snapshot.error, RELATED_ERROR_CHARS)}），读不到它的代码，只能参考下面的需求和 Run`,
+        en: `Snapshot: none this time (${oneLine(snapshot.error, RELATED_ERROR_CHARS)}), so its code cannot be read; go by its requirements and Runs below`,
+      });
+  const readmeLine = readme
+    ? `README${colon()}${readme}`
+    : hasSnapshot
+      ? t({ zh: 'README：快照里没有', en: 'README: none in the snapshot' })
+      : t({ zh: 'README：没有快照，读不到', en: 'README: cannot be read without a snapshot' });
+  return [
+    `### ${repo.name}`,
+    snapshotLine,
+    readmeLine,
+    '',
+    relatedRequirements(requirements),
+    '',
+    t({ zh: '它最近的 Run：', en: 'Its recent Runs:' }),
+    repo.runs,
+  ].join('\n');
+}
+
+/**
+ * What a related repo's part says of its requirements. A digest's own headings go one level down,
+ * below the repo's heading.
+ */
+function relatedRequirements(requirements: ScoutRelatedRequirements): string {
+  if (requirements.kind === 'none') {
+    return t({
+      zh: '它在 config.yaml 里没有需求来源，没有已有的需求可列。',
+      en: 'It has no source of requirements in config.yaml, so it has no requirements to list.',
+    });
+  }
+  const { source } = requirements;
+  if (requirements.kind === 'failed') {
+    const error = oneLine(requirements.error, RELATED_ERROR_CHARS);
+    return source === 'local'
+      ? t({
+          zh: `它已有的本地提案这次没能读到（${error}）：不看它们，照常侦察。`,
+          en: `Its existing local proposals could not be read this time (${error}): go on scouting without them.`,
+        })
+      : t({
+          zh: `它在 ${hostName(source)} 上已有的 issue 这次没能读到（${error}）：不看它们，照常侦察。`,
+          en: `Its existing issues on ${hostName(source)} could not be read this time (${error}): go on scouting without them.`,
+        });
+  }
+  const head =
+    source === 'local'
+      ? t({ zh: '它已有的本地提案：', en: 'Its existing local proposals:' })
+      : t({
+          zh: `它在 ${hostName(source)} 上已有的 issue：`,
+          en: `Its existing issues on ${hostName(source)}:`,
+        });
+  return `${head}\n${requirements.text.replace(/^### /gm, '#### ')}`;
 }
 
 /**
