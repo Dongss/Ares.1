@@ -9,6 +9,7 @@
 - [安装和数据目录](running/install.md)：安装和启动、HTTP API 的防护、数据目录、原始日志、临时目录、磁盘空间、全局事件。
 - [接入新项目和登记仓库](running/repos.md)：接入新项目的步骤、登记仓库、运行环境、服务启动命令。
 - [仓库的环境变量和私密文件](running/repo-env.md)：仓库的环境变量、私密文件和它们的打码。
+- [多仓库：相关仓库和快照](running/multi-repo.md)：登记相关仓库、Agent 读到的相关仓库只读快照、快照的删除和限制。
 - [探测和试运行命令、设置需求来源、仓库自带的流程模板](running/repo-setup.md)：探测和试运行准备命令与检查命令、在看板上设置需求来源、仓库自带的流程模板。
 - [需求来源：GitHub](running/github.md)：接入 GitHub、侦察和迭代、同步目标分支、平台上的 CI、在 issue 上处理 Run、自动重做、信任和凭据。
 - [需求来源：GitLab](running/gitlab.md)：登记 GitLab 仓库、字段和权限、通过 MR 交付、和 GitHub 不一样的地方。

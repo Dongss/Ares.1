@@ -134,6 +134,37 @@ const EXTRA_DIRS_CELL: Record<ExtraDirsWay, RegExp> = {
   none: /^不保证能读，只在提示词里给路径$/,
 };
 
+/**
+ * The rows of the table under `header` in docs/running/`file`, by the `cli` of their first cell:
+ * the cells after it, trimmed.
+ */
+function docTable(file: string, header: string): Map<string, string[]> {
+  const doc = readFileSync(join(import.meta.dirname, '..', 'docs', 'running', file), 'utf8');
+  expect(doc).toContain(header);
+  const table = doc.slice(doc.indexOf(header) + header.length).split('\n\n')[0] ?? '';
+  return new Map(
+    [...table.matchAll(/^\| `([\w-]+)` \|(.*)\|$/gm)].map(([, cli = '', rest = '']) => [
+      cli,
+      rest.split('|').map((cell) => cell.trim()),
+    ]),
+  );
+}
+
+/**
+ * That a documents' cell saying how `cli` reads directories outside its workdir says what its
+ * `extraDirs` is, naming the option its adapter passes when it passes one.
+ */
+function expectExtraDirsCell(cli: KnownCli, cell: string | undefined): void {
+  const way = CLI_TRAITS[cli].extraDirs;
+  expect(cell, cli).toMatch(EXTRA_DIRS_CELL[way]);
+  const option = /`(--[\w-]+)`/.exec(cell ?? '')?.[1];
+  const adapter = builtinAdapters().find((a) => a.cli === cli);
+  if (way === 'arg' && adapter) {
+    const args = argsOf(adapter, { ...START, addDirs: EXTRA_DIRS });
+    for (const dir of EXTRA_DIRS) expect(args[args.indexOf(dir) - 1], cli).toBe(option);
+  }
+}
+
 /** The config a built-in adapter gives its CLI, for the CLIs it gives one. */
 const CLI_CONFIG: Partial<Record<KnownCli, (input: StartInput) => unknown>> = {
   opencode: (input) => openCodeConfig(input),
@@ -288,20 +319,7 @@ describe('CLI traits', () => {
   });
 
   it("matches the documents' table of CLIs: executable, read-only, cost and other directories", () => {
-    const doc = readFileSync(
-      join(import.meta.dirname, '..', 'docs', 'running', 'agents.md'),
-      'utf8',
-    );
-    const header = '| `cli` | 默认的可执行文件 |';
-    expect(doc).toContain(header);
-    const table = doc.slice(doc.indexOf(header) + header.length).split('\n\n')[0] ?? '';
-    /** The table's rows by `cli`: its cells after the first. */
-    const rows = new Map(
-      [...table.matchAll(/^\| `([\w-]+)` \|(.*)\|$/gm)].map(([, cli, rest]) => [
-        cli,
-        (rest ?? '').split('|').map((cell) => cell.trim()),
-      ]),
-    );
+    const rows = docTable('agents.md', '| `cli` | 默认的可执行文件 |');
     expect([...rows.keys()]).toEqual(Object.keys(CLI_TRAITS));
     for (const [cli, traits] of Object.entries(CLI_TRAITS)) {
       const [bin, readOnly, , cost, extraDirs] = rows.get(cli) ?? [];
@@ -310,14 +328,17 @@ describe('CLI traits', () => {
       expect(cost, cli).toBe(
         traits.reportsCost ? 'CLI 自己报' : '不报，配了 `price` 由 Master 估算',
       );
-      expect(extraDirs, cli).toMatch(EXTRA_DIRS_CELL[traits.extraDirs]);
-      // The option the table names is the one the adapter passes.
-      const option = /`(--[\w-]+)`/.exec(extraDirs ?? '')?.[1];
-      const adapter = builtinAdapters().find((a) => a.cli === cli);
-      if (traits.extraDirs === 'arg' && adapter) {
-        const args = argsOf(adapter, { ...START, addDirs: EXTRA_DIRS });
-        for (const dir of EXTRA_DIRS) expect(args[args.indexOf(dir) - 1], cli).toBe(option);
-      }
+      expectExtraDirsCell(cli as KnownCli, extraDirs);
+    }
+  });
+
+  it("matches the multi-repo document's table of how each CLI reads the snapshots", () => {
+    const rows = docTable('multi-repo.md', '| `cli` | `extraDirs` |');
+    expect([...rows.keys()]).toEqual(Object.keys(CLI_TRAITS));
+    for (const [cli, traits] of Object.entries(CLI_TRAITS)) {
+      const [way, extraDirs] = rows.get(cli) ?? [];
+      expect(way, cli).toBe(`\`${traits.extraDirs}\``);
+      expectExtraDirsCell(cli as KnownCli, extraDirs);
     }
   });
 

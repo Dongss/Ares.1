@@ -58,7 +58,9 @@ Ares.1 开发的每个仓库都要先在看板的「仓库」页登记（第一�
 - 克隆或新建失败（地址不对、没有权限、超时、远端是空仓库所以没有分支等）时返回 400，错误信息末尾是 git 输出的最后几行，其中地址里的用户名、密码或 token 已经去掉。为这次登记新建的目录（包括一起建的上级目录）整个删掉；给的是一个空目录时只清空，目录本身留着。仓库不登记。
 - 克隆可能要一会儿，请求等克隆完才返回，看板上的按钮这期间显示「正在克隆…」。
 
-API 是 `POST /api/repos`，请求体是 `{ name, path, targetBranch?, verifyCommands?, setupCommands?, serve?, container?, source? }`。不带 `source` 就是登记已有的本地仓库，和以前完全一样：`path` 必须是 git 仓库，目标分支必须存在。`source` 是 `{ "kind": "clone", "url": "<地址>" }` 或 `{ "kind": "init" }`。`serve` 是服务启动命令，见下面的「服务启动命令」，不带或传 `null` 就是没有。`container` 是仓库的运行环境，见下面的「运行环境（容器镜像）」，不带或传 `null` 就是没有。成功时返回 201 和登记的仓库，格式同 `GET /api/repos` 的各项。登记以后改目标分支、命令、服务启动命令或运行环境用 `PATCH /api/repos/:id`（`:id` 是仓库的 id 或名字），只改请求体里带了的字段。
+API 是 `POST /api/repos`，请求体是 `{ name, path, targetBranch?, verifyCommands?, setupCommands?, serve?, container?, related?, source? }`。不带 `source` 就是登记已有的本地仓库，和以前完全一样：`path` 必须是 git 仓库，目标分支必须存在。`source` 是 `{ "kind": "clone", "url": "<地址>" }` 或 `{ "kind": "init" }`。`serve` 是服务启动命令，见下面的「服务启动命令」，不带或传 `null` 就是没有。`container` 是仓库的运行环境，见下面的「运行环境（容器镜像）」，不带或传 `null` 就是没有。`related` 是相关仓库，见下面的「相关仓库」，不带就是没有。成功时返回 201 和登记的仓库，格式同 `GET /api/repos` 的各项。登记以后改目标分支、命令、服务启动命令、运行环境或相关仓库用 `PATCH /api/repos/:id`（`:id` 是仓库的 id 或名字），只改请求体里带了的字段。
+
+**相关仓库**：多仓库的项目（前端调后端的接口、应用用库的新 API），可以给仓库登记其他已登记的仓库作为相关仓库，这个仓库的 Run 里 Agent 每次运行前都拿到它们目标分支的只读快照，照着对方的代码改。在仓库卡片的「相关仓库」一行修改，或者用上面两个 API 的 `related`；登记规则、快照放在哪里、什么时候删、有哪些限制见 [多仓库：相关仓库和快照](multi-repo.md)。
 
 ### 运行环境（容器镜像）
 

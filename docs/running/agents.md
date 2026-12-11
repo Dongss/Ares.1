@@ -14,7 +14,7 @@
 | `gemini` | `gemini` | 不能 | 不支持，不能配 `effort` 字段 | 不报，配了 `price` 由 Master 估算 | 每个目录传一次 `--include-directories` |
 | `opencode` | `opencode` | 能 | 写在模型名里，是模型的 variant（比如 `anthropic/claude-sonnet-4-5#high`），不能配 `effort` 字段 | CLI 自己报 | 在它运行用的配置里允许（`external_directory`） |
 
-最后一列说的是 Agent 怎样读到工作目录以外的目录，目前就是相关仓库的只读快照：不管哪种 CLI，提示词里都写着每份快照的路径和提交号；CLI 要先告诉它才能读的，适配器把这些目录传给它。Codex 的沙箱只限制写，本来就能读任意路径（它的 `--add-dir` 是让目录可写，所以不用）。cursor-agent 没有对应的参数，也不能保证它的工具不经批准就读工作目录以外的文件，`permission: full` 的 Agent 至少还能用命令去读。
+最后一列说的是 Agent 怎样读到工作目录以外的目录，目前就是相关仓库的只读快照（见 [多仓库：相关仓库和快照](multi-repo.md)）：不管哪种 CLI，提示词里都写着每份快照的路径和提交号；CLI 要先告诉它才能读的，适配器把这些目录传给它。Codex 的沙箱只限制写，本来就能读任意路径（它的 `--add-dir` 是让目录可写，所以不用）。cursor-agent 没有对应的参数，也不能保证它的工具不经批准就读工作目录以外的文件，`permission: full` 的 Agent 至少还能用命令去读。
 
 需求评估、拆分任务（`planning: auto` / `llm`）和侦察都以只读方式运行，只能用能以只读方式运行的 CLI 的 Agent，否则加载模板时报错、侦察不启动；出错或额度用尽换 Agent 时，这几步也只换到这些 CLI 的 Agent。cursor-agent 和 Gemini CLI 的 Agent 只能做编码、评审和验收。同时配上 claude-code 和 codex 的 Agent，模板再写上 `on_rate_limit: switch_agent`（默认的 self-dev 模板已经写了），一家的额度用完时，Run 就换另一家接着做，不用停下来等；再配上 Gemini CLI 的 Agent，编码、评审和验收就多一家可以换；OpenCode 能接任意一家模型提供方（手里有哪家的 API key 都能用），它的 Agent 每一步都能做，需求评估、拆分任务和侦察也能换给它。怎么配见下面的[额度用完时换另一家 Agent](#额度用完时换另一家-agent)。
 
